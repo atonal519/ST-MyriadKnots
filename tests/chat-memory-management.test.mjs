@@ -1,3 +1,4 @@
+import { createTaskRouter } from '../src/api-routing.js';
 import test from 'node:test';
 import { reviewedCsePacket } from './helpers/reviewed-cse-packet.mjs';
 import assert from 'node:assert/strict';
@@ -1050,6 +1051,66 @@ test('重构固定材料与QQJ保存读回分开：宿主新正文可读回，�
       assert.equal(file.chat[0].extra?.[MESSAGE_FLOOR_ANCHOR_KEY], undefined);
     } else assert.equal(caught?.code, 'QQJ_REBUILD_TARGET_SAVE_FAILED');
   }
+});
+
+test('独立完整重构先落稳地基摘要再走召回API补时间，失败暂停续跑投影到真实任务控制', async t => {
+  for (const mode of ['success', 'failure', 'pause', 'disabled']) await t.test(mode, async () => {
+    const records = new Map(), order = [], states = [];
+    const target = { chatId: CHAT_ID, hostChatId: 'time-rebuild', characterLocator: 'char.png', characterName: '角色', avatarUrl: 'char.png', requestHeaders: {} };
+    const raw = '<!-- QQJ-start | date=2026-05-04 | time=08:00 -->林舟答应周五归还钥匙。<!-- QQJ-end | date=2026-05-04 | time=09:00 -->';
+    const cleaned = { header: { chat_metadata: {} }, chat: [{ is_user: false, is_system: false, mes: raw }, { is_user: true, mes: '确认', send_date: 'time-stable' }] };
+    let file = structuredClone(cleaned), sequence = 200, control, timeCalls = 0, resume = false, entered;
+    const timeStarted = new Promise(resolve => { entered = resolve; });
+    const client = {
+      async get(collection, key) { const value = records.get(`${collection}/${key}`); if (!value) throw Object.assign(new Error('missing'), { status: 404 }); return structuredClone(value); },
+      async put(collection, key, data, revision, { signal } = {}) {
+        if (signal?.aborted) throw new DOMException('abort', 'AbortError');
+        const id = `${collection}/${key}`, previous = records.get(id); assert.equal(previous?.revision ?? 0, revision);
+        const result = { revision: revision + 1, data: structuredClone(data) }; records.set(id, result); return result;
+      },
+    };
+    const fetchImpl = async (url, options) => {
+      if (url.endsWith('/save')) { const body = JSON.parse(options.body); file = { header: body.chat[0], chat: body.chat.slice(1) }; }
+      return { ok: true, json: async () => [structuredClone(file.header), ...structuredClone(file.chat)] };
+    };
+    const generate = async options => {
+      const request = JSON.parse(options.taskMessages[0].content); order.push(request.task);
+      return { jsonData: request.task === 'extractFloorSemantics' ? { summary: '林舟答应周五归还钥匙。' } : reviewedCsePacket(options) };
+    };
+    const routes = [];
+    const route = model => ({ kind: 'independent', config: { model, url: 'https://synthetic.invalid', key: 'SYNTHETIC', qqjRetryCount: 0 } });
+    const generateTime = async options => {
+        timeCalls++; order.push('time');
+        assert.ok([...records.values()].some(value => value.data.recordType === 'floorMemory'), '时间发送前摘要已保存');
+        assert.equal(control.getState().rebuildStatus, 'rebuilding');
+        entered();
+        if (mode === 'pause' && !resume) await new Promise((resolve, reject) => options.signal.addEventListener('abort', () => reject(new DOMException('abort', 'AbortError')), { once: true }));
+        return { textData: JSON.stringify(mode === 'failure' ? {} : { changes: [] }), taskMetadata: { finishReason: 'stop' } };
+      };
+    const router = createTaskRouter({ resolver: { resolve: () => route('analysis'), resolveUtility: () => route('strong-summary'), resolveRecall: () => route('light-recall') }, compactClient: { generateTask: async options => {
+      const request = JSON.parse(options.taskMessages[0].content); routes.push({ model: options.config.model, task: request.task, time: Boolean(request.observations) });
+      return request.observations ? generateTime(options) : generate(options);
+    } } });
+    const pending = runHistoricalRebuildTask({ identity: { hostChatId: target.hostChatId, chatId: CHAT_ID, characterLocator: 'char.png', personaLocator: 'persona.png' }, target,
+      cleanedChat: cleaned, sourceContext: { name1: '用户', name2: '角色', characterId: 0, characters: [{ name: '角色', avatar: 'char.png' }], userAvatar: 'persona.png' },
+      sourceUserIdentity: { personaIdentifier: 'persona.png' }, client, fetchImpl, newUuid: () => `${(++sequence).toString(16).padStart(8, '0')}-1111-4111-8111-111111111111`,
+      generateUtilityTask: router.generateUtilityTask, generateAnalysisTask: router.generateAnalysisTask, isTimeEvolutionEnabled: () => mode !== 'disabled',
+      generateTimeTask: router.generateRecallTask, onTaskControl: value => { control = value; value.subscribe(state => states.push(state.rebuildStatus)); },
+      persistAnchors: options => persistMessageFloorAnchors({ ...options, fetchImpl }), logger: { warn() {} } });
+    if (mode === 'pause') { await timeStarted; await control.pause(); }
+    let result = await pending;
+    if (mode === 'pause') {
+      assert.equal(result.rebuildStatus, 'paused'); assert.equal(control.getState().rebuildStatus, 'paused');
+      resume = true; result = await control.start({});
+      assert.equal(order.filter(task => task === 'extractFloorSemantics').length, 1);
+    }
+    assert.equal(result.rebuildStatus, mode === 'failure' ? 'partial' : 'caughtUp', JSON.stringify(result));
+    assert.equal(control.getState().rebuildStatus, result.rebuildStatus);
+    assert.equal(timeCalls, mode === 'disabled' ? 0 : mode === 'pause' ? 2 : 1);
+    assert.ok(routes.filter(row => row.time).every(row => row.model === 'light-recall'));
+    assert.ok(routes.filter(row => row.task === 'extractFloorSemantics').every(row => row.model === 'strong-summary'));
+    if (mode !== 'disabled') assert.ok(order.indexOf('time') > order.indexOf('extractFloorSemantics'));
+  });
 });
 
 test('整档删除沿既有记录枚举清地点人工资料并清投影缓存',async()=>{const f=fixture();f.records.set(`chat-${CHAT_ID}/v3-place-workspace`,{recordId:'v3-place-workspace',revision:1,data:{schemaVersion:1,kind:'qqj-v3-place-workspace',chatId:CHAT_ID,placesByEntityId:{},deletionsByEntityId:{}}});await f.manager.deleteCurrent();assert.equal([...f.records.keys()].some(key=>key.startsWith(`chat-${CHAT_ID}/`)),false);assert.ok(f.records.has(`chat-${OTHER_ID}/v3-root`));assert.deepEqual(f.memoryInvalidations,[{deletedChatId:CHAT_ID}]);});

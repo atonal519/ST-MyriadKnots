@@ -840,3 +840,19 @@ test('并发正常任务各自使用连接重试额度，缺省字段的失败�
  settings.saveMainConfig({...settings.mainConfig(),model:'new-model',qqjRetryCount:0});await assert.rejects(router.generateAnalysisTask({taskMessages:[]}));release();await first;
  assert.deepEqual(calls,['test-model','new-model','test-model']);
 });
+
+
+test('召回估算token上限全局持久化，旧设置默认8000，独立于API参数', () => {
+  const extensionSettings = {}, {settings, saves} = setup(extensionSettings);
+  assert.equal(settings.get().recallTokenLimit, 8000);
+  const before = structuredClone(settings.mainConfig());
+  for (const value of [800, 4000, 12000, 32000]) {
+    settings.update({ recallTokenLimit: value });
+    assert.equal(setup(JSON.parse(JSON.stringify(extensionSettings))).settings.get().recallTokenLimit, value);
+  }
+  assert.equal(saves(), 4);
+  assert.deepEqual(settings.mainConfig(), before);
+  for (const value of [0, '', 799, 32001, 4000.5, 'bad']) {
+    assert.equal(setup({qianqianjie:{recallTokenLimit:value}}).settings.get().recallTokenLimit, 8000);
+  }
+});

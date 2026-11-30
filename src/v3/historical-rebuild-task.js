@@ -206,7 +206,7 @@ export async function runHistoricalRebuildTask({
   });
   const timeRuntime = createTimeRuntime({
     store: createTimeStore({ client }), foundationStore: store, hostAdapter, session: targetSession,
-    generateTimeTask, storyCalendarProvider: () => storyCalendar, sanitizerOptions,
+    generateTimeTask, processingPrompt, storyCalendarProvider: () => storyCalendar, sanitizerOptions,
     storyClockReferenceTags, newUuid, getReachable: () => foundationRuntime.getReachable(),
     getMemoryState: () => memoryRuntime?.getActivityState?.() ?? memoryRuntime?.getState?.(), isEnabled: isTimeEvolutionEnabled,
   });
@@ -233,19 +233,47 @@ export async function runHistoricalRebuildTask({
       finish(memoryRuntime.getState());
     });
   };
-  let migrationResetComplete = false;
+  let migrationResetComplete = false, timePhase = false, taskPaused = false, completedState = null;
+  const taskListeners = new Set();
+  const taskState = () => {
+    const state = memoryRuntime.getState();
+    if (timePhase) return { ...state, rebuildStatus: 'rebuilding', memoryWorkBusy: true,
+      activeMemoryWork: { kind: 'historical', phase: 'time' }, timeRebuild: timeRuntime.getState() };
+    return completedState ?? state;
+  };
+  const notifyTask = () => { const state = taskState(); for (const listener of taskListeners) try { listener(state); } catch { /* Progress consumers do not own the rebuild. */ } };
+  memoryRuntime.subscribe(notifyTask);
+  timeRuntime.subscribe(notifyTask);
   const taskControl = Object.freeze({
-    getState: () => memoryRuntime.getState(),
-    subscribe: listener => memoryRuntime.subscribe(listener),
-    pause: () => memoryRuntime.pauseHistoricalRebuild(),
+    getState: taskState,
+    subscribe: listener => { taskListeners.add(listener); return () => taskListeners.delete(listener); },
+    pause: async () => {
+      taskPaused = true;
+      if (timePhase) await timeRuntime.stop();
+      const state = memoryRuntime.pauseHistoricalRebuild();
+      if (timePhase || completedState?.timeRebuild) completedState = { ...memoryRuntime.getState(), rebuildStatus: 'paused', timeRebuild: timeRuntime.getState() };
+      notifyTask();
+      return completedState ?? state;
+    },
     start: async options => {
+      completedState = null; taskPaused = false;
       if (forceMigrationRebuild && !migrationResetComplete) {
         await memoryRuntime.resetLiveMigrationMemoriesForRebuild();
         migrationResetComplete = true;
       }
-      await timeRuntime.authorizeHistory?.();
-      try { return await waitForHistoricalSettlement(await memoryRuntime.startHistoricalRebuild(options)); }
-      finally { timeRuntime.invalidate?.(preparedState.chatId); }
+      const state = await waitForHistoricalSettlement(await memoryRuntime.startHistoricalRebuild(options));
+      if (!['caughtUp', 'waitingRealtime'].includes(state.rebuildStatus) || taskPaused || !isTimeEvolutionEnabled()) return state;
+      // Stable rebuilt floors and their summaries now own the history time input.
+      timePhase = true; notifyTask();
+      try {
+        await timeRuntime.authorizeHistory();
+        const time = timeRuntime.getState();
+        completedState = { ...state, timeRebuild: time,
+          rebuildStatus: taskPaused ? 'paused' : ['failed', 'partial', 'interrupted', 'waiting'].includes(time.status) ? 'partial' : state.rebuildStatus };
+      } catch (error) {
+        completedState = { ...state, rebuildStatus: taskPaused ? 'paused' : 'partial', timeRebuild: { status: 'failed', message: error.message } };
+      } finally { timePhase = false; notifyTask(); }
+      return completedState;
     },
   });
   try { onTaskControl?.(taskControl); } catch { /* management progress is advisory */ }

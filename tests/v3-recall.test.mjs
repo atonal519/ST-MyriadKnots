@@ -3165,7 +3165,7 @@ function cseLaggingReachable(removeDeltaId = 'delta-remove') {
   };
 }
 
-function createRuntimeHarness({ sourceReader, selector = selectRecall, useDefaultSelector = false, generateUtilityTask, processingPrompt, semanticProvider, queryBuilder = buildRecallQueryContext, saveChat = true, reachableReader, rootReader, prepareMemory, preparationTimeoutMs, snapshotHook, fingerprint, memoryStatus, manualMemorySnapshot, realtimeOrigin, notifyUser, identityProjectionProvider, placeWorkspaceDependencyProvider, timeProjectionProvider, qianshiProgressProvider, qianshiDeletionProvider, pluginVersion = TEST_PLUGIN_VERSION, prequel = null, recentBodyFloorLimit, sanitizerOptions } = {}) {
+function createRuntimeHarness({ sourceReader, selector = selectRecall, useDefaultSelector = false, generateUtilityTask, processingPrompt, semanticProvider, queryBuilder = buildRecallQueryContext, saveChat = true, reachableReader, rootReader, prepareMemory, preparationTimeoutMs, snapshotHook, fingerprint, memoryStatus, manualMemorySnapshot, realtimeOrigin, notifyUser, identityProjectionProvider, placeWorkspaceDependencyProvider, timeProjectionProvider, qianshiProgressProvider, qianshiDeletionProvider, pluginVersion = TEST_PLUGIN_VERSION, prequel = null, recentBodyFloorLimit, recallTokenLimit, sanitizerOptions } = {}) {
   const prompts = [];
   const handlers = new Map();
   const userMessage = { is_user: true, is_system: false, mes: '阿裴，我们回钟楼赴约。' };
@@ -3210,6 +3210,7 @@ function createRuntimeHarness({ sourceReader, selector = selectRecall, useDefaul
     ...(prepareMemory ? { prepareMemory } : {}),
     ...(preparationTimeoutMs ? { preparationTimeoutMs } : {}),
     ...(recentBodyFloorLimit ? { recentBodyFloorLimit } : {}),
+    ...(recallTokenLimit ? { recallTokenLimit } : {}),
     ...(fingerprint ? { fingerprint } : {}),
     pluginVersion,
     now: () => new Date(NOW),
@@ -5387,7 +5388,7 @@ test('schema18 continuity-v19 历史回执按旧签名读取，当前roll仅迁�
 });
 
 test('schema18 continuity-v20 历史回执按原签名读取，当前roll仅迁移重选一次到当前策略', async () => {
-  assert.equal(RECALL_STRATEGY_VERSION, 'continuity-v32');
+  assert.equal(RECALL_STRATEGY_VERSION, 'continuity-v34');
   let selectorCalls = 0;
   const harness = createRuntimeHarness({ selector: input => { selectorCalls += 1; return selectRecall(input); } });
   await harness.runtime.intercept(harness.chat, 12000, null, 'normal');
@@ -5404,29 +5405,29 @@ test('schema18 continuity-v20 历史回执按原签名读取，当前roll仅迁�
   await harness.runtime.intercept(harness.chat, 12000, null, 'regenerate');
   const migrated = harness.userMessage.extra[RECALL_RECEIPT_KEY];
   assert.equal(selectorCalls, 2, 'v20旧冻结回执只触发一次当前选材');
-  assert.equal(migrated.strategyVersion, 'continuity-v32');
+  assert.equal(migrated.strategyVersion, 'continuity-v34');
   await harness.runtime.intercept(harness.chat, 12000, null, 'regenerate');
   assert.equal(selectorCalls, 2, '新策略回执后续roll仍冻结复用');
 });
 
 test('continuity-v26旧选材只读保签名，下一次正常生成重选一次后复用当前策略',async()=>{
- assert.equal(RECALL_STRATEGY_VERSION,'continuity-v32');let selections=0;
+ assert.equal(RECALL_STRATEGY_VERSION,'continuity-v34');let selections=0;
  const h=createRuntimeHarness({selector:input=>{selections++;return selectRecall(input);}});await h.runtime.intercept(h.chat,12000,null,'normal');
  const old=structuredClone(h.userMessage.extra[RECALL_RECEIPT_KEY]);old.strategyVersion='continuity-v26';old.receiptFingerprint=await receiptFingerprint(old);h.userMessage.extra[RECALL_RECEIPT_KEY]=old;h.runtime.invalidate('simulateReload');
  const restored=await h.runtime.restorePersistedReceipt();assert.equal(restored.lastRecall.legacyReadOnly,true);assert.equal(restored.lastRecall.strategyVersion,'continuity-v26');assert.equal(selections,1,'只读展示不增加选材');assert.equal(h.userMessage.extra[RECALL_RECEIPT_KEY].receiptFingerprint,old.receiptFingerprint);
- await h.runtime.intercept(h.chat,12000,null,'regenerate');assert.equal(selections,2);assert.equal(h.userMessage.extra[RECALL_RECEIPT_KEY].strategyVersion,'continuity-v32');await h.runtime.intercept(h.chat,12000,null,'regenerate');assert.equal(selections,2);
+ await h.runtime.intercept(h.chat,12000,null,'regenerate');assert.equal(selections,2);assert.equal(h.userMessage.extra[RECALL_RECEIPT_KEY].strategyVersion,'continuity-v34');await h.runtime.intercept(h.chat,12000,null,'regenerate');assert.equal(selections,2);
 });
 
 test('continuity-v27旧选材只读保签名，下一次正常生成重选一次后复用当前策略',async()=>{
- assert.equal(RECALL_STRATEGY_VERSION,'continuity-v32');let selections=0;
+ assert.equal(RECALL_STRATEGY_VERSION,'continuity-v34');let selections=0;
  const h=createRuntimeHarness({selector:input=>{selections++;return selectRecall(input);}});await h.runtime.intercept(h.chat,12000,null,'normal');
  const old=structuredClone(h.userMessage.extra[RECALL_RECEIPT_KEY]);old.strategyVersion='continuity-v27';old.receiptFingerprint=await receiptFingerprint(old);h.userMessage.extra[RECALL_RECEIPT_KEY]=old;h.runtime.invalidate('simulateReload');
  const restored=await h.runtime.restorePersistedReceipt();assert.equal(restored.lastRecall.legacyReadOnly,true);assert.equal(restored.lastRecall.strategyVersion,'continuity-v27');assert.equal(selections,1,'只读展示不增加选材');assert.equal(h.userMessage.extra[RECALL_RECEIPT_KEY].receiptFingerprint,old.receiptFingerprint);
- await h.runtime.intercept(h.chat,12000,null,'regenerate');assert.equal(selections,2);assert.equal(h.userMessage.extra[RECALL_RECEIPT_KEY].strategyVersion,'continuity-v32');await h.runtime.intercept(h.chat,12000,null,'regenerate');assert.equal(selections,2);
+ await h.runtime.intercept(h.chat,12000,null,'regenerate');assert.equal(selections,2);assert.equal(h.userMessage.extra[RECALL_RECEIPT_KEY].strategyVersion,'continuity-v34');await h.runtime.intercept(h.chat,12000,null,'regenerate');assert.equal(selections,2);
 });
 
 test('schema18 continuity-v21 历史回执保留原签名，只迁移重选一次到当前策略', async () => {
-  assert.equal(RECALL_STRATEGY_VERSION, 'continuity-v32');
+  assert.equal(RECALL_STRATEGY_VERSION, 'continuity-v34');
   let selectorCalls = 0, projectionVersion = 4;
   const harness = createRuntimeHarness({ selector: input => { selectorCalls += 1; return selectRecall(input); },
     qianshiProgressProvider: () => ({ anchor: { narrativeGeneration: GEN, headCheckpointId: 'head' }, projectionVersion,
@@ -5448,7 +5449,7 @@ test('schema18 continuity-v21 历史回执保留原签名，只迁移重选一�
   await harness.runtime.intercept(harness.chat, 12000, null, 'regenerate');
   const migrated = harness.userMessage.extra[RECALL_RECEIPT_KEY];
   assert.equal(selectorCalls, 2, '旧v21回执仅触发一次正常选材');
-  assert.equal(migrated.strategyVersion, 'continuity-v32');
+  assert.equal(migrated.strategyVersion, 'continuity-v34');
   assert.equal(migrated.qianshiProgress.projectionVersion, 5, '一次正常重选采用新投影');
   assert.match(migrated.qianshiProgress.text, /当前投影下的已选事项/u);
   await harness.runtime.intercept(harness.chat, 12000, null, 'regenerate');
@@ -5456,7 +5457,7 @@ test('schema18 continuity-v21 历史回执保留原签名，只迁移重选一�
 });
 
 test('schema18 continuity-v22 历史回执保留原签名，只迁移重选一次到当前策略', async () => {
-  assert.equal(RECALL_STRATEGY_VERSION, 'continuity-v32');
+  assert.equal(RECALL_STRATEGY_VERSION, 'continuity-v34');
   let selectorCalls = 0, projectionVersion = 4;
   const harness = createRuntimeHarness({ selector: input => { selectorCalls += 1; return selectRecall(input); },
     qianshiProgressProvider: () => ({ anchor: { narrativeGeneration: GEN, headCheckpointId: 'head' }, projectionVersion,
@@ -5478,7 +5479,7 @@ test('schema18 continuity-v22 历史回执保留原签名，只迁移重选一�
   await harness.runtime.intercept(harness.chat, 12000, null, 'regenerate');
   const migrated = harness.userMessage.extra[RECALL_RECEIPT_KEY];
   assert.equal(selectorCalls, 2, '旧v22回执仅触发一次正常选材');
-  assert.equal(migrated.strategyVersion, 'continuity-v32');
+  assert.equal(migrated.strategyVersion, 'continuity-v34');
   assert.equal(migrated.qianshiProgress.projectionVersion, 5, '一次正常重选采用新投影');
   assert.match(migrated.qianshiProgress.text, /当前投影下的已选事项/u);
   await harness.runtime.intercept(harness.chat, 12000, null, 'regenerate');
@@ -9365,7 +9366,7 @@ test('地点整包v28旧回执只读保签名，正常生成到当前策略只�
  h.userMessage.extra[RECALL_RECEIPT_KEY] = old;h.runtime.invalidate('cold-read');
  const restored = await h.runtime.restorePersistedReceipt();assert.equal(restored.lastRecall.legacyReadOnly, true);assert.equal(restored.lastRecall.strategyVersion, 'continuity-v28');
  assert.deepEqual(h.userMessage.extra[RECALL_RECEIPT_KEY], old);assert.equal(selections, 1);
- await h.runtime.intercept(h.chat, 12000, null, 'regenerate');assert.equal(selections, 2);assert.equal(h.userMessage.extra[RECALL_RECEIPT_KEY].strategyVersion, 'continuity-v32');
+ await h.runtime.intercept(h.chat, 12000, null, 'regenerate');assert.equal(selections, 2);assert.equal(h.userMessage.extra[RECALL_RECEIPT_KEY].strategyVersion, 'continuity-v34');
  await h.runtime.intercept(h.chat, 12000, null, 'regenerate');assert.equal(selections, 2);
 });
 
@@ -9489,7 +9490,7 @@ test('v29旧活动票据不复用，历史签名仍保地点整包与当时标�
  const shown=projectInlineRecallReceipt(historical);assert.equal(shown.protocolRecognized,true);assert.equal(shown.objectItems.filter(item=>item.id.startsWith('place:')).length,1);assert.equal(shown.objectItems.filter(item=>item.id.startsWith('location:')).length,1);
  assert.equal(JSON.stringify(h.userMessage.extra[RECALL_RECEIPT_KEY]),before);assert.equal(selections,1);
  await h.runtime.intercept(h.chat,12000,null,'regenerate');const fresh=h.userMessage.extra[RECALL_RECEIPT_KEY];
- assert.equal(selections,2);assert.equal(fresh.strategyVersion,'continuity-v32');assert.deepEqual(fresh.selectedLocationReferences,[]);assert.equal(fresh.stages.locationReferenceCount,0);assert.equal(fresh.receiptFingerprint,await receiptFingerprint(fresh));
+ assert.equal(selections,2);assert.equal(fresh.strategyVersion,'continuity-v34');assert.deepEqual(fresh.selectedLocationReferences,[]);assert.equal(fresh.stages.locationReferenceCount,0);assert.equal(fresh.receiptFingerprint,await receiptFingerprint(fresh));
  await h.runtime.intercept(h.chat,12000,null,'regenerate');assert.equal(selections,2);assert.equal(h.runtime.getState().lastRecall.reusedReceipt,true);
 });
 
@@ -9505,7 +9506,7 @@ test('v30签名旧回执保持原注入与地点分组，下一正常生成切�
  const historical=await projectHistoricalRecallReceipt(h.userMessage,{chatId:source.chatId,userMessageIndex:1});
  assert.ok(historical);assert.equal(historical.injectionText,old.injectionText);assert.deepEqual(historical.selectedPlaces,old.selectedPlaces);
  assert.equal(projectInlineRecallReceipt(historical).protocolRecognized,true);assert.equal(JSON.stringify(h.userMessage.extra[RECALL_RECEIPT_KEY]),before);
- await h.runtime.intercept(h.chat,12000,null,'regenerate');assert.equal(calls,2);assert.equal(h.userMessage.extra[RECALL_RECEIPT_KEY].strategyVersion,'continuity-v32');
+ await h.runtime.intercept(h.chat,12000,null,'regenerate');assert.equal(calls,2);assert.equal(h.userMessage.extra[RECALL_RECEIPT_KEY].strategyVersion,'continuity-v34');
  await h.runtime.intercept(h.chat,12000,null,'regenerate');assert.equal(calls,2);assert.equal(h.runtime.getState().lastRecall.reusedReceipt,true);
 });
 
@@ -9713,7 +9714,7 @@ test('v31同源重复旧票历史逐字读，新v32重新选材一次并完整�
  h.userMessage.extra[RECALL_RECEIPT_KEY]=old;h.runtime.invalidate('old-v31');const before=structuredClone(old);
  const historical=await projectHistoricalRecallReceipt(h.userMessage,{chatId:CHAT,userMessageIndex:1});assert.ok(historical);assert.equal(historical.injectionText,old.injectionText);assert.equal(old.injectionText.split('位于本馆走廊末端').length-1,2);
  const inline=projectInlineRecallReceipt(historical);assert.equal(inline.protocolRecognized,true);assert.equal(inline.objectItems.find(x=>x.placeEntityId).text.split('位于本馆走廊末端').length-1,2);assert.deepEqual(h.userMessage.extra[RECALL_RECEIPT_KEY],before);
- await h.runtime.restorePersistedReceipt();assert.equal(h.runtime.getState().lastRecall.legacyReadOnly,true);await h.runtime.intercept(h.chat,12000,null,'regenerate');assert.equal(calls,2);const fresh=h.userMessage.extra[RECALL_RECEIPT_KEY];assert.equal(fresh.strategyVersion,'continuity-v32');assert.equal(fresh.injectionText.split('位于本馆走廊末端').length-1,1);assert.equal(fresh.receiptFingerprint,await receiptFingerprint(fresh));assert.ok(await projectHistoricalRecallReceipt(h.userMessage,{chatId:CHAT,userMessageIndex:1}));
+ await h.runtime.restorePersistedReceipt();assert.equal(h.runtime.getState().lastRecall.legacyReadOnly,true);await h.runtime.intercept(h.chat,12000,null,'regenerate');assert.equal(calls,2);const fresh=h.userMessage.extra[RECALL_RECEIPT_KEY];assert.equal(fresh.strategyVersion,'continuity-v34');assert.equal(fresh.injectionText.split('位于本馆走廊末端').length-1,1);assert.equal(fresh.receiptFingerprint,await receiptFingerprint(fresh));assert.ok(await projectHistoricalRecallReceipt(h.userMessage,{chatId:CHAT,userMessageIndex:1}));
  await h.runtime.intercept(h.chat,12000,null,'continue');assert.equal(calls,2);assert.equal(h.runtime.getState().lastRecall.reusedReceipt,true);
 });
 
@@ -10667,4 +10668,286 @@ test('跨发布冻结票仍拒绝不兼容策略格式、身份及签名，历�
     assert.equal(selections, 1);
     assert.equal(h.userMessage.extra[RECALL_RECEIPT_KEY].pluginVersion, '1.3.4');
   });
+});
+
+test('CSE 在场交互双向现态先入有限候选，角色卡和离场对象不占该优先级', async () => {
+  const userId = '88888888-7777-4777-8777-777777777777', npc = 'present-npc';
+  const source = selectorSource({ currentState: [
+    { subjectEntityId: npc, core: [], adaptive: [], situational: [recallState('npc-to-user', '因对方愿意留下而安心', 8, { towardEntityId: userId, visibility: 'expressed' }), ...Array.from({ length: 20 }, (_, i) => recallState(`one-direction-${i}`, `工作摄影自由助手同一方向事项${i}`, 7, { towardEntityId: userId }))] },
+    { subjectEntityId: userId, core: [], adaptive: [], situational: [recallState('user-to-npc', '对他试探着靠近', 8, { towardEntityId: npc, visibility: 'expressed' })] },
+    { subjectEntityId: PERSON, core: [], adaptive: [], situational: [recallState('card-to-user', '工作摄影自由助手', 8, { towardEntityId: userId })] },
+  ] });
+  source.entities.push({ entityId: npc, entityType: 'person', displayName: '顾清和', aliases: [], specialRole: 'none' });
+  source.cseChanges = Array.from({ length: 35 }, (_, i) => ({ deltaId: `crowd-${i}`, floorId: `crowd-floor-${i}`, assistantSeq: i + 1,
+    subjectEntityId: PERSON, layer: 'situational', action: 'refine',
+    before: recallState(`crowd-before-${i}`, `工作摄影自由助手旧安排${i}`, i + 1),
+    after: recallState(`crowd-after-${i}`, `工作摄影自由助手新安排${i}`, i + 1) }));
+  const queryContext = { text: '顾清和正在对你说工作摄影自由助手', latestUserText: '工作摄影自由助手', recentAssistantText: '顾清和对你伸出手。', previousUserText: '', messageCount: 2 };
+  const pool = buildRecallCseCandidatePool({ source, queryContext, maxCandidates: 2 });
+  assert.deepEqual(new Set(pool.candidates.map(row => row.value.stateId)), new Set(['npc-to-user', 'user-to-npc']));
+  assert.ok(pool.text.length <= 12000);
+  const unbound = structuredClone(source); unbound.entities.find(e => e.entityId === PERSON).specialRole = 'none'; unbound.entities.find(e => e.entityId === npc).specialRole = 'char';
+  assert.deepEqual(buildRecallCseCandidatePool({ source: unbound, queryContext, maxCandidates: 2 }).candidates.map(row => row.value.stateId), pool.candidates.map(row => row.value.stateId), '交换角色卡身份不改变真实交互对');
+  let payload;
+  const result = await selectRecallWithLlm({ source, queryContext, contextSize: 48000, generateUtilityTask: async options => {
+    payload = JSON.parse(options.taskMessages[0].content);
+    return { jsonData: { history_exclude_keys: [], state_exclude_keys: payload.cseContextGroups.flatMap(group => group.items).map(row => row.key) } };
+  } });
+  assert.ok(payload.cseContextGroups.some(group => group.items.some(row => row.text === '因对方愿意留下而安心')));
+  assert.equal(result.states.length, 0, '优先候选仍能被既有模型选材排除');
+});
+
+test('CSE 邻楼相同变化仅合连续完整语义重复，来回演化和人工依据独立保留', () => {
+  const source = selectorSource();
+  const state = (id, text, seq, patch = {}) => ({ ...recallState(id, text, seq, patch), ...(patch.quantification ? { quantification: patch.quantification } : {}) });
+  const change = (seq, beforeText, afterText, patch = {}) => ({ deltaId: `transition-${seq}`, floorId: `floor-${seq}`, assistantSeq: seq,
+    subjectEntityId: PERSON, layer: 'situational', action: 'refine', before: state(`before-${seq}`, beforeText, seq - 1),
+    after: state(`after-${seq}`, afterText, seq, patch), ...(patch.changeOrigin ? { origin: patch.changeOrigin } : {}) });
+  source.cseChanges = [change(1, '钥匙仍收着', '钥匙已归还'), change(2, '钥匙仍收着', '钥匙已归还')];
+  const queryContext = { text: '钥匙', latestUserText: '钥匙' };
+  const rows = () => buildRecallCseCandidatePool({ source, queryContext }).candidates.filter(row => row.source === 'change');
+  assert.deepEqual(rows().map(row => row.value.assistantSeq), [2], '重复跨楼转述只占一个候选，保较新完整记录');
+  source.cseChanges.push(change(3, '钥匙已归还', '钥匙仍收着'), change(4, '钥匙仍收着', '钥匙已归还'));
+  assert.deepEqual(new Set(rows().map(row => row.value.assistantSeq)), new Set([2, 3, 4]), '中间反转后再次发生不能合并');
+  for (const patch of [{ reason: '归还后还需取收据' }, { visibility: 'expressed' }, { towardEntityId: source.entities[1].entityId },
+    { quantification: { emotions: { 担忧: 40 } } }, { origin: 'manual' }, { changeOrigin: 'manual' }]) {
+    source.cseChanges = [change(1, '钥匙仍收着', '钥匙已归还'), change(2, '钥匙仍收着', '钥匙已归还', patch)];
+    assert.equal(rows().length, 2, JSON.stringify(patch));
+  }
+  source.cseChanges = [1, 2, 3].map(seq => ({ ...change(seq, null, '钥匙已归还'), action: seq === 2 ? 'remove' : 'add',
+    before: seq === 2 ? state('removed', '钥匙已归还', seq) : null, after: seq === 2 ? null : state(`add-${seq}`, '钥匙已归还', seq) }));
+  assert.equal(rows().length, 3, 'add/remove/add 三段真实发生完整保留');
+});
+
+test('runtime 窄core以同聊天前一有效USER补选材query，清洗并保留旧票重roll', async t => {
+  for (const shape of ['omitted', 'blanked']) await t.test(shape, async () => {
+    let calls = 0, payload;
+    const h = createRuntimeHarness({ useDefaultSelector: true, sanitizerOptions: () => ({ removeTags: 'noise' }), generateUtilityTask: async options => {
+      calls++; payload = JSON.parse(options.taskMessages[0].content);
+      const contradictory = payload.candidates.find(row => row.fact.includes('已有摄影助手'));
+      assert.equal(payload.query.previousUser, '我是自由摄影师,没有助手。');
+      return { jsonData: { history_exclude_keys: contradictory ? [contradictory.key] : [], state_exclude_keys: [] } };
+    } });
+    h.source.floorMemories[0].summary = '已有摄影助手，正在等工作安排。';
+    h.chat.splice(0, 0, { is_user: true, is_system: false, mes: '我是自由摄影师，没有助手。<noise>不应送入选材</noise>' },
+      { is_user: true, is_system: false, is_hidden: true, mes: '手动隐藏说明' }, { is_user: true, is_system: false, hidden: true, mes: '另一隐藏说明' },
+      { is_user: true, is_system: true, mes: '系统说明' });
+    h.userMessage.mes = '那我先去吃饭了';
+    const core = structuredClone(shape === 'omitted' ? h.chat.slice(-2) : h.chat.map((message, index) => index < h.chat.length - 2 ? { ...message, mes: '' } : message)), original = JSON.stringify(core);
+    const result = await h.runtime.intercept(core, 12000, null, 'normal');
+    assert.equal(result.lastRecall.status, 'ready', JSON.stringify(result));
+    assert.equal(calls, 1);
+    assert.equal(payload.query.previousUser, '我是自由摄影师,没有助手。');
+    assert.doesNotMatch(JSON.stringify(payload), /不应送入选材|手动隐藏说明|另一隐藏说明|系统说明/u);
+    assert.equal(JSON.stringify(core), original, '宿主core不回灌前一USER');
+    assert.doesNotMatch(result.lastRecall.injectionText, /我是自由摄影师，没有助手|已有摄影助手/u);
+    await flushReceiptSave(); h.runtime.invalidate('narrow-core-cold-reroll');
+    h.chat[0].mes = '后来修改的前一USER，不得让原票重选';
+    const reroll = await h.runtime.intercept(core, 12000, null, 'regenerate');
+    assert.equal(reroll.lastRecall.reusedReceipt, true);
+    assert.equal(calls, 1);
+    assert.equal(reroll.lastRecall.injectionText, result.lastRecall.injectionText);
+  });
+});
+
+test('CSE 明确非用户的两人交谈及机械查询不引入默认用户关系优先', () => {
+  const source = selectorSource(), userId = source.entities[1].entityId, npc = 'observer-npc';
+  source.entities[0].specialRole = 'none'; source.entities.push({ entityId: npc, displayName: '沈见秋', entityType: 'person', specialRole: 'none', aliases: [] });
+  source.currentState = [
+    { subjectEntityId: PERSON, core: [], adaptive: [], situational: [recallState('to-observer', '摄影旧约', 4, { towardEntityId: userId }), recallState('named-forward', '双方达成谅解', 4, { towardEntityId: npc })] },
+    { subjectEntityId: npc, core: [], adaptive: [], situational: [recallState('named-reverse', '愿意听完解释', 4, { towardEntityId: PERSON })] },
+    { subjectEntityId: userId, core: [], adaptive: [], situational: [recallState('observer-to-npc', '摄影旧约', 4, { towardEntityId: PERSON })] },
+  ];
+  const queryContext = { text: '我在旁边，裴晚生和沈见秋谈摄影旧约', latestUserText: '我在旁边', recentAssistantText: '裴晚生和沈见秋谈摄影旧约' };
+  assert.deepEqual(new Set(buildRecallCseCandidatePool({ source, queryContext, maxCandidates: 2 }).candidates.map(row => row.value.stateId)), new Set(['named-forward', 'named-reverse']));
+  const mechanical = { text: '裴晚生摄影旧约', latestUserText: '裴晚生摄影旧约' };
+  const ordered = buildRecallCseCandidatePool({ source, queryContext: mechanical }).candidates;
+  const onlyNamesChanged = structuredClone(source); onlyNamesChanged.entities[1].specialRole = 'none';
+  assert.deepEqual(buildRecallCseCandidatePool({ source: onlyNamesChanged, queryContext: mechanical }).candidates.map(row => row.stableKey), ordered.map(row => row.stableKey));
+});
+
+test('runtime 前一USER按当前分支和隐藏边界读取，清洗为空不向更旧补，现有core优先', async t => {
+  for (const kind of ['hidden', 'emptyCleaned', 'corePresent', 'branch']) await t.test(kind, async () => {
+    let query;
+    const h = createRuntimeHarness({ sanitizerOptions: () => ({ removeTags: 'noise' }), selector: input => { query = input.queryContext; return selectRecall(input); } });
+    const old = { is_user: true, is_system: false, mes: '更旧的分支内容' };
+    h.chat.unshift(old, { is_user: false, is_system: false, mes: '更旧AI' });
+    const prior = { is_user: true, is_system: false, mes: kind === 'emptyCleaned' ? '<noise>全部清洗</noise>' : '本分支用户说明', ...(kind === 'hidden' ? { is_hidden: true } : {}) };
+    h.chat.splice(2, 0, prior);
+    if (kind === 'hidden') old.hidden = true;
+    if (kind === 'branch') { h.context.chatMetadata.qianqianjie.chatId = CHAT; h.chat.splice(0, 2); }
+    const core = structuredClone(h.chat.slice(-2));
+    if (kind === 'corePresent') core.unshift({ is_user: true, is_system: false, mes: '宿主已转换的前一USER' });
+    const result = await h.runtime.intercept(core, 12000, null, 'normal');
+    assert.equal(result.lastRecall.status, 'ready');
+    assert.equal(query.previousUserText, kind === 'hidden' || kind === 'emptyCleaned' ? '' : kind === 'corePresent' ? '宿主已转换的前一USER' : '本分支用户说明');
+    assert.doesNotMatch(query.text, /更旧的分支内容|全部清洗/);
+  });
+});
+
+test('CSE 本轮短称在上文姓名词元中唯一匹配时聚焦当前双方，旁人和早期共性不抢现态', () => {
+  const source = selectorSource(), userId = source.entities[1].entityId, npc = PERSON, bystander = 'bystander';
+  source.entities[0] = { ...source.entities[0], displayName: '顾清和', labels: ['顾清和'], aliases: [], specialRole: 'none' };
+  source.entities.push({ entityId: bystander, entityType: 'person', displayName: '陈掌柜', labels: ['陈掌柜'], aliases: [], specialRole: 'none' });
+  source.currentState = [
+    { subjectEntityId: npc, core: [], adaptive: [recallState('old-work', '清和晚上回来吗的长期工作观念', 1, { towardEntityId: userId })],
+      situational: [recallState('fresh-forward', '听见挽留后放松下来', 8, { towardEntityId: userId, visibility: 'expressed' }), recallState('bystander-work', '清和晚上回来吗', 8, { towardEntityId: bystander })] },
+    { subjectEntityId: userId, core: [], adaptive: [], situational: [recallState('fresh-reverse', '希望能再多相处一会', 8, { towardEntityId: npc, visibility: 'expressed' })] },
+  ];
+  const queryContext = { text: '清和晚上回来吗', latestUserText: '清和，晚上回来吗？', recentAssistantText: '顾清和望着你，提及陈掌柜的托付。' };
+  const pool = buildRecallCseCandidatePool({ source, queryContext, maxCandidates: 2 });
+  assert.deepEqual(new Set(pool.candidates.map(row => row.value.stateId)), new Set(['fresh-forward', 'fresh-reverse']));
+  const full = buildRecallCseCandidatePool({ source, queryContext });
+  assert.ok(full.candidates.some(row => row.value.stateId === 'old-work'), '长期状态继续沿原相关性竞争，不被删除');
+  source.entities.push({ entityId: 'ambiguous', entityType: 'person', displayName: '陆清和', labels: ['陆清和'], aliases: [] });
+  const ambiguous = { ...queryContext, recentAssistantText: '顾清和和陆清和都在你身边。' };
+  const ambiguousPool = buildRecallCseCandidatePool({ source, queryContext: ambiguous, maxCandidates: 2 });
+  assert.notDeepEqual(new Set(ambiguousPool.candidates.map(row => row.value.stateId)), new Set(['fresh-forward', 'fresh-reverse']), '两个既有人名都匹配短称时不认定唯一交互对');
+});
+
+test('runtime 补入query的前一USER在选材期间变化，沿既有正文见证使本轮失效', async () => {
+  let release, entered, captured;
+  const started = new Promise(resolve => { entered = resolve; });
+  const gate = new Promise(resolve => { release = resolve; });
+  const h = createRuntimeHarness({ selector: async input => { captured = input; entered(); await gate; return selectRecall(input); } });
+  const previous = { is_user: true, is_system: false, mes: '前一USER的有效说明' };
+  h.chat.unshift(previous, { is_user: false, is_system: false, mes: '较早AI' });
+  const pending = h.runtime.intercept(structuredClone(h.chat.slice(-2)), 12000, null, 'normal');
+  await started;
+  assert.equal(captured.queryContext.previousUserText, '前一USER的有效说明');
+  previous.mes = '选材期间说明已变化';
+  release();
+  const result = await pending;
+  assert.deepEqual(result.lastRecall.skipReasons, ['narrativeChanged']);
+  assert.equal(latestPromptValue(h.prompts, RECALL_PROMPT_SLOT), '');
+});
+
+test('跨线背景随普通回执保存冷重Roll，人工删去Q来源后仅撤该线不重选材', async () => {
+  let calls=0, deleted=[];
+  const h=createRuntimeHarness({useDefaultSelector:true,qianshiDeletionProvider:()=>({chatId:CHAT,events:deleted}),generateUtilityTask:async options=>{
+    calls++;const payload=JSON.parse(options.taskMessages[0].content);
+    return {jsonData:{history_exclude_keys:payload.candidates.map(row=>row.key),state_exclude_keys:payload.cseContextGroups.flatMap(group=>group.items.map(row=>row.key)),qianshi_exclude_keys:payload.qianshiCandidates.map(row=>row.key)}};
+  }});
+  h.source.qianshiBackgroundLines=[{lineId:'bridge',matterId:'bridge',title:'旧桥修缮',status:'completed',following:false,records:[
+    {eventId:'bridge-origin',floorId:'floor-1',assistantSeq:1,description:'旧桥修缮最初因为河水冲垮桥墩。'},
+    {eventId:'bridge-final',floorId:'floor-2',assistantSeq:2,description:'旧桥修缮已经完工，村民恢复过河。'}]}];
+  const first=(await h.runtime.intercept(h.chat,20000,null,'normal')).lastRecall;await flushReceiptSave();
+  assert.equal(first.status,'ready');assert.match(first.injectionText,/恢复过河/);assert.equal(first.stages.backgroundLineCount,1);
+  h.runtime.invalidate('cold-background');const cold=(await h.runtime.intercept(h.chat,20000,null,'regenerate')).lastRecall;
+  assert.equal(cold.reusedReceipt,true);assert.equal(cold.injectionText,first.injectionText);assert.equal(calls,1);
+  deleted=[{eventId:'bridge-final',matterId:'bridge'}];h.runtime.invalidate('background-deleted');
+  const removed=(await h.runtime.intercept(h.chat,20000,null,'regenerate')).lastRecall;
+  assert.equal(removed.reusedReceipt,true);assert.equal(calls,1);assert.doesNotMatch(removed.injectionText,/旧桥修缮|恢复过河|冲垮桥墩/);
+  assert.equal(removed.stages.backgroundLineCount,0);assert.ok(removed.injectionText.includes('近期连续 5'));
+});
+
+test('v33继续完整复用v32签名票，地点分组去重与原注入不漂移',async()=>{
+ let selections=0;const h=createRuntimeHarness({selector:input=>{selections++;return selectRecall(input);}});
+ await h.runtime.intercept(h.chat,12000,null,'normal');await flushReceiptSave();
+ const old=structuredClone(h.userMessage.extra[RECALL_RECEIPT_KEY]);old.strategyVersion='continuity-v32';old.receiptFingerprint=await receiptFingerprint(old);
+ h.userMessage.extra[RECALL_RECEIPT_KEY]=old;h.runtime.invalidate('v32-to-v33');
+ const restored=(await h.runtime.restorePersistedReceipt()).lastRecall;assert.equal(Boolean(restored.legacyReadOnly),false);
+ const reused=(await h.runtime.intercept(h.chat,12000,null,'regenerate')).lastRecall;
+ assert.equal(reused.reusedReceipt,true);assert.equal(reused.injectionText,old.injectionText);assert.equal(selections,1);
+});
+
+
+function configurableBudgetSource() {
+  const source = wideCandidateSource({ direct: 32 });
+  for (let i=0; i<32; i++) source.floorMemories[i].events[0].description = `钟楼钥匙第${i}项独立旧事。${'甲乙丙丁戊己庚辛壬癸'.repeat(65)}。`;
+  return source;
+}
+
+test('手动召回预算：上下文比例、预留与字符总帽随设置生效', () => {
+  assert.deepEqual(recallBudget(1000000, {}, 32000), { totalTokens:32000,totalCharacters:128000,tokenLimit:32000,characterLimit:128000 });
+  assert.equal(recallBudget(12000, {}, 32000).totalTokens, 5760);
+  assert.equal(recallBudget(12000, {}, 32000).totalCharacters, 6600);
+  assert.deepEqual(recallBudget(1000000, {reservedTokens:200,reservedCharacters:400}, 800), { totalTokens:800,totalCharacters:3200,tokenLimit:600,characterLimit:2800 });
+});
+
+test('手动召回预算：一次计算冻结设置，真注入超过8k，保存冷载及同楼再生成复用大票', async () => {
+  const source = configurableBudgetSource(); let limit=16000,calls=0,reads=0;
+  const h = createRuntimeHarness({ useDefaultSelector:true, sourceReader:async()=>structuredClone(source), reachableReader:async()=>rawReachableFromSource(source),
+    recallTokenLimit:()=>{reads++;return limit;}, queryBuilder:()=>llmQuery, manualMemorySnapshot:()=>rawReachableFromSource(source),
+    generateUtilityTask:async options=>{ calls++; assert.equal(options.maxTokens,8192); limit=800; return {jsonData:{history_exclude_keys:[],state_exclude_keys:[]}}; } });
+  const first = await h.runtime.intercept(h.chat, 100000, null, 'normal');
+  assert.equal(first.lastRecall.status,'ready'); assert.ok(estimateRecallTokens(first.lastRecall.injectionText)>8000);
+  assert.ok(estimateRecallTokens(first.lastRecall.injectionText)<=16000); assert.equal(first.lastRecall.stages.estimatedTokenBudget,16000); assert.equal(reads,1);
+  assert.equal(latestPromptValue(h.prompts,RECALL_PROMPT_SLOT), first.lastRecall.injectionText);
+  await flushReceiptSave(); const receipt=JSON.parse(JSON.stringify(h.userMessage.extra[RECALL_RECEIPT_KEY]));
+  assert.ok(await projectHistoricalRecallReceipt({...h.userMessage,extra:{[RECALL_RECEIPT_KEY]:receipt}},{chatId:CHAT,userMessageIndex:1}));
+  for (const type of ['normal','regenerate','swipe','continue']) {
+    h.runtime.invalidate('manual-budget-cold'); h.userMessage.extra[RECALL_RECEIPT_KEY]=JSON.parse(JSON.stringify(receipt));
+    await h.runtime.restorePersistedReceipt(); const reused=await h.runtime.intercept(h.chat,100000,null,type);
+    assert.equal(reused.lastRecall.reusedReceipt,true,type); assert.equal(reused.lastRecall.injectionText,first.lastRecall.injectionText); assert.equal(calls,1);
+  }
+  h.userMessage.mes+='新的用户问题'; h.runtime.invalidate('new-budget-query');
+  const small=await h.runtime.intercept(h.chat,100000,null,'normal');
+  assert.equal(small.lastRecall.reusedReceipt,false); assert.ok(estimateRecallTokens(small.lastRecall.injectionText)<=800); assert.equal(small.lastRecall.stages.estimatedTokenBudget,800); assert.equal(calls,2);
+});
+
+test('手动召回预算：兼容v33和v32旧票，旧格式拒绝冒充的大票', async () => {
+  const h=createRuntimeHarness({manualMemorySnapshot:()=>rawReachableFromSource(runtimeFixture())});await h.runtime.intercept(h.chat,12000,null,'normal'); await flushReceiptSave();
+  const base=structuredClone(h.userMessage.extra[RECALL_RECEIPT_KEY]);
+  for(const version of ['continuity-v33','continuity-v32']) {
+    const old=structuredClone(base);old.strategyVersion=version;old.receiptFingerprint=await receiptFingerprint(old);
+    h.userMessage.extra[RECALL_RECEIPT_KEY]=old;h.runtime.invalidate('old-budget-ticket');
+    const reused=await h.runtime.intercept(h.chat,12000,null,'regenerate'); assert.equal(reused.lastRecall.reusedReceipt,true,version);
+    const bad=structuredClone(old);bad.timeDependencies.renderPlan.limits.estimatedTokenBudget=12000;bad.receiptFingerprint=await receiptFingerprint(bad);
+    assert.equal(await projectHistoricalRecallReceipt({...h.userMessage,extra:{[RECALL_RECEIPT_KEY]:bad}},{chatId:CHAT,userMessageIndex:1}),null);
+  }
+});
+
+
+test('手动召回预算：超过32000字符的大票跨全新runtime冷载，背景与重渲染仍保大额度', async () => {
+  const source=wideCandidateSource({direct:2});
+  source.qianshiBackgroundLines=Array.from({length:24},(_,i)=>({lineId:`large-line-${i}`,matterId:`large-matter-${i}`,title:`旧线${i}`,status:'completed',following:false,
+    records:[1,2].map(seq=>({eventId:`large-event-${i}-${seq}`,floorId:`floor-${seq}`,assistantSeq:seq,title:`旧线${i}`,description:`事项${i}记录${seq} ${('abcd efgh ijkl mnop '+i+' ').repeat(48)}。`,status:seq===1?'inProgress':'completed'}))}));
+  let calls=0, clocks=0;
+  const options={timeProjectionProvider:()=>({fingerprint:`large-clock-${++clocks}`,corrections:{},reminders:clocks===1?[{itemId:'large-time',type:'deadline',subjectEntityId:PERSON,distance:0,rankText:'钟楼钥匙',text:'钟楼钥匙今天到期',sourceSignature:'large-time-signature'}]:[]}),useDefaultSelector:true,sourceReader:async()=>structuredClone(source),reachableReader:async()=>rawReachableFromSource(source),recallTokenLimit:()=>32000,queryBuilder:()=>llmQuery,
+    generateUtilityTask:async()=>{calls++;return {jsonData:{history_exclude_keys:[],state_exclude_keys:[]}};}};
+  const h=createRuntimeHarness(options), first=await h.runtime.intercept(h.chat,500000,null,'normal');
+  assert.ok(first.lastRecall.skipReasons.includes('optionalTimeChanged'));
+  assert.ok(first.lastRecall.injectionText.length>32000);assert.ok(estimateRecallTokens(first.lastRecall.injectionText)>8000);
+  assert.ok(estimateRecallTokens(first.lastRecall.injectionText)<=32000);assert.ok(first.lastRecall.stages.backgroundLineCount>0);
+  await flushReceiptSave();const saved=JSON.parse(JSON.stringify(h.userMessage.extra[RECALL_RECEIPT_KEY]));
+  assert.ok(saved.timeDependencies.renderPlan.limits.maxCharacters>32000);
+  const historical=await projectHistoricalRecallReceipt({...h.userMessage,extra:{[RECALL_RECEIPT_KEY]:saved}},{chatId:CHAT,userMessageIndex:1});assert.ok(historical);
+  const cold=createRuntimeHarness({...options,recallTokenLimit:()=>800});cold.userMessage.extra={[RECALL_RECEIPT_KEY]:saved};
+  const restored=await cold.runtime.restorePersistedReceipt();assert.equal(restored.lastRecall.injectionText,first.lastRecall.injectionText);
+  const reused=await cold.runtime.intercept(cold.chat,500000,null,'regenerate');assert.equal(reused.lastRecall.reusedReceipt,true);assert.equal(reused.lastRecall.injectionText,first.lastRecall.injectionText);assert.equal(calls,1);
+});
+
+
+test('手动召回预算：前情千事与普通材料共用同笔设置快照，缩小及大上下文均真实生效',async()=>{
+  for(const cap of [800,4000,16000]) {
+    const source=configurableBudgetSource();let calls=0;
+    const h=createRuntimeHarness({prequel:'钟楼钥匙旧约。'.repeat(300),recallTokenLimit:()=>cap,useDefaultSelector:true,sourceReader:async()=>structuredClone(source),reachableReader:async()=>rawReachableFromSource(source),queryBuilder:()=>llmQuery,
+      qianshiProgressProvider:()=>({anchor:{narrativeGeneration:GEN,headCheckpointId:source.headCheckpointId},text:'[当前待接续]\n- 钟楼钥匙：等甲归还旧书。',eventIds:['manual-budget-event'],matterIds:['manual-budget-matter']}),
+      generateUtilityTask:async()=>{calls++;return {jsonData:{history_exclude_keys:[],state_exclude_keys:[]}};}});
+    const result=await h.runtime.intercept(h.chat,100000,null,'normal');
+    assert.equal(result.lastRecall.status,'ready');assert.ok(result.lastPrequel.estimatedTokens>0);assert.ok(result.lastRecall.injectionText.includes('等甲归还旧书'));
+    assert.equal(result.lastRecall.stages.estimatedTokenBudget+result.lastPrequel.estimatedTokens,cap);
+    assert.ok(estimateRecallTokens(result.lastRecall.injectionText)+result.lastPrequel.estimatedTokens<=cap);
+    assert.ok(result.lastRecall.injectionText.length+result.lastPrequel.estimatedCharacters<=recallBudget(100000,{},cap).totalCharacters);assert.equal(calls,1);
+  }
+});
+
+test('手动召回预算：v33地点旧票重渲染和楼内投影保持原分组去重',async()=>{
+ for(const withPlan of [true,false]) {
+  const {source,room,queryContext}=exactPlaceClauseSource();source.identityProjection={placeWorkspaceRevision:1};source.placeWorkspaceDependency=CHAT+':1';let selections=0;
+  const h=createRuntimeHarness({sourceReader:async()=>structuredClone(source),reachableReader:async()=>rawReachableFromSource(source),queryBuilder:()=>queryContext,
+    placeWorkspaceDependencyProvider:()=>CHAT+':1',identityProjectionProvider:()=>({placeWorkspaceRevision:1,placeWorkspace:source.placeWorkspace}),
+    selector:input=>{selections++;return selectRecall(input);}});
+  await h.runtime.intercept(h.chat,12000,null,'normal');await flushReceiptSave();
+  const old=structuredClone(h.userMessage.extra[RECALL_RECEIPT_KEY]);old.strategyVersion='continuity-v33';if(!withPlan)delete old.timeDependencies.renderPlan;old.receiptFingerprint=await receiptFingerprint(old);
+  h.userMessage.extra[RECALL_RECEIPT_KEY]=old;h.runtime.invalidate('v33-place-cold');
+  const restored=(await h.runtime.restorePersistedReceipt()).lastRecall;
+  assert.equal(projectInlineRecallReceipt(restored).objectItems.find(item=>item.placeEntityId).text.split('位于本馆走廊末端').length-1,1);
+  source.placeWorkspace.placesByEntityId[room]={description:'人工补充的新书桌。'};
+  const reused=(await h.runtime.intercept(h.chat,12000,null,'regenerate')).lastRecall;
+  assert.equal(reused.reusedReceipt,true);assert.equal(selections,1);assert.ok(reused.injectionText.includes('人工补充的新书桌'));
+  assert.equal(reused.injectionText.split('位于本馆走廊末端').length-1,1);assert.equal(reused.injectionText.split('示例客房：').length-1,1);
+  assert.equal(projectInlineRecallReceipt(reused).objectItems.find(item=>item.placeEntityId).text.split('位于本馆走廊末端').length-1,1);
+ }
 });

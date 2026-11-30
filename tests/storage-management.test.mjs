@@ -783,9 +783,10 @@ test('真实设置默认开启后无需手动开关，首见只记基线，新�
       assert.equal(settings.get().storageAutoCleanupProgress[CHAT], enabled ? 50 : undefined);
       f.setStableCount(59); await tick();
       assert.equal(f.removes.length, 0);
+      const settled = enabled ? waitForOperationSettled(f.manager) : null;
       f.setStableCount(60);
-      for (let index = 0; index < 200 && enabled && settings.get().storageAutoCleanupProgress[CHAT] !== 60; index += 1) await tick();
-      if (!enabled) await tick();
+      if (enabled) assert.equal(await settled, true, '等待真实清理及进度保存结束');
+      else await tick();
       assert.equal(f.removes.length, enabled ? STORAGE_AUTO_RECORD_THRESHOLD : 0);
       assert.equal(settings.get().storageAutoCleanupProgress[CHAT], enabled ? 60 : undefined);
       const oldRecords = new Set(Array.from({ length: STORAGE_AUTO_RECORD_THRESHOLD }, (_, index) => `v3-run-${oldId(index)}`));

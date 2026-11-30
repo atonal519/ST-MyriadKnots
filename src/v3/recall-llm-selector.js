@@ -1,3 +1,4 @@
+import { appendRecallBackground } from './recall-background.js';
 import { RECALL_KNOWLEDGE_GUIDANCE } from './recall-text.js';
 import { withBaseProcessingPrompt } from '../internal-processing-prompt.js';
 import { addSemanticHistory, mergeSemanticHistoryPool, semanticHistoryCharacters } from './recall-selector.js';
@@ -16,7 +17,7 @@ const RECALL_LLM_BASE_PROMPT = `${RECALL_KNOWLEDGE_GUIDANCE}\n为接下来的剧
 
 若输入含 annualCandidates，输出 annual_retain_keys 数组，只填本轮需要的已有 T 键。它们是没有可靠七天内临期依据的年度设定，不是即将到期的通知；只在本轮确实需要生日、纪念日期或对应年度含义来续写/回答时保留。仅出现人物名字、人物在场、一般闲聊或背景中出现日期，不能成为保留其生日的理由。不确定是否用得上时不保留；空数组表示这些设定都不需要。可靠临期提醒由本地另行处理，不在此池。
 
-若输入含 qianshiCandidates，可选输出 qianshi_exclude_keys，排除重复日常、已被P/R充分覆盖或本轮明确无需提醒的Q。Q的pending表示仍需跟进的事项，可能未完成，也可能已完成但人工继续关注；按给出的状态和状态行判断，不能把后者写成未完成：不能只因本轮换了话题、事项较旧或时间未知就排除，也不能仅因存在时间候选就排除；明确事实足以判断暂不需提醒时可以排。Q的history保留真正变化、事项起因和进展证据，不强留重复日常。省略qianshi_exclude_keys表示全部保留。Q的跟进提醒不代替R中已有的具体金额、数量、对象、时间或执行条件；本轮所需属性仅在R中出现时，保留对应R，不因Q已提事项就排除。不同来源的条件或明确变更仍按原意区分，不能用较新短提醒抹掉必要条件；R/Q明确排除继续生效。
+若输入含 qianshiCandidates，可选输出 qianshi_exclude_keys，排除重复日常、已被P/R充分覆盖或本轮明确无需提醒的Q。Q的pending表示仍需跟进的事项，可能未完成，也可能已完成但人工继续关注；按给出的状态和状态行判断，不能把后者写成未完成：不能只因本轮换了话题、事项较旧或时间未知就排除，也不能仅因存在时间候选就排除；明确事实足以判断暂不需提醒时可以排。Q的history保留真正变化、事项起因和进展证据，不强留重复日常。省略qianshi_exclude_keys表示全部保留。Q的跟进提醒不代替R中已有的具体金额、数量、对象、时间或执行条件；本轮所需属性仅在R中出现时，保留对应R，不因Q已提事项就排除。不同来源的条件或明确变更仍按原意区分，不能用较新短提醒抹掉必要条件；R中明确排除的同份材料继续排除。qianshi_exclude_keys只排本轮跟进提醒；程序还会在本轮材料之后用余量提供其他旧线的起始与最后记录，标为“如果接回才参考”。对Q仅因当前话题用不上，不要当作历史事实无效。若Q的事实已被明确推翻、存在未解决冲突或不应再作为背景，另用可选background_exclude_keys列出对应Q键；该否决按同一事项或事件生效。已提供给正文的Q不会再作背景重复。省略background_exclude_keys视为没有此类事实否决，不增加请求。
 
 R 中 placeFeature 是当前相关地点有来源的固定设施、主要陈设和行动条件；即使来源楼仍在近期正文、P未复述或用户只说间接行动，也应判断它对行动是否必要。设施存在不代表所有人物已知。其明确替换已由来源图投影，旧摘要/原文中相反陈设只是历史，不恢复成当前条件；无关陈设照常排除。 placeScene只表示来源楼当时的重要临时现场，placeDescription是持续性未标的旧地点描述；两者都不自动作为当前固定设施。spatialRelation保场所归属、楼层或相对位置原意，不能一律改成包含。
 
@@ -27,7 +28,7 @@ C 的 kind=current 表示最后保存的状态快照，不代表此刻已经重�
 
 另外输出 priority_keys 数组：从本次被你保留的 R/C 材料中，按重要性列出解释本轮意图所需的最小证据组合，最多 8 个键，不必填满。涉及原因或变化时，优先项应能交代相关起因、对方实际回应及实质转折；不要用同主题的后期现状替代被问及的早期过程。优先选直接提供必要事实的材料，避免对同一阶段重复举证。不得列入任何排除键或不存在的键；没有明确优先项时返回空数组。只输出键，不另写解释；原有排除字段仍按上述规则填写。
 
-artifact_select_keys 只用于本轮需要某条人工原文全文时，必须明确选择具体 R 键；不选择就不注入该人工原文。它与普通历史保留/排除独立判断，不得仅因未列入 history_exclude_keys 就算选中。只允许选择载体和内容确实对应本轮需要的人工原文；同名、同主题或同楼都不能代替具体匹配。\n只输出JSON，例如 {"history_exclude_keys":[],"state_exclude_keys":[],"artifact_select_keys":[],"qianshi_exclude_keys":[],"annual_retain_keys":[],"priority_keys":[]}。`;
+artifact_select_keys 只用于本轮需要某条人工原文全文时，必须明确选择具体 R 键；不选择就不注入该人工原文。它与普通历史保留/排除独立判断，不得仅因未列入 history_exclude_keys 就算选中。只允许选择载体和内容确实对应本轮需要的人工原文；同名、同主题或同楼都不能代替具体匹配。\n只输出JSON，例如 {"history_exclude_keys":[],"state_exclude_keys":[],"artifact_select_keys":[],"qianshi_exclude_keys":[],"background_exclude_keys":[],"annual_retain_keys":[],"priority_keys":[]}。`;
 
 const SELECTION_QUALITY_GUIDANCE = `
 sourceEvidence提供本次R/P来源楼实际冻结的用户输入片段及消息定位，keys关联同源材料，summarySource=user表示人工摘要。truncated=true的片段经过截短，不能把不完整的否定、条件或句子当作完整设定。区分作者明确设定/修订与人物台词、传闻、愿望和未来要求；有明确依据的后续实际变化按来源时间保留。自动摘要与作者明确事实冲突时，以作者明确事实为据，不能因自动摘要较新就覆盖。证据未说明的内容不补造。
@@ -201,6 +202,7 @@ export async function selectRecallWithLlm({
   source,
   queryContext,
   contextSize = 8192,
+  recallTokenLimit = 8000,
   maxFloors,
   maxItems,
   reservedTokens = 0,
@@ -248,7 +250,7 @@ export async function selectRecallWithLlm({
     historyContext = {...historyContext,direct:[...historyContext.direct,...linked]};
   }
   const cseContext = cseSelectionContext(source, queryContext);
-  const baseInput = { source, queryContext, historyContext, cseContext, contextSize, maxFloors, maxItems, reservedTokens, reservedCharacters };
+  const baseInput = { source, queryContext, historyContext, cseContext, contextSize, recallTokenLimit, maxFloors, maxItems, reservedTokens, reservedCharacters };
   // 原文片段与人工摘要共用最多12个语义位置；命中已有摘要时只替换该候选，不另加重复项。
   const hasSemantic = historyContext.semantic?.length > 0;
   const nativeHistoryPool = buildRecallHistoryCandidatePool({ source, queryContext, historyContext: nativeHistoryContext, maxCandidates: hasSemantic ? 36 : 48, maxCharacters: 24000 - semanticHistoryCharacters(historyContext) });
@@ -260,7 +262,7 @@ export async function selectRecallWithLlm({
   const suppliedQianshiCharacters = qianshiCharacters(source?.qianshiProgress);
   const externalReservedTokens = Math.max(0, reservedTokens - suppliedQianshiTokens);
   const externalReservedCharacters = Math.max(0, reservedCharacters - suppliedQianshiCharacters);
-  const totalBudget = recallBudget(contextSize);
+  const totalBudget = recallBudget(contextSize, {}, recallTokenLimit);
   const qianshiContentBudget = Math.max(0, Math.min(4000,
     totalBudget.totalCharacters - externalReservedCharacters - QIANSHI_SHELL.length,
     totalBudget.totalTokens - externalReservedTokens - QIANSHI_SHELL_TOKENS));
@@ -277,12 +279,13 @@ export async function selectRecallWithLlm({
     updateStep('localSelection');
     const projectedQianshi = qianshiCandidates.length ? projectCandidates([]) : source?.qianshiProgress ?? null;
     const qianshiProgress = projectedQianshi;
-    const selection = selectRecall({ ...baseInput,
+    const primarySelection = selectRecall({ ...baseInput,
       reservedTokens: externalReservedTokens + qianshiTokens(qianshiProgress),
       reservedCharacters: externalReservedCharacters + qianshiCharacters(qianshiProgress),
       selectedHistoryCandidates: [], selectedCseCandidates: [], selectedAnnualReminderIds: [] });
     const durationMs = Date.now() - selectorStarted;
     updateStep(null);
+    const selection = appendRecallBackground({ ...baseInput, qianshiProgress, selection:primarySelection, reservedTokens:externalReservedTokens+qianshiTokens(qianshiProgress), reservedCharacters:externalReservedCharacters+qianshiCharacters(qianshiProgress) });
     return Object.freeze({ ...selection, qianshiProgress: removeExactQianshiDuplicates(qianshiProgress, selection),
       selectorDiagnostic: diagnostic({ mode: 'local', durationMs, utilityRoundTripMs: 0, localSelectionMs: durationMs, ...candidateCounts, historyRetainedCount: 0, stateRetainedCount: 0, progressState }) });
   }
@@ -393,6 +396,7 @@ export async function selectRecallWithLlm({
         || Array.isArray(parsed.history_exclude_keys) || Array.isArray(parsed.state_exclude_keys)));
     if (!answeredNonemptyPool) throw Object.assign(new TypeError('非空历史候选池没有收到有效选材答复'), { code: 'V3_RECALL_LLM_FIELDS_MISSING' });
     const qianshiKeys = optionalExcludedKeys(parsed, 'qianshi_exclude_keys', new Set(qianshiCandidates.map(candidate => candidate.key)));
+    const backgroundKeys = optionalExcludedKeys(parsed, 'background_exclude_keys', new Set(qianshiCandidates.map(candidate => candidate.key)));
     const historyByKey = new Map(historyPool.candidates.map(candidate => [candidate.key, candidate]));
     const cseByKey = new Map(csePool.candidates.map(candidate => [candidate.key, candidate]));
     const excludedHistory = historyKeys.map(key => historyByKey.get(key)).filter(Boolean);
@@ -413,7 +417,7 @@ export async function selectRecallWithLlm({
     const finalInput = { ...baseInput,
       reservedTokens: externalReservedTokens + qianshiTokens(qianshiProgress),
       reservedCharacters: externalReservedCharacters + qianshiCharacters(qianshiProgress) };
-    const selection = selectRecall({
+    const primarySelection = selectRecall({
         ...finalInput,
         selectedHistoryCandidates: retainedHistory,
         selectedCseCandidates: retainedCse,
@@ -422,6 +426,8 @@ export async function selectRecallWithLlm({
         excludedHistoryCandidates: excludedHistory,
         excludedCseCandidates: excludedCse,
       });
+    const selection = appendRecallBackground({ ...finalInput, qianshiProgress, selection:primarySelection,
+      excludedHistoryCandidates:[...excludedHistory,...historyPool.candidates.filter(row=>summaryTexts.has(row.key))], excludedQianshiCandidates:qianshiCandidates.filter(row=>backgroundKeys.includes(row.key)) });
     const selectorCompleted = Date.now();
     updateStep(null);
     // 向量阶段单独计时；本地选材只包含候选准备、回包解析与最终材料选择。

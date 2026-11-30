@@ -226,15 +226,20 @@ export function balancedObjects(text) {
 
 export { repairJsonWithUniqueMissingObjectClose } from './json-symbol-repair.js';
 
-export function parseJsonOutput(value, { finishReason } = {}) {
-  if (value && typeof value === 'object' && !Array.isArray(value)) return value;
-  const normalizedFinishReason = normalizeFinishReason(finishReason);
-  if (truncatedFinishReason(normalizedFinishReason)) throw safeError('output-truncated', 0, { finishReason: normalizedFinishReason });
+export function stripLeadingJsonThought(value) {
   let text = String(value ?? '').trim();
   const leadingThought = /^<(think|reasoning)(?:\s[^>]*)?>[\s\S]*?<\/\1\s*>/iu;
   for (let prefix; (prefix = text.match(leadingThought));) {
     text = (stripMemoryTagBlocks(prefix[0], [prefix[1]]) + text.slice(prefix[0].length)).trim();
   }
+  return text;
+}
+
+export function parseJsonOutput(value, { finishReason } = {}) {
+  if (value && typeof value === 'object' && !Array.isArray(value)) return value;
+  const normalizedFinishReason = normalizeFinishReason(finishReason);
+  if (truncatedFinishReason(normalizedFinishReason)) throw safeError('output-truncated', 0, { finishReason: normalizedFinishReason });
+  const text = stripLeadingJsonThought(value);
   const failCompletion = () => { throw safeError('completion-json', 0, { finishReason: normalizedFinishReason }); };
   const parseObject = (candidate, { repair = false } = {}) => {
     if (!repair) {

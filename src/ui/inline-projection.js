@@ -645,7 +645,7 @@ export function projectInlineRecallReceipt(receipt) {
     const first = values[0], colon = first.text.indexOf('：');
     const caption = values.every(value => value.kind === 'manualPlace') ? '当前地点事实 · 人工修订优先'
       : values.some(value => value.kind === 'manualPlace') ? '地点资料' : '地点基础资料';
-    const title = colon >= 0 ? first.text.slice(0, colon) : '地点资料', text = placeRecallText(values, !receipt.strategyVersion || receipt.strategyVersion === RECALL_STRATEGY_VERSION);
+    const title = colon >= 0 ? first.text.slice(0, colon) : '地点资料', text = placeRecallText(values, !receipt.strategyVersion || [RECALL_STRATEGY_VERSION, 'continuity-v33'].includes(receipt.strategyVersion));
     return Object.freeze({ id: `place:${index}`, group: 'place', placeEntityId: first.placeEntityId, title, text,
       ...(text.startsWith(`${title}：`) ? { bodyText: text.slice(title.length + 1) } : {}), caption });
   });
@@ -726,7 +726,7 @@ export function projectInlineRecallReceipt(receipt) {
     : null;
   const summary = receipt.status === 'skipped' && receipt.skipReasons?.includes('recentBodyOnly')
     ? '近期正文已覆盖，无需召回。' : terminationSummary ?? (hasExactStageCounts
-    ? `近期摘要 ${recentSummaryCount} 条 · 远期旧事 ${distantHistoryItemCount} 条 · 当前人物状态 ${exactStateCount} 条${Number.isSafeInteger(receipt.stages?.cseChangeCount) ? ` · 历史变化 ${receipt.stages.cseChangeCount} 条` : ''}`
+    ? `近期摘要 ${recentSummaryCount} 条 · 远期旧事 ${distantHistoryItemCount} 条${Number.isSafeInteger(receipt.stages?.backgroundItemCount) ? `（跨线背景 ${receipt.stages.backgroundLineCount ?? 0} 线 / ${receipt.stages.backgroundItemCount} 条）` : ''} · 当前人物状态 ${exactStateCount} 条${Number.isSafeInteger(receipt.stages?.cseChangeCount) ? ` · 历史变化 ${receipt.stages.cseChangeCount} 条` : ''}`
     : historyItems.length
     ? `已召回 ${historyItems.length} 条旧事${stateCount ? ` · ${stateCount} 条当前人物状态` : ''}${cseChangeCount ? ` · ${cseChangeCount} 条历史变化` : ''}`
     : stateCount || cseChangeCount ? `已记录${stateCount ? ` ${stateCount} 条当前人物状态` : ''}${stateCount && cseChangeCount ? ' ·' : ''}${cseChangeCount ? ` ${cseChangeCount} 条历史变化` : ''}`

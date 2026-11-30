@@ -271,7 +271,8 @@ const timeRuntime = createTimeRuntime({
   getReachable: () => foundationRuntime.getReachable(),
   getMemoryState: () => v3MemoryRuntime.getState(),
   getMemoryActivityState: () => v3MemoryRuntime.getActivityState(),
-  generateTimeTask: taskRouter.generateUtilityTask,
+  waitForCurrentSummary: (floorId, options) => v3MemoryRuntime.waitForCurrentSummary(floorId, options),
+  generateTimeTask: taskRouter.generateRecallTask,
   processingPrompt,
   annualSettingsProvider: () => {
     const reachable = foundationRuntime.getReachable(), state = peopleWorkspaceRuntime?.getState?.();
@@ -370,6 +371,7 @@ v3RecallRuntime = createV3RecallRuntime({
   prepareMemory: options => v3MemoryRuntime.prepareCurrent(options),
   realtimeOrigin: () => v3MemoryRuntime.allowsRealtimeTailFromEmpty(),
   recentBodyFloorLimit: () => settings.get().autoHideKeepAiCount,
+  recallTokenLimit: () => settings.get().recallTokenLimit,
   notifyUser: notification => globalThis.toastr?.[notification?.kind]?.(notification?.text),
   sanitizerOptions,
   identityProjectionProvider, placeWorkspaceDependencyProvider,
@@ -458,7 +460,7 @@ const createHistoricalRebuild = options => runHistoricalRebuildTask({
     if (Object.hasOwn(calendars, chatId)) return calendars[chatId] ?? null;
     return options.storyCalendar ? persistStoryCalendar(chatId, options.storyCalendar) : null;
   },
-  generateTimeTask: taskRouter.generateTimeTask,
+  generateTimeTask: taskRouter.generateRecallTask,
   isTimeEvolutionEnabled: () => settings.isEnabled() && settings.get().timeEvolutionEnabled === true,
   filterWorldInfoSources: sourcePermissions.filterWorldInfoSources,
   identityProjectionProvider,

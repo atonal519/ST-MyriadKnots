@@ -49,6 +49,93 @@ import { localForageHarness } from './helpers/indexeddb-harness.mjs';
 const CHAT = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
 const GENERATION = '22222222-2222-4222-8222-222222222222';
 const NOW = '2026-09-02T00:00:00.000Z';
+test('摘要和时间分属强摘要与轻召回API，同楼已有摘要在途时只等待这笔且不阻塞选材', async t => {
+  for (const mode of ['separate', 'subscribed', 'samePreset', 'invalidRecall', 'disabled', 'summaryFailure']) await t.test(mode, async () => {
+    let runtime, time, releaseSummary, summaryStarted;
+    const began = new Promise(resolve => { summaryStarted = resolve; }), gate = new Promise(resolve => { releaseSummary = resolve; });
+    const seen = [], timeBack = backendHarness();
+    const route = name => ({ kind: 'independent', source: name, sourceLabel: name, config: { id: name, url: `https://${name}.invalid/v1`, key: 'SYNTHETIC', model: name, qqjRetryCount: 0 } });
+    let baseGenerate;
+    const router = createTaskRouter({ resolver: { resolve: () => route('analysis'), resolveUtility: () => route('strong-summary'), resolveRecall: () => mode === 'invalidRecall' ? { kind: 'unavailable', reason: 'preset_missing' } : route(mode === 'samePreset' ? 'strong-summary' : 'light-recall') }, compactClient: { generateTask: async options => {
+      const request = JSON.parse(options.taskMessages[0].content); seen.push({ route: options.config.id, request });
+      if (request.task === 'select-recall') return { jsonData: { selected: [] } };
+      if (request.observations) {
+        if (mode === 'summaryFailure') return { jsonData: { changes: [] } };
+        assert.equal(request.currentTime.date, '2032-04-07', '时间只发一次，读取已存摘要的日期回退');
+        const person = request.people.find(person => person.name === '林舟'); assert.ok(person?.entityId, '已在途摘要确认新人物后才发时间');
+        return { jsonData: { changes: [{ itemId: null, subjectEntityId: person.entityId, subjectName: '林舟', type: 'deadline', label: '交钥匙', observation: '林舟约定交钥匙。', dueTime: '2032-04-09 17:00', occurrenceTime: '', periodDays: null, status: 'active', sourceKeys: [request.observations[0].sourceKey], stateRefs: [], progression: '' }] } };
+      }
+      summaryStarted(); await gate; return baseGenerate(options);
+    } } });
+    const h = harness({ modernAnchors: true, initialChat: [user('开始'), assistant('林舟约定周五交钥匙。'), user('稳定')], memoryRuntimeFactory: options => {
+      baseGenerate = options.generateUtilityTask;
+      time = createTimeRuntime({ store: createTimeStore({ client: timeBack.client }), foundationStore: options.store, hostAdapter: options.hostAdapter, session: { identity: () => ({ chatId: CHAT, hostChatId: 'host-chat' }) }, getReachable: () => options.foundationRuntime.getReachable(), getMemoryState: () => runtime?.getActivityState(), waitForCurrentSummary: (floorId, options) => runtime.waitForCurrentSummary(floorId, options), generateTimeTask: router.generateRecallTask, isEnabled: () => mode !== 'disabled', logger: { warn() {} } });
+      runtime = createV3MemoryRuntime({ ...options, generateUtilityTask: router.generateUtilityTask }); return runtime;
+    }, utility: () => mode === 'summaryFailure' ? { jsonData: {} } : ({ jsonData: { summary: '林舟约定周五交钥匙。', people: [{ name: '林舟' }], time: [{ sourceText: '2032-04-07 15:15', kind: 'explicit', precision: 'exact' }], qianshi: { events: [], order: [] } } }) });
+    await h.runtime.start();
+    const extracting = h.runtime.extractFloor(h.runtime.getState().floors[0].floorId, { analyzeState: false }); await began;
+    if (mode === 'subscribed') time.bind({ foundationRuntime: h.foundationRuntime });
+    const timing = time.runBatch(); await new Promise(resolve => setTimeout(resolve, 25));
+    assert.equal(seen.filter(call => call.request.observations).length, 0, '不能抢跑或另调一次强模型');
+    if (mode !== 'invalidRecall') await router.generateRecallTask({ taskMessages: [{ role: 'user', content: '{"task":"select-recall"}' }] });
+    releaseSummary(); await extracting; await timing;
+    assert.equal(seen.filter(call => call.request.task === 'extractFloorSemantics').length, 1);
+    assert.equal(seen.some(call => call.request.task === 'summary-and-time'), false);
+    const times = seen.filter(call => call.request.observations);
+    assert.equal(times.length, ['invalidRecall', 'disabled'].includes(mode) ? 0 : 1);
+    if (times.length) { assert.equal(times[0].route, mode === 'samePreset' ? 'strong-summary' : 'light-recall'); assert.equal(time.getState().last.status, mode === 'summaryFailure' ? 'empty' : 'completed'); }
+    if (mode === 'invalidRecall') assert.equal(time.getState().last.status, 'failed');
+    assert.equal((await h.store.readReachable({ mode: 'runtime' })).floorMemories.length, mode === 'summaryFailure' ? 0 : 1);
+  });
+});
+test('时间与选材共用召回配置但独立取消，时间等待摘要时关闭也不取消摘要', async t => {
+  for (const canceled of ['time', 'selector']) await t.test(canceled, async () => {
+    let runtime, time, releaseTime, releaseSelector, timeStarted, selectorStarted;
+    const timeGate = new Promise(resolve => { releaseTime = resolve; }), selectorGate = new Promise(resolve => { releaseSelector = resolve; });
+    const timeBegan = new Promise(resolve => { timeStarted = resolve; }), selectorBegan = new Promise(resolve => { selectorStarted = resolve; });
+    let timeSignal, selectorSignal;
+    const timeBack = backendHarness();
+    let generateSummary;
+    const config = { id: 'light', url: 'https://light.invalid', key: 'SYNTHETIC', model: 'light', qqjRetryCount: 0 };
+    const router = createTaskRouter({ resolver: { resolve: () => ({ kind: 'independent', config }), resolveUtility: () => ({ kind: 'independent', config: { ...config, id: 'strong' } }), resolveRecall: () => ({ kind: 'independent', config }) }, compactClient: { generateTask: async options => {
+      const request = JSON.parse(options.taskMessages[0].content);
+      if (!request.observations && request.task !== 'select-recall') return generateSummary(options);
+      const timing = Boolean(request.observations);
+      if (timing) { timeSignal = options.signal; timeStarted(); } else { selectorSignal = options.signal; selectorStarted(); }
+      await Promise.race([timing ? timeGate : selectorGate, new Promise((resolve, reject) => options.signal.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')), { once: true }))]);
+      return { jsonData: timing ? { changes: [] } : { selected: [] } };
+    } } });
+    const h = harness({ modernAnchors: true, initialChat: [user('开始'), assistant('2032年4月7日 15:15，林舟确认周五交钥匙。'), user('稳定')], memoryRuntimeFactory: options => {
+      generateSummary = options.generateUtilityTask;
+      time = createTimeRuntime({ store: createTimeStore({ client: timeBack.client }), foundationStore: options.store, hostAdapter: options.hostAdapter, session: { identity: () => ({ chatId: CHAT, hostChatId: 'host-chat' }) }, getReachable: () => options.foundationRuntime.getReachable(), getMemoryState: () => runtime?.getActivityState(), waitForCurrentSummary: (floorId, options) => runtime.waitForCurrentSummary(floorId, options), generateTimeTask: router.generateRecallTask, isEnabled: () => true, logger: { warn() {} } });
+      runtime = createV3MemoryRuntime({ ...options, generateUtilityTask: router.generateUtilityTask }); return runtime;
+    } });
+    await h.runtime.start(); await h.runtime.extractFloor(h.runtime.getState().floors[0].floorId, { analyzeState: false });
+    const timing = time.runBatch(); await timeBegan;
+    const selectorController = new AbortController();
+    const selecting = router.generateRecallTask({ taskMessages: [{ role: 'user', content: '{"task":"select-recall"}' }], signal: selectorController.signal }).then(value => ({ value }), error => ({ error }));
+    await selectorBegan; assert.notEqual(timeSignal, selectorSignal);
+    if (canceled === 'time') {
+      await time.stop(); assert.equal(timeSignal.aborted, true); assert.equal(selectorSignal.aborted, false);
+      releaseSelector(); assert.ok((await selecting).value);
+    } else {
+      selectorController.abort(); assert.equal((await selecting).error.name, 'AbortError'); assert.equal(timeSignal.aborted, false);
+      releaseTime(); await timing; assert.equal(time.getState().last.status, 'empty');
+    }
+    releaseTime(); releaseSelector(); await timing;
+  });
+  await t.test('waiting-summary-stop', async () => {
+    let runtime, time, release, entered, summarySignal; const gate = new Promise(resolve => { release = resolve; }), started = new Promise(resolve => { entered = resolve; }); let timeCalls = 0;
+    const h = harness({ utility: async options => { summarySignal = options.signal; entered(); await gate; return { jsonData: { summary: '摘要正常保存。' } }; }, memoryRuntimeFactory: options => {
+      time = createTimeRuntime({ store: createTimeStore({ client: backendHarness().client }), foundationStore: options.store, hostAdapter: options.hostAdapter, session: { identity: () => ({ chatId: CHAT, hostChatId: 'host-chat' }) }, getReachable: () => options.foundationRuntime.getReachable(), getMemoryState: () => runtime?.getActivityState(), waitForCurrentSummary: (id, options) => runtime.waitForCurrentSummary(id, options), generateTimeTask: async () => { timeCalls++; return { changes: [] }; }, isEnabled: () => true, logger: { warn() {} } });
+      runtime = createV3MemoryRuntime(options); return runtime;
+    } });
+    await h.runtime.start(); const extracting = h.runtime.extractFloor(h.runtime.getState().floors[0].floorId, { analyzeState: false }); await started;
+    const timing = time.runBatch(); await new Promise(resolve => setImmediate(resolve)); await time.stop();
+    assert.equal(summarySignal.aborted, false); release(); await extracting; await timing;
+    assert.equal(timeCalls, 0); assert.equal(h.runtime.getState().rememberedCount, 1);
+  });
+});
 const storedEvidenceRows=payload=>{const {columns,rows}=payload.storedPlaceEvidence;return rows.map(row=>Object.fromEntries(columns.map((key,i)=>[key,row[i]])));};
 const assistant = mes => ({ is_user: false, is_system: false, mes, swipes: [mes], swipe_id: 0 });
 const user = mes => ({ is_user: true, is_system: false, mes, send_date: `test-user:${mes}` });
@@ -382,9 +469,18 @@ function harness({ memoryRuntimeFactory = createV3MemoryRuntime, withPlaces = fa
     ...(typeof foundationRefresh === 'function' ? { refreshStatus: () => foundationRefresh(foundationBase) } : {}),
   };
   const calls = [];
-  const generateUtilityTask = async options => {
-    calls.push(options);
+  const generateModelTask = async options => {
     const request = JSON.parse(options.taskMessages[0].content);
+    if (request.task === 'qianshi-history-and-followup') {
+      const historyOptions = { ...options, systemPrompt: options.systemPrompt.split('【历史整理】\n')[1].split('\n【末尾跟进】')[0],
+        taskMessages: [{ role: 'user', content: JSON.stringify(request.history) }], combinedPreview: true };
+      const history = await generateModelTask(historyOptions);
+      let followup;
+      try { followup = await generateModelTask({ ...options, systemPrompt: options.systemPrompt.split('【末尾跟进】\n')[1],
+        taskMessages: [{ role: 'user', content: JSON.stringify(request.followup) }], combinedPreview: true }); }
+      catch (error) { if (options.signal?.aborted) throw error; followup = { jsonData: { incomplete: true } }; }
+      return { textData: JSON.stringify({ history: history.jsonData ?? JSON.parse(history.textData), followup: followup.jsonData ?? JSON.parse(followup.textData) }), taskMetadata: history.taskMetadata ?? { finishReason: 'stop' } };
+    }
     if (request.task === 'reviewQianshiFollowingV1') return todoReview ? todoReview(request, options)
       : { jsonData: { decisions: request.matters.map(matter => ({ key: matter.key, status: matter.status,
         following: matter.following, reason: '维持当前判断。', evidenceFloorKeys: [] })) } };
@@ -395,6 +491,7 @@ function harness({ memoryRuntimeFactory = createV3MemoryRuntime, withPlaces = fa
     if (request.task === 'understandCharacterStateAfterFloor') return { jsonData: reviewedCsePacket(options) };
     return { jsonData: { summary: '裴晚生提醒用户带伞。', people: [{ name: '裴晚生' }, { name: '你', role: 'user' }], events: [{ title: '带伞提醒', description: '裴晚生提醒用户带伞。' }] }, taskMetadata: { source: 'shared-utility', sourceLabel: '机械副 API', model: 'mock-model', finishReason: 'stop' } };
   };
+  const generateUtilityTask = options => { calls.push(options); return generateModelTask(options); };
   const placeWorkspaceStore = withPlaces ? createPlaceWorkspaceStore({ client: backend.client }) : null;
   const placeProvider = identityProjectionProvider ?? (withPlaces ? async identity => { const value = await placeWorkspaceStore.read(identity ?? { chatId: CHAT }); return { placeWorkspace: value.data, placeWorkspaceRevision: value.revision }; } : null);
   const runtime = memoryRuntimeFactory({ foundationRuntime, store, hostAdapter, generateAnalysisTask: generateUtilityTask, generateUtilityTask, isEnabled: () => enabled, automationSettings: () => automation, notifyUser, isMainGenerationActive, readMainGenerationState, extractorPromptGuidance: () => typeof extractorPromptGuidance === 'function' ? extractorPromptGuidance() : '', csePromptGuidance: () => typeof csePromptGuidance === 'function' ? csePromptGuidance() : '', processingPrompt: () => typeof processingPrompt === 'function' ? processingPrompt() : (processingPrompt ?? ''), storyClockReferenceTags: () => typeof storyClockReferenceTags === 'function' ? storyClockReferenceTags() : storyClockReferenceTags, sanitizerOptions: currentSanitizerOptions, persistAnchors, identityProjectionProvider: placeProvider, placeWorkspaceStore, onPlaceChanged, placeWorldInfoProvider, filterWorldInfoSources, captureBusinessIdentity, qianshiExternalReferenceProvider, ...(qianshiCandidatePreparer ? { qianshiCandidatePreparer } : {}), ...(qianshiCandidateIndexFactory ? { qianshiCandidateIndexFactory } : {}), ...(qianshiGraphProjector ? { qianshiGraphProjector } : {}), failureStorage, now, newUuid: uuidFactory(), logger: { warn(...args) { warnings.push(args); } } });
@@ -8243,10 +8340,11 @@ test('千事显式目标映射使用目标图及宏且不污染前台runtime投�
     assert.equal(result.status, 'completed', JSON.stringify(result));
     assert.equal(current.calls.length - callsBefore, plan.apiCalls);
     if (mode === 'rejudge') {
-      assert.equal(plan.historyApiCalls, 1); assert.equal(result.followup.calls, 1);
-      assert.equal(plan.apiCalls, 2);
+      assert.equal(plan.historyApiCalls, 1); assert.equal(result.followup.calls, 0);
+      assert.equal(plan.apiCalls, 1);
+      assert.equal(result.followup.combined, true);
       const requests = current.calls.slice(callsBefore).map(call => JSON.parse(call.taskMessages[0].content));
-      assert.deepEqual(requests.map(request => request.task), ['rejudgeStoredQianshiV1', 'reviewQianshiFollowingV1']);
+      assert.deepEqual(requests.map(request => request.task), ['qianshi-history-and-followup']);
     } else assert.equal(plan.apiCalls, 1);
     assert.ok(providerTargets.length > 0 && providerTargets.every(identity => identity === targetIdentity), '显式原目标完整坐标优先');
     assert.ok(projections.length > 0);
@@ -10927,7 +11025,7 @@ test('已存千事重判按record-N保文字和ID、读取前楼暂存候选并�
   rootGate.release();
   const result = await pending;
   rejudgePrompts.forEach(assertQianshiLifecycleGuidance);
-  assert.equal(graphProjectionCalls, 5, '两楼重判图按原缓存复用，末阶段一次全局投影');
+  assert.equal(graphProjectionCalls, 6, '两楼重判图按原缓存复用，合并资格和末阶段各核一次全局投影');
   assert.equal(result.status, 'completed', JSON.stringify(result)); assert.equal(result.calls, 1);
   assert.equal(h.runtime.getQianshiStatus().history.request.outcome, 'completed');
   assert.ok(memoryReads() - memoryReadsBefore <= before.floorMemories.length,
@@ -16654,6 +16752,42 @@ async function prepareFollowingFixture({ review, historyResult, count = 2, summa
   return h;
 }
 
+test('短档同笔千事在最终暂存输入和端点相同时省掉尾审，漏答只单补尾审，变更另读新图', async t => {
+  for (const mode of ['same', 'missing', 'changed']) await t.test(mode, async () => {
+    let missing = mode === 'missing';
+    const h = await prepareFollowingFixture({ count: 1,
+      historyResult: row => ({ recordDecisions: row.records.map(record => ({ key: record.key,
+        status: mode === 'changed' ? 'inProgress' : 'planned', actionStatus: 'planned', following: true, matter: true, links: [] })) }),
+      review: request => ({ jsonData: missing ? {} : { decisions: request.matters.map(matter => ({ key: matter.key, status: matter.status,
+        following: true, reason: '约定仍有效。', evidenceFloorKeys: ['floor-1'] })) } }) });
+    const plan = await h.runtime.prepareQianshiRejudge();
+    assert.equal(plan.followup.combinedEligible, true); assert.equal(plan.apiCalls, 1);
+    const before = h.calls.length;
+    const result = await h.runtime.startQianshiRejudge(plan.planId);
+    const requests = h.calls.slice(before).map(call => JSON.parse(call.taskMessages[0].content));
+    assert.equal(requests[0].task, 'qianshi-history-and-followup');
+    assert.equal(result.commitStatus, 'saved');
+    if (mode === 'changed') {
+      assert.equal(requests.length, 2);
+      assert.equal(requests[1].task, 'reviewQianshiFollowingV1');
+      assert.equal(requests[1].matters[0].status, 'inProgress');
+    } else {
+      assert.equal(requests.length, 1);
+      assert.equal(result.followup.combined, true);
+    }
+    if (mode === 'missing') {
+      assert.equal(result.status, 'partial'); assert.equal(result.followup.status, 'failed');
+      const graph = await h.store.readReachable({ mode: 'runtime' });
+      assert.equal(graph.floorMemories[0].qianshiDelta.status, 'ready');
+      missing = false;
+      const next = await h.runtime.prepareQianshiRejudge({ onlyIncomplete: true });
+      assert.equal(next.historyApiCalls, 0);
+      const retry = await h.runtime.startQianshiRejudge(next.planId);
+      assert.equal(retry.calls, 1); assert.equal(retry.followup.status, 'completed');
+    } else assert.equal(result.status, 'completed');
+  });
+});
+
 test('整理收尾看历史暂存新图，缺重复坏单项保旧，有效停追与历史partial同次CAS', async () => {
   let observed = null;
   const h = await prepareFollowingFixture({ count: 4, historyResult: row => ({ recordDecisions: row.records.map(record => ({
@@ -16674,7 +16808,7 @@ test('整理收尾看历史暂存新图，缺重复坏单项保旧，有效停�
   const before = await h.store.readReachable({ mode: 'runtime' });
   const puts = h.backend.calls.filter(call => call[0] === 'put' && call[2] === 'v3-root').length;
   const plan = await h.runtime.prepareQianshiRejudge();
-  assert.equal(plan.apiCalls, plan.historyApiCalls + plan.followup.apiCalls);
+  assert.equal(plan.apiCalls, plan.historyApiCalls + plan.followup.apiCalls - Number(Boolean(plan.followup.combinedEligible)));
   const result = await h.runtime.startQianshiRejudge(plan.planId);
   assert.equal(result.status, 'partial', JSON.stringify(result));
   assert.equal(result.commitStatus, 'saved');
@@ -16711,10 +16845,10 @@ test('整理末阶段失败或无关外部引用变化保健康历史，自身�
       assert.equal(result.status, 'partial'); assert.equal(result.commitStatus, 'saved');
       assert.equal(result.savedFloors, 2); assert.equal(result.followup.status, 'failed');
       assert.equal(result.request.outcome, 'failed');
-      assert.equal(result.request.error.code, 'QIANSHI_FOLLOWUP_FAILED');
+      assert.equal(result.request.error.code, plan.followup.combinedEligible ? 'QIANSHI_FOLLOWUP_RESPONSE_INVALID' : 'QIANSHI_FOLLOWUP_FAILED');
       assert.equal(after.rootRevision, before.rootRevision + 1);
       assert.equal(result.failure.stage, 'followup');
-      assert.equal(result.failure.detail, mode === 'failureSensitive' ? '[REDACTED]' : "Cannot read properties of undefined (reading 'matters')");
+      assert.equal(result.failure.detail, plan.followup.combinedEligible ? '没有取得有效的当前跟进审阅表。' : mode === 'failureSensitive' ? '[REDACTED]' : "Cannot read properties of undefined (reading 'matters')");
       assert.doesNotMatch(JSON.stringify(result), /private\.test|sk-private-token/u);
     } else {
       assert.equal(result.status, 'stopped', JSON.stringify(result));
@@ -16816,7 +16950,7 @@ test('整理尾审实际容量增长超限不再调用模型，历史有效结�
   assert.equal(result.status, 'partial', JSON.stringify(result));
   assert.equal(result.commitStatus, 'saved'); assert.equal(result.savedFloors, 2);
   assert.equal(result.followup.status, 'failed'); assert.equal(result.followup.reasonCode, 'QIANSHI_FOLLOWUP_CAPACITY');
-  assert.equal(result.followup.totalMatters, 2); assert.equal(reviewCalls, 0);
+  assert.equal(result.followup.totalMatters, 2); assert.equal(reviewCalls, Number(Boolean(plan.followup.combinedEligible)));
   assert.equal(result.calls, plan.historyApiCalls);
   const after = await h.store.readReachable({ mode: 'runtime' });
   assert.equal(after.rootRevision, before.rootRevision + 1);
@@ -17231,7 +17365,7 @@ test('历史保旧partial完成后直接尾审，留空仅复核跟进无需重�
   let plan = await h.runtime.prepareQianshiRejudge();
   let result = await h.runtime.startQianshiRejudge(plan.planId);
   assert.equal(result.commitStatus, 'saved'); assert.equal(result.savedCompleteFloors, 1); assert.equal(result.savedPartialFloors, 1);
-  assert.equal(reviews, 1); assert.equal(result.followup.status, 'completed'); assert.equal(result.followup.calls, 1);
+  assert.equal(reviews, 1); assert.equal(result.followup.status, 'completed'); assert.equal(result.followup.calls, plan.followup.combinedEligible ? 0 : 1);
   assert.equal(result.status, 'completed');
   const cold = harness({ sharedBackend: h.backend, sharedContext: h.context }); await cold.runtime.start();
   const coldPlan = await cold.runtime.prepareQianshiRejudge({ onlyIncomplete: true });
@@ -17304,7 +17438,7 @@ test('本轮完整重判只吸收已正式存在的重复pending，真实待决�
     const saved = (await cold.store.readReachable({ mode: 'runtime' })).floorMemories[0].qianshiDelta;
     assert.deepEqual(saved.historyReview.candidates, kind === 'redundant' ? [] : [candidate], kind);
     assert.equal(saved.status, kind === 'pending' ? 'partial' : 'ready', kind);
-    assert.ok(result.followup.calls > 0, '有可用正式结果的旧待决质量不阻尾审');
+    assert.ok(result.followup.calls > 0 || result.followup.combined, '有可用正式结果的旧待决质量不阻尾审');
   }
 });
 

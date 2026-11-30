@@ -240,26 +240,32 @@ function backend() {
   } };
 }
 
-test('同一计划处理正文与年度时只多一次请求，正文保存和编辑后年度UI仍保留', async () => {
+test('正文、当前复核、年度设定各自走召回API，正文保存和编辑后年度UI仍保留', async () => {
   const chat = [{ is_user: false, mes: '<!-- QQJ-start | date=2026-09-19 | time=08:00 -->阿岚回到家。<!-- QQJ-end | date=2026-09-19 | time=09:00 -->' }, { is_user: true, mes: '继续' }];
   const candidates = await scanAssistantCandidates(chat, { chatId: CHAT });
   const root = { chatId: CHAT, narrativeGeneration: 'generation', headCheckpointId: 'head' };
   const source = { status: 'ready', root, rootRevision: 1, floors: candidates.filter(row => row.stabilityProof).map((candidate, index) => createFloorRecord({ candidate, id: `floor-${index + 1}`, chatId: CHAT, narrativeGeneration: root.narrativeGeneration })), floorMemories: [], stateDeltas: [], entities: [], baseline: { userPersona: { entityId: USER, name: '用户' } } };
   const store = createTimeStore({ client: backend().client });
   const profile = { name: '阿岚', birthday: '9月20日' };
+  const generate = async ({ taskMessages }) => { const request = JSON.parse(taskMessages[0].content);
+      if (request.task === 'annual-settings') return { jsonData: { sources: request.sources.map(row => ({ sourceId: row.sourceId, items: [{ category: 'birthday', label: '生日', originalDate: '9月20日', note: '' }] })) } };
+      if (request.currentReview) return { jsonData: { changes: request.trackedItems.map(item => ({ itemId: item.id, progression: '仍待后续正文确认。', assessmentReason: '' })) } };
+      return { jsonData: { changes: [{ itemId: null, subjectEntityId: null, subjectName: '阿岚', type: 'deadline', label: '回信期限', observation: '阿岚准备回信', occurrenceTime: '2026-09-19', dueTime: '2026-09-20', periodDays: null, status: 'active', stateRefs: [], progression: '尚未确认回信。', sourceKeys: [request.observations[0].sourceKey] }] } }; };
+  const { createTaskRouter } = await import('../src/api-routing.js');
+  const routes = [];
+  const router = createTaskRouter({ resolver: { resolve: () => { throw new Error('时间不得读取分析配置'); }, resolveRecall: () => ({ kind: 'independent', config: { model: 'light-recall' } }), resolveUtility: () => { throw new Error('时间不得读取摘要配置'); } }, compactClient: { generateTask: options => { const request = JSON.parse(options.taskMessages[0].content); routes.push({ model: options.config.model, kind: request.task === 'annual-settings' ? 'annual' : request.currentReview ? 'review' : 'body' }); return generate(options); } } });
   const runtime = createTimeRuntime({ store, foundationStore: { readRoot: async () => ({ data: root }) }, hostAdapter: { snapshot: () => ({ chat, chatId: 'host', context: { chatMetadata: { qianqianjie: { chatId: CHAT } } } }) },
     session: { identity: () => ({ chatId: CHAT, hostChatId: 'host' }) }, getReachable: () => source, getMemoryState: () => ({ memorySyncStatus: 'idle' }), isEnabled: () => true,
     annualSettingsProvider: () => ({ ready: true, people: [{ entityId: PERSON, displayName: '阿岚', profile }] }),
-    generateTimeTask: async ({ taskMessages }) => { const request = JSON.parse(taskMessages[0].content);
-      if (request.task === 'annual-settings') return { jsonData: { sources: request.sources.map(row => ({ sourceId: row.sourceId, items: [{ category: 'birthday', label: '生日', originalDate: '9月20日', note: '' }] })) } };
-      if (request.currentReview) return { jsonData: { changes: request.trackedItems.map(item => ({ itemId: item.id, progression: '仍待后续正文确认。', assessmentReason: '' })) } };
-      return { jsonData: { changes: [{ itemId: null, subjectEntityId: null, subjectName: '阿岚', type: 'deadline', label: '回信期限', observation: '阿岚准备回信', occurrenceTime: '2026-09-19', dueTime: '2026-09-20', periodDays: null, status: 'active', stateRefs: [], progression: '尚未确认回信。', sourceKeys: [request.observations[0].sourceKey] }] } }; },
+    generateTimeTask: router.generateRecallTask,
     newUuid: (() => { let id = 0; return () => `annual-body-${++id}`; })() });
   const plan = await runtime.prepareHistoryPlan();
   assert.equal(plan.annualSetting.shouldRequest, true);
   assert.equal(plan.apiCalls, plan.bodyBatchCount + Number(plan.currentReview) + 1);
   await runtime.organize(plan);
   assert.equal(runtime.getState().annualItems.length, 1, '同一计划的正文批次保存后保留年度UI');
+  assert.deepEqual(routes.map(row => row.kind).sort(), ['annual', 'body', 'review']);
+  assert.ok(routes.every(row => row.model === 'light-recall'));
   const item = runtime.getState().trackedItems[0];
   await runtime.editItem(item.id, { label: '人工回信期限' }, item.observationKey);
   assert.equal(runtime.getState().annualItems.length, 1, '编辑正文事项后保留年度UI');

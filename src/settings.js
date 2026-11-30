@@ -24,6 +24,7 @@ export const DEFAULT_SETTINGS = Object.freeze({
   selectedSevenDaysPresetId: '',
   summaryPresetId: '',
   recallPresetId: '',
+  recallTokenLimit: 8000,
   vectorEnabled: false,
   vectorPresetId: '',
   vectorUrl: '',
@@ -68,6 +69,11 @@ const normalizeStorageCleanupProgress = value => value && typeof value === 'obje
 const normalizeStoryCalendars = value => value && typeof value === 'object' && !Array.isArray(value)
   ? Object.fromEntries(Object.entries(value).filter(([chatId, calendar]) => /^[0-9a-f-]{36}$/iu.test(chatId) && normalizeStoryCalendar(calendar))
     .map(([chatId, calendar]) => [chatId, normalizeStoryCalendar(calendar)])) : {};
+export function normalizeRecallTokenLimit(value) {
+  const number = Number(value);
+  return Number.isInteger(number) && number >= 800 && number <= 32000 ? number : 8000;
+}
+
 export function normalizeAutoMemoryBatchSize(value) {
   return 1;
 }
@@ -207,6 +213,7 @@ export function createSettingsStore({ extensionSettings, save = () => {}, now, r
     settings.qianchuangBasemaps = normalizeQianchuangBasemaps(settings.qianchuangBasemaps);
     settings.autoHideEnabled = settings.autoHideEnabled === true;
     settings.autoHideKeepAiCount = normalizeAutoHideKeepAiCount(settings.autoHideKeepAiCount);
+    settings.recallTokenLimit = normalizeRecallTokenLimit(settings.recallTokenLimit);
     settings.storageAutoCleanupEnabled = settings.storageAutoCleanupEnabled === true;
     settings.storageAutoCleanupProgress = normalizeStorageCleanupProgress(settings.storageAutoCleanupProgress);
     settings.storageTrashGcLastCompletedAt = Number.isFinite(Date.parse(settings.storageTrashGcLastCompletedAt))
@@ -250,6 +257,7 @@ export function createSettingsStore({ extensionSettings, save = () => {}, now, r
     if (own(patch, 'selectedSevenDaysPresetId')) settings.selectedSevenDaysPresetId = text(patch.selectedSevenDaysPresetId).trim();
     if (own(patch, 'summaryPresetId')) settings.summaryPresetId = text(patch.summaryPresetId).trim();
     if (own(patch, 'recallPresetId')) settings.recallPresetId = text(patch.recallPresetId).trim();
+    if (own(patch, 'recallTokenLimit')) settings.recallTokenLimit = normalizeRecallTokenLimit(patch.recallTokenLimit);
     if (own(patch, 'vectorEnabled')) settings.vectorEnabled = patch.vectorEnabled === true;
     for (const field of ['vectorPresetId', 'vectorUrl', 'vectorKey', 'vectorModel']) if (own(patch, field)) settings[field] = text(patch[field]).trim();
     if (own(patch, 'apiUrl')) settings.apiUrl = text(patch.apiUrl).trim();

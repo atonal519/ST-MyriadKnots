@@ -1146,7 +1146,7 @@ test('manifest 唯一登记主入口，生产分包依赖完整、内容哈希�
   const cacheDate = new Date(Date.UTC(Number(year), Number(month) - 1, Number(day)));
   assert.equal(cacheDate.toISOString().slice(0, 10), `${year}-${month}-${day}`, 'cache key 必须包含合法日期');
   assert.equal(manifest.generate_interceptor, 'qqj_v3_recall_interceptor');
-  assert.equal(manifest.version, '1.3.5');
+  assert.equal(manifest.version, '1.3.6');
   assert.equal(typeof manifest.author, 'string', 'TT 2.2.0 installer requires author');
   assert.ok(manifest.author.length > 0);
   const bundlePath = resolve(process.env.QQJ_TEST_BUNDLE ?? resolve(root, manifest.js.split('?')[0]));
@@ -1609,7 +1609,14 @@ test('生产入口行为接线：V3 memory 区分分析与摘要 API，session/l
   assert.deepEqual(nativeJson(optionalPeople.unavailableSources), ['people'], 'CSE目录辅助失败沿现有allowUnavailable合同返回');
   peopleReadError = null; placeReadError = null;
   assert.equal(v3MemoryOptions.generateAnalysisTask, analysisTask);
-  assert.equal(timeOptions.generateTimeTask, utilityTask);
+  assert.equal(timeOptions.generateTimeTask, recallTask);
+  assert.equal(v3MemoryOptions.combineExtractorTask, undefined);
+  assert.equal(v3MemoryOptions.onSummaryWorkSettled, undefined);
+  v3MemoryRuntime.waitForCurrentSummary = async (floorId, options) => ({ floorId, signal: options.signal });
+  const timeWaiting = new AbortController();
+  const awaited = await timeOptions.waitForCurrentSummary('running-floor', { signal: timeWaiting.signal });
+  assert.equal(awaited.floorId, 'running-floor');
+  assert.equal(awaited.signal, timeWaiting.signal);
   assert.equal(Object.hasOwn(timeOptions, 'generateAnalysisTask'), false);
   assert.equal(timeOptions.sanitizerOptions, v3MemoryOptions.sanitizerOptions);
   assert.equal(timeOptions.storyClockReferenceTags(), 'Ti,时标');
@@ -1832,6 +1839,10 @@ test('生产入口行为接线：V3 memory 区分分析与摘要 API，session/l
 
   assert.ok(v3RecallOptions.store);
   assert.ok(v3RecallOptions.hostAdapter);
+  productionSettings.recallTokenLimit = 12000;
+  assert.equal(v3RecallOptions.recallTokenLimit(), 12000, '生产入口读取已保存召回上限');
+  productionSettings.recallTokenLimit = 800;
+  assert.equal(v3RecallOptions.recallTokenLimit(), 800, '后续新计算可读取修改值');
   assert.equal(v3RecallOptions.manualMemorySnapshot(), productionReachable, '人工修订复用读取已载入图，不增加来源或模型请求');
   assert.equal(v3RecallOptions.generateUtilityTask, recallTask);
   assert.deepEqual(await v3RecallOptions.qianshiProgressProvider(), { text: '' }, '初始候选仍从同一 memory runtime 读取千事进度');
@@ -1904,6 +1915,7 @@ test('生产入口行为接线：V3 memory 区分分析与摘要 API，session/l
   const inheritedCalendar = { months: 4, prefix: '启航' }, rebuiltTargetId = 'rebuild-target-without-calendar';
   await memoryManagementOptions.createHistoricalRebuild({ storyCalendar: inheritedCalendar });
   assert.equal(historicalRebuildOptions.coreRecordCache, null, '关闭后历史重建消费者接收null');
+  assert.equal(historicalRebuildOptions.generateTimeTask, recallTask, '独立历史时间复用召回配置，按原独立请求执行');
   assert.deepEqual(historicalRebuildOptions.storyCalendarForChat(rebuiltTargetId), inheritedCalendar, 'index生产入口为新身份继承开始时捕获的目标历法');
   assert.deepEqual(nativeJson(productionSettings.storyCalendars[rebuiltTargetId]), inheritedCalendar, '新身份历法经正式设置保存入口持久化');
   productionSettings.storyCalendars['preconfigured-rebuild-target'] = { months: 12, prefix: '远航' };
@@ -2018,7 +2030,7 @@ test('生产 bundle 的 native 与 Luker 入口保地点检索依赖但不独立
     assert.equal(receipt?.schemaVersion, 18, `${hostGlobalName} 应保存新版地点参考回执`);
     assert.equal(receipt.pluginVersion, JSON.parse(await readFile(resolve(root, 'manifest.json'), 'utf8')).version, `${hostGlobalName} 运行包版本应与发布清单一致`);
     assert.ok(result.chatSaveCalls > 0, `${hostGlobalName} 应通过宿主保存入口持久化回执`);
-    assert.equal(receipt.strategyVersion, 'continuity-v32', `${hostGlobalName} 应使用新的普通召回策略`);
+    assert.equal(receipt.strategyVersion, 'continuity-v34', `${hostGlobalName} 应使用新的普通召回策略`);
     assert.deepEqual(receipt.selectedLocationReferences, [], `${hostGlobalName} 新回执没有独立地点参考`);
     assert.equal(receipt.stages.locationReferenceCount, 0, `${hostGlobalName} 独立标注不占条目名额`);
     assert.equal(receipt.injectionText, prompt[1], `${hostGlobalName} 已保存回执应与实际提示全文一致`);

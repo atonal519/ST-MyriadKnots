@@ -224,7 +224,7 @@ export async function prepareTimeRequest(reachable, batches = [], options = {}) 
   return prepared;
 }
 
-export function createTimeRuntime({ store, foundationStore, hostAdapter, session, generateTimeTask, processingPrompt = () => '', annualSettingsProvider = () => ({ ready: false }), storyCalendarProvider = () => null, sanitizerOptions = () => ({}), storyClockReferenceTags = () => '', newUuid = newIdentityUuid, getReachable = () => null, getMemoryState = () => null, getMemoryActivityState = getMemoryState, isEnabled = () => false, onInvalidate = () => {}, logger = console }) {
+export function createTimeRuntime({ store, foundationStore, hostAdapter, session, generateTimeTask, waitForCurrentSummary = async () => false, processingPrompt = () => '', annualSettingsProvider = () => ({ ready: false }), storyCalendarProvider = () => null, sanitizerOptions = () => ({}), storyClockReferenceTags = () => '', newUuid = newIdentityUuid, getReachable = () => null, getMemoryState = () => null, getMemoryActivityState = getMemoryState, isEnabled = () => false, onInvalidate = () => {}, logger = console }) {
   let epoch = 0, active = null, last = null, pendingDeletionCount = 0, projectionCache = null, pendingReceipt = null, statusKey = null, statusRead = null, trackedItems = null, stoppedItems = null, annualItems = null, qianshiReferences = null, itemsKey = null, coverage = null, clockContentChanged = false, historyAuthorization = null, automatic = null, startingController = null;
   let refreshingStatuses = 0;
   const activity = createActivitySignal(() => ({ busy: Boolean(active || startingController || statusRead || refreshingStatuses), phase: active?.phase ?? (startingController || statusRead || refreshingStatuses ? 'loading' : null) }));
@@ -930,13 +930,20 @@ export function createTimeRuntime({ store, foundationStore, hostAdapter, session
     if (!enabled() || active || receipt?.chatId !== identity().chatId) return getState();
     const token = epoch, controller = new AbortController(); startingController = controller; activity.notifyActivity();
     try {
+      const reachable = getReachable(), extractingFloorId = getMemoryActivityState()?.activeExtraction?.floorId;
+      if (extractingFloorId && reachable?.floors?.at(-1)?.id === extractingFloorId
+        && !reachable.floorMemories.some(memory => (memory.sourceFloorIds ?? [memory.floorId]).includes(extractingFloorId))) {
+        // Reuse only a summary already running for this floor, so new identities and its date fallback arrive before the one time request.
+        await waitForCurrentSummary(extractingFloorId, { signal: controller.signal });
+      }
+      if (token !== epoch || controller.signal.aborted || !enabled()) return getState();
       const source = await bodySource();
       let stored = await store.read(identity().chatId);
       if (token !== epoch || !enabled() || source.root.chatId !== identity().chatId) return getState();
       stored = await ensureStart(source, stored, controller.signal);
       if (manualBlock()) return refreshStatus();
       const latestSourceBody = source.bodyFloors.filter(body => body.floorId).at(-1);
-      if (stored.head?.lastRun?.status === 'partial') {
+      if (!historyAuthorization && stored.head?.lastRun?.status === 'partial') {
         const currentScope = latestSourceBody ? { floorId: latestSourceBody.floorId, assistantSeq: latestSourceBody.assistantSeq } : null;
         const sameScope = (left, right) => left?.floorId === right?.floorId && left?.assistantSeq === right?.assistantSeq;
         if (!stored.head.lastRun.sourceScope) {
@@ -964,7 +971,7 @@ export function createTimeRuntime({ store, foundationStore, hostAdapter, session
         const highWater = Math.max(modelCutoff, attemptedCutoff);
         if (highWater > 0) plan.groups = plan.groups.map(group => group.filter(row => row.assistantSeq > highWater)).filter(group => group.length);
       }
-      if (stored.head?.lastRun?.status === 'partial') {
+      if (!historyAuthorization && stored.head?.lastRun?.status === 'partial') {
         const partialBatch = stored.batches.findLast(batch => batch.status === 'partial');
         const failedBodyAttempts = [...(stored.head.lastRun.failedBodyAttempts ?? []), ...(partialBatch ? [{ cutoffFloorId: partialBatch.cutoffFloorId, sourceKeys: partialBatch.sourceKeys }] : [])];
         if (failedBodyAttempts.length) {
@@ -980,7 +987,7 @@ export function createTimeRuntime({ store, foundationStore, hostAdapter, session
       }
       if (plan.groups.length) {
         const prepared = await prepareTimeRequest(source, stored.batches, { fragments: plan.groups[0] });
-        if (stored.head.lastAttemptSignature === prepared.signature && ['running', 'failed'].includes(stored.head.lastRun?.status)) return refreshStatus();
+        if (!history && stored.head.lastAttemptSignature === prepared.signature && ['running', 'failed'].includes(stored.head.lastRun?.status)) return refreshStatus();
       }
       const currentWitness = history ? source.bodyFloors.filter(body => body.floorId && body.assistantSeq <= historyAuthorization.through).at(-1) : null;
       const currentReview = Boolean(currentWitness && !source.bodyFloors.some(body => body.assistantSeq <= historyAuthorization.through && !body.floorId)
@@ -1014,6 +1021,7 @@ export function createTimeRuntime({ store, foundationStore, hostAdapter, session
     } finally { if (startingController === controller) startingController = null; activity.notifyActivity(); }
   }
   async function authorizeHistory() {
+    if (!enabled()) return getState();
     const token = epoch, chatId = identity().chatId;
     const source = await bodySource();
     if (token !== epoch || identity().chatId !== chatId) return getState();

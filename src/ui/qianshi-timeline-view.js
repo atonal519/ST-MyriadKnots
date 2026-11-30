@@ -845,6 +845,7 @@ export function createQianshiTimelineView({ runtime, dialog = null, documentRef 
           : `第 ${firstFloor.messageIndex}–${lastFloor.messageIndex} 楼` : '已选范围';
       const recordCount = (plan.floors ?? []).reduce((sum, item) => sum + (Number(item.recordCount) || 0), 0);
       const followupCopy = !plan.followup ? `预计 API ${plan.apiCalls} 次`
+        : plan.followup.combinedEligible ? `预计 API ${plan.apiCalls} 次，历史与跟进合并处理；整理改变跟进事项时，另作一次复核`
         : plan.followup.status === 'deferred' ? `本轮历史 ${plan.historyApiCalls} 次，末尾复核不执行。${plan.followup.message}`
           : `历史 ${plan.historyApiCalls} 次＋${plan.followup.status === 'conditional' ? '全部历史完成后，' : ''}跟进预计 ${plan.followup.apiCalls} 次（当前 ${plan.followup.totalMatters} 项），合计预计 API ${plan.apiCalls} 次`;
       const confirmed = await dialog.confirm({ title: '确认整理千事',

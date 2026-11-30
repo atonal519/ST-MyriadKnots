@@ -1073,6 +1073,21 @@ export function projectQianshiRecall(reachable, { queryContext = null, identityP
   return projectSelectedQianshi(projection, orderedEvents.map(event => event.id), selected.pending.map(item => item.matter.matterId), characterBudget);
 }
 
+function backgroundLinesFromProjection(projection) {
+  const degraded = new Set(projection.diagnostics?.degradedFloorIds ?? []);
+  const events = new Map(projection.events.filter(event => !event.followingReviewOfEventId && !degraded.has(event.sourceFloorId)).map(event => [event.id,event]));
+  return projection.matters.flatMap(matter => {
+    const latest = events.get(matter.currentNarrativeEventId) ?? events.get(matter.currentEventId) ?? events.get(matter.eventIds.at(-1));
+    const origin = events.get(matter.origin?.eventId) ?? events.get(matter.eventIds[0]);
+    if (!latest || !origin) return [];
+    const ids = [...new Set([origin.id,...representativeEventIds(matter.eventIds,events).filter(id=>id!==latest.id),latest.id])];
+    return [{lineId:matter.matterId,matterId:matter.synthetic?null:matter.matterId,title:matter.title,status:matter.status,
+      following:matter.following,trackingOverride:matter.trackingOverride,records:ids.map(id=>events.get(id)).filter(Boolean).map(event=>({eventId:event.id,floorId:event.sourceFloorId,
+        assistantSeq:event.assistantSeq,title:event.title,description:event.description,status:event.actionStatus ?? event.status}))}];
+  });
+}
+
+
 export function prepareQianshiRecallCandidates(reachable, { queryContext = null, identityProjection = null,
   characterBudget = QIANSHI_CANDIDATE_CHARACTER_BUDGET } = {}) {
   const projection = projectQianshiGraph(reachable, { identityProjection });
@@ -1115,7 +1130,7 @@ export function prepareQianshiRecallCandidates(reachable, { queryContext = null,
     projection.relations).map((event, index) => [event.id, index]));
   const orderedCandidates = candidates.map(candidate => frozen({ ...candidate, eventRows: frozen(candidate.eventRows
     .map(row => frozen({ ...row, order: timelineOrder.get(row.eventId) ?? Number.MAX_SAFE_INTEGER }))) }));
-  return frozen({ candidates: frozen(orderedCandidates), stats: frozen({ count: orderedCandidates.length, characters: lines.join('\n').length, budget: characterBudget }) });
+  return frozen({ candidates: frozen(orderedCandidates), backgroundLines: frozen(backgroundLinesFromProjection(projection)), stats: frozen({ count: orderedCandidates.length, characters: lines.join('\n').length, budget: characterBudget }) });
 }
 
 export function projectQianshiCandidateSelection(candidates, { excludedKeys = [], characterBudget = 4000 } = {}) {

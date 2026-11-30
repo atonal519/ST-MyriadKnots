@@ -40,7 +40,7 @@ export function createApiSettings({ settings, apiTools, vectorIndex, documentRef
       row.append(picker.node, edit);
       const purpose = element('div', 'qqj-api-purpose'); purpose.append(element('span', '', labels[role]), row); body.append(purpose);
     }
-    const actions = element('div', 'settings-actions'); actions.append(button('新增 API', 'secondary-action', () => launch(null, true))); body.append(actions, element('p', 'settings-hint', '新增连接后，可在各用途中选择。'));
+    const actions = element('div', 'settings-actions'); actions.append(button('新增 API', 'secondary-action', () => launch(null, true))); body.append(actions, element('p', 'settings-hint', '新增连接后，可在各用途中选择。召回 API 用于正文生成前的选材和独立后台时间推演；“跟随摘要 API”沿用摘要配置，要隔离摘要额度请为召回单独选择预设。'));
   }
   render();
   return { node: drawer, dispose: () => editor?.dispose() };

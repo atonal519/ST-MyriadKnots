@@ -1,3 +1,4 @@
+import { readCombinedPacket } from './combined-task.js';
 import { buildMemoryParticipantDirectory } from './memory-participants.js';
 import { identityBriefFields } from './identity-brief.js';
 import { capturePrecedingUserInputFromSnapshot } from './user-input-source.js';
@@ -1559,6 +1560,21 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
       qianshiHistoryActive: qianshiHistoryRun !== null,
     });
   };
+  function waitForCurrentSummary(floorId, { signal } = {}) {
+    const operation = active;
+    if (!operation || operation.floorId !== floorId || operation.manualRevision || operation.aggregate || operation.committedReachable) return Promise.resolve(false);
+    return new Promise((resolve, reject) => {
+      const cleanup = () => { subscribers.delete(check); signal?.removeEventListener('abort', abort); operation.controller.signal.removeEventListener('abort', settled); };
+      const settled = () => { cleanup(); resolve(true); };
+      const abort = () => { cleanup(); reject(new DOMException('The operation was aborted.', 'AbortError')); };
+      const check = () => { if (active !== operation || operation.committedReachable || operation.controller.signal.aborted) settled(); };
+      if (signal?.aborted) { abort(); return; }
+      subscribers.add(check);
+      signal?.addEventListener('abort', abort, { once: true });
+      operation.controller.signal.addEventListener('abort', settled, { once: true });
+      check();
+    });
+  }
   function getActivityState() {
     const foundation = foundationRuntime.getState();
     const cse = cseRuntime.getActivityState();
@@ -5678,10 +5694,13 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
       rootRevision: source.rootRevision, headCheckpointId: source.root.headCheckpointId,
       sourceSnapshotFingerprint: source.root.sourceSnapshotFingerprint, items, snapshotItems, batches, followup, followupSystemPrompt, protectedEventIds: [...protectedEventIds], onlyIncomplete: onlyIncomplete === true,
       maxInputTokens: maxInput, maxOutputTokens: maxOutput, systemPrompt };
+    const jointPreview = batches.length === 1 ? singleQianshiFollowup(source, identitySnapshot, qianshiRejudgePlan,
+      prepareQianshiRejudgeBatch(source, batches[0].items, identitySnapshot, []).request, batches[0].outputTokens, processingPromptSnapshot) : null;
+    if (jointPreview) qianshiRejudgePlan.followup = { ...followup, combinedEligible: true, message: '预计同一笔完成；整理改变了跟进事项时，按新事项另作一次复核。' };
     keepTargetStore = true;
     return structuredClone({ status: items.length || followup.apiCalls ? 'ready' : 'empty', planId, totalFloors: items.length, onlyIncomplete: onlyIncomplete === true,
       message: followup.status === 'deferred' ? followup.message : null,
-      apiCalls: batches.length + followup.apiCalls, historyApiCalls: batches.length, followup, batchCount: batches.length, maxInputTokens: maxInput, maxOutputTokens: maxOutput,
+      apiCalls: batches.length + followup.apiCalls - Number(Boolean(jointPreview)), historyApiCalls: batches.length, followup: qianshiRejudgePlan.followup, batchCount: batches.length, maxInputTokens: maxInput, maxOutputTokens: maxOutput,
       estimatedInputTokens: batches.reduce((sum, batch) => sum + batch.inputTokens, 0) + followup.estimatedInputTokens,
       batches: batches.map((batch, index) => ({ index, floorCount: batch.items.length, estimatedInputTokens: batch.inputTokens,
         reservedInputTokens: batch.reservedInputTokens, estimatedOutputTokens: batch.outputTokens })), floors: items.map(item => ({ assistantSeq: item.assistantSeq, messageIndex: item.displayMessageIndex,
@@ -5689,6 +5708,24 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
     } finally { if (!keepTargetStore) releaseIdentityStore(targetStore); }
   }
 
+  function singleQianshiFollowup(source, identitySnapshot, plan, historyRequest, historyOutputTokens, promptSnapshot) {
+    if (plan.batches.length !== 1 || plan.followup.status === 'deferred' || !plan.followup.apiCalls) return null;
+    try {
+      const prepared = prepareQianshiFollowup(source, identitySnapshot, { maxInputTokens: plan.maxInputTokens,
+        maxOutputTokens: plan.maxOutputTokens, systemPrompt: plan.followupSystemPrompt, processingPromptSnapshot: promptSnapshot });
+      if (prepared.batches.length !== 1 || !prepared.batches[0].finalWindow) return null;
+      const batch = prepared.batches[0];
+      const request = prepared.requestFor(batch.group, batch.timeline, [], true);
+      const bindings = [...prepared.bindings].map(([key, value]) => [key, value.matter.id ?? value.matter.matterId, value.matter.currentEventId]);
+      const systemPrompt = `同时完成历史千事整理和末尾跟进复核，只返回一个顶层JSON对象：{"history":历史任务原格式对象,"followup":跟进任务原格式对象}。两个键及其必答目标均须交卷；没有变化也须明确给出对应结果，不能省略。跟进材料中的matter key仅指该任务给出的事项，勿套用历史整理中的record key。\n【历史整理】\n${plan.systemPrompt}\n【末尾跟进】\n${plan.followupSystemPrompt}`;
+      const combined = { task: 'qianshi-history-and-followup', history: historyRequest, followup: request };
+      if (estimateRecallTokens(resolveProcessingPrompt(promptSnapshot) + systemPrompt + JSON.stringify(combined)) > plan.maxInputTokens
+        || historyOutputTokens + 200 + batch.group.length * 512 > plan.maxOutputTokens) return null;
+      const usedFloorKeys = new Set([...batch.timeline.map(row => row.floorKey), ...batch.group.flatMap(matter => matter.records.map(row => row.floorKey))]);
+      const usedFloorIds = new Set(source.floors.filter(floor => usedFloorKeys.has(`floor-${floor.assistantSeq}`)).map(floor => floor.id));
+      return { request, bindings, systemPrompt, combined, inputMemories: source.floorMemories.filter(memory => usedFloorIds.has(memory.floorId)) };
+    } catch { return null; }
+  }
   async function startQianshiRejudge(planId = qianshiRejudgePlan?.planId) {
     if (qianshiHistoryRun) return structuredClone(qianshiHistoryState);
     const plan = qianshiRejudgePlan;
@@ -5719,7 +5756,7 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
     const task = (async () => {
       const outcomes = [], staged = [], failedReplacements = [], usedCandidateSnapshots = [], stagedEventSignatures = new Map();
       let revisions = [];
-      let currentItem = null, currentBatchItems = [], targetReachable = null;
+      let currentItem = null, currentBatchItems = [], targetReachable = null, combinedFollowup = null;
       try {
         targetReachable = await latestReachableForCommit({ epoch: epochAtStart, controller, store: plan.store, pinnedTarget: true }, plan.sourceReachable);
         targetReachable = { ...targetReachable, calendar: plan.calendar };
@@ -5773,9 +5810,17 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
             operation.transportBudget = createQianshiRequestBudget(activeItems[0].assistantSeq, activeItems.at(-1).assistantSeq);
             operation.requestActive = true;
             publish(makeState('running', staged.length, `正在整理第 ${batchIndex + 1}/${plan.batches.length} 批，共 ${activeItems.length} 楼；此前结果仅暂存。`, outcomes));
-            result = await generateUtilityTask({ systemPrompt: plan.systemPrompt, taskMessages: [{ role: 'user', content: JSON.stringify(request) }],
+            const joint = singleQianshiFollowup(targetReachable, identitySnapshot, plan, request, batch.outputTokens, currentProcessingPrompt);
+            result = await generateUtilityTask({ systemPrompt: joint?.systemPrompt ?? plan.systemPrompt,
+              taskMessages: [{ role: 'user', content: JSON.stringify(joint?.combined ?? request) }],
               maxTokens: plan.maxOutputTokens, temperature: 0, signal: controller.signal, includeCharacterCard: false,
               worldInfoSource: 'none', parseMode: 'semantic', transportBudget: operation.transportBudget });
+            if (joint) {
+              const raw = readCombinedPacket(result);
+              combinedFollowup = { ...joint, promptSnapshot: currentProcessingPrompt,
+                result: { ...result, jsonData: raw?.followup, textData: undefined, responseText: undefined, data: undefined } };
+              result = { ...result, jsonData: raw?.history, textData: undefined, responseText: undefined, data: undefined };
+            }
           } catch (error) {
             if (controller.signal.aborted) throw error;
             await verifyCurrent();
@@ -6072,6 +6117,15 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
             followupResult = { ...followupResult, status: 'deferred', calls: 0, remainingFloors: unfinished.length,
               message: plan.followup.status === 'deferred' ? plan.followup.message : `历史仍有 ${unfinished.length} 楼待完成，本轮未执行末尾跟进复核。` };
           } else {
+            if (combinedFollowup) {
+              const currentMemories = currentMemoryMap(targetReachable);
+              if (combinedFollowup.inputMemories.some(memory => {
+                const current = currentMemories.get(memory.floorId);
+                return !current || qianshiRejudgeMemorySignature(current) !== qianshiRejudgeMemorySignature(memory)
+                  || ['manualEventOverrides', 'manualMatterStatusOverrides', 'trackingOverrides', 'deletedEventIds', 'manualEventIds', 'historyReview']
+                    .some(key => JSON.stringify(current.qianshiDelta?.[key]) !== JSON.stringify(memory.qianshiDelta?.[key]));
+              })) throw errorWith('QIANSHI_REJUDGE_SOURCE_CHANGED', '跟进复核实际使用的材料已变化，本次尾审未采用；健康历史判断继续保存。');
+            }
             const currentProcessingPrompt = typeof processingPrompt === 'function' ? processingPrompt() : processingPrompt;
             const followup = prepareQianshiFollowup(stagedSource, identitySnapshot, { maxInputTokens: plan.maxInputTokens,
               maxOutputTokens: plan.maxOutputTokens, systemPrompt: plan.followupSystemPrompt, processingPromptSnapshot: currentProcessingPrompt, excludedMatterIds });
@@ -6103,9 +6157,16 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
               if (actualTokens > plan.maxInputTokens) throw errorWith('QIANSHI_FOLLOWUP_INPUT_BUDGET', '跟进复核的完整请求超出本次容量。');
               finishQianshiRequest(operation, 'completed');
               operation.transportBudget = createQianshiRequestBudget(followup.cutoff.assistantSeq, followup.cutoff.assistantSeq);
-              operation.requestActive = true; calls += 1; followupResult.calls += 1;
-              publish(makeState('running', outcomes.length, `历史结果仅暂存；正在全局复核当前跟进 ${index + 1}/${followup.batches.length} 次，共 ${followup.matters.length} 项。`, outcomes));
-              const result = await generateUtilityTask({ systemPrompt: plan.followupSystemPrompt,
+              const bindings = [...followup.bindings].map(([key, value]) => [key, value.matter.id ?? value.matter.matterId, value.matter.currentEventId]);
+              const reuseCombined = combinedFollowup && followup.batches.length === 1 && batch.finalWindow
+                && JSON.stringify(combinedFollowup.request) === JSON.stringify(request)
+                && JSON.stringify(combinedFollowup.bindings) === JSON.stringify(bindings)
+                && combinedFollowup.promptSnapshot === promptNow;
+              operation.requestActive = !reuseCombined;
+              if (!reuseCombined) { calls += 1; followupResult.calls += 1; }
+              else followupResult.combined = true;
+              publish(makeState('running', outcomes.length, reuseCombined ? '历史结果仅暂存；正在核验同笔末尾跟进结果。' : `历史结果仅暂存；正在全局复核当前跟进 ${index + 1}/${followup.batches.length} 次，共 ${followup.matters.length} 项。`, outcomes));
+              const result = reuseCombined ? combinedFollowup.result : await generateUtilityTask({ systemPrompt: plan.followupSystemPrompt,
                 taskMessages: [{ role: 'user', content: JSON.stringify(request) }], maxTokens: plan.maxOutputTokens,
                 temperature: 0, signal: controller.signal, includeCharacterCard: false, worldInfoSource: 'none',
                 parseMode: 'semantic', transportBudget: operation.transportBudget });
@@ -6310,9 +6371,10 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
       const storyDate = typeof currentTime?.date === 'string' && currentTime.date.trim() ? currentTime.date.trim()
         : typeof currentTime?.raw === 'string' && currentTime.raw.trim() ? currentTime.raw.trim() : '';
       const storyClock = typeof currentTime?.clock === 'string' && currentTime.clock.trim() && !storyDate.includes(currentTime.clock.trim()) ? currentTime.clock.trim() : '';
-      return structuredClone({ ...recall, deletedEvents: qianshiDeletedEvents(reachable), candidates: prepared.candidates, candidateStats: prepared.stats,
+      return structuredClone({ ...recall, deletedEvents: qianshiDeletedEvents(reachable), candidates: prepared.candidates, candidateStats: prepared.stats, backgroundLines: prepared.backgroundLines,
         currentStoryTime: [storyDate, storyClock].filter(Boolean).join(' ') || null, anchor });
     },
+    waitForCurrentSummary,
     prepareQianshiHistory, startQianshiHistory, stopQianshiHistory, prepareQianshiRejudge, startQianshiRejudge, getState: () => getState(), getActivityState, getDiagnosticState,
     subscribe(listener) { subscribers.add(listener); return () => subscribers.delete(listener); } });
 }

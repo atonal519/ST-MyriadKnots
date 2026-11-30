@@ -4,8 +4,7 @@ import { effectiveFoundationFacts } from './place-foundation.js';
 import { manualPlaceFacts } from './place-workspace.js';
 import { projectPlaceFeatures, currentPlaceEntityIds, expandPlaceParents, isGenericPlaceAlias, placeSourceLocationReference } from './spatial-domain.js';
 const MAX_QUERY_CHARACTERS = 8000;
-const MAX_RECALL_TOKENS = 8000;
-const MAX_RECALL_CHARACTERS = 32000;
+import { normalizeRecallTokenLimit } from '../settings.js';
 export const RECENT_CONTINUITY_FLOORS = 4;
 export const MAX_LLM_HISTORY_CANDIDATES = 48;
 export const MAX_LLM_HISTORY_CHARACTERS = 24000;
@@ -57,8 +56,9 @@ function boundedRecallBudget(contextSize, { reservedTokens = 0, reservedCharacte
   });
 }
 
-export function recallBudget(contextSize = 8192, reserved = {}) {
-  return boundedRecallBudget(contextSize, reserved, { maxTokens: MAX_RECALL_TOKENS, maxCharacters: MAX_RECALL_CHARACTERS });
+export function recallBudget(contextSize = 8192, reserved = {}, recallTokenLimit = 8000) {
+  const maxTokens = normalizeRecallTokenLimit(recallTokenLimit);
+  return boundedRecallBudget(contextSize, reserved, { maxTokens, maxCharacters: maxTokens * 4 });
 }
 
 export function buildRecallQueryFrame({ coreChat = [], assistantTurns = 1, canonicalAssistantByCoreIndex = null } = {}) {
@@ -96,11 +96,13 @@ export function buildRecallQueryFrame({ coreChat = [], assistantTurns = 1, canon
   });
 }
 
-export function buildRecallQueryContext({ coreChat = [], assistantTurns = 1, canonicalAssistantByCoreIndex = null } = {}) {
+export function buildRecallQueryContext({ coreChat = [], assistantTurns = 1, canonicalAssistantByCoreIndex = null, previousUserText = '' } = {}) {
   const frame = buildRecallQueryFrame({ coreChat, assistantTurns, canonicalAssistantByCoreIndex });
-  const parts = frame.messages.map(message => `${message.role === 'user' ? '用户' : 'AI'}：${message.text}`).filter(value => value.length > 3);
   const beforeLatest = frame.messages.filter(message => message.index !== frame.latestUserCoreIndex);
-  const previousUser = [...beforeLatest].reverse().find(message => message.role === 'user');
+  const fallback = clean(previousUserText, 4000);
+  if (frame.latestUserText && fallback && !beforeLatest.some(message => message.role === 'user' && message.text)) beforeLatest.unshift({ role: 'user', text: fallback });
+  const parts = [...beforeLatest, ...frame.messages.filter(message => message.index === frame.latestUserCoreIndex)].map(message => `${message.role === 'user' ? '用户' : 'AI'}：${message.text}`).filter(value => value.length > 3);
+  const previousUser = [...beforeLatest].reverse().find(message => message.role === 'user' && message.text);
   const recentAssistant = [...beforeLatest].reverse().find(message => message.role === 'assistant');
   const fullText = clean(parts.join('\n'), Number.MAX_SAFE_INTEGER);
   const latestPart = frame.latestUserText ? clean(`用户：${frame.latestUserText}`, MAX_QUERY_CHARACTERS) : '';
@@ -113,7 +115,7 @@ export function buildRecallQueryContext({ coreChat = [], assistantTurns = 1, can
     previousUserText: clean(previousUser?.text, 4000),
     backgroundText: clean(beforeLatest.map(message => `${message.role === 'user' ? '用户' : 'AI'}：${message.text}`).join('\n'), MAX_QUERY_CHARACTERS),
     latestUserCoreIndex: frame.latestUserCoreIndex,
-    messageCount: frame.messages.length,
+    messageCount: beforeLatest.length + (frame.latestUserCoreIndex === null ? 0 : 1),
     assistantTurns: frame.assistantTurns,
   });
 }
@@ -709,6 +711,45 @@ const sameStateSnapshot = (state, side) => sameStateSource(state, side)
   && ['stateId', 'sourceFloorId', 'sourceDeltaId', 'sourceAssistantSeq', 'text', 'reason', 'visibility', 'towardEntityId']
     .every(key => (state?.[key] ?? null) === (side?.[key] ?? null));
 
+// 只合连续跨楼的完整重复；中间真实变化和人工校准均保留其时间边界。
+function distinctCseChanges(values) {
+  const previous = new Map(), dropped = new Set();
+  const side = (value, layer) => value ? [value.text, value.reason, value.visibility, value.towardEntityId ?? null,
+    value.origin ?? null, cseQuantificationFields(value, layer)] : null;
+  for (const value of [...values].sort((a, b) => a.assistantSeq - b.assistantSeq)) {
+    const lane = JSON.stringify([value.subjectEntityId, value.layer]);
+    const manual = [value, value.before, value.after].some(item => item?.origin === 'manual');
+    const key = manual ? null : JSON.stringify([value.action, value.origin ?? null, side(value.before, value.layer), side(value.after, value.layer)]);
+    const prior = previous.get(lane);
+    if (key && prior?.key === key && prior.value.floorId !== value.floorId && prior.value.assistantSeq < value.assistantSeq) dropped.add(prior.value);
+    previous.set(lane, { key, value });
+  }
+  return values.filter(value => !dropped.has(value));
+}
+
+function foregroundCseDirections(queryContext, entityById) {
+  const latestText = String(queryContext?.latestUserText ?? ''), recentText = String(queryContext?.recentAssistantText ?? '');
+  const latest = compact(latestText), recent = compact(recentText);
+  const people = [...entityById.values()].filter(entity => entity.entityType === 'person').map(entity => ({ entity,
+    labels: entityLabels(entity).filter(label => !genericAlias(label) && compact(label).length >= 2) }));
+  const exact = text => new Set(people.filter(({ labels }) => labels.some(label => text.includes(compact(label)))).map(({ entity }) => entity.entityId));
+  const recentNamed = exact(recent), latestNamed = exact(latest);
+  let named = latestNamed;
+  if (!named.size && recentNamed.size) {
+    // 只在上文全名已确认的人中比较本轮姓名词元；歧义不认定唯一焦点，不写入别名。
+    const candidates = people.filter(({ entity }) => recentNamed.has(entity.entityId));
+    const ranked = rankRecallDocuments({ documents: candidates.map(({ entity, labels }) => ({ id: entity.entityId, text: labels.join(' ') })),
+      queries: [{ key: 'latestUser', text: latestText, weight: 1 }] });
+    const matched = ranked.filter(row => row.score > 0);
+    named = matched.length === 1 ? new Set([matched[0].id]) : matched.length ? new Set() : recentNamed;
+  }
+  if (named.size === 1 && /[我你您]|\b(?:I|me|my|you|your)\b/iu.test(`${latestText} ${recentText}`)) {
+    for (const entity of entityById.values()) if (entity.specialRole === 'user') named.add(entity.entityId);
+  }
+  if (named.size !== 2) return () => false;
+  return value => named.has(value.subjectEntityId) && named.has(value.towardEntityId) && value.subjectEntityId !== value.towardEntityId;
+}
+
 export function cseSelectionContext(source, queryContext) {
   const query = clean(queryContext?.text, MAX_QUERY_CHARACTERS);
   if (source?.status !== 'ready' || !query) return null;
@@ -728,7 +769,7 @@ export function cseSelectionContext(source, queryContext) {
     .sort((a, b) => ((b.layer === 'core' && (b.branchScores.latestUser ?? 0) > 0) ? 1 : 0) - ((a.layer === 'core' && (a.branchScores.latestUser ?? 0) > 0) ? 1 : 0)
       || (b.branchScores.latestUser ?? 0) - (a.branchScores.latestUser ?? 0) || b.score - a.score || b.priority - a.priority
       || entityOrder.indexOf(a.subjectEntityId) - entityOrder.indexOf(b.subjectEntityId) || a.layer.localeCompare(b.layer));
-  const changes = scoreCandidates(cseChangeCandidates(source, involvedIds), queries, { keepUnmatched: true })
+  const changes = scoreCandidates(distinctCseChanges(cseChangeCandidates(source, involvedIds)), queries, { keepUnmatched: true })
     .filter(change => !(change.action === 'add' && states.some(state => state.subjectEntityId === change.subjectEntityId && state.layer === change.layer && sameStateSource(state, change.after))))
     .sort((a, b) => (b.branchScores.latestUser ?? 0) - (a.branchScores.latestUser ?? 0) || b.score - a.score || b.priority - a.priority
       || b.assistantSeq - a.assistantSeq || entityOrder.indexOf(a.subjectEntityId) - entityOrder.indexOf(b.subjectEntityId));
@@ -979,7 +1020,7 @@ export function historySelectionContext(source, queryContext) {
   // Aggregate summaries cannot be split by member here; partial body overlap is retained for diagnostics, not removal.
   const partialAggregateBodyOverlap = floorMemories.some(memory => (memory.sourceFloorIds?.length ?? 0) > 1 && bodyCoverage(memory) === 'partial');
   const fullyCoveredMemoryCount = floorMemories.filter(memory => bodyCoverage(memory) === 'all').length;
-  return { query, queries, oldMemories, entityById, facts, summaries, direct, adjacent, manualArtifacts, bodyCoveredFloorIds,
+  return { query, queries, floorMemories, oldMemories, entityById, facts, summaries, direct, adjacent, manualArtifacts, bodyCoveredFloorIds,
     fullyCoveredMemoryCount, partialAggregateBodyOverlap, recentWindow, recentWindowFloorIds, recentSummaries, placesUnavailable };
 }
 
@@ -991,7 +1032,7 @@ const RELATION_STOP_TOKENS = new Set([...RELATION_STOP_WORDS, '的', '了', '很
 const RELATION_GENERIC_ACTION_TOKENS = new Set(['看向', '看着', '望向']);
 const RELATION_STOP_PATTERN = new RegExp(`(?:${RELATION_STOP_WORDS.join('|')})`, 'gu');
 
-function relationTokens(value, entityTokenSet) {
+export function relationTokens(value, entityTokenSet) {
   const withoutNarrativeGlue = clean(value, 12000).replace(RELATION_STOP_PATTERN, ' ');
   return new Set(tokenizeRecallText(withoutNarrativeGlue).filter(token => !entityTokenSet.has(token) && !RELATION_STOP_TOKENS.has(token)));
 }
@@ -1547,10 +1588,20 @@ export function buildRecallCseCandidatePool({ source, queryContext, cseContext =
   };
   const currentOrder = unique(context.states).filter(value => value.score > 0).sort(relationAnchorOrder);
   const changeOrder = unique(context.changes).filter(value => value.score > 0).sort(relationAnchorOrder);
+  const foreground = foregroundCseDirections(queryContext, context.entityById);
+  const directions = new Map();
+  for (const value of currentOrder) if (foreground(value)) {
+    const direction = JSON.stringify([value.subjectEntityId, value.towardEntityId]);
+    const prior = directions.get(direction);
+    // 每向先露出一条最近情境，其余现态和关系转折仍按原相关性竞争。
+    if (!prior || value.layer === 'situational' && (prior.layer !== 'situational' || value.sourceAssistantSeq > prior.sourceAssistantSeq)) directions.set(direction, value);
+  }
+  const directionLeads = new Set(directions.values());
   const priorityOrder = [
     ...currentOrder.map(value => ({ source: 'current', value })),
     ...changeOrder.map(value => ({ source: 'change', value })),
-  ].sort((a, b) => relationAnchorOrder(a.value, b.value)
+  ].sort((a, b) => Number(directionLeads.has(b.value)) - Number(directionLeads.has(a.value))
+    || relationAnchorOrder(a.value, b.value)
     || context.entityOrder.indexOf(a.value.subjectEntityId) - context.entityOrder.indexOf(b.value.subjectEntityId)
     || Number(a.source === 'change') - Number(b.source === 'change'));
   const candidates = [];
@@ -1588,7 +1639,7 @@ export function buildRecallCseCandidatePool({ source, queryContext, cseContext =
   });
 }
 
-export function selectRecall({ source, queryContext, historyContext: providedHistoryContext = null, cseContext: providedCseContext = null, contextSize = 8192, maxFloors = null, maxItems = null, selectedHistoryCandidates, selectedCseCandidates, selectedAnnualReminderIds, excludedHistoryCandidates = [], excludedCseCandidates = [], priorityCandidates = [], reservedTokens = 0, reservedCharacters = 0 } = {}) {
+export function selectRecall({ source, queryContext, historyContext: providedHistoryContext = null, cseContext: providedCseContext = null, contextSize = 8192, recallTokenLimit = 8000, maxFloors = null, maxItems = null, selectedHistoryCandidates, selectedCseCandidates, selectedAnnualReminderIds, excludedHistoryCandidates = [], excludedCseCandidates = [], priorityCandidates = [], reservedTokens = 0, reservedCharacters = 0 } = {}) {
   const emptyStages = input => Object.freeze({ input, candidates: 0, dropRecent: 0, dropPersistent: 0, dropVisibility: 0, selected: 0, recentSummaryCount: 0, distantHistoryItemCount: 0, linkedHistoryItemCount: 0, stateCount: 0, currentStateCount: 0, cseChangeCount: 0, linkedCseChangeCount: 0, budgetDroppedCount: 0, finalInjectionItemCount: 0 });
   if (source?.status !== 'ready') return Object.freeze({ status: 'empty', injectionText: '', floors: Object.freeze([]), states: Object.freeze([]), cseChanges: Object.freeze([]), timeDependencies: Object.freeze({ mode: 'selected', corrections: Object.freeze([]), reminders: Object.freeze([]) }), stages: emptyStages(0), skipReasons: Object.freeze(['sourceUnavailable']) });
   const query = clean(queryContext?.text, MAX_QUERY_CHARACTERS);
@@ -1666,7 +1717,7 @@ export function selectRecall({ source, queryContext, historyContext: providedHis
   let storylineDefinitions = [...(recentStoryline ? [recentStoryline] : []), ...storylinePlan.storylines];
   const requestedFloorLimit = Number.isSafeInteger(maxFloors) && maxFloors >= 0 ? maxFloors : null;
   const floorLimit = requestedFloorLimit ?? Number.MAX_SAFE_INTEGER;
-  const { characterLimit: charLimit, tokenLimit } = recallBudget(contextSize, { reservedTokens, reservedCharacters });
+  const { characterLimit: charLimit, tokenLimit } = recallBudget(contextSize, { reservedTokens, reservedCharacters }, recallTokenLimit);
   const chosenTimeReminders = [];
   const chosenStates = [], chosenChanges = [], chosenRecent = [], chosenDistant = [], chosenHistory = [], chosenFloorIds = new Set();
   let manualArtifactBudgetOmitted = false;

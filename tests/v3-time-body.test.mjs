@@ -1069,7 +1069,7 @@ test('完全重构单独授权全历史且CSE缺口不gate；无未读正文显�
   const h=await harness({count:3});await h.runtime.authorizeHistory();assert.equal(h.runtime.getState().coverage.checkedFloors,3);
   const itemHost=await harness({count:2,generate:request=>request.currentReview?reviewModel(request):bodyModel(request,{progression:''})});await itemHost.runtime.organize(await itemHost.runtime.prepareHistoryPlan());let plan=await itemHost.runtime.prepareHistoryPlan();assert.equal(plan.apiCalls,0);
   const item=itemHost.runtime.getState().trackedItems[0];await itemHost.runtime.editItem(item.id,{label:'新人工名'},item.observationKey);assert.equal((await itemHost.runtime.prepareHistoryPlan()).apiCalls,1);
-  const text=await readFile(new URL('../index.js',import.meta.url),'utf8');assert.match(text,/generateTimeTask: taskRouter.generateUtilityTask/);assert.doesNotMatch(text,/onMemoryBatchCommitted:.*timeRuntime/);
+  const text=await readFile(new URL('../index.js',import.meta.url),'utf8');assert.match(text,/generateTimeTask: taskRouter.generateRecallTask/);assert.doesNotMatch(text,/onMemoryBatchCommitted:.*timeRuntime/);
 });
 
 test('同楼分片两个新伤独立；继承NPC旧键沿显式itemId更新，后续实体同名不迁移旧链',async()=>{
@@ -1093,9 +1093,9 @@ test('人物目录同名由有效ID消歧；无ID或ID姓名相悖单项隔离�
   await assert.rejects(compileTimeResponse({changes:[ambiguous]},prepared),error=>error.code==='QQJ_TIME_INVALID'&&error.itemErrors[0].reason==='时间事项人物归属不明确。');
 });
 
-test('实际摘要API resolver接线，时间一批只走utility配置，不读analysis配置',async()=>{
-  const {createTaskRouter}=await import('../src/api-routing.js');let utility=0,analysis=0;const router=createTaskRouter({resolver:{resolve:()=>{analysis++;return{kind:'independent',config:{model:'analysis'}};},resolveUtility:()=>{utility++;return{kind:'independent',config:{model:'summary'}};}},compactClient:{generateTask:async task=>{assert.equal(task.config.model,'summary');return {jsonData:{changes:[]}};}}});
-  const h=await harness({generate:(_,__,task)=>router.generateUtilityTask(task)});await h.runtime.organize(await h.runtime.prepareHistoryPlan());assert.equal(utility,1);assert.equal(analysis,0);
+test('实际召回API resolver接线，时间一批只走recall配置，不读摘要或analysis配置',async()=>{
+  const {createTaskRouter}=await import('../src/api-routing.js');let recall=0,utility=0,analysis=0;const router=createTaskRouter({resolver:{resolve:()=>{analysis++;return{kind:'independent',config:{model:'analysis'}};},resolveUtility:()=>{utility++;return{kind:'independent',config:{model:'summary'}};},resolveRecall:()=>{recall++;return{kind:'independent',config:{model:'light-recall'}};}},compactClient:{generateTask:async task=>{assert.equal(task.config.model,'light-recall');return {jsonData:{changes:[]}};}}});
+  const h=await harness({generate:(_,__,task)=>router.generateRecallTask(task)});await h.runtime.organize(await h.runtime.prepareHistoryPlan());assert.equal(recall,1);assert.equal(utility,0);assert.equal(analysis,0);
 });
 
 test('停止在途零迟到batch，恢复只剩未读；旧key/空字段拒绝，保存head失败旧项保留且可重试，宿主UUID无需原生randomUUID',async()=>{

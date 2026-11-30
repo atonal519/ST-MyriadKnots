@@ -550,6 +550,21 @@ async function longProfileBatches(request, maximumCharacters = PEOPLE_PROFILE_IN
   return Object.freeze(batches.map((batch, index) => Object.freeze({ ...batch, overallIndex: index + 1, overallTotal: batches.length })));
 }
 
+async function firstProfileRequests(request) {
+  if (request.people.length === 1) return [await completeProfileRequest(request)];
+  const groups = [];
+  let people = [];
+  for (const person of request.people) {
+    const proposed = [...people, person];
+    // The existing full per-person plan stays one request even when its material is long.
+    if (people.length && (JSON.stringify({ ...request, people: proposed }).length > PEOPLE_PROFILE_INPUT_CHAR_BUDGET || 500 + proposed.length * 6000 > 30000)) {
+      groups.push({ ...request, people }); people = [person];
+    } else people = proposed;
+  }
+  if (people.length) groups.push({ ...request, people });
+  return Promise.all(groups.map(group => group.people.length === 1 ? completeProfileRequest(group) : group));
+}
+
 export async function completeProfileRequest(request, maximumCharacters = PEOPLE_PROFILE_INPUT_CHAR_BUDGET) {
   const people = [];
   for (const person of request.people) {
@@ -852,13 +867,14 @@ export function createPeopleWorkspaceRuntime({
     if (destroyed || (!pendingInitialProfiles.size && !pendingAutomaticScan) || !workspace || !viewIsCurrent() || currentOperation() || memoryIsBusy()
       || (() => { try { return isMainGenerationActive() === true; } catch { return true; } })()) return;
     if (pendingInitialProfiles.size) {
-      const entityId = pendingInitialProfiles.values().next().value;
-      pendingInitialProfiles.delete(entityId);
+      const entityIds = new Set(pendingInitialProfiles);
+      for (const id of entityIds) pendingInitialProfiles.delete(id);
       try {
-        const candidate = candidateProjection(foundationRuntime.getReachable?.(), memoryRuntime.getState(), workspace).find(person => person.entityId === entityId);
-        if (candidate?.selected && !workspace.profileMaterialProgressByEntityId?.[entityId]
-          && !hasProfileMaterial(candidate.profile)) {
-          await generateProfiles(items => items.filter(person => person.entityId === entityId && person.selected), {
+        const candidates = candidateProjection(foundationRuntime.getReachable?.(), memoryRuntime.getState(), workspace).filter(person => entityIds.has(person.entityId) && person.selected
+          && !workspace.profileMaterialProgressByEntityId?.[person.entityId] && !hasProfileMaterial(person.profile));
+        if (candidates.length) {
+          const targets = new Set(candidates.map(person => person.entityId));
+          await generateProfiles(items => items.filter(person => targets.has(person.entityId) && person.selected), {
             replaceExisting: true, firstInitialization: true,
           });
         }
@@ -1051,7 +1067,7 @@ export function createPeopleWorkspaceRuntime({
         for (const id of [...pendingInitialProfiles]) if (!selectedNow.has(id)) pendingInitialProfiles.delete(id);
       }
       for (const pending of operations()) if (sameIdentity(pending.identity, operation.identity)
-        && pending.firstInitializationEntityId && !selectedNow.has(pending.firstInitializationEntityId)) pending.controller.abort();
+        && pending.firstInitializationEntityIds?.length && !pending.firstInitializationEntityIds.some(id => selectedNow.has(id))) pending.controller.abort();
       scheduleAutomaticMaintenance();
       return result.state;
     });
@@ -1374,7 +1390,7 @@ export function createPeopleWorkspaceRuntime({
       keys: new Map(peopleRequest.map((person, index) => [person.personKey, targets[index].entityId])),
     };
   }
-  function parseGenerated(result, keys, macros, { omitEmptyValues = false } = {}) {
+  function parseGenerated(result, keys, macros, { omitEmptyValues = false, trackIncomplete = false } = {}) {
     const raw = result?.jsonData ?? result?.textData ?? result;
     if (!raw || typeof raw !== 'object' || Array.isArray(raw) || !Array.isArray(raw.profiles)) throw errorWith('QQJ_PEOPLE_GENERATION_INVALID', '人物资料回复格式无效，可重新整理。');
     const grouped = new Map([...keys.keys()].map(key => [key, []]));
@@ -1384,7 +1400,7 @@ export function createPeopleWorkspaceRuntime({
       if (!keys.has(key)) { unknown += 1; continue; }
       grouped.get(key).push(item);
     }
-    const generated = new Map();
+    const generated = new Map(), incomplete = new Set();
     let missing = 0, conflicts = 0, invalid = 0;
     for (const [key, items] of grouped) {
       if (items.length === 0) { missing += 1; continue; }
@@ -1394,19 +1410,21 @@ export function createPeopleWorkspaceRuntime({
         const fields = omitEmptyValues
           ? Object.fromEntries(Object.entries(patch.fields).filter(([, value]) => value.trim()))
           : patch.fields;
-        if (Object.keys(fields).length || patch.invalidFields === 0) generated.set(keys.get(key), fields);
-        else invalid += 1;
+        if (Object.keys(fields).length || patch.invalidFields === 0) {
+          generated.set(keys.get(key), fields);
+          if (trackIncomplete && patch.invalidFields > 0) { incomplete.add(keys.get(key)); invalid += 1; }
+        } else invalid += 1;
       }
       catch { invalid += 1; }
     }
-    return Object.freeze({ generated, requested: keys.size, missing, conflicts, invalid, unknown });
+    return Object.freeze({ generated, incomplete, requested: keys.size, missing, conflicts, invalid, unknown });
   }
   async function generateProfiles(targetResolver, { replaceExisting = false, automatic = false, firstInitialization = false, includeWorldInfo = true } = {}) {
     const operation = begin('generating');
     return settle(operation, async () => {
       operation.automatic = automatic;
-      const rebuilding = replaceExisting && !automatic;
-      operation.firstInitializationEntityId = firstInitialization ? null : undefined;
+      const rebuilding = replaceExisting && !automatic && !firstInitialization;
+      operation.firstInitializationEntityIds = firstInitialization ? [] : undefined;
       const initialReachable = operation.reachable;
       operation.macros = macrosFor(initialReachable);
       operation.characterCard = automatic ? null : characterCardContext(initialReachable, operation.macros);
@@ -1419,7 +1437,7 @@ export function createPeopleWorkspaceRuntime({
         if (automatic) return getState();
         throw errorWith('QQJ_PEOPLE_NOTHING_TO_GENERATE', replaceExisting ? '当前人物不可重新整理。' : '选中的人物都已有基础资料。');
       }
-      if (firstInitialization) operation.firstInitializationEntityId = targets[0].entityId;
+      if (firstInitialization) operation.firstInitializationEntityIds = targets.map(target => target.entityId);
       const host = contextProvider();
       const character = host?.characters?.[host.characterId];
       operation.context = { ...host, chatMetadata: { ...host?.chatMetadata },
@@ -1432,7 +1450,7 @@ export function createPeopleWorkspaceRuntime({
       const preparedTargets = targets.map(target => ({ ...target, materialPlan: target.materialPlan ?? plans.get(target.entityId) }));
       const envelope = automatic
         ? automaticGenerationEnvelope(operation, targets)
-        : await generationEnvelope(operation, preparedTargets, { includeWorldInfo, selectRelevantWorldInfo: rebuilding, characterCard: operation.characterCard });
+        : await generationEnvelope(operation, preparedTargets, { includeWorldInfo, selectRelevantWorldInfo: rebuilding || firstInitialization, characterCard: operation.characterCard });
       if (!envelope) return getState();
       if (automatic) {
         targets = envelope.targets;
@@ -1444,7 +1462,9 @@ export function createPeopleWorkspaceRuntime({
       }
       const serializedLength = automatic || rebuilding ? 0 : JSON.stringify(envelope.request).length;
       // A full manual rebuild is one request and is persisted only after that complete response validates.
-      const requests = rebuilding
+      const requests = firstInitialization
+        ? (await firstProfileRequests(envelope.request)).map((batch, index, batches) => Object.freeze({ request: batch, keys: new Map(batch.people.map(person => [person.personKey, envelope.keys.get(person.personKey)])), overallIndex: index + 1, overallTotal: batches.length }))
+        : rebuilding
         ? Object.freeze([{ request: await completeProfileRequest(envelope.request), keys: envelope.keys, overallIndex: 1, overallTotal: 1 }])
         : automatic || serializedLength <= PEOPLE_PROFILE_INPUT_CHAR_BUDGET
           ? Object.freeze([{ request: envelope.request, keys: envelope.keys, overallIndex: 1, overallTotal: 1 }])
@@ -1481,13 +1501,13 @@ export function createPeopleWorkspaceRuntime({
           throw error;
         }
         assertActive(operation);
-        if (rebuilding) incompleteProfileResult(result);
+        if (rebuilding || firstInitialization) incompleteProfileResult(result);
         const completionInputs = automatic ? await targetInputs(operation) : null;
         if (automatic && operation.automaticSourceSignature !== materialSignature(automaticRecentFloors(completionInputs.reachable))) {
           throw errorWith('QQJ_PEOPLE_STALE', '最近稳定楼正文已变化，迟到的人物粗扫结果未写入。');
         }
-        const parsed = parseGenerated(result, batch.keys, operation.macros, { omitEmptyValues: automatic });
-        for (const entityId of parsed.generated.keys()) completedBatches.set(entityId, (completedBatches.get(entityId) ?? 0) + 1);
+        const parsed = parseGenerated(result, batch.keys, operation.macros, { omitEmptyValues: automatic, trackIncomplete: firstInitialization });
+        for (const entityId of parsed.generated.keys()) if (!parsed.incomplete.has(entityId)) completedBatches.set(entityId, (completedBatches.get(entityId) ?? 0) + 1);
         const completedMaterialEntityIds = new Set([...expectedBatches]
           .filter(([entityId, count]) => completedBatches.get(entityId) === count).map(([entityId]) => entityId));
         totals.missing += parsed.missing; totals.conflicts += parsed.conflicts; totals.invalid += parsed.invalid; totals.unknown += parsed.unknown;
@@ -1505,9 +1525,6 @@ export function createPeopleWorkspaceRuntime({
           || operation.automaticSelectedSignature !== materialSignature([...current.selectedEntityIds].sort()))) {
           throw errorWith('QQJ_PEOPLE_STALE', '原文或重要人物选择已变化，迟到的人物粗扫结果未写入。');
         }
-        const firstEntityId = firstInitialization ? envelope.keys.values().next().value : null;
-        // First initialization is conditional on an empty dossier; check the latest CAS value before any patch or completion witness is written.
-        if (firstInitialization && hasProfileMaterial(current.profilesByEntityId?.[firstEntityId])) { skipped = 1; return null; }
         const currentCandidates = new Map(candidateProjection(reachable, memoryState, current).map(item => [item.entityId, item]));
         const profiles = { ...clone(current.profilesByEntityId) };
         const progress = { ...clone(current.profileMaterialProgressByEntityId ?? {}) };
@@ -1533,7 +1550,7 @@ export function createPeopleWorkspaceRuntime({
           const existing = profiles[entityId];
           // Ten-floor scans supplement existing material; only first initialization may create an empty dossier.
           if (automatic && !hasProfileMaterial(existing)) { skipped += 1; continue; }
-          if (firstInitialization && hasProfileMaterial(existing)) { skipped += 1; continue; }
+          if (firstInitialization && (!selected.has(entityId) || hasProfileMaterial(existing) && !saved.has(entityId))) { skipped += 1; continue; }
           if (!automatic && existing && !replaceExisting && !saved.has(entityId)) { skipped += 1; continue; }
           const manual = existing?.manualFields ?? [];
           const fullAliasReview = !automatic && completedMaterialEntityIds.has(entityId) && !manual.includes('aliases');
@@ -1556,7 +1573,7 @@ export function createPeopleWorkspaceRuntime({
           const currentCharacterCard = characterCardContext(reachable, operation.macros);
           for (const entityId of completedMaterialEntityIds) {
             const plan = plans.get(entityId);
-            if (!plan || !selected.has(entityId)) continue;
+            if (!plan || !selected.has(entityId) || firstInitialization) continue;
             const candidate = currentCandidates.get(entityId);
             if (!candidate) continue;
             const history = targetHistory(reachable, entityId, operation.macros, projection);
@@ -1568,14 +1585,16 @@ export function createPeopleWorkspaceRuntime({
           }
         }
         if (firstInitialization) {
-          const entityId = firstEntityId;
-          const plan = plans.get(entityId);
-          if (!plan) throw errorWith('QQJ_PEOPLE_MATERIAL_PLAN_INVALID', '首次人物整理材料计划无效，本次未保存。');
-          // Keep the completed request's own source window as its witness even if new floors arrived while it ran.
-          const previous = progress[entityId];
-          const next = { processedHistoryCount: plan.processedHistoryCount, materialSignature: plan.materialSignature,
-            contextSignature: plan.contextSignature, updatedAt: timestamp };
-          if (JSON.stringify(previous ?? null) !== JSON.stringify(next)) { progress[entityId] = next; changed = true; }
+          for (const entityId of parsed.generated.keys()) {
+            if (!selected.has(entityId) || !completedMaterialEntityIds.has(entityId) || hasProfileMaterial(current.profilesByEntityId?.[entityId]) && !saved.has(entityId)) continue;
+            const plan = plans.get(entityId);
+            if (!plan) throw errorWith('QQJ_PEOPLE_MATERIAL_PLAN_INVALID', '首次人物整理材料计划无效，本次未保存。');
+            // Keep the completed request's own source window as its witness even if new floors arrived while it ran.
+            const previous = progress[entityId];
+            const next = { processedHistoryCount: plan.processedHistoryCount, materialSignature: plan.materialSignature,
+              contextSignature: plan.contextSignature, updatedAt: timestamp };
+            if (JSON.stringify(previous ?? null) !== JSON.stringify(next)) { progress[entityId] = next; changed = true; }
+          }
         }
         return changed ? { ...clone(current), profilesByEntityId: profiles, profileMaterialProgressByEntityId: progress, updatedAt: timestamp } : null;
         });

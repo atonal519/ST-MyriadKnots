@@ -1763,7 +1763,7 @@ test('首次自动和手动完整整理仍能从空档建立人物资料', async
   assert.equal(manual.runtime.getState().profilesByEntityId[manualTarget.id].notes, '手动完整整理');
 });
 
-test('多人首次整理排队串行执行，并在 memoryWorkBusy 解除时接续', async () => {
+test('多人首次整理在 memoryWorkBusy 解除时合为一笔', async () => {
   let releaseFirst, active = 0, maximumActive = 0;
   const firstGate = new Promise(resolve => { releaseFirst = resolve; });
   const requests = [];
@@ -1772,7 +1772,7 @@ test('多人首次整理排队串行执行，并在 memoryWorkBusy 解除时接�
     const request = JSON.parse(options.taskMessages[0].content); requests.push(request);
     if (requests.length === 1) await firstGate;
     active--;
-    return { jsonData: { profiles: [{ personKey: request.people[0].personKey, notes: '首档完成' }] } };
+    return { jsonData: { profiles: request.people.map(person => ({ personKey: person.personKey, notes: '首档完成' })) } };
   } });
   const [first, second] = h.peopleEntities;
   h.setMemoryState({ memoryWorkBusy: true }, false); await h.runtime.refresh({ refreshMemory: false });
@@ -1780,13 +1780,32 @@ test('多人首次整理排队串行执行，并在 memoryWorkBusy 解除时接�
   await new Promise(resolve => setTimeout(resolve, 20)); assert.equal(requests.length, 0, '记忆整理忙时保持待办');
   h.setMemoryState({ memoryWorkBusy: false });
   await waitFor(() => requests.length === 1);
-  assert.equal(requests[0].people.length, 1);
+  assert.equal(requests[0].people.length, 2);
   releaseFirst();
-  await waitFor(() => requests.length === 2 && h.runtime.getState().active === null);
-  assert.equal(maximumActive, 1, '多个新人物逐个调用模型');
-  assert.deepEqual(new Set(requests.map(request => request.people[0].currentName)), new Set([first.displayName, second.displayName]));
+  await waitFor(() => h.runtime.getState().active === null);
+  assert.equal(requests.length, 1);
+  assert.equal(maximumActive, 1);
+  assert.deepEqual(new Set(requests[0].people.map(person => person.currentName)), new Set([first.displayName, second.displayName]));
   assert.ok(h.runtime.getState().profileMaterialProgressByEntityId[first.id]);
   assert.ok(h.runtime.getState().profileMaterialProgressByEntityId[second.id]);
+});
+
+test('首次多人回复局部字段类型错保有效文字，失败目标不记为完整且可单人重整', async () => {
+  let calls = 0;
+  const h = harness({ generate: async options => {
+    calls++; const request = JSON.parse(options.taskMessages[0].content);
+    return { jsonData: { profiles: request.people.map((person, index) => ({ personKey: person.personKey, notes: '有效文字', ...(calls === 1 && index === 0 ? { aliases: {} } : { aliases: [] }) })) } };
+  } });
+  const [first, second] = h.peopleEntities; await h.runtime.refresh({ refreshMemory: false });
+  await h.runtime.setSelectedEntityIds([first.id, second.id]); h.setMainGenerationActive(false);
+  await waitFor(() => calls === 1 && h.runtime.getState().active === null);
+  let state = h.runtime.getState();
+  assert.equal(state.profilesByEntityId[first.id].notes, '有效文字');
+  assert.equal(state.profileMaterialProgressByEntityId[first.id], undefined);
+  assert.ok(state.profileMaterialProgressByEntityId[second.id]);
+  assert.equal(state.lastGenerationReport.invalid, 1);
+  await h.runtime.regenerateProfile(first.id);
+  assert.equal(calls, 2); assert.equal(h.runtime.getState().lastGenerationReport.requested, 1);
 });
 
 test('旧聊天已有选择但没有首次整理见证时，刷新与空闲都不补扫', async () => {
@@ -1797,6 +1816,30 @@ test('旧聊天已有选择但没有首次整理见证时，刷新与空闲都�
   await h.runtime.setSelectedEntityIds([target.id]); await h.runtime.refresh({ refreshMemory: false });
   await new Promise(resolve => setTimeout(resolve, 25));
   assert.equal(calls, 0, '仅新增选择触发首次自动整理，旧选择不后台补扫');
+});
+
+test('同批首次人物逐人接卷，漏答可单补，取消关注和在途人工档不被覆盖', async () => {
+  let release, request;
+  const gate = new Promise(resolve => { release = resolve; });
+  const h = harness({ generate: async options => {
+    request = JSON.parse(options.taskMessages[0].content); await gate;
+    return { jsonData: { profiles: request.people.slice(0, 3).map(person => ({ personKey: person.personKey, notes: '模型首档' })) } };
+  } });
+  const targets = h.peopleEntities.slice(0, 4);
+  await h.runtime.refresh({ refreshMemory: false });
+  await h.runtime.setSelectedEntityIds(targets.map(person => person.id)); h.setMainGenerationActive(false);
+  await waitFor(() => Boolean(request));
+  assert.equal(request.people.length, 4);
+  await h.runtime.setSelectedEntityIds(targets.filter((_, index) => index !== 1).map(person => person.id));
+  await h.runtime.saveProfile(targets[2].id, { notes: '在途人工资料' });
+  release(); await waitFor(() => h.runtime.getState().active === null);
+  const state = h.runtime.getState();
+  assert.equal(state.profilesByEntityId[targets[0].id].notes, '模型首档');
+  assert.equal(state.profilesByEntityId[targets[1].id], undefined);
+  assert.equal(state.profilesByEntityId[targets[2].id].notes, '在途人工资料');
+  assert.equal(state.profilesByEntityId[targets[3].id], undefined);
+  assert.equal(state.profileMaterialProgressByEntityId[targets[3].id], undefined);
+  assert.equal(state.lastGenerationReport.missing, 1);
 });
 
 test('首次整理期间正文增长仍保存本次成功见证，取消再选不重复请求', async () => {
@@ -2202,7 +2245,7 @@ test('真实首次建档队列把多人卡公共设定送达目标并保存对�
   await h.runtime.setSelectedEntityIds([target.id]);
   h.setMainGenerationActive(false);
   await waitFor(() => Boolean(request) && h.runtime.getState().active === null && Boolean(h.runtime.getState().profileMaterialProgressByEntityId[target.id]));
-  assert.equal(request.task, '主动重新整理选中人物的静态基础资料');
+  assert.equal(request.task, '整理选中人物的静态基础资料');
   assert.equal(request.people.length, 1);
   const cardFragments = request.people[0].sourceFragments.filter(item => item.kind === 'characterCard');
   assert.equal(cardFragments.filter(item => item.label === 'description').map(item => item.content).join(''), card.description);
@@ -2485,7 +2528,7 @@ test('固定已开工初建与十楼任务守A目标，未派发旧ID不由B消�
     await h.runtime.refresh({ refreshMemory: false }); release(); await waitFor(() => !h.runtime.getActivityState().busy);
     const a = h.db.records.get(`chat-${CHAT_A}/${PEOPLE_WORKSPACE_RECORD_ID}`).data;
     assert.equal(a.profilesByEntityId[first.id].appearance, 'A固定结果');
-    if (kind === 'initial') { assert.ok(a.profileMaterialProgressByEntityId[first.id]); assert.equal(a.profilesByEntityId[second.id], undefined); }
+    if (kind === 'initial') { assert.ok(a.profileMaterialProgressByEntityId[first.id]); assert.equal(a.profilesByEntityId[second.id].appearance, 'A固定结果'); }
     assert.equal(calls, 1); assert.equal(h.runtime.getState().chatId, CHAT_B);
     assert.equal(h.runtime.getState().lastGenerationReport, null); assert.equal(h.runtime.getState().lastError, null);
     assert.equal(h.db.records.has(`chat-${CHAT_B}/${PEOPLE_WORKSPACE_RECORD_ID}`), false);

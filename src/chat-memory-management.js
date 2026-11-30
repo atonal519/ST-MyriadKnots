@@ -436,6 +436,7 @@ export function createChatMemoryManagement({
   }
 
   function readCompletedVisibleRebuildState(operation, state) {
+    if (state?.timeRebuild && ['partial', 'paused', 'failed'].includes(state.rebuildStatus)) return state;
     if (state?.rebuildStatus !== 'partial' || !isUuid(state.chatId) || !inCurrentHost({ hostChatId: operation.identity.hostChatId, chatId: state.chatId })) return state;
     const current = memoryRuntime?.getState?.();
     const sameGeneration = state.narrativeGeneration == null || current?.narrativeGeneration === state.narrativeGeneration;

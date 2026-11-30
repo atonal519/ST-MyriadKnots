@@ -448,6 +448,17 @@ test('真实面板入口按千人/千结/千事/千窗/双丝网/设置映射视
   assert.equal(autoHideInput?.checked, false); assert.equal(keepInput?.value, '3'); assert.equal(keepInput?.className, 'settings-input settings-num');
   assert.equal(memoryControls.find(node => node.className === 'qqj-auto-hide-row')?.children[0]?.textContent, '保留历史 AI 楼数');
   assert.equal(memoryControls.some(node => node.drawerTitle === '时间推演'), false, '设置仅保普通开关，不再有时间抽屉');
+  const recallRow = memoryControls.find(node => node.id === 'qqj-settings-recall-limit');
+  const recallInput = recallRow.children.find(node => node.tag === 'input');
+  assert.equal(recallRow.children[0].textContent, '召回上限（token）');
+  assert.deepEqual([recallInput.value, recallInput.min, recallInput.max, recallInput.step], ['8000','800','32000','1']);
+  assert.equal(settingsGroups[1].children[0].children.includes(recallRow), true, '召回上限直接放在记忆设置');
+  for (const value of ['12000','800','32000']) { recallInput.value = value; recallInput.fire('change'); assert.equal(values.recallTokenLimit, Number(value)); }
+  const beforeInvalid = updates.length;
+  for (const value of ['', '799', '32001', '4000.5']) { recallInput.value = value; recallInput.fire('change'); assert.equal(recallInput.value, '32000'); }
+  assert.equal(updates.length, beforeInvalid, '非法输入不改全局设置');
+  assert.ok(flatten(settingsGroups[1]).some(node => /请填 800–32000 的整数/.test(node.textContent)), '非法输入提供可见反馈');
+  assert.ok(memoryControls.some(node => /下次新计算召回.*已冻结回执/u.test(node.textContent)), '解释生效时点与冻结复用');
   const timeToggle = memoryControls.find(node => node.id === 'qqj-settings-time');
   assert.equal(timeToggle.tag, 'label'); assert.equal(timeToggle.children[0].textContent, '时间推演');
   assert.equal(timeToggle.children.at(-1).tag, 'input', '时间文字左/开关右');
@@ -457,7 +468,7 @@ test('真实面板入口按千人/千结/千事/千窗/双丝网/设置映射视
   assert.match(panelCss, /\.qqj-settings-management \.qqj-view-heading>p:not\(\.qqj-page-health\)\{display:none\}/u, '嵌入管理页仅隐藏说明，读取状态保持可见');
   assert.match(panelCss, /#qqj-settings-time,#qqj-settings-auto-hide,#qqj-settings-core-cache\{justify-content:space-between\}/u);
   const memoryHints = memoryControls.filter(node => node.className === 'settings-hint');
-  assert.match(memoryHints[0]?.textContent ?? '', /身体状态、周期与期限.*AI 正文.*摘要 API.*当前楼.*近期事项/u);
+  assert.match(memoryHints[0]?.textContent ?? '', /身体状态、周期与期限.*AI 正文.*召回 API.*当前楼.*近期事项/u);
   assert.match(memoryHints.find(node => /推算时间间隔/u.test(node.textContent))?.textContent ?? '', /推算时间间隔.*当前聊天/u);
   const timeInput = timeToggle.children.find(node => node.tag === 'input');
   let stoppedToggleClick = 0;
