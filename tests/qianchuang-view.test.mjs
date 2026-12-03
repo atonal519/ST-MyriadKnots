@@ -501,3 +501,12 @@ test('边缘头像尾巴底边完整落在圆角切点之间，尖端固定且�
   const avatar=h.find('qqj-window-user-avatar')[0];assert.equal(avatar.style.left,'22px');assert.equal(avatar.style.top,'22px');marker.fire('click');assert.equal(marker.attributes['aria-expanded'],'false');assert.equal(avatar.hidden,true);marker.fire('click');assert.equal(marker.attributes['aria-expanded'],'true');assert.equal(avatar.hidden,false);assert.equal(h.writes.length,0);
  });
 });
+
+ test('整理完成仅按实际保存清理数反馈，零清理或未保存不报删除成功',async()=>{
+  for(const result of [{status:'saved',prunedCount:30},{status:'unchanged',prunedCount:0},{status:'skipped',prunedCount:30}]){
+   const infos=[],confirmations=[],h=harness({dialog:{confirm:async options=>{confirmations.push(options);return true;},info:async options=>infos.push(options)},editingRuntime:{organizePlaces:async()=>result}});
+   await h.view.activate();await h.find('qqj-window-organize')[0].fire('click');
+   assert.match(confirmations[0].body,/同一次/);assert.match(confirmations[0].body,/无后续用途/);
+   assert.equal(infos.some(info=>info.body==='已清理 30 处临时地点。'),result.status==='saved');h.view.deactivate();
+  }
+ });

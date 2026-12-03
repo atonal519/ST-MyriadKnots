@@ -3682,6 +3682,31 @@ test('模型漏 time 时只从本楼开头或明确时间栏提取时间，不�
   assert.equal(appointment.memory.chronology[0].time.sourceText, '时间未明确');
 });
 
+test('正文开头有多个钟点时仍可保存楼层摘要', async t => {
+  const text = '1112-05-25 18:00—20:00\n他出门。';
+  const summary = '他在傍晚出门。';
+  const modelTime = { sourceText: '当日傍晚', kind: 'relative', precision: 'approximate' };
+  assert.equal(inferCanonicalCurrentTime(text)?.kind, 'ambiguous');
+
+  for (const [name, time, expected] of [
+    ['保留模型给出的主线时间', [modelTime], { sourceText: '当日傍晚', kind: 'relative', precision: 'approximate' }],
+    ['模型未给时间时保存时间未明确', [], { sourceText: '时间未明确', kind: 'unknown', precision: 'unresolved' }],
+  ]) await t.test(name, async () => {
+    const h = harness({ text, utility: () => ({ jsonData: { summary, time } }) });
+    await h.runtime.start();
+    const { floorId } = h.runtime.getState().floors[0];
+    await h.runtime.extractFloor(floorId, { analyzeState: false });
+
+    const state = h.runtime.getState();
+    assert.equal(state.lastExtractorError, null, JSON.stringify(state.lastExtractorError));
+    const saved = (await h.store.readReachable({ mode: 'runtime' })).floorMemories.find(memory => memory.floorId === floorId);
+    assert.equal(saved?.summary.aiText, summary);
+    assert.equal(saved.chronology.length, 1);
+    assert.deepEqual(saved.chronology[0].time, { ...expected, normalized: null, relativeToFloorId: null });
+    assert.equal(h.calls.length, 1);
+  });
+});
+
 test('正常 load 一次投影本楼正文明确时间，面板重复 getState 不重扫聊天', async () => {
   const h = harness({ text: '当前时间：10月4日 15:30\n钟声响起。' });
   await h.runtime.start();
@@ -19340,4 +19365,118 @@ test('目录外姓名未在本楼正文或USER出现时不提前揭名，本楼U
  const sourceUserInputSnapshot={messages:[{messageIndex:0,swipeId:null,selectedSwipeIndex:null,content:'戴帽子的人名叫青禾。'}]};
  const source=await direct(response,{content:'他点头。',entities:[original],sourceUserInputSnapshot});
  assert.equal(buildEntityIdentityDirectory({entities:[original,...source.newEntities]})[0].displayName,'青禾');
+});
+
+async function temporaryPlacePruningFixture() {
+  const transient=Array.from({length:30},(_,i)=>`临时车厢${i+1}`),names=[...transient,'旧码头','约定旅馆','失物寄存站','独立展馆','现居'],
+    texts=[`${names.join('、')}均有记录。你乘坐这些临时车厢。旧码头约好下周取件，约定旅馆尚待赴约，失物寄存站留有手提箱，独立展馆有常设展览。`,
+      '同一趟行程继续，临时车厢1里仍有人候车。',
+      '这一趟车程已经结束，你下车告别，随后回到现居。之前的约定、失物及独立展馆仍有后续用途。'];
+  let organization=()=>({placePaths:[]}),lastRequest;
+  const h=harness({withPlaces:true,modernAnchors:true,readOnlyLifecycle:true,initialChat:[...texts.flatMap(text=>[user('继续'),assistant(text)]),user('稳定')],placeWorldInfoProvider:async()=>({chatId:CHAT,candidates:[{kind:'worldbook',world:'地点设定',locator:'book:1',fingerprint:'sha256:pruning',hostEnabled:true,content:'世界书远山馆有客房。',constant:true}],macros:{}}),utility:async options=>{
+    const request=JSON.parse(options.taskMessages[0].content),p=request.payload;
+    if(request.task==='organizePlaces'){lastRequest={request,options};return {jsonData:await organization(p)};}
+    const first=p.canonicalContent===texts[0],current=first?names:p.canonicalContent===texts[1]?[transient[0]]:p.canonicalContent.includes('又有了新的行程')||p.canonicalContent.includes('又登上同一趟车')?[transient[0],'现居']:['现居'];
+    const evidence={source:'canonicalContent',sourceFloorKey:p.sourceFloorKey,exactQuote:p.canonicalContent};
+    return {jsonData:{summary:p.canonicalContent,placePrunes:[{placeKey:'place-1',reason:'普通提取不得清理',evidenceKeys:[]}],locations:current.map(name=>({name,change:first?'mentioned':name==='现居'?'present':'mentioned',...evidence})),spatialFacts:{
+      places:current.map((name,i)=>{const known=p.knownPlaces.find(place=>place.displayName===name);return {key:`place-mention-${i+1}`,name,identity:known?'existing':'new',...(known?{sameAsPlaceKey:known.entityKey}:{}),...evidence};}),containments:[],positions:[]}}};
+  }});
+  await h.foundationRuntime.reconcile('temporary-pruning');await h.runtime.start();
+  for(const floor of h.runtime.getState().floors)await h.runtime.extractFloor(floor.floorId,{analyzeState:false});
+  const proposal=(p,name)=>{const place=p.knownPlaces.find(row=>row.displayName===name),source=storedEvidenceRows(p).find(row=>row.placeKeys.includes(place.entityKey)&&row.sourceType!=='locationReference');return {placeKey:place.entityKey,reason:'同一趟车程已结束，临时场所无后续用途。',evidenceKeys:[source.sourceKey]};};
+  return {h,names,transient,texts,proposal,setOrganization(fn){organization=fn;},get lastRequest(){return lastRequest;}};
+}
+
+test('手动整理同笔批清30处临时地点，一次写入，保旧摘要与未来新来源再收录',async()=>{
+  const f=await temporaryPlacePruningFixture(),{h}=f,graph=await h.store.readReachable(),before=JSON.stringify(graph.floorMemories),head=graph.root.headCheckpointId;
+  const writes=()=>h.backend.calls.filter(call=>call[0]==='put'&&call[2]==='v3-place-workspace').length,initialWrites=writes(),initialCalls=h.calls.length;
+  f.setOrganization(p=>{
+    assert.ok(p.pruningContext.rows.some(row=>row.content.includes('同一趟行程继续')));
+    assert.ok(p.pruningContext.rows.some(row=>row.content.includes('车程已经结束')));
+    return {placePrunes:f.transient.map(name=>f.proposal(p,name))};
+  });
+  const result=await h.runtime.organizePlaces();assert.equal(result.prunedCount,30);assert.equal(result.status,'saved');
+  assert.equal(h.calls.length,initialCalls+1);assert.equal(writes(),initialWrites+1);assert.equal(h.runtime.getQianchuangSnapshot().places.length,5);
+  const after=await h.store.readReachable();assert.equal(JSON.stringify(after.floorMemories),before);assert.equal(after.root.headCheckpointId,head);
+  h.placeWorkspaceStore.invalidate(CHAT);await h.runtime.refreshStatus({preferCached:false});assert.equal(h.runtime.getQianchuangSnapshot().places.length,5);
+  h.context.chat.push(assistant('临时车厢1又有了新的行程，你进入现居。'),user('新楼稳定'));await h.foundationRuntime.reconcile('new-place-source');await h.runtime.refreshStatus({preferCached:false});
+  const floor=h.runtime.getState().floors.at(-1);
+  await h.runtime.extractFloor(floor.floorId,{analyzeState:false});
+  assert.equal(h.runtime.getQianchuangSnapshot().places.some(place=>place.displayName==='临时车厢1'),true);
+  assert.equal(h.runtime.getQianchuangSnapshot().places.length,6);
+  assert.equal(JSON.stringify((await h.store.readReachable()).floorMemories.slice(0,3)),before);
+  // A genuinely new source may reintroduce a removed identity through the existing extraction path.
+  f.setOrganization(()=>({placePaths:[]}));
+  assert.equal((await h.placeWorkspaceStore.read({chatId:CHAT})).data.lastOrganization.acceptedPrunes,30);
+  assert.ok(f.lastRequest.options.systemPrompt.includes('一次出现本身不是清理依据'));
+  assert.equal(f.lastRequest.options.transportBudget.remaining,1);
+});
+
+test('手动整理清理结构保护人工空值、当前地点、必要父层、未知键及同包修改',async()=>{
+  const f=await temporaryPlacePruningFixture(),{h}=f;
+  const nodes=new Map(h.runtime.getQianchuangSnapshot().places.map(place=>[place.displayName,place]));
+  await h.runtime.savePlace(nodes.get('临时车厢1').entityId,{description:''},h.runtime.getPlaceEditContext(nodes.get('临时车厢1').entityId));
+  await h.runtime.savePlace(nodes.get('独立展馆').entityId,{parentEntityId:nodes.get('临时车厢2').entityId},h.runtime.getPlaceEditContext(nodes.get('独立展馆').entityId));
+  f.setOrganization(p=>({placePrunes:['临时车厢1','临时车厢2','临时车厢3','现居'].map(name=>f.proposal(p,name)).concat({placeKey:'unknown',reason:'不应删除',evidenceKeys:['unknown']}),placePaths:[{path:[{sameAsPlaceKey:p.knownPlaces.find(row=>row.displayName==='临时车厢3').entityKey}],source:'storedPlaceEvidence',sourceKey:storedEvidenceRows(p)[0].sourceKey,exactQuote:storedEvidenceRows(p)[0].content}]}));
+  const result=await h.runtime.organizePlaces();assert.equal(result.prunedCount,0);assert.equal(h.runtime.getQianchuangSnapshot().places.length,35);
+});
+
+test('手动整理清理保存冲突与在途人工修订保原库，均不增加模型调用',async()=>{
+  for(const race of ['cas','manual']){
+    const f=await temporaryPlacePruningFixture(),{h}=f,before=JSON.stringify((await h.placeWorkspaceStore.read({chatId:CHAT})).data),calls=h.calls.length;
+    f.setOrganization(async p=>{
+      if(race==='manual'){const id=h.runtime.getQianchuangSnapshot().places.find(place=>place.displayName==='临时车厢1').entityId;await h.runtime.savePlace(id,{description:'人工保留'},h.runtime.getPlaceEditContext(id));}
+      return {placePrunes:[f.proposal(p,'临时车厢1')]};
+    });
+    if(race==='cas')h.backend.setBeforePut(({key})=>{if(key==='v3-place-workspace')throw Object.assign(Error('CAS conflict'),{status:409});});
+    if(race==='cas')await assert.rejects(h.runtime.organizePlaces());else assert.equal((await h.runtime.organizePlaces()).status,'skipped');
+    h.placeWorkspaceStore.invalidate(CHAT);const saved=await h.placeWorkspaceStore.read({chatId:CHAT},{fresh:true});
+    if(race==='cas')assert.equal(JSON.stringify(saved.data),before);else assert.equal(Object.values(saved.data.placesByEntityId).find(row=>row.description==='人工保留').description,'人工保留');
+    assert.equal(h.calls.length,calls+1);assert.equal(h.runtime.getQianchuangSnapshot().places.length,35);
+  }
+});
+
+
+test('地点初始化忽略模型附带的临时地点清理，不影响普通摘要和现有目录',async()=>{
+ const f=await temporaryPlacePruningFixture(),{h}=f,calls=h.calls.length;
+ f.setOrganization(p=>{assert.equal(p.mode,'initialize');assert.equal(Object.hasOwn(p,'pruningContext'),false);return {placePaths:[],placePrunes:[{placeKey:p.knownPlaces[0].entityKey,reason:'不应执行',evidenceKeys:['context-1']}]};});
+ const result=await h.runtime.organizePlaces({mode:'initialize'});assert.equal(result.prunedCount,0);assert.equal(h.runtime.getQianchuangSnapshot().places.length,35);assert.equal(h.calls.length,calls+1);
+});
+
+test('当前手工待办中约定会合和联系取失物命中的临时地点保留，不额外调用',async()=>{
+ const f=await temporaryPlacePruningFixture(),{h}=f;
+ await h.runtime.createQianshiTodo({title:'会合',description:'周五去临时车厢1会合。'});
+ const lost=await h.runtime.createQianshiTodo({title:'取回失物',description:'联系临时车厢2取回手提箱。'});
+ await h.runtime.setQianshiMatterFollowing({matterId:lost.matterId,following:false,expectedFollowing:true});
+ const calls=h.calls.length;
+ f.setOrganization(p=>({placePrunes:['临时车厢1','临时车厢2','临时车厢3'].map(name=>f.proposal(p,name))}));
+ const result=await h.runtime.organizePlaces();assert.equal(result.prunedCount,1);assert.equal(h.calls.length,calls+1);
+ const names=h.runtime.getQianchuangSnapshot().places.map(place=>place.displayName);assert.ok(names.includes('临时车厢1'));assert.ok(names.includes('临时车厢2'));assert.equal(names.includes('临时车厢3'),false);
+});
+
+test('无关摘要待补不挡整理，清理只覆盖已有有效记忆楼',async()=>{
+ const f=await temporaryPlacePruningFixture(),{h}=f;
+ h.context.chat.push(assistant('这是一楼尚待摘要的无关日常。'),user('该楼稳定'));await h.foundationRuntime.reconcile('pending-source');await h.runtime.refreshStatus({preferCached:false});
+ const pendingFloor=h.runtime.getState().floors.at(-1),calls=h.calls.length;
+ f.setOrganization(p=>({placePrunes:[f.proposal(p,'临时车厢1')]}));
+ const result=await h.runtime.organizePlaces();assert.equal(result.prunedCount,1);assert.equal(h.calls.length,calls+1);
+ const saved=await h.placeWorkspaceStore.read({chatId:CHAT}),deletion=Object.values(saved.data.deletionsByEntityId)[0];assert.equal(deletion.coveredFloorIds.includes(pendingFloor.floorId),false);assert.equal(deletion.coveredFloorIds.length,3);
+});
+
+test('同笔地点合并与独立临时清理一次保存，合并两端不被同包清理',async()=>{
+ const f=await temporaryPlacePruningFixture(),{h}=f,writes=()=>h.backend.calls.filter(call=>call[0]==='put'&&call[2]==='v3-place-workspace').length,before=writes(),calls=h.calls.length;
+ f.setOrganization(p=>({placeMerges:[{sourceKey:p.knownPlaces.find(row=>row.displayName==='临时车厢1').entityKey,targetKey:p.knownPlaces.find(row=>row.displayName==='临时车厢2').entityKey}],placePrunes:['临时车厢1','临时车厢2','临时车厢3'].map(name=>f.proposal(p,name))}));
+ const result=await h.runtime.organizePlaces();assert.equal(result.prunedCount,1);assert.equal(writes(),before+1);assert.equal(h.calls.length,calls+1);
+ const names=h.runtime.getQianchuangSnapshot().places.map(place=>place.displayName);assert.equal(names.includes('临时车厢3'),false);assert.ok(names.includes('临时车厢2'));
+ const saved=await h.placeWorkspaceStore.read({chatId:CHAT});assert.equal(saved.data.lastOrganization.acceptedMerges,1);assert.equal(saved.data.lastOrganization.acceptedPrunes,1);
+});
+
+
+test('清理后补齐已登记的待补楼仍可由新证据再收录同一地点',async()=>{
+ const f=await temporaryPlacePruningFixture(),{h}=f;
+ h.context.chat.push(assistant('你又登上同一趟车，随后进入现居。'),user('该楼稳定'));await h.foundationRuntime.reconcile('pending-new-evidence');await h.runtime.refreshStatus({preferCached:false});
+ const floor=h.runtime.getState().floors.at(-1);
+ f.setOrganization(p=>({placePrunes:[f.proposal(p,'临时车厢1')]}));assert.equal((await h.runtime.organizePlaces()).prunedCount,1);
+ assert.equal(h.runtime.getQianchuangSnapshot().places.some(place=>place.displayName==='临时车厢1'),false);
+ await h.runtime.extractFloor(floor.floorId,{analyzeState:false});assert.ok(h.runtime.getQianchuangSnapshot().places.some(place=>place.displayName==='临时车厢1'));
 });

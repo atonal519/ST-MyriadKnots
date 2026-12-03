@@ -306,6 +306,28 @@ export function withCreatedPlaces(entities = [], workspace) {
     ...added.filter(entity=>{if(ids.has(entity.id))return false;ids.add(entity.id);return true;}).map(libraryIdentity)];
 }
 
+export function applyPlaceDeletions(workspace, entityIds, {scope,entities=[],parents=[]}) {
+  const data=copy(workspace),removed=new Set(entityIds),seeds=new Map(withCreatedPlaces(entities,data).map(entity=>[entity.id,entity]));
+  for(const entityId of removed){
+    data.deletionsByEntityId[entityId]=copy(scope);
+    const seed=seeds.get(entityId);
+    if(seed){
+      const identity=copy(seed);delete identity.identityBrief;delete identity.identityBriefSource;
+      identity.aliases=identity.aliases.map(alias=>({...alias,evidenceRefs:[],baselineClaimIds:[]}));
+      data.placesByEntityId[entityId]={scopes:{},createdEntity:{...identity,firstSeenFloorId:null,lastSeenFloorId:null,mergeEvidenceRefs:[],baselineClaimIds:[]}};
+    }else delete data.placesByEntityId[entityId];
+  }
+  if(data.foundation){
+    data.foundation.facts=data.foundation.facts.filter(fact=>![fact.placeEntityId,fact.parentEntityId,...(fact.referencePlaceEntityIds??[])].some(id=>removed.has(id)));
+    data.foundation.entities=data.foundation.entities.filter(entity=>!removed.has(entity.id));
+  }
+  for(const [childId,parentId]of parents)if(removed.has(parentId)&&!removed.has(childId)){
+    const row=data.placesByEntityId[childId]??{scopes:{}};row.parentEntityId=null;row.scopes.parentEntityId=copy(scope);data.placesByEntityId[childId]=row;
+  }
+  for(const row of Object.values(data.placesByEntityId))if(removed.has(row.parentEntityId))row.parentEntityId=null;
+  return data;
+}
+
 export function placeDeletionIdentityIds(workspace, source) {
   if (!workspace) return [];
   const visible = new Set((source.floors ?? []).map(floor => floor.id));

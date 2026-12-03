@@ -2020,7 +2020,9 @@ export async function normalizeExtractorResponse(options) {
   const pairs = (Array.isArray(clock?.pairs) && clock.pairs.length ? clock.pairs : complete ? [{ start: clock.start, end: clock.end }] : [])
     .filter(pair => [pair.start, pair.end].some(value => value?.date || value?.time));
   const singleEnd = clock?.singleEnd === true && clock.end?.date && clock.end?.time;
-  const canonicalTime = inferCanonicalCurrentTime(options.floor?.content?.canonicalContent);
+  const inferredTime = inferCanonicalCurrentTime(options.floor?.content?.canonicalContent);
+  // 正文推断有冲突时只有诊断信息，沿用已归一的模型时间或原有兜底。
+  const canonicalTime = inferredTime?.text ? inferredTime : null;
   const referenceText = typeof clock?.referenceText === 'string' ? clock.referenceText.trim().slice(0, 500) : '';
   if (!pairs.length && !singleEnd && !canonicalTime && withQianshi.memory.chronology.length
     && (!referenceText || clock?.namespace?.startsWith('tag:'))) {
