@@ -20,6 +20,7 @@ import { captureCseRequestSources } from '../cse-source-selection.js';
 import { PREQUEL_METADATA_KEY, selectPrequel } from './recall-prequel.js';
 import { collectStateDeltaEntityIds, memorySourceFloorIds, validateEntityRecord } from './memory-schema.js';
 import { floorProvenanceForReachable, migrationPartition } from './migration-prefix.js';
+import { studioInputBoundary } from './studio-rewrite-blocker.js';
 
 const emptyManifest = () => ({ floor: [], entity: [], event: [], claim: [], knowledge: [], episode: [], thread: [], state: [], anchor: [], reverseRef: [] });
 const PHASE_A_PERSIST_CONCURRENCY = 6;
@@ -281,6 +282,7 @@ export function createCseRuntime({ store, hostAdapter, generateAnalysisTask, isE
   if (typeof generateAnalysisTask !== 'function') throw new TypeError('V3 CSE analysis route 无效');
   if (typeof filterWorldInfoSources !== 'function') throw new TypeError('V3 CSE 世界书过滤器无效');
   let epoch = 0, active = null, reachable = null, replayed = null, lastFailure = null, replayDiagnostic = null;
+  let analysisInFlight = 0;
   let lastRequest = null;
   const requestSnapshot = () => {
     const value = active?.transportBudget?.diagnostic ?? lastRequest;
@@ -327,15 +329,15 @@ export function createCseRuntime({ store, hostAdapter, generateAnalysisTask, isE
     return next.unavailableSources?.includes('people')
       ? normalizeIdentityProjection({ ...fallback, unavailableSources: next.unavailableSources }) : next;
   };
-  const capturedHostAdapter = (targetIdentity, floorHint = null) => {
-    const current = hostAdapter.snapshot();
-    const captureMessage = message => {
+  const capturedHostAdapter = (targetIdentity, floorHint, current) => {
+    const captureMessage = index => {
+      const message = current.chat[index];
       if (!message || typeof message !== 'object') return message;
       const copy = { ...(Object.hasOwn(message, 'is_user') ? { is_user: message.is_user } : {}),
         ...(Object.hasOwn(message, 'is_system') ? { is_system: message.is_system } : {}),
         ...(message.extra?.type ? { extra: { type: message.extra.type } } : {}) };
       const selected = message.is_user === false ? selectAssistantMessage(message)?.rawContent
-        : selectedUserInput(message)?.content;
+        : selectedUserInput(current.chat, index)?.content;
       if (typeof selected === 'string') { copy.mes = selected; copy.swipes = [selected]; copy.swipe_id = 0; }
       return Object.freeze(copy);
     };
@@ -345,15 +347,15 @@ export function createCseRuntime({ store, hostAdapter, generateAnalysisTask, isE
       for (let index = floorHint.hostLocator.messageIndex; index >= 0 && assistantCount < 2; index -= 1) {
         const message = current.chat?.[index];
         if (!message || typeof message !== 'object') continue;
-        chat[index] = captureMessage(message);
+        chat[index] = captureMessage(index);
         if (message.is_user === false && message.extra?.type !== 'narrator' && !(message.is_system === true && message.extra?.type)) {
           assistantCount += 1;
           const previous = current.chat?.[index - 1];
-          if (previous?.is_user === true) chat[index - 1] = captureMessage(previous);
+          if (previous?.is_user === true) chat[index - 1] = captureMessage(index - 1);
         }
       }
     } else {
-      for (let index = 0; index < (current.chat?.length ?? 0); index += 1) chat[index] = captureMessage(current.chat[index]);
+      for (let index = 0; index < (current.chat?.length ?? 0); index += 1) chat[index] = captureMessage(index);
     }
     const sourceContext = current.context ?? {};
     const chatMetadata = {};
@@ -581,6 +583,11 @@ export function createCseRuntime({ store, hostAdapter, generateAnalysisTask, isE
   function getActivityState() {
     return Object.freeze({ activeCse: active ? Object.freeze({ floorId: active.floorId, runId: active.runId, phase: active.phase }) : null });
   }
+
+  function getStudioRewriteWaits() {
+    if (!analysisInFlight && !active) return [];
+    return analysisInFlight === 1 && active?.phase === 'analyzing' && active.studioWait ? [active.studioWait] : null;
+  }
   function getDiagnosticState() {
     const request = requestSnapshot();
     const lastCseError = lastFailure ? Object.fromEntries(['code', 'name', 'httpStatus', 'phase', 'floorId', 'runId'].filter(key => lastFailure[key] !== undefined).map(key => [key, lastFailure[key]])) : null;
@@ -803,15 +810,17 @@ export function createCseRuntime({ store, hostAdapter, generateAnalysisTask, isE
 
   async function analyzeFloor(floorId, options = {}) {
     const targetIdentity = options.targetIdentity ?? captureTargetIdentity(), targetStore = storeForTarget(targetIdentity);
+    analysisInFlight += 1;
     try { return await analyzeFloorWithStore(floorId, { ...options, targetIdentity }, targetStore); }
-    finally { targetStore.release?.(); }
+    finally { analysisInFlight -= 1; targetStore.release?.(); }
   }
 
   async function analyzeFloorWithStore(floorId, { cseRebuild = null, preserveManual = !cseRebuild, replaceExisting = false, targetIdentity = captureTargetIdentity() } = {}, targetStore) {
     if (!enabled()) return notify();
     if (active) return getState();
     const cachedFloor = reachable?.root?.chatId === targetIdentity?.chatId ? reachable.floors.find(item => item.id === floorId) : null;
-    const operationHostAdapter = capturedHostAdapter(targetIdentity, cachedFloor);
+    const liveHost = hostAdapter.snapshot();
+    const operationHostAdapter = capturedHostAdapter(targetIdentity, cachedFloor, liveHost);
     let value = await readTargetReachable(targetStore, targetIdentity);
     if (!['ready', 'needsReseal'].includes(value.status)) throw errorWith('V3_CSE_LOAD_FAILED', '人物状态读取失败，请刷新状态后重试。');
     if (migrationPartition(value).isFrozenFloor(floorId)) throw errorWith('V3_MIGRATION_FLOOR_READ_ONLY', '来源聊天的已迁移楼只读，不能重新分析状态。');
@@ -964,6 +973,11 @@ export function createCseRuntime({ store, hostAdapter, generateAnalysisTask, isE
       const processingPromptSnapshot = typeof processingPrompt === 'function' ? processingPrompt() : processingPrompt;
       operation.promptGuidanceFingerprint = `sha256:${await sha256(String(promptGuidanceSnapshot ?? ''))}`;
       operation.systemPromptFingerprint = `sha256:${await sha256(buildCseSystemPrompt(promptGuidanceSnapshot, processingPromptSnapshot))}`;
+      // Persona extraction also inspects previously saved deltas beyond the target prefix.
+      if (!cseRebuild && (!targetIdentity?.hostChatId || targetIdentity.hostChatId === liveHost.chatId)) {
+        operation.studioWait = { chat: liveHost.chat, hostChatId: liveHost.chatId, chatId: value.root.chatId,
+          through: studioInputBoundary(value.floors), budget: operation.transportBudget };
+      }
       result = await runCseRequest({ generateAnalysisTask, envelope, previousCurrentState: projectedPreviousCurrentState, now: nowIso(now), deltaId, promptGuidance: promptGuidanceSnapshot, processingPrompt: processingPromptSnapshot, signal: operation.controller.signal, transportBudget: operation.transportBudget });
       if ((!operation.pinnedTarget && operation.epoch !== epoch) || operation.controller.signal.aborted) throw errorWith('V3_CSE_STALE', '人物状态分析已停止。');
       operation.phase = 'committing'; notify();
@@ -1066,5 +1080,5 @@ export function createCseRuntime({ store, hostAdapter, generateAnalysisTask, isE
   }
   function clearView() { lastRequest = null; reachable = null; replayed = null; historyProjectionCache = null; floorStatusCache = null; lastFailure = null; replayDiagnostic = null; notify(); }
   function invalidate() { lastRequest = null; epoch += 1; active?.controller.abort(); active = null; reachable = null; replayed = null; historyProjectionCache = null; floorStatusCache = null; lastFailure = null; replayDiagnostic = null; notify(); }
-  return Object.freeze({ load, analyzeFloor, correctSubjectState, cancelActive, clearView, invalidate, setIdentityProjection, getState, getActivityState, getDiagnosticState, getCurrentSubjectStates, subscribe(listener) { subscribers.add(listener); return () => subscribers.delete(listener); } });
+  return Object.freeze({ load, analyzeFloor, correctSubjectState, cancelActive, clearView, invalidate, setIdentityProjection, getState, getActivityState, getStudioRewriteWaits, getDiagnosticState, getCurrentSubjectStates, subscribe(listener) { subscribers.add(listener); return () => subscribers.delete(listener); } });
 }

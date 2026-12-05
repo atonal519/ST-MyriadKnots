@@ -10,14 +10,15 @@ import { publicErrorMessage } from '../src/public-error.js';
 const config = overrides => ({ url: 'https://api.example.test', key: 'TEST_KEY', model: 'compact-model', excludeParams: [], timeoutSec: 5, stream: false, ...overrides });
 
 test('等待诊断沿原budget记录fetch正文流阶段，取消保留等待处且不采请求材料', async t => {
-  for (const phase of ['fetch', 'responseBody', 'sseBody']) await t.test(phase, async () => {
+  const cases = [['fetch', true], ['responseBody', true], ['sseBody', true], ['responseBody', false]];
+  for (const [phase, knownNetworkWait] of cases) await t.test(knownNetworkWait ? phase : 'opaque JSON read', async () => {
     let started;
     const ready = new Promise(resolve => { started = resolve; });
     const pending = () => { started(); return new Promise(() => {}); };
     const budget = { remaining: 3, used: 0, diagnostic: { startedAt: Date.now(), phase: 'preparing', outcome: 'running' } };
     const controller = new AbortController();
     const client = createCompactApiClient({ timeoutMs: () => 1000, fetchImpl: () => phase === 'fetch' ? pending()
-      : phase === 'responseBody' ? { ok: true, json: pending }
+      : phase === 'responseBody' ? { ok: true, [knownNetworkWait ? 'arrayBuffer' : 'json']: pending }
         : { ok: true, headers: { get: () => 'text/event-stream' }, body: { getReader: () => ({ read: pending, cancel() {}, releaseLock() {} }) } } });
     const settled = client.generateTask({ config: config({ stream: phase === 'sseBody' }), taskMessages: [{ role: 'user', content: 'PRIVATE_BODY' }], signal: controller.signal, transportBudget: budget }).catch(error => error);
     try {
@@ -25,11 +26,54 @@ test('等待诊断沿原budget记录fetch正文流阶段，取消保留等待处
       assert.equal(budget.diagnostic.phase, phase);
       assert.equal(budget.used, 1);
       assert.equal(budget.diagnostic.timeoutMs, 1000);
+      assert.equal(client.isWaitingForReply(budget), knownNetworkWait);
+      assert.equal(client.hasStudioBlockingActivity(new Set([budget])), !knownNetworkWait);
+      assert.equal(client.hasStudioBlockingActivity(new Set()), true);
     } finally { controller.abort(); await settled; }
+    assert.equal(client.isWaitingForReply(budget), false);
+    assert.equal(client.hasStudioBlockingActivity(new Set()), false);
     assert.equal(budget.diagnostic.phase, phase);
     assert.equal(budget.diagnostic.outcome, 'cancelled');
     assert.doesNotMatch(JSON.stringify(budget.diagnostic), /PRIVATE_BODY|TEST_KEY|https:|compact-model/u);
   });
+});
+
+test('Studio 只放行已确认来源且独占预算的等待请求', async () => {
+  const bodyRead = Promise.withResolvers();
+  const body = Promise.withResolvers();
+  const budget = { remaining: 3, used: 0 };
+  const approved = new Set([budget]);
+  const controller = new AbortController();
+  const client = createCompactApiClient({ fetchImpl: async (_path, options) => {
+    const label = JSON.parse(options.body).messages[1].content;
+    if (label === 'earlier') {
+      return { ok: true, arrayBuffer() { bodyRead.resolve(); return body.promise; } };
+    }
+    return jsonResponse({ choices: [{ message: { content: 'OK' } }] });
+  } });
+  const run = (content, transportBudget) => client.generateTask({ config: config(),
+    taskMessages: [{ role: 'user', content }], transportBudget, signal: controller.signal, parseMode: 'semantic' });
+  const earlier = run('earlier', budget);
+  try {
+    assert.equal(client.isWaitingForReply(budget), false, '准备阶段尚未等待网络');
+    await bodyRead.promise;
+    assert.equal(client.hasStudioBlockingActivity(approved), false);
+    const foreign = run('connection check', null);
+    assert.equal(client.isWaitingForReply(budget), true);
+    assert.equal(client.hasStudioBlockingActivity(approved), true, '另一份预算的准备工作也须计入');
+    await foreign;
+    const duplicate = run('duplicate', budget);
+    assert.equal(client.isWaitingForReply(budget), false);
+    assert.equal(client.hasStudioBlockingActivity(approved), true, '同一份预算被多次使用时无法证明独占');
+    await duplicate;
+    assert.equal(client.hasStudioBlockingActivity(approved), false);
+    body.resolve(new TextEncoder().encode('{"choices":[{"message":{"content":"完成"}}]}').buffer);
+    assert.equal((await earlier).textData, '完成');
+    assert.equal(client.hasStudioBlockingActivity(approved), false);
+  } finally {
+    controller.abort();
+    await earlier.catch(() => {});
+  }
 });
 
 test('附加参数走宿主自定义通道，保留独立凭证、材料与 schema；排除参数最后生效', async () => {
@@ -702,13 +746,17 @@ test('统一 request 忙灯覆盖并发、运输重试、失败和取消，最�
   await reading; assert.deepEqual(streamBusy, [true], '收到响应头但 SSE 正文未完成时仍须保持忙灯');
   releaseStream(); assert.deepEqual((await streamResult).jsonData, { ok: true }); assert.deepEqual(streamBusy, [true, false]);
 
-  const retryBusy = []; let attempts = 0;
+  const retryBusy = [], retryBudget = { remaining: 3, used: 0 }; let attempts = 0;
   const retrying = createCompactApiClient({
     onBusyChange: value => retryBusy.push(value),
-    retryWait: async () => { assert.deepEqual(retryBusy, [true]); },
+    retryWait: async () => {
+      assert.deepEqual(retryBusy, [true]);
+      assert.equal(retrying.isWaitingForReply(retryBudget), false);
+      assert.equal(retrying.hasStudioBlockingActivity(new Set([retryBudget])), true);
+    },
     fetchImpl: async () => ++attempts === 1 ? jsonResponse({}, 503) : jsonResponse({ choices: [{ message: { content: '{"ok":true}' } }] }),
   });
-  await retrying.generateTask({ config: config(), taskMessages: [] }); assert.deepEqual(retryBusy, [true, false]); assert.equal(attempts, 2);
+  await retrying.generateTask({ config: config(), taskMessages: [], transportBudget: retryBudget }); assert.deepEqual(retryBusy, [true, false]); assert.equal(attempts, 2);
 
   const failedBusy = [];
   const failing = createCompactApiClient({ onBusyChange: value => failedBusy.push(value), fetchImpl: async () => jsonResponse({}, 401) });

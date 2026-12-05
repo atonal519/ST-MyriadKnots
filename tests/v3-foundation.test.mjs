@@ -106,6 +106,25 @@ test('batch foundation confirms each byte-sized package before a later HTTP fail
 const assistant = (mes, extra = {}) => ({ is_user: false, is_system: false, mes, swipes: [mes], swipe_id: 0, extra, ...extra });
 const hiddenAssistant = mes => ({ ...assistant(mes), is_system: true, extra: {} });
 const user = mes => ({ is_user: true, is_system: false, mes, send_date: `test-user:${mes}` });
+
+test('Studio feedback and transaction previews do not become nextUser proof or assistant floors', async () => {
+  for (const kind of [undefined, 'studio-feedback']) {
+    const draft = assistant('original draft');
+    const feedback = { ...user('temporary rewrite instruction'),
+      extra: { auto_rewrite_temporary: { id: 'rewrite-job', sourceIndex: 0, ...(kind !== undefined ? { kind } : {}) } } };
+    const chat = [draft, feedback, assistant('temporary preview'), assistant('temporary continuation')];
+    const candidates = await scanAssistantCandidates(chat);
+    assert.deepEqual(candidates.map(item => [item.hostLocator.messageIndex, item.stabilityProof]), [[0, null]]);
+
+    const resumed = await scanAssistantCandidates([...chat, user('new normal turn'), assistant('normal reply'), user('confirm')]);
+    assert.deepEqual(resumed.map(item => [item.hostLocator.messageIndex, item.stabilityProof?.messageIndex ?? null]), [[0, null], [5, 6]]);
+  }
+
+  const notStudioFeedback = { ...user('ordinary message with unrelated extension data'),
+    extra: { auto_rewrite_temporary: { id: 'rewrite-job', sourceIndex: 99 } } };
+  const candidates = await scanAssistantCandidates([assistant('real reply'), notStudioFeedback]);
+  assert.equal(candidates[0].stabilityProof?.messageIndex, 1);
+});
 const system = (mes, type = 'generic') => ({ is_user: false, is_system: true, mes, extra: { type } });
 const legacyScanner = async (chat, options) => {
   const candidates = await scanAssistantCandidates(chat, options);

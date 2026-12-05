@@ -3226,6 +3226,42 @@ function createRuntimeHarness({ sourceReader, selector = selectRecall, useDefaul
   return { runtime, prompts, handlers, userMessage, chat, context, source, contextWrappers, setSnapshotHook(value) { currentSnapshotHook = value; }, get saves() { return saves; }, get snapshots() { return snapshots; } };
 }
 
+test('Studio independent feedback does not replace the real recall user or write a receipt', async () => {
+  const h = createRuntimeHarness();
+  await h.runtime.intercept(h.chat, 12000, null, 'normal');
+  const previous = h.runtime.getState().lastRecall;
+  const receipt = h.userMessage.extra?.[RECALL_RECEIPT_KEY];
+  assert.equal(previous?.status, 'ready');
+  assert.ok(receipt);
+  const saves = h.saves;
+  const promptCount = h.prompts.length;
+  const draftIndex = h.chat.length;
+  const draft = { is_user: false, is_system: false, mes: 'initial draft' };
+  const feedback = { is_user: true, is_system: false, mes: 'temporary rewrite instruction',
+    extra: { auto_rewrite_temporary: { id: 'rewrite-feedback', sourceIndex: draftIndex } } };
+  h.chat.push(draft, feedback);
+  h.handlers.get('generation-started')('normal', { automatic_trigger: true });
+  await h.runtime.intercept(structuredClone(h.chat), 12000, () => assert.fail('rewrite must continue'), 'normal');
+  const previewIndex = h.chat.length;
+  h.chat.push({ is_user: false, is_system: false, mes: 'temporary preview' });
+  h.handlers.get('message-edited')(previewIndex);
+  h.handlers.get('generation-ended')();
+  assert.equal(feedback.extra[RECALL_RECEIPT_KEY], undefined);
+  assert.equal(h.userMessage.extra[RECALL_RECEIPT_KEY], receipt);
+  assert.equal(h.saves, saves);
+  assert.equal(h.prompts.length, promptCount);
+  const current = h.runtime.getState().lastRecall;
+  assert.equal(current?.requestDiagnosticId, previous.requestDiagnosticId);
+  assert.equal(current?.userMessageIndex, previous.userMessageIndex);
+  assert.equal(current?.injectionText, previous.injectionText);
+
+  h.chat.splice(draftIndex + 1);
+  h.handlers.get('generation-started')('swipe');
+  await h.runtime.intercept(h.chat, 12000, null, 'swipe');
+  assert.equal(h.runtime.getState().lastRecall?.userMessageIndex, 1);
+  assert.equal(h.runtime.getState().lastRecall?.generationType, 'swipe');
+});
+
 async function partialBindingFixture() {
   const messages = ['钟楼第一件旧事。', '他们定的是旧酒店。', '钟楼第三件旧事。'].map(mes => ({ is_user: false, is_system: false, is_hidden: true, mes }));
   const scanned = await scanAssistantCandidates(messages, { chatId: CHAT });

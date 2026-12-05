@@ -1102,6 +1102,7 @@ export function createTimeRuntime({ store, foundationStore, hostAdapter, session
       .map(item => ({ id: item.id, qianshiRef: { ...item.qianshiRef } }));
   }
   return Object.freeze({ subscribeActivity: activity.subscribeActivity, runBatch, prepareHistoryPlan, organize, authorizeHistory, createItem, editItem, editItems, deleteItems, refreshStatus, recallProjection, currentStoryContext,
+    hasStudioBlockingActivity: () => activity.getActivityState().busy,
     getQianshiReferences: () => qianshiReferences === null ? null : structuredClone(qianshiReferences), getQianshiReferencesForChat, getState, getActivityState, invalidate, stop, bind,
     subscribe(listener) { subscribers.add(listener); return () => subscribers.delete(listener); } });
 }

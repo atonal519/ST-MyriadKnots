@@ -18,6 +18,7 @@ import { createRecallRequestDiagnostic } from './recall-request-diagnostic.js';
 import { MIGRATION_ALIAS_KEY, migrationPartition } from './migration-prefix.js';
 import { readLocationReference } from './location-reference.js';
 import { isMemoryExcludedMessage } from './memory-exclusion.js';
+import { hasStudioFeedbackTail, isStudioFeedbackMessage, isStudioRewriteEvent, studioFeedbackTailIndex } from './studio-message.js';
 import { qianshiRecallPendingHeader, QIANSHI_RECALL_PENDING_HEADER, QIANSHI_RECALL_PROJECTION_VERSION } from './qianshi-domain.js';
 
 export const RECALL_PROMPT_SLOT = 'qqj_v3_recalled_context';
@@ -78,14 +79,17 @@ const FINAL_REASONS = new Set(['chatChanged', 'userChanged', 'narrativeChanged',
 
 function latestUser(snapshot) {
   const chat = snapshot?.chat ?? [];
-  for (let index = chat.length - 1; index >= 0; index -= 1) if (isPlayableUser(chat[index])) return { index, message: chat[index] };
+  for (let index = chat.length - 1; index >= 0; index -= 1) {
+    if (isPlayableUser(chat[index]) && !isStudioFeedbackMessage(chat, index)) return { index, message: chat[index] };
+  }
   return null;
 }
 
 function previousVisibleUserText(snapshot, userIndex, sanitizerOptions) {
   for (let index = userIndex - 1; index >= 0; index -= 1) {
     const message = snapshot.chat?.[index];
-    if (!isPlayableUser(message) || message.is_hidden === true || message.hidden === true) continue;
+    if (!isPlayableUser(message) || message.is_hidden === true || message.hidden === true
+      || isStudioFeedbackMessage(snapshot.chat, index)) continue;
     return sanitizeMemoryContent(message.mes, sanitizerOptions).normalize('NFKC').replace(/<[^>]*>/g, ' ')
       .replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 4000);
   }
@@ -105,7 +109,8 @@ function recallFrameAssistantContents(coreChat, sanitizerOptions, canonicalByRaw
   return canonicalByIndex;
 }
 const liveRecallFrameKey = (snapshot, sanitizerOptions) => {
-  const coreChat = snapshot?.chat;
+  const feedbackIndex = studioFeedbackTailIndex(snapshot?.chat);
+  const coreChat = feedbackIndex < 0 ? snapshot?.chat : snapshot.chat.slice(0, feedbackIndex);
   const canonicalAssistantByCoreIndex = recallFrameAssistantContents(coreChat, sanitizerOptions);
   const frame = buildRecallQueryFrame({ coreChat, assistantTurns: 1, canonicalAssistantByCoreIndex });
   const messages = frame.messages.map(message => [message.role, message.text]);
@@ -1930,6 +1935,7 @@ export function createV3RecallRuntime({ store, hostAdapter, generateUtilityTask 
     return Object.freeze({ hostChatId: currentHostChatId(snapshot) || null, text: currentPrequelText(snapshot) });
   }
 
+  let chatWrites = 0;
   async function savePrequel(value) {
     const text = String(value ?? '');
     const snapshot = hostAdapter.snapshot();
@@ -1942,6 +1948,7 @@ export function createV3RecallRuntime({ store, hostAdapter, generateUtilityTask 
     const previous = metadata[PREQUEL_METADATA_KEY];
     if (text.trim()) metadata[PREQUEL_METADATA_KEY] = text;
     else delete metadata[PREQUEL_METADATA_KEY];
+    chatWrites += 1;
     try {
       if (typeof context.saveChatMetadata === 'function') {
         const saved = await context.saveChatMetadata();
@@ -1953,7 +1960,7 @@ export function createV3RecallRuntime({ store, hostAdapter, generateUtilityTask 
         else delete metadata[PREQUEL_METADATA_KEY];
       }
       throw error;
-    }
+    } finally { chatWrites -= 1; }
     invalidate('prequelSaved');
     return Object.freeze({ hostChatId, text: text.trim() ? text : '' });
   }
@@ -1999,6 +2006,7 @@ export function createV3RecallRuntime({ store, hostAdapter, generateUtilityTask 
     const saveCandidate = { status: 'saving', hadPrevious, previousReceipt };
     receiptSaveCandidates.set(candidate, saveCandidate);
     user.message.extra = { ...currentExtra, [RECALL_RECEIPT_KEY]: candidate };
+    chatWrites += 1;
     try {
       try { onSaveProgress?.('receiptSaveCall'); } catch {}
       const pending = context.saveChat();
@@ -2031,7 +2039,7 @@ export function createV3RecallRuntime({ store, hostAdapter, generateUtilityTask 
       }
       logger?.warn?.('[qianqianjie] V3 recall receipt persistence failed', { code: error?.code ?? error?.name ?? 'V3_RECALL_RECEIPT_SAVE_FAILED' });
       return 'sessionOnly';
-    }
+    } finally { chatWrites -= 1; }
   }
 
   function receiptCandidates(user) {
@@ -2342,9 +2350,14 @@ export function createV3RecallRuntime({ store, hostAdapter, generateUtilityTask 
   }
 
   async function intercept(coreChat, contextSize, abort, rawType) {
-    const token = ++epoch;
     const type = SUPPORTED_TYPES.has(rawType) ? rawType : rawType === undefined ? 'normal' : String(rawType ?? 'normal');
     const lifecycle = generationQueue.find(value => value.token === null && value.type === type);
+    let firstSnapshot, firstSnapshotError;
+    if (enabled() && SUPPORTED_TYPES.has(type)) {
+      try { firstSnapshot = hostAdapter.snapshot(); } catch (error) { firstSnapshotError = error; }
+      if (hasStudioFeedbackTail(firstSnapshot?.chat)) return getState();
+    }
+    const token = ++epoch;
     if (active) {
       const previous = active;
       retainTerminated(previous, 'superseded', 'interceptorSuperseded');
@@ -2389,7 +2402,9 @@ export function createV3RecallRuntime({ store, hostAdapter, generateUtilityTask 
       if (lifecycle?.stopped) return finishStale(operation, timings, 'stopped');
       if (!enabled()) return finishSkipped(operation, 'disabled', timings);
       if (!SUPPORTED_TYPES.has(type)) return finishSkipped(operation, ['quiet', 'impersonate'].includes(type) ? type : 'unsupportedGenerationType', timings);
-      const before = hostAdapter.snapshot();
+      if (attempt === 0 && firstSnapshotError) throw firstSnapshotError;
+      const before = attempt === 0 && firstSnapshot ? firstSnapshot : hostAdapter.snapshot();
+      firstSnapshot = null;
       const user = latestUser(before);
       if (!user) return finishSkipped(operation, 'emptyUserInput', timings);
       operation.user = user;
@@ -2898,8 +2913,12 @@ export function createV3RecallRuntime({ store, hostAdapter, generateUtilityTask 
     lastRecall = null; lastPrequel = null; lastRecallBinding = null; lastRecallReceiptOwner = null; lastError = null; notify();
   }
 
+  function studioFeedbackActive() {
+    try { return hasStudioFeedbackTail(hostAdapter.snapshot().chat); } catch { return false; }
+  }
+
   function onGenerationStarted(type, _params, dryRun) {
-    if (dryRun === true) return;
+    if (dryRun === true || studioFeedbackActive()) return;
     const generationType = String(type ?? 'normal');
     const previous = generationQueue.at(-1);
     const chainId = generationType === 'continue' && previous && !previous.stopped ? previous.chainId : ++generationSerial;
@@ -2926,6 +2945,7 @@ export function createV3RecallRuntime({ store, hostAdapter, generateUtilityTask 
     return true;
   }
   function onGenerationStopped() {
+    if (studioFeedbackActive()) return;
     const generation = [...generationQueue].reverse().find(value => value.token === active?.token)
       ?? [...generationQueue].reverse().find(value => value.token === slotOwner)
       ?? generationQueue.at(-1);
@@ -2941,6 +2961,7 @@ export function createV3RecallRuntime({ store, hostAdapter, generateUtilityTask 
     }
   }
   function onGenerationEnded() {
+    if (studioFeedbackActive()) return;
     if (stoppedEndDebt > 0) { stoppedEndDebt -= 1; return; }
     const first = generationQueue[0];
     const chain = first ? generationQueue.filter(value => value.chainId === first.chainId) : [];
@@ -2961,8 +2982,14 @@ export function createV3RecallRuntime({ store, hostAdapter, generateUtilityTask 
     on('GENERATION_ENDED', onGenerationEnded);
     on('CHAT_CHANGED', () => invalidate('chatChanged', 'CHAT_CHANGED'));
     on('CHAT_RENAMED', () => invalidate('chatChanged', 'CHAT_RENAMED'));
-    for (const name of ['MESSAGE_EDITED', 'MESSAGE_DELETED', 'MESSAGE_SWIPED', 'MESSAGE_SWIPE_DELETED']) on(name, () => {
+    for (const name of ['MESSAGE_EDITED', 'MESSAGE_DELETED', 'MESSAGE_SWIPED', 'MESSAGE_SWIPE_DELETED']) on(name, value => {
       const current = hostAdapter.snapshot();
+      const messageIndex = name === 'MESSAGE_SWIPE_DELETED' ? value?.messageId : value;
+      if (name === 'MESSAGE_SWIPE_DELETED' && isStudioRewriteEvent(current.chat, name, value)) return;
+      if (name === 'MESSAGE_DELETED' && messageIndex === current.chat?.length
+        && (hasStudioFeedbackTail(current.chat) || isStudioRewriteEvent(current.chat, name, value))) return;
+      if (Number.isSafeInteger(messageIndex) && (isStudioFeedbackMessage(current.chat, messageIndex)
+        || (current.chat?.[messageIndex]?.is_user === false && hasStudioFeedbackTail(current.chat, messageIndex - 1)))) return;
       const user = latestUser(current);
       const parentChanged = Boolean(lastRecallBinding) && (
         currentChatId(current) !== lastRecallBinding.chatId
@@ -3030,5 +3057,6 @@ export function createV3RecallRuntime({ store, hostAdapter, generateUtilityTask 
 
   async function setEnabled(value) { enabledOverride = value === true; if (!enabledOverride) invalidate('disabled', 'runtimeDisabled'); return getState(); }
   function clearCurrent() { clearSlot(); lastRecall = null; lastPrequel = null; lastRecallBinding = null; lastRecallReceiptOwner = null; lastError = null; notify(); return getState(); }
-  return Object.freeze({ intercept, bind, setEnabled, clearCurrent, restorePersistedReceipt, getActivityState: () => ({ busy: active !== null, phase: active?.phase ?? null }), getPrequel, savePrequel, getState, getPromptSnapshot, invalidate, subscribe(listener) { subscribers.add(listener); return () => subscribers.delete(listener); } });
+  return Object.freeze({ intercept, bind, setEnabled, clearCurrent, restorePersistedReceipt, getActivityState: () => ({ busy: active !== null, phase: active?.phase ?? null }),
+    hasStudioBlockingActivity: () => active !== null || chatWrites > 0, getPrequel, savePrequel, getState, getPromptSnapshot, invalidate, subscribe(listener) { subscribers.add(listener); return () => subscribers.delete(listener); } });
 }

@@ -2,7 +2,7 @@
 
 `ST-MyriadKnots` 是 SillyTavern 的长期记忆扩展，界面中文名为“千千结”。项目仓库：[github.com/atonal519/ST-MyriadKnots](https://github.com/atonal519/ST-MyriadKnots)。
 
-当前版本 **1.3.7**，完整改动见[更新说明](CHANGELOG.md)。
+当前分支为 **1.3.7-tt-studio.1** 联用试用版，基于 1.3.7。改动见[更新说明](CHANGELOG.md)。
 
 ## 文档导航
 
@@ -90,6 +90,8 @@
 删除当前聊天记忆会保留聊天正文和全局 API／提示词设置。存储管理中的“清理旧版本”只清理当前聊天已不再被数据引用的后台文件；进入千千结回收站的记录保留 30 天，到期后空闲时自动分批清理，也可手动清理到期记录，当前数据和未到期记录保留。旧版白鳥后端若不支持回收站清理，需更新后端后重启酒馆服务；普通前端更新后刷新页面即可。移动端面板使用浏览器原生纵向滚动。记忆管理仍可复制状态诊断；启用本机诊断后，摘要失败及有限前文差异会自动留存，便于排查未保存原因。
 
 ## 安装
+
+TT 联用试用可在独立数据目录的「安装扩展」中填写仓库 `https://github.com/kaelisvespera/ST-MyriadKnots.git`，分支填 `tt-studio-trial`。正文重写 Studio 使用仓库 `https://github.com/qiyuebuyuan1993/SillyTavern-Auto-Rewrite-Studio.git` 的 `tt-rewrite-review` 分支（`7fcf2f4` 或更新的联用提交）。
 
 ### TauriTavern 2.2.0
 

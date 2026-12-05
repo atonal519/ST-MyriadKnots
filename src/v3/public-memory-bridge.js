@@ -255,7 +255,7 @@ function publicPeopleSnapshot(value, chatId) {
   };
 }
 
-export function createPublicMemoryBridge({ session, store, hostAdapter, foundationRuntime = null, memoryRuntime = null, peopleRuntime = null, recallRuntime = null, isEnabled = true, sanitizerOptions = () => ({}), identityProjectionProvider = null, readWorldInfoProvider = null, readSource = readRecallSource } = {}) {
+export function createPublicMemoryBridge({ session, store, hostAdapter, foundationRuntime = null, memoryRuntime = null, peopleRuntime = null, recallRuntime = null, isEnabled = true, sanitizerOptions = () => ({}), identityProjectionProvider = null, readWorldInfoProvider = null, readSource = readRecallSource, studioRewriteBlocker = null } = {}) {
   if (!session || typeof session.identity !== 'function' || typeof session.getState !== 'function') throw new TypeError('公共记忆桥 session 无效');
   if (!store || typeof store.readReachable !== 'function') throw new TypeError('公共记忆桥 store 无效');
   if (!hostAdapter || typeof hostAdapter.snapshot !== 'function') throw new TypeError('公共记忆桥 hostAdapter 无效');
@@ -264,6 +264,12 @@ export function createPublicMemoryBridge({ session, store, hostAdapter, foundati
     try { return (typeof isEnabled === 'function' ? isEnabled() : isEnabled) === true; }
     catch { return false; }
   };
+  function getStudioRewriteBlocker(target) {
+    if (!enabled()) return '';
+    if (typeof studioRewriteBlocker !== 'function') return undefined;
+    try { return studioRewriteBlocker(target); }
+    catch { return '千千结暂时无法核对当前记忆任务，请稍候。'; }
+  }
   const localStatus = () => {
     if (!enabled()) return frozen({ status: 'disabled', message: '千千结当前已关闭。' });
     const state = session.getState();
@@ -491,7 +497,7 @@ export function createPublicMemoryBridge({ session, store, hostAdapter, foundati
       return frozen({ status: 'error', message: publicErrorMessage(error, { fallback: '千千结人物记忆读取失败。' }), identity: status.identity, anchor: null, routerText: '', actors: [], coverage: { partial: false, selectedCharacters: 0, maxCharacters: 0 } });
     }
   }
-  return frozen({ schemaVersion: 1, kind: 'qqj-public-memory-bridge', getStatus: localStatus, getReadiness, subscribeReadiness, readMemory, getPromptSnapshot, getSnapshot, getPeopleSnapshot, getPeopleAvatars, readWorldInfo, readContext });
+  return frozen({ schemaVersion: 1, kind: 'qqj-public-memory-bridge', getStatus: localStatus, getReadiness, subscribeReadiness, getStudioRewriteBlocker, readMemory, getPromptSnapshot, getSnapshot, getPeopleSnapshot, getPeopleAvatars, readWorldInfo, readContext });
 }
 
 export function installPublicMemoryBridge({ globalRef = globalThis, ...options } = {}) {

@@ -1,8 +1,9 @@
 import { selectUserStabilityAnchor, selectAssistantMessage } from './foundation-domain.js';
 import { sanitizeMemoryContent } from '../memory-content-sanitizer.js';
 
-export function selectedUserInput(message) {
-  if (!selectUserStabilityAnchor(message)) return null;
+export function selectedUserInput(chat, messageIndex) {
+  if (!selectUserStabilityAnchor(chat, messageIndex)) return null;
+  const message = chat[messageIndex];
   if (Array.isArray(message.swipes)) {
     const selectedSwipeIndex = Number.isSafeInteger(message.swipe_id) ? message.swipe_id : 0;
     const selected = message.swipes[selectedSwipeIndex];
@@ -21,7 +22,7 @@ export function capturePrecedingUserInputFromSnapshot(snapshot, floor, options) 
   if (!Number.isSafeInteger(targetIndex) || !selectAssistantMessage(snapshot.chat?.[targetIndex])) return null;
   const messages = [];
   for (let messageIndex = targetIndex - 1; messageIndex >= 0; messageIndex -= 1) {
-    const selected = selectedUserInput(snapshot.chat?.[messageIndex]);
+    const selected = selectedUserInput(snapshot.chat, messageIndex);
     if (!selected) break;
     const content = sanitizeMemoryContent(selected.content, options);
     if (!content) break;

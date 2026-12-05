@@ -34,6 +34,8 @@ import { readLocationReference } from '../src/v3/location-reference.js';
 import { resolveStoryClock } from '../src/story-clock.js';
 import { deterministicUuid } from '../src/v3/foundation-domain.js';
 import { createCompactApiClient } from '../src/compact-api-client.js';
+import { createPublicMemoryBridge } from '../src/v3/public-memory-bridge.js';
+import { readStudioRewriteBlocker } from '../src/v3/studio-rewrite-blocker.js';
 import { createTaskRouter } from '../src/api-routing.js';
 import { createChatIdentityCoordinator, CHAT_IDENTITY_COLLECTION } from '../src/chat-identity.js';
 import { createChatSession } from '../src/chat-session.js';
@@ -1170,6 +1172,76 @@ async function primeEarlyGenerationTail(h) {
   assert.equal(h.runtime.getState().rememberedCount, 1, '提前固定测试必须先有一楼有效记忆');
   h.calls.splice(0);
 }
+
+test('Studio independent generation and native swipe wait for a real user confirmation', async t => {
+  const runtimeKey = Symbol.for('st.auto-rewrite-studio.runtime');
+  const previous = globalThis[runtimeKey];
+  t.after(() => {
+    if (previous === undefined) delete globalThis[runtimeKey];
+    else globalThis[runtimeKey] = previous;
+  });
+
+  for (const [route, stopped] of [['independent', false], ['native swipe', false], ['independent', true], ['native swipe', true]]) await t.test(stopped ? `${route} stopped` : route, async () => {
+    const h = harness({ modernAnchors: true, initialChat: [assistant('previous floor'), user('confirmed'), assistant('Studio draft')],
+      automation: { enabled: true, batchSize: 1 },
+      utility: options => options.systemPrompt === EXTRACTOR_SYSTEM_PROMPT
+        ? { jsonData: { summary: 'saved summary' } } : { jsonData: reviewedCsePacket(options) } });
+    await primeEarlyGenerationTail(h);
+    const chat = h.context.chat;
+    const draftIndex = 2;
+    let pending = null;
+    globalThis[runtimeKey] = {
+      isRewriteOutputPending: (candidateChat, index, message) => candidateChat === chat && index === draftIndex && pending === message,
+    };
+    const priorRevision = h.foundationRuntime.getReachable().rootRevision;
+    const revisionId = 'rewrite-job';
+    if (route === 'independent') {
+      chat.push({ ...user('temporary rewrite instruction'), extra: { auto_rewrite_temporary: { id: revisionId, sourceIndex: draftIndex } } });
+      h.emit('MESSAGE_SENT', 3);
+      h.emit('GENERATION_STARTED', 'normal', { automatic_trigger: true });
+      chat.push(assistant('temporary preview'));
+      h.emit('STREAM_TOKEN_RECEIVED', 'preview token');
+      h.emit('MESSAGE_UPDATED', 4);
+      h.emit('MESSAGE_RECEIVED', 4, 'normal');
+    } else {
+      h.emit('GENERATION_STARTED', 'swipe');
+      pending = chat[draftIndex];
+      pending.mes = 'temporary native swipe';
+      pending.swipes.push(pending.mes);
+      pending.swipe_id = 1;
+      h.emit('MESSAGE_SWIPED', draftIndex, { pendingGeneration: true, previousSwipeId: 0, nextSwipeId: 1 });
+      h.emit('STREAM_TOKEN_RECEIVED', 'preview token');
+      h.emit('MESSAGE_UPDATED', draftIndex);
+      h.emit('MESSAGE_RECEIVED', draftIndex, 'swipe');
+    }
+    if (stopped) h.emit('GENERATION_STOPPED');
+    h.emit('GENERATION_ENDED');
+
+    const message = { ...assistant('Studio saved rewrite'), swipes: ['Studio draft', 'Studio saved rewrite'], swipe_id: 1,
+      extra: { auto_rewrite_revision: { id: revisionId, rewrittenSwipe: 1, stopped } } };
+    chat.splice(draftIndex, chat.length - draftIndex, message);
+    pending = message;
+    if (route === 'independent') h.emit('MESSAGE_DELETED', chat.length);
+    else h.emit('MESSAGE_SWIPED', draftIndex);
+    h.emit('MESSAGE_UPDATED', draftIndex);
+    if (!stopped) {
+      message.swipes.shift();
+      message.swipe_id = message.extra.auto_rewrite_revision.rewrittenSwipe = 0;
+      h.emit('MESSAGE_SWIPE_DELETED', { messageId: draftIndex, swipeId: 0, newSwipeId: 0 });
+    }
+    pending = null;
+    if (!stopped) h.emit('auto-rewrite-studio:rewrite-saved', { chat, messageId: draftIndex, message, swipeId: 0, revisionId });
+    await waitFor(() => h.foundationRuntime.getPendingCandidate()?.canonicalContent === message.mes);
+    assert.equal(h.foundationRuntime.getReachable().rootRevision, priorRevision, 'Studio saves only refresh the pending floor');
+    assert.equal(h.calls.length, 0, 'temporary events cannot start model work');
+
+    chat.push(user('real continuation'));
+    h.emit('MESSAGE_SENT', draftIndex + 1);
+    await waitFor(() => h.runtime.getState().rememberedCount === 2 && !h.runtime.getState().activeAutoMemory);
+    assert.equal(h.foundationRuntime.getReachable().floors.at(-1).content.canonicalContent, message.mes);
+    assert.deepEqual(h.calls.map(call => call.systemPrompt), [EXTRACTOR_SYSTEM_PROMPT, CSE_SYSTEM_PROMPT]);
+  });
+});
 
 test('实际聚合记忆状态进入自动隐藏时按来源楼覆盖并在批次内部保留最近正文', async () => {
   const h = harness({ modernAnchors: true, readOnlyLifecycle: true,
@@ -11656,7 +11728,11 @@ test('千事历史 abort 不伪报 completed，新 job 不沿用旧取消回执'
   const h = harness({ initialChat: [user('开始'), assistant('旧摘要事实。'), user('稳定')], utility: options => router.generateUtilityTask(options) });
   await h.runtime.start(); const floor = h.runtime.getState().floors[0]; await h.runtime.extractFloor(floor.floorId, { analyzeState: false });
   const plan = await h.runtime.prepareQianshiHistory(); hold = true;
-  const started = new Promise(resolve => { historyStarted = resolve; }); const running = h.runtime.startQianshiHistory(plan.planId); await started;
+  const started = new Promise(resolve => { historyStarted = resolve; });
+  assert.deepEqual(h.runtime.getStudioRewriteWaits(), []);
+  const running = h.runtime.startQianshiHistory(plan.planId);
+  assert.equal(h.runtime.getStudioRewriteWaits(), null, '生成千事作业 ID 时拦截 Studio');
+  await started;
   await h.runtime.stopQianshiHistory(); const stopped = await running;
   assert.equal(stopped.status, 'stopped'); assert.equal(h.runtime.getQianshiStatus().history.request.outcome, 'cancelled');
   assert.equal(h.runtime.getQianshiStatus().history.request.attempts, 1, '取消沿一次实际HTTP请求结束');
@@ -14239,7 +14315,22 @@ test('千窗已有缓存仍显示foundation错误或待核对，不伪装健康�
 test('千窗真实savePlace同HEAD刷新名称描述，召回与下一次knownPlaces同用人工版本',async()=>{
  const h=harness({withPlaces:true,modernAnchors:true,readOnlyLifecycle:true,initialChat:[user('继续'),assistant('旧房间内配有床。'),user('继续'),assistant('旧房间新增书桌。'),user('稳定')],utility:options=>{const payload=JSON.parse(options.taskMessages[0].content).payload,known=payload.knownPlaces[0],ev={exactQuote:payload.canonicalContent,source:'canonicalContent',sourceFloorKey:payload.sourceFloorKey};return {jsonData:{summary:payload.canonicalContent,locations:[{name:known?.displayName??'旧房间',change:'present',people:[]}],spatialFacts:{places:[{key:'place-mention-1',name:known?.displayName??'旧房间',identity:known?'existing':'new',...(known?{sameAsPlaceKey:known.entityKey}:{}),...ev}],containments:[],positions:[],features:[{key:'feature-1',placeKey:'place-mention-1',kind:'stable',text:known?'新增书桌':'配有床',replacesKeys:[],...ev}]}}};}});
  await h.foundationRuntime.reconcile('place-edit');await h.runtime.start();const floors=h.runtime.getState().floors;await h.runtime.extractFloor(floors[0].floorId,{analyzeState:false});
- const before=h.runtime.getQianchuangSnapshot(),id=before.places[0].entityId,head=before.rootRevision;await h.runtime.savePlace(id,{name:'人工房间',description:'独立卫浴',relations:'一楼走廊末端',parentEntityId:null},h.runtime.getPlaceEditContext(id));
+ const before=h.runtime.getQianchuangSnapshot(),id=before.places[0].entityId,head=before.rootRevision;
+ const savingStarted = Promise.withResolvers(), releaseSave = Promise.withResolvers();
+ h.backend.setBeforePut(({ key }) => {
+   if (key === 'v3-place-workspace') { savingStarted.resolve(); return releaseSave.promise; }
+ });
+ assert.deepEqual(h.runtime.getStudioRewriteWaits(), []);
+ const saving = h.runtime.savePlace(id,{name:'人工房间',description:'独立卫浴',relations:'一楼走廊末端',parentEntityId:null},h.runtime.getPlaceEditContext(id));
+ try {
+   await savingStarted.promise;
+   assert.equal(h.runtime.getStudioRewriteWaits(), null, '千窗正在保存地点时拦截 Studio');
+ } finally {
+   releaseSave.resolve();
+   await saving;
+   h.backend.setBeforePut(null);
+ }
+ assert.deepEqual(h.runtime.getStudioRewriteWaits(), []);
  const after=h.runtime.getQianchuangSnapshot();assert.equal(after.rootRevision,head);assert.equal(after.places[0].displayName,'人工房间');assert.deepEqual(after.places[0].features.map(item=>item.text),['独立卫浴']);assert.deepEqual(after.mapRootIds,[id]);
  const value=await h.placeWorkspaceStore.read({chatId:CHAT}),source=await readRecallSource({store:h.store,now:()=>new Date(NOW),identityProjection:{placeWorkspace:value.data,placeWorkspaceRevision:value.revision}});assert.equal(source.entities.find(entity=>entity.entityId===id).displayName,'人工房间');assert.equal(source.floorMemories[0].spatialFacts.features.length,0);
  await h.runtime.extractFloor(floors[1].floorId,{analyzeState:false});const request=JSON.parse(h.calls.at(-1).taskMessages[0].content).payload;assert.equal(request.knownPlaces[0].displayName,'人工房间');assert.equal(request.knownPlaces[0].manualCurrentFacts.description,'独立卫浴');assert.deepEqual(h.runtime.getQianchuangSnapshot().places[0].features.map(item=>item.text),['独立卫浴','新增书桌']);
@@ -17215,6 +17306,64 @@ async function manualSourceRejudgeHarness(onRejudge = () => {}) {
 }
 
 const setRejudgeSource = (h, index, raw) => { h.context.chat[index].mes = raw; h.context.chat[index].swipes[0] = raw; };
+
+test('Studio blocker only releases proven old-floor network waits across both history lanes', async () => {
+  const summaryGate = Promise.withResolvers(), cseGate = Promise.withResolvers();
+  const awaiting = new Set();
+  const compactClient = createCompactApiClient({ fetchImpl: async (_path, { body }) => {
+    const request = JSON.parse(JSON.parse(body).messages[1].content);
+    const payload = request.payload;
+    const summary = request.task === 'extractFloorSemantics';
+    if (summary && payload.canonicalContent === 'Old floor three') {
+      awaiting.add('summary'); await summaryGate.promise;
+    }
+    if (!summary && payload.canonicalContent === 'Old floor two') {
+      awaiting.add('cse'); await cseGate.promise;
+    }
+    const result = summary ? { summary: payload.canonicalContent } : {
+      subjects: payload.trackedSubjects.map(subject => ({ subject: subject.name, situational: [{
+        text: payload.canonicalContent, reason: payload.canonicalContent, visibility: 'observable',
+      }] })),
+    };
+    return Response.json({ choices: [{ message: { content: JSON.stringify(result) }, finish_reason: 'stop' }] });
+  } });
+  const h = harness({
+    initialChat: [user('Start'), assistant('Old floor one'), user('Continue'), assistant('Old floor two'),
+      user('Continue again'), assistant('Old floor three'), user('Confirm'), assistant('Studio target draft')],
+    utility: options => compactClient.generateTask({ ...options,
+      config: { url: 'https://fixture.invalid', key: 'test', model: 'test', timeoutSec: 30, stream: false } }),
+  });
+  const { chat } = h.context;
+  const bridge = createPublicMemoryBridge({ session: { identity() {}, getState() {} }, store: h.store, hostAdapter: h.hostAdapter,
+    studioRewriteBlocker: target => readStudioRewriteBlocker(target, { currentHost: h.hostAdapter.snapshot(), compactClient, memoryRuntime: h.runtime,
+      otherActivity: h.foundationRuntime.hasStudioBlockingActivity }) });
+  const blocker = (index = 7) => bridge.getStudioRewriteBlocker({ chat, messageId: index, message: chat[index] });
+  await h.runtime.start();
+  assert.equal(blocker(), '');
+  assert.notEqual(bridge.getStudioRewriteBlocker({ chat: [...chat], messageId: 7, message: chat[7] }), '');
+  const running = h.runtime.startHistoricalRebuild();
+  let write;
+  try {
+    assert.notEqual(blocker(), '', 'preparation makes Studio wait');
+    await waitFor(() => awaiting.size === 2);
+    assert.equal(blocker(), '', 'both requests only wait for a reply from stable floors before the Studio target');
+    assert.notEqual(blocker(5), '', 'a target in the captured input range makes Studio wait');
+    const hostChatId = h.context.chatId;
+    h.context.chatId = 'a-different-chat-reusing-the-array';
+    try { assert.notEqual(blocker(), '', 'the host array can be reused for a different chat'); }
+    finally { h.context.chatId = hostChatId; }
+    write = h.backend.holdNextRootPut();
+    summaryGate.resolve();
+    await write.started;
+    assert.notEqual(blocker(), '', 'the other lane waiting on a reply cannot hide an in-flight root write');
+    write.release();
+    await waitFor(() => blocker() === '');
+  } finally {
+    summaryGate.resolve(); cseGate.resolve(); write?.release(); await running;
+  }
+  assert.equal(blocker(), '');
+  assert.equal((await h.store.readReachable({ mode: 'runtime' })).floorMemories.length, 3);
+});
 
 test('重判双基线允许预览前已确认正文修订，新正文与人工校准进入请求并保留', async () => {
   const requests = [];

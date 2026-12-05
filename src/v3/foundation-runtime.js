@@ -31,6 +31,7 @@ import { matchFloorCandidates, unregisteredTailCandidates } from './floor-bindin
 import { clearExactMessageFloorAnchor, inspectMessageFloorAnchor, messageFloorAnchorCandidateSnapshot, MESSAGE_FLOOR_ANCHOR_KEY, persistMessageMemoryExclusion, readTargetChat } from './message-floor-anchor.js';
 import { captureTargetChatDescriptor } from './host-adapter.js';
 import { migrationPartition, partitionScannedCandidates } from './migration-prefix.js';
+import { isStudioPendingOutput, isStudioRewriteEvent, isStudioSavedRewrite, isStudioStoppedRewrite } from './studio-message.js';
 
 const EVENTS = Object.freeze([
   'CHAT_CHANGED', 'CHAT_RENAMED', 'MESSAGE_SENT', 'MESSAGE_RECEIVED', 'MESSAGE_EDITED',
@@ -1514,7 +1515,8 @@ export function createFoundationRuntime({
     if (!Number.isSafeInteger(value)) return false;
     try {
       const chat = hostAdapter.snapshot().chat;
-      return Boolean(selectUserStabilityAnchor(chat?.[value]) && selectAssistantMessage(chat?.[value - 1]));
+      return Boolean(selectUserStabilityAnchor(chat, value) && selectAssistantMessage(chat?.[value - 1])
+        && !isStudioPendingOutput(chat, value - 1));
     } catch { return false; }
   }
   function bind({ eventSource, eventTypes, allowAutomaticWrite = null } = hostAdapter.snapshot()) {
@@ -1535,6 +1537,16 @@ export function createFoundationRuntime({
         }
         if (name === 'MORE_MESSAGES_LOADED') return;
         if (name === 'MESSAGE_SENT' && !validSentUserIndex(args[0])) return;
+        if (['MESSAGE_RECEIVED', 'MESSAGE_SWIPED', 'MESSAGE_EDITED', 'MESSAGE_DELETED', 'MESSAGE_SWIPE_DELETED'].includes(name)) {
+          try {
+            const chat = hostAdapter.snapshot().chat;
+            if (isStudioRewriteEvent(chat, name, args[0])) {
+              // Studio sends no rewrite-saved notification after saving a stopped swipe.
+              if (isStudioStoppedRewrite(chat, name, args[0])) void scheduleInspect('studioRewriteSaved');
+              return;
+            }
+          } catch { /* Keep ordinary event handling when the context is unavailable. */ }
+        }
         let tailDeletion = null;
         if (name === 'MESSAGE_DELETED' && Number.isSafeInteger(args[0]) && args[0] >= 0) {
           try {
@@ -1547,6 +1559,12 @@ export function createFoundationRuntime({
         void (mayWrite ? schedule(name, tailDeletion) : scheduleInspect(name));
       });
     }
+    eventSource.on('auto-rewrite-studio:rewrite-saved', detail => {
+      if (!enabled()) return;
+      let chat;
+      try { chat = hostAdapter.snapshot().chat; } catch { return; }
+      if (isStudioSavedRewrite(chat, detail)) void scheduleInspect('studioRewriteSaved');
+    });
     bound = true;
     return true;
   }
@@ -1659,6 +1677,7 @@ export function createFoundationRuntime({
     return Object.freeze({ status: 'persisted', state });
   }
   return Object.freeze({ getActivityState: activity.getActivityState, subscribeActivity: activity.subscribeActivity,
+    hasStudioBlockingActivity: () => Boolean(activeOperation || scheduled || inspectionScheduled),
     bind,
     start: () => enabled() ? reconcile('start') : Promise.resolve(publish('disabled')),
     inspect,

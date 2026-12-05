@@ -55,6 +55,7 @@ import { createChatBranchInitializer } from './src/v3/chat-branch-inheritance.js
 import { copyLatestPeople } from './src/v3/chat-branch-inheritance.js';
 import { createChatMemoryMigration } from './src/chat-memory-migration.js';
 import { installPublicMemoryBridge } from './src/v3/public-memory-bridge.js';
+import { readStudioRewriteBlocker } from './src/v3/studio-rewrite-blocker.js';
 import { scanWorldInfo, createWorldInfoSourceCandidates } from './src/world-info-scanner.js';
 import { installPublicQianshiBridge } from './src/v3/public-qianshi-bridge.js';
 import { createMyKnotsStoryClockController, createStoryClockStatusProjection, extensionStoryClockState } from './src/story-clock.js';
@@ -542,6 +543,8 @@ memoryTransfer = createMemoryTransfer({
     await timeRuntime.refreshStatus({ force: true });
   },
 });
+const studioActivitySources = [session, v3RecallRuntime, foundationRuntime, timeRuntime, peopleWorkspaceRuntime,
+  vectorIndex, chatMemoryManagement, storageManagement, memoryTransfer, vectorApi];
 const publicMemoryBridgeMount = installPublicMemoryBridge({
   session,
   store: foundationStore,
@@ -550,6 +553,12 @@ const publicMemoryBridgeMount = installPublicMemoryBridge({
   memoryRuntime: v3MemoryRuntime,
   peopleRuntime: peopleWorkspaceRuntime,
   recallRuntime: v3RecallRuntime,
+  studioRewriteBlocker: target => readStudioRewriteBlocker(target, {
+    currentHost: hostAdapter.snapshot(),
+    memoryRuntime: v3MemoryRuntime,
+    compactClient,
+    otherActivity: () => studioActivitySources.some(source => source.hasStudioBlockingActivity?.() ?? source.getActivityState?.().busy === true),
+  }),
   isEnabled: settings.isEnabled,
   sanitizerOptions,
   identityProjectionProvider,
