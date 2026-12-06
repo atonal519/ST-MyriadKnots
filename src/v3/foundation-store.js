@@ -418,7 +418,7 @@ export function createFoundationStore({ client, contextProvider, isEnabled = tru
       return read(current, key, validatorFor(recordType));
     }, identityOverride);
   }
-  function putRecord(record, { signal } = {}, identityOverride = null) {
+  function putRecord(record, { signal, reuseLibraryPlace = false } = {}, identityOverride = null) {
     return execute(async (current, operation) => {
       const validator = validatorFor(record?.recordType);
       const safe = validator(record, { expectedChatId: current.chatId });
@@ -435,7 +435,13 @@ export function createFoundationStore({ client, contextProvider, isEnabled = tru
       } catch (error) {
         if (error?.status !== 409) throw error;
         const winner = await read(current, key, validator);
-        if (winner.status === 'ready' && sameFoundationRecordContent(winner.data, safe)) {
+        // Library identities project only the two floor bounds away. Validate the
+        // backend original before comparing, and keep that original in storage/cache.
+        const sameLibraryPlace = reuseLibraryPlace === true && safe.recordType === 'entity'
+          && safe.entityType === 'place' && safe.firstSeenFloorId === null && safe.lastSeenFloorId === null
+          && winner.status === 'ready' && winner.data.id === safe.id
+          && sameFoundationRecordContent({ ...winner.data, firstSeenFloorId: null, lastSeenFloorId: null }, safe);
+        if (winner.status === 'ready' && (sameFoundationRecordContent(winner.data, safe) || sameLibraryPlace)) {
           stageCoreRecord(current, key, safe.recordType, winner.rawEnvelope, operation.cacheScope);
           return { ...winner, status: 'reused', recordId: key };
         }

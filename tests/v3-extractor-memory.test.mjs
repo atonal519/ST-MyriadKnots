@@ -19662,3 +19662,106 @@ test('历史同批先建两件事再同场逐项推进，前楼绑定保各自�
  const saved=await h.store.readReachable({mode:'runtime'});assert.deepEqual(saved.floorMemories[1].qianshiDelta.events.filter(e=>e.narrativeEventId).map(e=>e.title),['家宴','搬家']);
  h.setEnabled(false);h.runtime.invalidate();
 });
+
+test('固定地点脱离检查点后在前后楼重用原件，刷新仍可提交且不恢复删除楼', async () => {
+  const place = '合成阅览室';
+  const utility = options => {
+    const { payload } = JSON.parse(options.taskMessages[0].content);
+    const known = payload.knownPlaces.find(row => row.displayName === place);
+    const source = { exactQuote: payload.canonicalContent, source: 'canonicalContent', sourceFloorKey: payload.sourceFloorKey };
+    return { jsonData: { summary: payload.canonicalContent, locations: [{ name: place, change: 'present', ...source }],
+      spatialFacts: { places: [{ key: 'place-mention-1', name: place, ...(known ? { identity: 'existing', sameAsPlaceKey: known.entityKey } : { identity: 'new' }), ...source }], containments: [], positions: [] } } };
+  };
+  const h = harness({ withPlaces: true, modernAnchors: true, utility, initialChat: ['先查看', '随后进入', '再次回到'].flatMap(body => [assistant(`${body}${place}。`), user('确认')]) });
+  h.context.chatMetadata.integrity = 'complete';
+  await h.runtime.start();
+  const [first, removed, third] = (await h.store.readReachable({ mode: 'runtime' })).floors;
+  await h.runtime.extractFloor(removed.id, { analyzeState: false });
+  const entity = (await h.store.readReachable({ mode: 'runtime' })).entities.find(row => row.entityType === 'place');
+  const key = `chat-${CHAT}/v3-entity-${entity.id}`, original = structuredClone(h.backend.records.get(key));
+  await h.runtime.savePlace(entity.id, { description: '人工确认阅览室。' }, h.runtime.getPlaceEditContext(entity.id));
+  h.context.chat.splice(removed.hostLocator.messageIndex, 1); h.emit('MESSAGE_DELETED', removed.hostLocator.messageIndex);
+  await h.runtime.refreshStatus({ preferCached: false, reconcileFoundation: true });
+  assert.equal((await h.store.readReachable({ mode: 'runtime' })).entities.some(row => row.id === entity.id), false);
+  for (const floor of [first, third]) {
+    const cold = harness({ withPlaces: true, modernAnchors: true, sharedBackend: h.backend, sharedContext: h.context, utility });
+    await cold.runtime.start();
+    const state = await cold.runtime.extractFloor(floor.id, { analyzeState: false });
+    assert.equal(state.lastExtractorError, null);
+    const graph = await cold.store.readReachable({ mode: 'runtime' });
+    assert.ok(graph.floorMemories.some(memory => memory.floorId === floor.id));
+    assert.ok(!graph.floors.some(row => row.id === removed.id));
+    assert.ok(graph.entities.find(row => row.id === entity.id).firstSeenFloorId !== removed.id);
+    assert.deepEqual(h.backend.records.get(key), original);
+    assert.equal(cold.calls.length, 1);
+  }
+});
+
+test('真实记忆写入冲突在安全与完整楼层诊断跨刷新保留后端记录类型', async () => {
+  const storage = browserStorage();
+  const h = harness({ modernAnchors: true, initialChat: [assistant('合成摘要楼。'), user('确认')], failureStorage: storage, utility: options => ({ jsonData: { summary: JSON.parse(options.taskMessages[0].content).payload.canonicalContent } }) });
+  await h.runtime.start();
+  const floorId = h.runtime.getState().floors[0].floorId;
+  h.backend.setBeforePut(({ key, data, expectedRevision }) => {
+    if (data.recordType === 'floorMemory' && expectedRevision === 0) h.backend.records.set(`chat-${CHAT}/${key}`, { revision: 1, data: { ...structuredClone(data), summary: { ...data.summary, aiText: '另一笔有效摘要' } } });
+  });
+  await h.runtime.extractFloor(floorId, { analyzeState: false });
+  assert.equal(h.runtime.getState().lastExtractorError.code, 'V3_MEMORY_PERSIST_FAILED');
+  const cold = harness({ modernAnchors: true, sharedBackend: h.backend, sharedContext: h.context, failureStorage: storage, utility: () => assert.fail('诊断不能调用模型') });
+  await cold.runtime.start();
+  for (const runtime of [h.runtime, cold.runtime]) for (const copy of ['copySafeDiagnostic', 'copyFullDiagnostic']) {
+    const diag = JSON.parse(runtime[copy](floorId));
+    assert.equal(diag.error.recordType, 'floorMemory');
+    assert.equal(diag.error.failureSource, 'backend');
+    assert.match(diag.error.message, /楼层摘要与已存记录冲突/u);
+  }
+  const stored = [...storage.values.values()].join('');
+  assert.doesNotMatch(stored, /裴晚生|另一笔有效摘要|taskMessages|jsonData/u);
+  const audit = [...h.backend.records.values()].map(row => row.data).find(row => row.recordType === 'run' && row.phase === 'retryableError');
+  assert.equal(audit.diagnostics.recordType, 'floorMemory');
+  assert.equal(audit.diagnostics.failureSource, 'backend');
+});
+
+test('地点库复用仅容许楼界投影差异，原件无效或其它实体写入仍按严格合同', async t => {
+  for (const variant of ['bounds', 'missing', 'race', 'strict', 'name', 'generation', 'id', 'chat', 'badBounds', 'extra', 'person', 'alias']) await t.test(variant, async () => {
+    const h = harness(), original = precisionPlace(991, '合成地点');
+    const proposed = { ...original, firstSeenFloorId: null, lastSeenFloorId: null };
+    const raw = structuredClone(original), key = `v3-entity-${original.id}`, mapKey = `chat-${CHAT}/${key}`;
+    if (variant === 'name') raw.displayName = '另一地点';
+    if (variant === 'generation') raw.narrativeGeneration = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+    if (variant === 'id') raw.id = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+    if (variant === 'chat') raw.chatId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+    if (variant === 'badBounds') raw.firstSeenFloorId = 'invalid-floor';
+    if (variant === 'extra') raw.unexpected = '正文或凭证不应获得复用';
+    if (variant === 'person') raw.entityType = proposed.entityType = 'person';
+    if (variant === 'alias') raw.aliases = [{ name: '别名', normalized: '别名', kind: 'nickname', evidenceRefs: [], baselineClaimIds: [] }];
+    if (!['missing', 'race'].includes(variant)) h.backend.records.set(mapKey, { revision: 1, data: raw });
+    if (variant === 'race') h.backend.setBeforePut(({ key: current }) => { if (current === key) h.backend.records.set(mapKey, { revision: 1, data: raw }); });
+    const write = h.store.putRecord(proposed, variant === 'strict' ? {} : { reuseLibraryPlace: true });
+    if (['chat', 'badBounds', 'extra'].includes(variant)) await assert.rejects(write, { code: 'V3_ENTITY_INVALID' });
+    else assert.equal((await write).status, variant === 'missing' ? 'saved' : ['bounds', 'race'].includes(variant) ? 'reused' : 'conflict');
+    assert.deepEqual(h.backend.records.get(mapKey), { revision: 1, data: variant === 'missing' ? proposed : raw });
+  });
+});
+
+test('实体冲突诊断区分地点与人物，模型错误不冒充后端记录错误', async t => {
+  for (const kind of ['place', 'person', 'model']) await t.test(kind, async () => {
+    const storage = browserStorage(), text = kind === 'place' ? '走进合成客厅。' : '合成人物提醒用户。';
+    const h = harness({ withPlaces: true, modernAnchors: true, initialChat: [assistant(text), user('确认')], failureStorage: storage, utility: options => {
+      if (kind === 'model') throw Object.assign(new Error('合成模型错误'), { code: 'QQJ_RESPONSE_FORMAT' });
+      const { payload } = JSON.parse(options.taskMessages[0].content), source = { source: 'canonicalContent', sourceFloorKey: payload.sourceFloorKey, exactQuote: text };
+      return { jsonData: { summary: text, ...(kind === 'person' ? { people: [{ name: '合成人物' }] } : { locations: [{ name: '合成客厅', change: 'present', ...source }], spatialFacts: { places: [{ key: 'place-mention-1', name: '合成客厅', identity: 'new', ...source }], containments: [], positions: [] } }) } };
+    } });
+    await h.runtime.start(); const floorId = h.runtime.getState().floors[0].floorId;
+    h.backend.setBeforePut(({ key, data, expectedRevision }) => {
+      if (data.recordType === 'entity' && expectedRevision === 0) h.backend.records.set(`chat-${CHAT}/${key}`, { revision: 1, data: { ...structuredClone(data), displayName: '已有另一实体' } });
+    });
+    await h.runtime.extractFloor(floorId, { analyzeState: false });
+    const cold = harness({ withPlaces: true, modernAnchors: true, sharedBackend: h.backend, sharedContext: h.context, failureStorage: storage }); await cold.runtime.start();
+    for (const runtime of [h.runtime, cold.runtime]) {
+      const error = JSON.parse(runtime.copySafeDiagnostic(floorId)).error;
+      if (kind === 'model') { assert.equal(error.failureSource, undefined); assert.equal(error.recordType, undefined); }
+      else { assert.equal(error.recordType, 'entity'); assert.equal(error.entityType, kind); assert.equal(error.failureSource, 'backend'); assert.equal(error.httpStatus, 409); assert.match(error.message, kind === 'place' ? /地点记录与已存记录冲突/u : /人物记录与已存记录冲突/u); }
+    }
+  });
+});

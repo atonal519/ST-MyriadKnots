@@ -427,3 +427,12 @@ test('277后端私有投影只取已有缓存布尔值与有限计数', () => {
   assert.equal(invalid.backend.coreCache.hits, null); assert.equal(invalid.backend.coreCache.available, null);
   assert.doesNotMatch(JSON.stringify(invalid), /SECRET|credentials/);
 });
+
+test('记忆持久化诊断仅保留后端记录类型枚举', () => {
+  const diagnostic = error => projectPrivateRecallDiagnostic({}, null, { memoryState: { lastExtractorError: error } }).memory.lastExtractorError;
+  const value = diagnostic({ code: 'V3_MEMORY_PERSIST_FAILED', failureSource: 'backend', recordType: 'entity', entityType: 'place', displayName: 'SECRET', record: { content: 'SECRET' } });
+  assert.equal(value.recordType, 'entity'); assert.equal(value.entityType, 'place'); assert.equal(value.failureSource, 'backend'); assert.doesNotMatch(JSON.stringify(value), /SECRET/u);
+  assert.equal(diagnostic({ recordType: 'SECRET', entityType: 'SECRET', failureSource: 'backend' }).recordType, undefined);
+  assert.equal(diagnostic({ recordType: 'entity', entityType: 'SECRET', failureSource: 'backend' }).entityType, undefined);
+  assert.equal(diagnostic({ recordType: 'entity', entityType: 'place', failureSource: 'model' }).failureSource, undefined);
+});

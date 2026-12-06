@@ -37,3 +37,9 @@ export function sanitizeTaskMetadata(value) {
     ...Object.fromEntries(['processingPromptFingerprint', 'systemPromptFingerprint'].flatMap(key => /^sha256:[a-f0-9]{64}$/i.test(value?.[key] ?? '') ? [[key, value[key]]] : [])),
   });
 }
+// Only storage type enums may travel with persistence failures, never record data.
+export function recordPersistenceDiagnostic(value) {
+  if (value?.failureSource !== 'backend' || !['entity', 'floorMemory', 'currentState', 'index', 'run', 'checkpoint'].includes(value.recordType)) return {};
+  return { failureSource: 'backend', recordType: value.recordType,
+    ...(value.recordType === 'entity' && ['person', 'place', 'group', 'object', 'organization', 'creature', 'concept', 'unknown'].includes(value.entityType) ? { entityType: value.entityType } : {}) };
+}

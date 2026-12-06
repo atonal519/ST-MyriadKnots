@@ -21,7 +21,7 @@ import { validateFoundationCheckpoint, validateFoundationRoot, validateFoundatio
 import { validateQianshiDelta } from './qianshi-schema.js';
 import { buildExtractorSystemPrompt, buildHighFloorExtractorSystemPrompt, runExtractorRequest, createExtractorEnvelope, inferCanonicalCurrentTime, EXTRACTOR_PROMPT_VERSION, EXTRACTOR_VERSION, QIANSHI_LIFECYCLE_GUIDANCE, QIANSHI_OUTPUT_CAPACITY_GUIDANCE, QIANSHI_LINK_GUIDANCE } from './extractor.js';
 import { collectFloorMemoryEntityIds, collectStateDeltaEntityIds, memorySourceFloorIds, validateEntityRecord, validateFloorMemory } from './memory-schema.js';
-import { sanitizeDiagnosticValue, sanitizeSensitiveText, sanitizeTaskMetadata } from './safe-metadata.js';
+import { recordPersistenceDiagnostic, sanitizeDiagnosticValue, sanitizeSensitiveText, sanitizeTaskMetadata } from './safe-metadata.js';
 import { createCseRuntime } from './cse-runtime.js';
 import { filterReachableDeltas, replayCurrentState } from './cse-engine.js';
 import { validateCseGraph } from './cse-schema.js';
@@ -978,6 +978,7 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
       ...(typeof entry.runId === 'string' ? { runId: entry.runId.slice(0, 80) } : {}),
       ...(typeof entry.name === 'string' ? { name: entry.name.slice(0, 80) } : {}),
       ...(Number.isInteger(entry.httpStatus) ? { httpStatus: entry.httpStatus } : {}),
+      ...recordPersistenceDiagnostic(entry),
     };
   };
   const readAutomationFailureHint = entry => {
@@ -993,6 +994,7 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
     ...(typeof failure.runId === 'string' ? { runId: failure.runId.slice(0, 80) } : {}),
     ...(typeof failure.name === 'string' ? { name: failure.name.slice(0, 80) } : {}),
     ...(Number.isInteger(failure.httpStatus) ? { httpStatus: failure.httpStatus } : {}),
+    ...recordPersistenceDiagnostic(failure),
   });
   const savedFailureMessage = failure => failure ? publicErrorMessage({ code: failure.code, message: failure.lastReason }, { fallback: '记忆处理失败，请重试。' }) : null;
   const readFailureScope = value => {
@@ -1598,7 +1600,7 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
   }
 
   function getDiagnosticState() {
-    const failure = value => value ? Object.fromEntries(['code', 'name', 'phase', 'floorId', 'runId', 'attempts', 'httpStatus', 'count', 'lastFailedAt'].filter(key => value[key] !== undefined).map(key => [key, value[key]]).concat(value.prefixDifference ? [['prefixDifference', safePrefixDifference(value.prefixDifference)]] : [])) : null;
+    const failure = value => value ? { ...recordPersistenceDiagnostic(value), ...Object.fromEntries(['code', 'name', 'phase', 'floorId', 'runId', 'attempts', 'httpStatus', 'count', 'lastFailedAt'].filter(key => value[key] !== undefined).map(key => [key, value[key]]).concat(value.prefixDifference ? [['prefixDifference', safePrefixDifference(value.prefixDifference)]] : [])) } : null;
     const request = requestSnapshot(active?.transportBudget?.diagnostic ?? lastExtractorRequest, active?.transportBudget?.used ?? lastExtractorRequest?.attempts);
     const cse = cseRuntime.getDiagnosticState();
     const saved = failureScopeMatches(reachable?.root) ? failureScope.cseFailures : {};
@@ -1969,7 +1971,7 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
     if (requestedEpoch !== epoch || requestedChatId !== currentHostChatId()) return getState();
     return startHistoricalRebuild();
   }
-  async function persistRecords(records, signal, { concurrency = PREPARED_WRITE_CONCURRENCY, targetStore = store } = {}) {
+  async function persistRecords(records, signal, { concurrency = PREPARED_WRITE_CONCURRENCY, targetStore = store, capturedLibraryPlaceIds = null } = {}) {
     let cursor = 0;
     let firstError = null;
     async function worker() {
@@ -1979,8 +1981,18 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
         cursor += 1;
         try {
           if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
-          const result = await targetStore.putRecord(records[index], { signal });
-          if (!['saved', 'reused'].includes(result.status)) throw errorWith('V3_MEMORY_PERSIST_FAILED', `记忆记录写入失败：${result.status}`);
+          const record = records[index];
+          const result = await targetStore.putRecord(record, { signal,
+            ...(record.recordType === 'entity' && capturedLibraryPlaceIds?.has(record.id) ? { reuseLibraryPlace: true } : {}) });
+          if (!['saved', 'reused'].includes(result.status)) {
+            const detail = recordPersistenceDiagnostic({ failureSource: 'backend', recordType: record.recordType, entityType: record.entityType });
+            const label = detail.recordType === 'entity'
+              ? ({ place: '地点记录', person: '人物记录' }[detail.entityType] ?? '实体记录')
+              : { floorMemory: '楼层摘要', currentState: '人物当前状态', index: '记忆索引', run: '任务记录', checkpoint: '记忆检查点' }[detail.recordType];
+            const conflict = result.status === 'conflict';
+            throw Object.assign(errorWith('V3_MEMORY_PERSIST_FAILED', conflict
+              ? `${label}与已存记录冲突。` : `记忆记录写入失败：${result.status}`), { ...detail, ...(conflict ? { httpStatus: 409 } : {}) });
+          }
         } catch (error) {
           firstError ??= error;
         }
@@ -2725,7 +2737,7 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
     const root = validateFoundationRoot({ ...current.root, capabilities, headCheckpointId: checkpointId, activeStateRefs: currentState ? [currentState.id] : [], indexManifest: { ...emptyManifest(), floor: indexKeys.filter(key => key.includes('-floorOrder-') || key.includes('-fingerprint-')), entity: indexKeys.filter(key => key.includes('-entity-')), reverseRef: indexKeys.filter(key => key.includes('-reverseRef-')) }, updatedAt: rootUpdatedAt }, { expectedChatId: current.root.chatId });
     await validateCseGraph({ root, checkpoint, run, floors: current.floors, floorMemories, entities, indexes, indexKeys, baseline: current.baseline, stateDeltas: provisionalDeltas, currentStates: currentState ? [currentState] : [] });
     if (operation.qianshiRejudge) operation.qianshiRejudgeCommittedReplacements = revisionReplacements;
-    await persistRecords([...newEntities, ...revisionReplacements, ...(currentState ? [currentState] : []), ...indexes], operation.controller.signal, { targetStore: operationStore });
+    await persistRecords([...newEntities, ...revisionReplacements, ...(currentState ? [currentState] : []), ...indexes], operation.controller.signal, { targetStore: operationStore, capturedLibraryPlaceIds: operation.capturedLibraryPlaceIds });
     await persistRecords([run, checkpoint], operation.controller.signal, { concurrency: 1, targetStore: operationStore });
     if ((!operation.pinnedTarget && operation.epoch !== epoch) || operation.controller.signal.aborted) throw errorWith('V3_MEMORY_CANCELLED', '操作已取消。');
     if(operation.qianshiCreate){
@@ -2809,13 +2821,13 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
       transportAttempts: received?.transportAttempts, responseFingerprint: received?.responseFingerprint,
       validationErrors: received?.validationErrors, ...error?.extractorDiagnostics };
     if (details.sessionCandidate) rememberSessionCandidate(operation.floorId, details.sessionCandidate);
-    lastFailure = Object.freeze({ chatId: oldReachable.root.chatId, narrativeGeneration: oldReachable.root.narrativeGeneration, floorId: operation.floorId, runId: operation.runId, phase: 'retryableError', code: String(error?.code ?? 'V3_EXTRACTOR_FAILED').slice(0, 120), httpStatus: Number.isSafeInteger(details.httpStatus ?? error?.httpStatus ?? error?.status) ? (details.httpStatus ?? error.httpStatus ?? error.status) : null, providerError: sanitizeDiagnosticValue(details.providerError ?? error?.providerError ?? null), formatStage: details.formatStage ?? error?.formatStage ?? null, attempts: details.attempts ?? 1, transportAttempts: details.transportAttempts ?? null, validationErrors: sanitizeDiagnosticValue(details.validationErrors ?? []), api: safeApi(details.metadata ?? error?.taskMetadata), message: safeErrorMessage(error?.message) });
+    lastFailure = Object.freeze({ chatId: oldReachable.root.chatId, narrativeGeneration: oldReachable.root.narrativeGeneration, floorId: operation.floorId, runId: operation.runId, phase: 'retryableError', ...recordPersistenceDiagnostic(error), code: String(error?.code ?? 'V3_EXTRACTOR_FAILED').slice(0, 120), httpStatus: Number.isSafeInteger(details.httpStatus ?? error?.httpStatus ?? error?.status) ? (details.httpStatus ?? error.httpStatus ?? error.status) : null, providerError: sanitizeDiagnosticValue(details.providerError ?? error?.providerError ?? null), formatStage: details.formatStage ?? error?.formatStage ?? null, attempts: details.attempts ?? 1, transportAttempts: details.transportAttempts ?? null, validationErrors: sanitizeDiagnosticValue(details.validationErrors ?? []), api: safeApi(details.metadata ?? error?.taskMetadata), message: safeErrorMessage(error?.message) });
     rememberFloorFailure(oldReachable, lastFailure);
     try {
       const nowValue = nowIso(now);
       const stage = ['extracting', 'validating', 'committing'].includes(operation.phase) ? operation.phase : 'extracting';
       // Retry audits use independent immutable run IDs, preserving each failure while linking it to the logical extractor run.
-      const run = validateFoundationRun({ schemaVersion: 3, recordType: 'run', id: newUuid(), chatId: oldReachable.root.chatId, narrativeGeneration: oldReachable.root.narrativeGeneration, parentCheckpointId: oldReachable.root.headCheckpointId, inputSnapshotFingerprint: oldReachable.root.sourceSnapshotFingerprint, mode: 'localReextract', sessionEpoch: operation.epoch, inputFloorIds: [operation.floorId], phase: 'retryableError', completedFloorIds: [], failedItems: [{ floorId: operation.floorId, stage, code: lastFailure.code, retryCount: Math.max(0, lastFailure.attempts - 1) }], preparedRecordRefs: [], diagnostics: { kind: 'extractor', operationRunId: operation.runId, stage, code: lastFailure.code, promptVersion: EXTRACTOR_PROMPT_VERSION, extractorVersion: EXTRACTOR_VERSION, floorId: operation.floorId, responseFingerprint: details.responseFingerprint ?? null, api: lastFailure.api, attempts: lastFailure.attempts, transportAttempts: lastFailure.transportAttempts, httpStatus: lastFailure.httpStatus, providerError: lastFailure.providerError, formatStage: lastFailure.formatStage, validationErrors: lastFailure.validationErrors, preflightTiming: operation.preflightTiming ?? null }, startedAt: operation.startedAt, createdAt: nowValue, updatedAt: nowValue, recordStatus: 'staged', supersedes: null }, { expectedChatId: oldReachable.root.chatId });
+      const run = validateFoundationRun({ schemaVersion: 3, recordType: 'run', id: newUuid(), chatId: oldReachable.root.chatId, narrativeGeneration: oldReachable.root.narrativeGeneration, parentCheckpointId: oldReachable.root.headCheckpointId, inputSnapshotFingerprint: oldReachable.root.sourceSnapshotFingerprint, mode: 'localReextract', sessionEpoch: operation.epoch, inputFloorIds: [operation.floorId], phase: 'retryableError', completedFloorIds: [], failedItems: [{ floorId: operation.floorId, stage, code: lastFailure.code, retryCount: Math.max(0, lastFailure.attempts - 1) }], preparedRecordRefs: [], diagnostics: { kind: 'extractor', operationRunId: operation.runId, stage, code: lastFailure.code, promptVersion: EXTRACTOR_PROMPT_VERSION, extractorVersion: EXTRACTOR_VERSION, floorId: operation.floorId, responseFingerprint: details.responseFingerprint ?? null, api: lastFailure.api, attempts: lastFailure.attempts, transportAttempts: lastFailure.transportAttempts, httpStatus: lastFailure.httpStatus, ...recordPersistenceDiagnostic(lastFailure), providerError: lastFailure.providerError, formatStage: lastFailure.formatStage, validationErrors: lastFailure.validationErrors, preflightTiming: operation.preflightTiming ?? null }, startedAt: operation.startedAt, createdAt: nowValue, updatedAt: nowValue, recordStatus: 'staged', supersedes: null }, { expectedChatId: oldReachable.root.chatId });
       await store.putRecord(run, { signal: operation.controller.signal });
     } catch { /* failure audit is best effort; it must never move root */ }
     notify();
@@ -3107,7 +3119,9 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
       operation.phase = 'committing'; notify();
       if (operation.transportBudget) Object.assign(operation.transportBudget.diagnostic, { phase: 'saving', phaseStartedAt: Date.now() });
       const referenced=collectFloorMemoryEntityIds(replacement);
-      const captured=scopedEntities.filter(entity=>referenced.has(entity.id)&&!source.entities.some(current=>current.id===entity.id));
+      const captured = scopedEntities.filter(entity => referenced.has(entity.id) && !source.entities.some(current => current.id === entity.id));
+      // Scoped identities absent from the source checkpoint came from withCreatedPlaces.
+      operation.capturedLibraryPlaceIds = new Set(captured.filter(entity => entity.entityType === 'place').map(entity => entity.id));
       const newEntityRecords=[...new Map([...result.newEntities,...captured].map(entity=>[entity.id,entity])).values()];
       await commitRevision(operation, { oldReachable: source, replacement, newEntities:newEntityRecords, provenanceEntry: { api: result.metadata, attempts: result.attempts, transportAttempts: result.transportAttempts, responseFingerprint: result.responseFingerprint, extractorVersion: replacement.extractorVersion, promptVersion: EXTRACTOR_PROMPT_VERSION, promptGuidanceFingerprint: `sha256:${await sha256(String(promptGuidanceSnapshot ?? ''))}`, systemPromptFingerprint: result.metadata?.systemPromptFingerprint ?? `sha256:${await sha256((aggregate ? buildHighFloorExtractorSystemPrompt : buildExtractorSystemPrompt)(promptGuidanceSnapshot, processingPromptSnapshot))}`, userIdentityFingerprint: `sha256:${await sha256(JSON.stringify(userIdentity ?? null))}`, semanticInputFingerprint, preflightTiming: operation.preflightTiming, needsReview: result.needsReview, rawFingerprint: sourceRawFingerprint, storyClockSignature: sourceClock.signature }, action: oldMemory ? 'reextract' : 'extract', validationErrors: result.validationErrors });
       summaryCommitted = true;
@@ -3425,7 +3439,7 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
       : failure ? transientFailure?.transportAttempts ?? null : provenanceEntry.transportAttempts ?? null;
     const failureHint = transientFailure ? savedFailure?.runId && savedFailure.runId === transientFailure.runId ? savedFailure : null : savedFailure;
     const error = failure ? { ...(failureHint ?? {}), message: failureHint?.lastReason ?? transientFailure.message,
-      ...(transientFailure ? { code: transientFailure.code, httpStatus: transientFailure.httpStatus ?? null,
+      ...(transientFailure ? { ...recordPersistenceDiagnostic(transientFailure), code: transientFailure.code, httpStatus: transientFailure.httpStatus ?? null,
         providerError: transientFailure.providerError ?? null, formatStage: transientFailure.formatStage,
         validationErrors: transientFailure.validationErrors, message: transientFailure.message, runId: transientFailure.runId } : {}) } : null;
     const evidenceSafe = evidence => ({ ...evidence, quotedText: full ? evidence.quotedText : `[已隐藏原文 · ${evidence.quotedText.length} 字]` });
