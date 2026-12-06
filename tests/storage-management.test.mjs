@@ -89,7 +89,7 @@ function fixture({ oldCount = 3, busy = false, rootChanged = false, rootChatId =
   cacheRootChanged = false, scanFailure = null, stableCount = 10, autoEnabled = false, vectorRuntime = null,
   trashGcSupport = undefined, pluginEnabled = true, trashGcCompletedAt = '', trashGcPages = null, streamRecords = false,
   extraRecords = [], reachableOverride = null, rootHeadCheckpointId = null, settingsStore = null, memoryRuntimeOverride = null,
-  trashGcProgressStore = null, foregroundBusy = false } = {}) {
+  trashGcProgressStore = null, foregroundBusy = false, studioRewriteBusy = false } = {}) {
   let items = [...recordsWithOld(oldCount), ...extraRecords], memoryState = { chatId: CHAT, stableCount, memorySnapshotStatus: 'ready', memorySyncStatus: 'idle' }, isBusy = busy;
   const removes = [], ordinaryRemoves = [], listeners = new Set(), sessionCalls = [];
   const trashGcRequests = [], foregroundListeners = new Set();
@@ -186,6 +186,7 @@ function fixture({ oldCount = 3, busy = false, rootChanged = false, rootChatId =
     isEnabled: () => enabled,
     activitySources: [foregroundActivity],
     isTrashGcForegroundBusy: () => foreground,
+    isStudioRewriteBusy: () => studioRewriteBusy,
     trashGcProgressStore,
     logger: { warn() {} },
   });
@@ -195,6 +196,7 @@ function fixture({ oldCount = 3, busy = false, rootChanged = false, rootChatId =
     trashGcCalls: () => ({ health: trashHealthCalls, collect: trashCollectCalls }),
     trashGcRequests,
     setForegroundBusy(value) { foreground = value; for (const listener of foregroundListeners) listener(); },
+    setStudioRewriteBusy(value) { studioRewriteBusy = value; for (const listener of foregroundListeners) listener(); },
     failNextScan(error) { pendingScanFailure = error; },
     failNextList(error) { listFailure = error; },
     failNextRootRead(error) { rootReadFailure = error; },
@@ -210,6 +212,114 @@ function fixture({ oldCount = 3, busy = false, rootChanged = false, rootChatId =
 };
 }
 const tick = () => new Promise(resolve => setImmediate(resolve));
+
+test('Studio 排队时推迟自动清理；重写结束后仍先等千千结前台记忆', async t => {
+  const f = fixture({ autoEnabled: true, oldCount: 100, studioRewriteBusy: true });
+  t.after(() => f.manager.dispose());
+  await tick();
+  assert.equal(f.manager.getState().autoPending, true);
+  assert.equal(f.counts().fullReads, 0);
+  f.setForegroundBusy(true);
+  f.setStudioRewriteBusy(false);
+  await tick();
+  assert.equal(f.counts().fullReads, 0);
+  assert.equal(f.removes.length, 0);
+  f.setForegroundBusy(false);
+  for (let i = 0; i < 200 && !f.manager.getState().lastResult; i += 1) await tick();
+  assert.equal(f.manager.getState().lastResult?.deletedCount, 100);
+});
+
+test('Studio 入队中止在途自动扫描，重写结束后从有效快照重新检查', async t => {
+  let releaseRead;
+  const heldRead = new Promise(resolve => { releaseRead = resolve; });
+  const f = fixture({ autoEnabled: true, oldCount: 100 });
+  t.after(() => { releaseRead(); f.manager.dispose(); });
+  const read = f.store.readReachable;
+  let scanSignal;
+  f.store.readReachable = async options => {
+    if (!scanSignal) { scanSignal = options?.signal; await heldRead; }
+    return read(options);
+  };
+  await tick();
+  assert.ok(scanSignal);
+  f.setStudioRewriteBusy(true);
+  assert.equal(scanSignal.aborted, true);
+  assert.equal(f.manager.hasStudioBlockingActivity(), false);
+  assert.equal(f.removes.length, 0);
+  f.setStudioRewriteBusy(false);
+  releaseRead();
+  for (let i = 0; i < 200 && !f.manager.getState().lastResult; i += 1) await tick();
+  assert.equal(f.manager.getState().lastResult?.deletedCount, 100);
+});
+
+test('Studio 在锁内核验期间入队，释放保护且尚未删除任何记录', async t => {
+  let releaseRoot;
+  const heldRoot = new Promise(resolve => { releaseRoot = resolve; });
+  const f = fixture({ autoEnabled: true, oldCount: 100 });
+  t.after(() => { releaseRoot(); f.manager.dispose(); });
+  const get = f.client.get;
+  let validating = false;
+  f.client.get = async (...args) => {
+    if (!validating) { validating = true; await heldRoot; }
+    return get(...args);
+  };
+  for (let i = 0; i < 200 && !validating; i += 1) await tick();
+  assert.equal(validating, true);
+  assert.equal(f.session.getState().status, 'suspended');
+  f.setStudioRewriteBusy(true);
+  releaseRoot();
+  for (let i = 0; i < 200 && !f.manager.getState().autoPending; i += 1) await tick();
+  assert.equal(f.session.getState().status, 'ready');
+  assert.equal(f.manager.hasStudioBlockingActivity(), false);
+  assert.equal(f.removes.length, 0);
+});
+
+test('Studio 在删除期间等待保护释放，删除后的统计复扫并行', async t => {
+  let releaseDelete, releaseRefresh;
+  const heldDelete = new Promise(resolve => { releaseDelete = resolve; });
+  const heldRefresh = new Promise(resolve => { releaseRefresh = resolve; });
+  const f = fixture({ autoEnabled: true, oldCount: 100, async removeHook(recordId, _revision, records) {
+    await heldDelete;
+    if (recordId === `v3-run-${oldId(0)}`) records.splice(records.findIndex(record => record.recordId === recordId), 1);
+  } });
+  t.after(() => { releaseDelete(); releaseRefresh(); f.manager.dispose(); });
+  const list = f.client.list;
+  let refreshing = false;
+  f.client.list = async (...args) => {
+    if (f.removes.length === 100) { refreshing = true; await heldRefresh; }
+    return list(...args);
+  };
+  for (let i = 0; i < 200 && !f.removes.length; i += 1) await tick();
+  assert.ok(f.removes.length);
+  f.setStudioRewriteBusy(true);
+  assert.equal(f.manager.hasStudioBlockingActivity(), true);
+  assert.equal(f.session.getState().status, 'suspended');
+  releaseDelete();
+  for (let i = 0; i < 200 && !refreshing; i += 1) await tick();
+  assert.equal(refreshing, true);
+  assert.equal(f.session.getState().status, 'ready');
+  assert.equal(f.manager.getActivityState().phase, 'scanning');
+  assert.equal(f.manager.hasStudioBlockingActivity(), false);
+  releaseRefresh();
+  for (let i = 0; i < 200 && !f.manager.getState().lastResult; i += 1) await tick();
+  assert.equal(f.manager.getState().lastResult?.deletedCount, 99);
+  assert.equal(f.manager.getState().lastResult?.convergedCount, 1);
+});
+
+test('自动清理在原根全部确删后更新统计，不再读取整档；手动刷新仍读取真实数据', async t => {
+  const f = fixture({ autoEnabled: true, oldCount: 100 });
+  t.after(() => f.manager.dispose());
+  for (let i = 0; i < 200 && !f.manager.getState().lastResult; i += 1) await tick();
+  const state = f.manager.getState();
+  assert.equal(state.lastResult?.deletedCount, 100);
+  assert.equal(state.lastResult?.remainingCount, 0);
+  assert.equal(state.stats?.total.count, f.records().length);
+  assert.deepEqual(state.stats?.cleanup, { count: 0, bytes: 0 });
+  assert.equal(f.counts().listCalls, 1);
+  const refreshed = await f.manager.scan();
+  assert.deepEqual(refreshed.stats, state.stats);
+  assert.equal(f.counts().listCalls, 2);
+});
 
 test('切聊天时即使没有请求新统计，activity也取消旧手动扫描', async () => {
   const f = fixture(), otherId = 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee';
@@ -1083,8 +1193,8 @@ test('自动清理阶段异常不登记扫描失败节点，同节点仍可重�
   assert.equal(f.counts().fullReads, 2);
   const retriedCleanup = waitForOperationSettled(f.manager);
   f.setStableCount(20);
-  assert.equal(await retriedCleanup, true, '同节点重新扫描、清理与复扫应完成');
-  assert.equal(f.counts().fullReads, 4, '重试完整扫描并完成清理后还会复扫统计');
+  assert.equal(await retriedCleanup, true, '同节点重新扫描及清理应完成');
+  assert.equal(f.counts().fullReads, 3, '重试扫描和全部确删后直接更新统计');
   assert.equal(f.settingsValue.storageAutoCleanupProgress[CHAT], 20);
 });
 

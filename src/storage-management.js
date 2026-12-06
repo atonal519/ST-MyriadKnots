@@ -211,6 +211,7 @@ export function createStorageManagement({
   activitySources = [],
   isBusy = () => false,
   isTrashGcForegroundBusy = () => false,
+  isStudioRewriteBusy = () => false,
   trashGcProgressStore = null,
   isEnabled = () => true,
   logger = console,
@@ -260,12 +261,18 @@ export function createStorageManagement({
     try { return Boolean(isBusy()); }
     catch { return true; }
   };
+  const foregroundStorageBusy = () => {
+    try { return Boolean(isTrashGcForegroundBusy()); }
+    catch { return true; }
+  };
+  const automaticCleanupBusy = () => workBusy() || foregroundStorageBusy() || isStudioRewriteBusy();
+  const operationPhase = () => operation?.refreshing ? 'scanning' : operation?.kind ?? null;
   const scopedState = () => {
     let identity = null;
     try { identity = currentIdentity(); } catch { /* current chat may still be preparing */ }
     const sameChat = identity?.chatId && resultState.chatId === identity.chatId;
     return Object.freeze({
-      status: operation && inCurrentHost(operation.identity) ? operation.kind : sameChat ? resultState.status : 'idle',
+      status: operation && inCurrentHost(operation.identity) ? operationPhase() : sameChat ? resultState.status : 'idle',
       chatId: sameChat ? resultState.chatId : identity?.chatId ?? null,
       stats: sameChat && resultState.stats ? clone(resultState.stats) : null,
       lastResult: sameChat && resultState.lastResult ? clone(resultState.lastResult) : null,
@@ -478,15 +485,21 @@ export function createStorageManagement({
     return { deletedCount, convergedCount, error: firstError };
   }
 
-  async function cleanFromSnapshot(identity, snapshot, { automatic = false } = {}) {
+  async function cleanFromSnapshot(current, snapshot, { automatic = false } = {}) {
+    const { identity } = current;
     if (snapshot.status !== 'ready') return { status: snapshot.status, deletedCount: 0, convergedCount: 0, remainingCount: 0, automatic };
     if (!snapshot.candidates.length) return { status: 'completed', deletedCount: 0, convergedCount: 0, remainingCount: 0, automatic };
-    if (inCurrentHost(identity) && workBusy()) throw errorWith('QQJ_STORAGE_BUSY', '当前正在生成或处理千千结任务，请等待完成后再清理。');
+    if (inCurrentHost(identity) && (automatic ? automaticCleanupBusy() : workBusy())) {
+      throw errorWith('QQJ_STORAGE_BUSY', '当前正在生成或处理千千结任务，请等待完成后再清理。');
+    }
     let suspended = false, removed = null, lockedRootChanged = false, maintenanceError = null, releaseError = null;
     try {
       if (inCurrentHost(identity)) { session.suspend(identity.chatId); suspended = true; }
       const before = await readRootUnderMaintenance(identity);
       if (!rootMatches(before, snapshot.anchor)) throw errorWith('QQJ_STORAGE_ROOT_CHANGED', '当前版本已在扫描后变化，本次没有删除；请刷新统计后重试。');
+      if (automatic && inCurrentHost(identity) && isStudioRewriteBusy()) {
+        throw errorWith('QQJ_STORAGE_BUSY', '等待 Studio 重写完成后再清理。');
+      }
       removed = await removeCandidates(identity, snapshot.candidates);
       try {
         const after = await readRootUnderMaintenance(identity);
@@ -499,10 +512,15 @@ export function createStorageManagement({
         catch (error) { releaseError = error; }
       }
     }
-    if (!removed) throw maintenanceError ?? releaseError ?? errorWith('QQJ_STORAGE_CLEANUP_FAILED', '清理没有开始。');
+    if (!removed) throw releaseError ?? maintenanceError ?? errorWith('QQJ_STORAGE_CLEANUP_FAILED', '清理没有开始。');
+    const allDeleted = automatic && suspended && !lockedRootChanged && !removed.error && !maintenanceError && !releaseError
+      && removed.deletedCount === snapshot.candidates.length;
     let refreshed = null, refreshError = null;
     if (releaseError) refreshError = releaseError;
-    else {
+    else if (!allDeleted) {
+      // The protection has been released. The remaining work only reads statistics.
+      current.refreshing = true;
+      notify();
       try { refreshed = await scanSnapshot(identity); }
       catch (error) { refreshError = error; }
     }
@@ -513,7 +531,14 @@ export function createStorageManagement({
     const status = error ? 'partial' : rootChanged ? 'stale' : 'completed';
     const result = Object.freeze({ status, deletedCount: removed.deletedCount, convergedCount: removed.convergedCount, remainingCount, automatic,
       error, rootChanged });
-    setResult(identity, { status: refreshed?.status ?? 'error', stats: refreshed?.stats ?? snapshot.stats, error: result.error, lastResult: result });
+    const stats = allDeleted ? {
+      ...snapshot.stats,
+      total: { count: snapshot.stats.total.count - snapshot.stats.cleanup.count, bytes: snapshot.stats.total.bytes - snapshot.stats.cleanup.bytes },
+      cleanup: { count: 0, bytes: 0 },
+      breakdown: { ...snapshot.stats.breakdown, cleanup: emptyBreakdown() },
+    } : refreshed?.stats ?? snapshot.stats;
+    setResult(identity, { status: allDeleted ? 'ready' : refreshed?.status ?? 'error', stats, error: result.error, lastResult: result });
+    // A result calculated from deletions is for display only; future cleanup uses a fresh scan.
     rememberAutomaticSnapshot(identity, refreshed, currentStableCount(identity));
     return result;
   }
@@ -529,7 +554,7 @@ export function createStorageManagement({
     current.promise = (async () => {
       const snapshot = await scanSnapshot(identity);
       if (snapshot.status === 'ready' && snapshot.candidates.length === 0) rememberAutomaticSnapshot(identity, snapshot, stableCount);
-      return cleanFromSnapshot(identity, snapshot, { automatic });
+      return cleanFromSnapshot(current, snapshot, { automatic });
     })().catch(error => {
       if (inCurrentHost(identity)) setResult(identity, { status: resultState.stats ? 'ready' : 'error', error, lastResult: null });
       throw error;
@@ -578,9 +603,7 @@ export function createStorageManagement({
     trashGcProgressStore?.save({ version: 1, completedAt, progress });
   const trashGcPaused = (automatic, starting = false) => {
     if (disposed || workBusy() || ((!starting || automatic) && !isEnabled?.())) return true;
-    if (!automatic) return false;
-    try { return Boolean(isTrashGcForegroundBusy()); }
-    catch { return true; }
+    return automatic && foregroundStorageBusy();
   };
 
   function pendTrashGc(automatic) {
@@ -730,11 +753,14 @@ export function createStorageManagement({
       return;
     }
     if (memory.stableCount - previous < AUTO_FLOOR_INTERVAL) return;
-    if (workBusy() || operation) { setResult(identity, { autoPending: true }); return; }
+    if (automaticCleanupBusy() || operation) { setResult(identity, { autoPending: true }); return; }
     const targetStableCount = memory.stableCount;
     setResult(identity, { autoPending: false });
+    const controller = new AbortController();
+    const { signal } = controller;
+    let yielded = false;
     automaticCheck = (async () => {
-      const current = { kind: 'scanning', identity, promise: null };
+      const current = { kind: 'scanning', identity, promise: null, automatic: true, controller };
       operation = current; notify();
       current.promise = (async () => {
         const reusable = await takeReusableAutomaticSnapshot(identity, targetStableCount);
@@ -748,9 +774,9 @@ export function createStorageManagement({
         }
         let snapshot = reusable.snapshot;
         if (!snapshot) {
-          try { snapshot = await scanSnapshot(identity); }
+          try { snapshot = await scanSnapshot(identity, { signal }); }
           catch (error) {
-            if (inCurrentHost(identity) && !['QQJ_STORAGE_ROOT_CHANGED', 'QQJ_STORAGE_ROOT_IDENTITY_MISMATCH', 'QQJ_STORAGE_CHAT_CHANGED'].includes(error?.code)) {
+            if (!signal.aborted && inCurrentHost(identity) && !['QQJ_STORAGE_ROOT_CHANGED', 'QQJ_STORAGE_ROOT_IDENTITY_MISMATCH', 'QQJ_STORAGE_CHAT_CHANGED'].includes(error?.code)) {
               try {
                 const rootAnchor = await currentRootAnchor(identity);
                 automaticAttempts.set(identity.chatId, { stableCount: targetStableCount, rootAnchor });
@@ -759,10 +785,11 @@ export function createStorageManagement({
             throw error;
           }
         }
+        signal.throwIfAborted();
         if (snapshot.status !== 'ready') return false;
         if (snapshot.stats.cleanup.count >= STORAGE_AUTO_RECORD_THRESHOLD || snapshot.stats.cleanup.bytes >= STORAGE_AUTO_BYTE_THRESHOLD) {
           current.kind = 'cleaning'; notify();
-          await cleanFromSnapshot(identity, snapshot, { automatic: true });
+          await cleanFromSnapshot(current, snapshot, { automatic: true });
         } else setResult(identity, { status: 'ready', stats: snapshot.stats, error: null, lastResult: null });
         return true;
       })();
@@ -772,21 +799,28 @@ export function createStorageManagement({
           updateProgress(identity.chatId, targetStableCount);
           automaticAttempts.delete(identity.chatId);
         }
-      } catch (error) {
-        throw error;
       } finally {
         if (operation === current) operation = null;
         notify();
       }
     })().catch(error => {
-      if (inCurrentHost(identity)) setResult(identity, { autoPending: ['QQJ_STORAGE_BUSY', 'QQJ_STORAGE_ROOT_CHANGED'].includes(error?.code), error });
+      if (signal.aborted || error?.code === 'QQJ_STORAGE_BUSY') {
+        yielded = true;
+        if (inCurrentHost(identity)) setResult(identity, { autoPending: true });
+        return;
+      }
+      if (inCurrentHost(identity)) setResult(identity, { autoPending: error?.code === 'QQJ_STORAGE_ROOT_CHANGED', error });
       try { logger?.warn?.('[qianqianjie] 自动存储清理检查未完成', { code: error?.code ?? error?.name ?? 'QQJ_STORAGE_AUTO_FAILED' }); } catch { /* diagnostics only */ }
-    }).finally(() => { automaticCheck = null; notify(); });
+    }).finally(() => { automaticCheck = null; notify(); if (yielded) scheduleAutomatic(); });
   }
   const scheduleAutomatic = () => { void Promise.resolve().then(checkAutomatic); };
   const activity = () => {
-    if (operation?.kind === 'scanning' && operation.controller && !hostMatches(operation.identity)) {
-      operation.controller.abort(errorWith('QQJ_STORAGE_CHAT_CHANGED', '当前聊天已经变化，已停止旧聊天的存储统计。'));
+    if (operation?.kind === 'scanning' && operation.controller) {
+      if (!hostMatches(operation.identity)) {
+        operation.controller.abort(errorWith('QQJ_STORAGE_CHAT_CHANGED', '当前聊天已经变化，已停止旧聊天的存储统计。'));
+      } else if (operation.automatic && isStudioRewriteBusy()) {
+        operation.controller.abort(errorWith('QQJ_STORAGE_BUSY', '等待 Studio 重写完成后再清理。'));
+      }
     }
     notify(); scheduleAutomatic();
   };
@@ -812,8 +846,10 @@ export function createStorageManagement({
     setAutoEnabled,
     getActivityState: () => operation?.kind === 'trashGc'
       ? { busy: true, phase: 'trashGc', scanned: trashGcState.scanned, deleted: trashGcState.deleted }
-      : { busy: Boolean(operation), phase: operation?.kind ?? null },
-    hasStudioBlockingActivity: () => Boolean(operation && operation.kind !== 'trashGc'),
+      : { busy: Boolean(operation), phase: operationPhase() },
+    hasStudioBlockingActivity: () => Boolean(operation && !operation.refreshing
+      && (operation.kind === 'cleaning' || (operation.kind === 'scanning'
+        && !(operation.automatic && operation.controller.signal.aborted)))),
     getState: scopedState,
     subscribe(listener) { if (typeof listener !== 'function') throw new TypeError('存储管理 listener 无效'); subscribers.add(listener); return () => subscribers.delete(listener); },
     dispose() { disposed = true; for (const unsubscribe of unsubscribers) unsubscribe(); subscribers.clear(); },

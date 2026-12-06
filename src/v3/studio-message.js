@@ -27,6 +27,11 @@ export function studioFeedbackTailIndex(chat, endIndex = (chat?.length ?? 0) - 1
 
 export const hasStudioFeedbackTail = (chat, endIndex) => studioFeedbackTailIndex(chat, endIndex) >= 0;
 
+export function studioUsesPreparedRecall(chat, type) {
+  try { return globalThis[STUDIO_RUNTIME]?.usesPreparedKnotsRecall?.(chat, type) === true; }
+  catch { return false; }
+}
+
 export function isStudioPendingOutput(chat, messageIndex) {
   const message = chat?.[messageIndex];
   if (message?.is_user !== false || message.is_system === true) return false;

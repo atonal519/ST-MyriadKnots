@@ -3262,6 +3262,53 @@ test('Studio independent feedback does not replace the real recall user or write
   assert.equal(h.runtime.getState().lastRecall?.generationType, 'swipe');
 });
 
+test('Studio 同楼重写只读本轮有效回执，原生重写与临时修改意见均不重新召回', async () => {
+  let selections = 0;
+  const h = createRuntimeHarness({ prequel: '钟楼一带的前情。', selector: (...args) => {
+    selections += 1;
+    return selectRecall(...args);
+  } });
+  h.handlers.get('generation-started')('normal');
+  await h.runtime.intercept(h.chat, 12000, null, 'normal');
+  const prepared = h.runtime.getPromptSnapshot();
+  const receipt = h.userMessage.extra?.[RECALL_RECEIPT_KEY];
+  assert.ok(receipt?.injectionText);
+  const draft = { is_user: false, is_system: false, mes: '本轮首稿。' };
+  h.chat.push(draft);
+  h.handlers.get('generation-ended')();
+  const target = { chat: h.chat, messageId: h.chat.length - 1, message: draft };
+  const saves = h.saves, promptCount = h.prompts.length;
+  assert.deepEqual(await h.runtime.readStudioRewriteRecall(target), {
+    recallText: receipt.injectionText, prequelText: prepared?.prequel.text ?? '', depth: 2,
+  });
+  const runtimeKey = Symbol.for('st.auto-rewrite-studio.runtime');
+  const previous = globalThis[runtimeKey];
+  globalThis[runtimeKey] = { usesPreparedKnotsRecall: (chat, type) => chat === h.chat && [undefined, 'swipe'].includes(type) };
+  try {
+    h.handlers.get('generation-started')('swipe');
+    await h.runtime.intercept(h.chat, 12000, null, 'swipe');
+    h.handlers.get('generation-ended')();
+  } finally {
+    if (previous === undefined) delete globalThis[runtimeKey];
+    else globalThis[runtimeKey] = previous;
+  }
+  const feedback = { is_user: true, is_system: false, mes: '临时修改意见',
+    extra: { auto_rewrite_temporary: { id: 'rewrite-proof', sourceIndex: target.messageId, kind: 'studio-feedback' } } };
+  h.chat.push(feedback);
+  await h.runtime.intercept(h.chat, 12000, null, 'normal');
+  assert.equal(selections, 1);
+  assert.equal(h.saves, saves);
+  assert.equal(h.prompts.length, promptCount);
+  assert.equal(h.userMessage.extra[RECALL_RECEIPT_KEY], receipt);
+  assert.equal(feedback.extra[RECALL_RECEIPT_KEY], undefined);
+  h.chat.pop();
+  assert.equal(await h.runtime.readStudioRewriteRecall({ ...target, chat: [...h.chat] }), null);
+  h.runtime.invalidate('chatChanged');
+  assert.equal((await h.runtime.readStudioRewriteRecall(target))?.recallText, receipt.injectionText);
+  h.userMessage.mes = '换成另一件事。';
+  assert.equal(await h.runtime.readStudioRewriteRecall(target), null);
+});
+
 async function partialBindingFixture() {
   const messages = ['钟楼第一件旧事。', '他们定的是旧酒店。', '钟楼第三件旧事。'].map(mes => ({ is_user: false, is_system: false, is_hidden: true, mes }));
   const scanned = await scanAssistantCandidates(messages, { chatId: CHAT });

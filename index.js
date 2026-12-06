@@ -499,10 +499,19 @@ const chatMemoryManagement = createChatMemoryManagement({
   isMainGenerationActive: isMemoryWorkBlocked,
 });
 const trashGcProgressStore = createTauriTrashGcProgressStore();
+const studioRewriteActivity = {
+  subscribeActivity(listener) {
+    const event = 'auto-rewrite-studio:rewrite-activity';
+    globalThis.addEventListener?.(event, listener);
+    return () => globalThis.removeEventListener?.(event, listener);
+  },
+};
 const storageManagement = createStorageManagement({
   trashGcProgressStore,
   isTrashGcForegroundBusy: () => Boolean(trashGcProgressStore && (session.getActivityState().busy
     || foundationRuntime.hasStudioBlockingActivity() || v3MemoryRuntime.hasForegroundStorageActivity())),
+  isStudioRewriteBusy: () => Boolean(globalThis.__TAURITAVERN__ &&
+    globalThis[Symbol.for('st.auto-rewrite-studio.runtime')]?.hasRewriteWork?.(contextProvider().chat)),
   client: backendClient,
   store: foundationStore,
   session,
@@ -511,7 +520,7 @@ const storageManagement = createStorageManagement({
   memoryRuntime: v3MemoryRuntime,
   foundationRuntime,
   vectorRuntime: vectorIndex,
-  activitySources: [session, vectorIndex, foundationRuntime, v3RecallRuntime, peopleWorkspaceRuntime, timeRuntime, chatMemoryManagement],
+  activitySources: [session, vectorIndex, foundationRuntime, v3RecallRuntime, peopleWorkspaceRuntime, timeRuntime, chatMemoryManagement, studioRewriteActivity],
   isEnabled: () => settings.isEnabled(),
   isBusy: () => {
     const memory = v3MemoryRuntime.getActivityState(), management = chatMemoryManagement.getState();

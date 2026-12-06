@@ -270,6 +270,10 @@ export function createPublicMemoryBridge({ session, store, hostAdapter, foundati
     try { return studioRewriteBlocker(target); }
     catch { return '千千结暂时无法核对当前记忆任务，请稍候。'; }
   }
+  function readStudioRewriteRecall(target) {
+    if (localStatus().status !== 'ready') return null;
+    return recallRuntime?.readStudioRewriteRecall?.(target) ?? null;
+  }
   const localStatus = () => {
     if (!enabled()) return frozen({ status: 'disabled', message: '千千结当前已关闭。' });
     const state = session.getState();
@@ -497,7 +501,7 @@ export function createPublicMemoryBridge({ session, store, hostAdapter, foundati
       return frozen({ status: 'error', message: publicErrorMessage(error, { fallback: '千千结人物记忆读取失败。' }), identity: status.identity, anchor: null, routerText: '', actors: [], coverage: { partial: false, selectedCharacters: 0, maxCharacters: 0 } });
     }
   }
-  return frozen({ schemaVersion: 1, kind: 'qqj-public-memory-bridge', getStatus: localStatus, getReadiness, subscribeReadiness, getStudioRewriteBlocker, readMemory, getPromptSnapshot, getSnapshot, getPeopleSnapshot, getPeopleAvatars, readWorldInfo, readContext });
+  return frozen({ schemaVersion: 1, kind: 'qqj-public-memory-bridge', getStatus: localStatus, getReadiness, subscribeReadiness, getStudioRewriteBlocker, readStudioRewriteRecall, readMemory, getPromptSnapshot, getSnapshot, getPeopleSnapshot, getPeopleAvatars, readWorldInfo, readContext });
 }
 
 export function installPublicMemoryBridge({ globalRef = globalThis, ...options } = {}) {

@@ -91,7 +91,7 @@
 
 ## 安装
 
-TT 联用试用可在独立数据目录的「安装扩展」中填写仓库 `https://github.com/kaelisvespera/ST-MyriadKnots.git`，新装时分支填 `main`。已安装 `tt-studio-trial` 的用户可继续在原分支检查更新。正文重写 Studio 使用仓库 `https://github.com/qiyuebuyuan1993/SillyTavern-Auto-Rewrite-Studio.git` 的 `tt-rewrite-review` 分支（`7fcf2f4` 或更新的联用提交）。
+TT 联用试用可在独立数据目录的「安装扩展」中填写仓库 `https://github.com/kaelisvespera/ST-MyriadKnots.git`，新装时分支填 `main`。已安装 `tt-studio-trial` 的用户可继续在原分支检查更新。正文重写 Studio 使用 TT 联用维护仓库 `https://github.com/qiyuebuyuan1993/SillyTavern-Auto-Rewrite-Studio` 的 `main` 分支。
 
 ### TauriTavern 2.2.0
 
