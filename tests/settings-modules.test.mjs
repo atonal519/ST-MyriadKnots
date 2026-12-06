@@ -485,3 +485,22 @@ test('讯飞提示先开启再测试，地址未授权说明和取消后的再�
   assert.equal(testButton.disabled, false); await testButton.fire('click');
   assert.equal(result.textContent, '连接成功'); assert.equal(requests, 2); dispose();
 });
+
+test('向量续建在核对、复用、新算及失败取消时显示已保存与可继续', () => {
+  const settings = createSettingsStore({ extensionSettings: {}, save: () => {} }); settings.update({ vectorEnabled: true, vectorKey: 'test' });
+  let listener;
+  let state = { status: 'building', active: true, completed: 48, total: 1049, buildDiagnostic: { reusedChunks: 48, newChunks: 0, completedChunks: 48, totalChunks: 1049 } };
+  const vectorIndex = { getState: () => state, subscribe: fn => { listener = fn; return () => {}; } };
+  const view = createVectorApiSettings({ settings, vectorIndex, documentRef });
+  const progress = view.node.find(n => n.className.includes('qqj-vector-progress'));
+  assert.match(progress.textContent, /核对.*48\/1049.*本轮复用 48.*新算 0/u);
+  state = { ...state, status: 'error', active: false, error: '余额不足。' }; listener();
+  assert.match(progress.textContent, /余额不足.*本轮已核对 48\/1049.*可继续/u);
+  state = { ...state, status: 'idle', error: '索引建立已取消。', buildDiagnostic: { ...state.buildDiagnostic, status: 'cancelled' } }; listener();
+  assert.match(progress.textContent, /已取消.*本轮已核对 48\/1049.*可继续/u);
+  state = { ...state, status: 'building', active: true, error: null, completed: 32, total: 40, buildDiagnostic: { reusedChunks: 17, newChunks: 15, completedChunks: 32, totalChunks: 40 } }; listener();
+  assert.match(progress.textContent, /本轮复用 17.*新算 15/u);
+  state = { ...state, status: 'error', active: false, error: '来源已变化，请重新建立索引。', buildDiagnostic: { ...state.buildDiagnostic, errorCode: 'VECTOR_SOURCE_CHANGED' } }; listener();
+  assert.doesNotMatch(progress.textContent, /可继续/u, '过期来源不能冒充当前可继续的片段');
+  view.dispose();
+});

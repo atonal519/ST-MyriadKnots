@@ -240,7 +240,7 @@ test('迁移年表保留全局覆盖，并单列只处理当前聊天的千事�
     rootRevision: 1, floors, floorMemories, entities: [], migrationDescriptor: { frozenFloorIds: frozenFloors.map(value => value.id), floorOrigins: [], carriedAliases: [] } });
   assert.equal(snapshot.coverage.eligibleFloors, 3605, '公开总计仍包含导入历史');
   assert.equal(snapshot.coverage.pendingFloors, 3602, '公开待处理总计保持原语义');
-  assert.deepEqual(snapshot.coverage.processable, { eligibleFloors: 3, readyFloors: 1, emptyFloors: 1, completeFloors: 2,
+  assert.deepEqual(snapshot.coverage.processable, { eligibleFloors: 3, readyFloors: 1, emptyFloors: 1, completeFloors: 2, associationReviewFloors: 0,
     partialFloors: 0, pendingFloors: 1, degradedFloors: 0, unavailableFloors: 0, frozenFloors: 3602 }, '补齐统计仅含当前聊天楼');
   assert.equal(snapshot.events.length, 2, '既存冻结事件和当前事件都在公开年表');
   const archivedEvent = snapshot.events.find(event => event.sourceFloorId === frozenFloors[0].id);
@@ -300,9 +300,11 @@ test('progress 不能把一次性旧事件升级成事项，context 与先后端
   const invalid = await compileQianshiDelta({ floor: second, now: NOW, candidateBindings: [candidate], packet: { qianshi: { events: [
     { key: 'followup', title: '旧信后续', description: '又提到那封旧信', status: 'occurred', links: [{ candidateKey: candidate.key, kind: 'progress' }] },
   ], order: [] } } });
-  assert.equal(invalid.status, 'pending', '只有无效 progress 时不生成一个看似成功的新线');
-  assert.equal(invalid.events.length, 0);
-  assert.match(invalid.reason, /一次性记录当作持续事项/u);
+  assert.equal(invalid.status, 'partial', '坏关联不推进事项，场景保留供定向复核');
+  assert.equal(invalid.events.length, 1);
+  assert.equal(invalid.events[0].updatesMatter, false); assert.equal(invalid.events[0].matterId, null);
+  assert.equal(invalid.associationReviewRequired, true);
+  assert.match(invalid.reason, /一次性事件不能接续为事项/u);
 
   const context = await compileQianshiDelta({ floor: second, now: NOW, candidateBindings: [candidate], packet: { qianshi: { events: [
     { key: 'context', title: '旧信补充', description: '补充说明那封旧信的来源', status: 'occurred', links: [{ candidateKey: candidate.key, kind: 'context' }] },
@@ -375,9 +377,10 @@ test('历史候选池能以命名空间 singleton 读取旧一次性事件供 co
   const progress = await compileQianshiDelta({ floor: next, now: NOW, candidateBindings: candidates.bindings, packet: { qianshi: { events: [
     { key: 'progress', title: '旧信进展', description: '把收到旧信视作持续事项进展', status: 'occurred', links: [{ candidateKey, kind: 'progress' }] },
   ], order: [] } } });
-  assert.equal(progress.status, 'pending', '无效 progress link 不自动降级为新事项');
-  assert.equal(progress.events.length, 0);
-  assert.match(progress.reason, /一次性记录当作持续事项/u);
+  assert.equal(progress.status, 'partial', '坏关联保场景且不自动降级为新事项');
+  assert.equal(progress.events.length, 1); assert.equal(progress.events[0].matterId, null);
+  assert.equal(progress.events[0].updatesMatter, false); assert.equal(progress.associationReviewRequired, true);
+  assert.match(progress.reason, /一次性事件不能接续为事项/u);
 });
 
 test('新千事忽略重要输入，旧存档字段仍可读但不进入派生图或公开快照', async () => {
@@ -1984,7 +1987,7 @@ test('模型关联字段别名统一保留接续与背景含义，错误引用�
   assert.equal(context.relations.filter(r => r.type === 'progress').length, 0, '背景别名不能误作接续');
   for (const link of [{ target: 'candidate-missing', type: 'progress' }, { to: 'record-1', type: 'progress' }, { target: 'candidate-1', type: 'nonsense' }]) {
     const invalid = await compile(link);
-    assert.equal(invalid.status, 'pending');assert.equal(invalid.events.length, 0, '无效引用或类型必须拒绝，不能静默开新线');
+    { assert.equal(invalid.status, 'partial'); assert.equal(invalid.events.length, 1); assert.equal(invalid.events[0].matterId, null); assert.equal(invalid.events[0].updatesMatter, false); assert.equal(invalid.associationReviewRequired, true); }
   }
 });
 

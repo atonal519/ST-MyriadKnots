@@ -21,8 +21,9 @@ import { normalizeLocationReference } from './location-reference.js';
 import { compileIdentityFacts, identityFactBindings, identityFactsForPrompt, identityFactsText, sameIdentityFacts } from './identity-brief.js';
 
 export const EXTRACTOR_SCHEMA_VERSION = 3;
-export const EXTRACTOR_PROMPT_VERSION = 'qqj-v3-extractor-prompt-69';
-export const EXTRACTOR_VERSION = `${EXTRACTOR_PROMPT_VERSION}/schema-${EXTRACTOR_SCHEMA_VERSION}/semantic-compiler-38`;
+export const EXTRACTOR_PROMPT_VERSION = 'qqj-v3-extractor-prompt-70';
+export const EXTRACTOR_VERSION = `${EXTRACTOR_PROMPT_VERSION}/schema-${EXTRACTOR_SCHEMA_VERSION}/semantic-compiler-39`;
+export const QIANSHI_LINK_GUIDANCE = '同一场景影响多个旧事项时，场景只记一条，links 逐项填写各自判断：{"candidateKey":"candidate-1","kind":"progress","description":"该事项本楼实际进展及剩余目标","status":"inProgress","following":true}。每个 progress 都独立给 description、status、following；status 判断该候选整件事，局部已做但整体仍有剩余目标用 inProgress，可另填 actionStatus=completed。不得把场景 completed 复制给全部事项。仅相关、回忆或背景用 kind=context，无须状态，也不改变候选状态。逐项核对正文已兑现或取消的候选，即使本楼换了说法、结果附带在其他动作中，也按实际证据链接并给独立结果；证据不足保留未决，不按词语重复或时间经过认定完成。';
 export const QIANSHI_OUTPUT_CAPACITY_GUIDANCE = '每个千事保存单元最多输出 160 条事件、320 条不同有效关系，每条事件最多 40 位人物；order 不要重复关系。';
 const PERSON_ALIAS_DESCRIPTION = '人物只收可长期复用的姓名、昵称或稳定称谓；不收代词、指示词及一次性外貌或身份描述。';
 const NAME_KIND = { type: 'string', enum: ['temporary', 'stable', 'named'] };
@@ -111,6 +112,10 @@ export const EXTRACTOR_RESPONSE_SCHEMA = Object.freeze({
         links: { type: 'array', items: { type: 'object', properties: {
           candidateKey: { type: 'string', description: '只可复制 payload.qianshiCandidates 中的 candidate-N' },
           kind: { type: 'string', enum: ['progress', 'context'] },
+          description: { type: 'string', description: '仅此候选的实际进展、完成依据或剩余目标。' },
+          status: { type: 'string', enum: ['planned', 'inProgress', 'completed', 'cancelled', 'occurred', 'unknown'] },
+          actionStatus: { type: 'string', enum: ['planned', 'inProgress', 'completed', 'cancelled', 'occurred', 'unknown'] },
+          following: { type: 'boolean' },
         } } },
       } } },
       order: { type: 'array', maxItems: 320, items: { type: 'object', properties: {
@@ -152,7 +157,7 @@ export const EXTRACTOR_FIXED_CONTRACT = `${RECALL_KNOWLEDGE_GUIDANCE}\nsummary�
 7. knowledge 用于正文明确呈现的观察或事实：subject 是事实关联的人物（无明确人物可留空），kind 区分身体、伤势、物品、环境、情境或其他；某人得知了什么应写 informationTransfers，只属于人物内心的内容应写 privateThoughts。cseSignals 只记录正文支持的人物情绪、边界、冲突/和解、脆弱、信任/背叛、重复模式、关系定义或持续状况等状态信号，不要把普通剧情事实都改写成状态信号。
 8. exactQuotes 仅在措辞本身有后续核对或复用价值、且原句出现在 canonicalContent 或 precedingUserInput 时填写，如暗号、不可改写的条款或关键数字。普通寒暄、催复、拌嘴和群聊不因是原话就保留；信息重要但措辞无需复用时，按其他字段概述。无合适原句返回 []；whyPreserve 写具体价值，不写“原话”或“群聊原文”。对象形式可填写 exactText、kind、speaker、whyPreserve、source；能确认说话人时写 speaker，不能确认不要猜；同一句出现在不同来源时必须写 source。openLoops 的每项包含 description 和可选 owners，用于确实尚未解决且影响后续的目标、疑问或风险；已经完成的事项不要继续列为未决。
 9. summary 中保留的关键事实若适用于 events、actions、knowledge、informationTransfers、privateThoughts、commitments、openLoops 或 cseSignals，应进入相应字段；exactQuotes 仅按第8条的选择标准填写。相关字段有正文依据时充分记录；无内容时可留空，不要凑数或编造。
-10. 每楼必须检查并返回 qianshi；确无事件增量时返回 events:[] 与合法 order:[]。qianshi 独立于 summary、普通 events、eventFragments 等字段，不能因其他字段已记录材料而省略应记的千事。一次性新事实、具体互动引起的明确关系反应或边界可记为 matter=false；计划、持续推进或需要跟踪的事项按 matter=true 和有效 progress 合同记录。新计划、事项的实质推进、完成、取消和其他关键变化仍须记录。按对后续叙事有用的事件单位整理，不逐动作拆分；同一 sourceFloorKey（来源楼）的同一场景中，同一事项的连续动作合并；不得跨 sourceFloorKey 合并不同来源楼的事件；没有新增事实、关系变化或事项进展的重复日常不另立事件，也不要求每楼至少有一条。object 只填写对后续叙事有用的具体物品，多个物品用“、”分隔；人物写入 people，地点或建筑及事件主题应在相应正文事件信息中表达，不要混入 object，也不要凭空补物品；没有合适物品时 object 写 null。相同物品或相似标题不代表同一事项。candidateType=matter 且指向真实持续事项的候选才可用于 progress；candidateType=event 是一次性事件，只能用于 context 或先后关系端点。正文明确推进旧事项或按下述生命周期规则调整其跟进时，在 links 中复制对应 candidate-N 并写 kind=progress；倒叙补充、回忆或只补充背景写 kind=context。每个事件最多关联一个旧事项候选（links 中最多一个 candidateKey）；同一叙事影响多个旧事项时，按事项分别写成独立事件，每个事件只链接对应的一个候选。无效 progress 必须留作部分错误，不能默默降级为 context 或新事项。跨来源楼判断是否接续同一事项时，必须有明确目标、承诺、进展关系或跟进调整依据；同一人物、同一天或相似主题不足以认定接续。没有任何真实关联证据时独立记录；只有正文明确相关但不推进旧事项时才用 context，不要猜测续接。storyTime 是事件在故事中发生的时间，scheduledTime 是约定、预计或到期时间，两者不可混写。order 必须使用对象数组，例如 [{"before":"event-1","after":"event-2","certainty":"explicit"}]；before 与 after 只能逐字复制本次 qianshi.events[].key 的 event-N，或在确实指向单一明确旧事件时复制 payload.qianshiCandidates 的 candidate-N；不能填写事件标题或描述。order 只写正文或可靠时间锚明确支持的先后关系；未知、同日但先后不明或不可比较时不输出。不要输出因果、矛盾等未授权知识图谱关系。
+10. 每楼必须检查并返回 qianshi；确无事件增量时返回 events:[] 与合法 order:[]。qianshi 独立于 summary、普通 events、eventFragments 等字段，不能因其他字段已记录材料而省略应记的千事。一次性新事实、具体互动引起的明确关系反应或边界可记为 matter=false；计划、持续推进或需要跟踪的事项按 matter=true 和有效 progress 合同记录。新计划、事项的实质推进、完成、取消和其他关键变化仍须记录。按对后续叙事有用的事件单位整理，不逐动作拆分；同一 sourceFloorKey（来源楼）的同一场景中，同一事项的连续动作合并；不得跨 sourceFloorKey 合并不同来源楼的事件；没有新增事实、关系变化或事项进展的重复日常不另立事件，也不要求每楼至少有一条。object 只填写对后续叙事有用的具体物品，多个物品用“、”分隔；人物写入 people，地点或建筑及事件主题应在相应正文事件信息中表达，不要混入 object，也不要凭空补物品；没有合适物品时 object 写 null。相同物品或相似标题不代表同一事项。candidateType=matter 且指向真实持续事项的候选才可用于 progress；candidateType=event 是一次性事件，只能用于 context 或先后关系端点。正文明确推进旧事项或按下述生命周期规则调整其跟进时，在 links 中复制对应 candidate-N 并写 kind=progress；倒叙补充、回忆或只补充背景写 kind=context。${QIANSHI_LINK_GUIDANCE}无效 progress 必须留作部分错误，不能默默降级为 context 或新事项。跨来源楼判断是否接续同一事项时，必须有明确目标、承诺、进展关系或跟进调整依据；同一人物、同一天或相似主题不足以认定接续。没有任何真实关联证据时独立记录；只有正文明确相关但不推进旧事项时才用 context，不要猜测续接。storyTime 是事件在故事中发生的时间，scheduledTime 是约定、预计或到期时间，两者不可混写。order 必须使用对象数组，例如 [{"before":"event-1","after":"event-2","certainty":"explicit"}]；before 与 after 只能逐字复制本次 qianshi.events[].key 的 event-N，或在确实指向单一明确旧事件时复制 payload.qianshiCandidates 的 candidate-N；不能填写事件标题或描述。order 只写正文或可靠时间锚明确支持的先后关系；未知、同日但先后不明或不可比较时不输出。不要输出因果、矛盾等未授权知识图谱关系。
 
 ${QIANSHI_LIFECYCLE_GUIDANCE}
 

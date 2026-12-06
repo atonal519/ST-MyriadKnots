@@ -845,3 +845,16 @@ test('显式批写等待能力期间取消后不再发送保存请求', async ()
   await new Promise(resolve => setImmediate(resolve)); controller.abort(); release();
   await assert.rejects(saving, error => error.name === 'AbortError'); assert.equal(health, 1); assert.equal(writes, 0);
 });
+
+test('listRecordIds只返回轻量目录，旧后端不回退到全量记录', async () => {
+  for (const supported of [true, false]) {
+    const calls = [];
+    const client = createBackendClient({ fetchImpl: async url => {
+      calls.push(url);
+      if (url.endsWith('/v1/health')) return Response.json(batchHealth({ recordIdList: supported }));
+      assert.match(url, /\/record-ids\//); return Response.json(['qqj-vector-shard-test', 'v3-root']);
+    } });
+    assert.deepEqual(await client.listRecordIds('chat-x'), supported ? ['qqj-vector-shard-test', 'v3-root'] : null);
+    assert.equal(calls.length, supported ? 2 : 1);
+  }
+});

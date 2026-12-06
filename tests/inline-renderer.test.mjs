@@ -2327,3 +2327,10 @@ test('无可用记忆快照时不冒称正在读取或当前楼没有保存记�
   assert.doesNotMatch(projection.summary, /正在读取|没有这楼/u);
   assert.equal(projection.busy, true, '状态不可用时保留原编辑锁定');
 });
+
+test('稳定但尚未登记的楼内提示指向刷新登记，不误报前楼未确认', () => {
+  const result = projectInlineMemoryFloor({ memorySnapshotStatus: 'ready', floors: [],
+    unregisteredCandidates: [{ assistantSeq: 2, messageIndex: 6, reason: 'pendingRegistration' }] }, 6);
+  assert.equal(result.statusText, '等待登记楼层'); assert.match(result.summary, /已符合稳定条件.*刷新状态/);
+  assert.doesNotMatch(result.summary, /前面.*尚未确认/); assert.equal(result.canExtract, false);
+});

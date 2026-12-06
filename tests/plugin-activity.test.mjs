@@ -51,3 +51,11 @@ test('身份准备真实Promise开始亮灯，失败后自然熄灯，新聊天�
   assert.equal(activity.getState().busy, false);
   activity.dispose();
 });
+
+test('真实索引核对阶段显示单目标楼号，多目标只显示核对索引', () => {
+  let value = { busy: true, phase: 'checkingIndexes', messageIndex: 18 };
+  const source = createActivitySignal(() => value), activity = createPluginActivity([source]);
+  assert.equal(activity.getState().copy, '正在核对第 18 楼的楼层索引');
+  value = { busy: true, phase: 'checkingIndexes' }; source.notifyActivity();
+  assert.equal(activity.getState().copy, '正在核对楼层索引'); activity.dispose();
+});

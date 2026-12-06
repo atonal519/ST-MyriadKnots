@@ -19,7 +19,7 @@ import { buildFoundationIndexes } from './foundation-runtime.js';
 import { createCheckpointInputFingerprints, deterministicUuid, scanAssistantCandidates } from './foundation-domain.js';
 import { validateFoundationCheckpoint, validateFoundationRoot, validateFoundationRun, V3_INDEX_LAYOUT_FLOOR_ORDER } from './foundation-schema.js';
 import { validateQianshiDelta } from './qianshi-schema.js';
-import { buildExtractorSystemPrompt, buildHighFloorExtractorSystemPrompt, runExtractorRequest, createExtractorEnvelope, inferCanonicalCurrentTime, EXTRACTOR_PROMPT_VERSION, EXTRACTOR_VERSION, QIANSHI_LIFECYCLE_GUIDANCE, QIANSHI_OUTPUT_CAPACITY_GUIDANCE } from './extractor.js';
+import { buildExtractorSystemPrompt, buildHighFloorExtractorSystemPrompt, runExtractorRequest, createExtractorEnvelope, inferCanonicalCurrentTime, EXTRACTOR_PROMPT_VERSION, EXTRACTOR_VERSION, QIANSHI_LIFECYCLE_GUIDANCE, QIANSHI_OUTPUT_CAPACITY_GUIDANCE, QIANSHI_LINK_GUIDANCE } from './extractor.js';
 import { collectFloorMemoryEntityIds, collectStateDeltaEntityIds, memorySourceFloorIds, validateEntityRecord, validateFloorMemory } from './memory-schema.js';
 import { sanitizeDiagnosticValue, sanitizeSensitiveText, sanitizeTaskMetadata } from './safe-metadata.js';
 import { createCseRuntime } from './cse-runtime.js';
@@ -47,13 +47,13 @@ const EVENTS = Object.freeze(['CHAT_CHANGED', 'CHAT_RENAMED', 'MESSAGE_SENT', 'M
 const HISTORY_MUTATION_EVENTS = new Set(['MESSAGE_EDITED', 'MESSAGE_DELETED', 'MESSAGE_SWIPED', 'MESSAGE_SWIPE_DELETED']);
 const MANUAL_HISTORY_REASON = 'manualHistoricalRebuild';
 const MANUAL_CSE_REBUILD_REASON = 'manualCseRebuild';
-const QIANSHI_HISTORY_SYSTEM_PROMPT = `你是“千千结”的千事历史提取器。只输出 JSON：{"floors":[{"floorKey":"floor-N","qianshi":{"events":[],"order":[]}}]}。每个输入 floorKey 恰好返回一次；每楼必须检查并返回 qianshi，确无事件增量时返回空 events 和 order。qianshi 独立于 summary、普通 events、eventFragments 等字段，不因其他字段已记录材料而省略应记事件；matter=false 不表示没有事件增量。每个 qianshi.order 必须是对象数组，例如 [{"before":"event-1","after":"event-2","certainty":"explicit"}]；只写材料明确支持的先后关系，引用键沿用本楼和候选键合同。顶层 qianshiCandidates 是本批共享候选池，每楼只能使用其 qianshiCandidateKeys 列出的键。候选 candidateType=event 表示一次性事件，只能用于 context 或先后关系端点；只有持续事项候选才能用于 progress。每个事件正文必须放在 description 字段，事件对象示例：{"key":"event-1","title":"事件标题","description":"事件正文","status":"occurred","matter":false}；不得用 chatSummary 等自造字段替代 description。每个事件最多关联一个旧事项候选（links 中最多一个 candidateKey）；同一叙事影响多个旧事项时，按事项分别写成独立事件，每个事件只链接对应的一个候选。按对后续叙事有用的事件单位整理，不按每个动作逐条拆分；同一场景同一事项的连续动作合成一件完整事件。新计划、事项实质推进、完成、取消和关键变化仍须记录。只有计划、持续事项 matter=true；带来新事实或变化的一次性事件可为 matter=false。object 只填写对后续叙事有用的具体物品，多个物品用“、”分隔；人物写入 people，地点或建筑及事件主题应在相应事件正文信息中表达，不要混入 object，也不要凭空补物品；没有合适物品时 object 写 null。links 使用 candidateKey 和 kind=progress|context，倒叙补证必须用 context。跨来源楼判断是否推进同一具体目标或承诺，必须有明确进展证据；同一人物、同一天或相似主题不足以认定接续。没有真实关联证据时独立记录；仅当正文明确相关但不推进旧事项时才用 context。禁止把无效 progress 默默降级为 context。可让后楼引用同批更早楼事件，candidateKey 写“更早floorKey:该事件key”，不得跨 floorKey 合并事件来源。storyTime 是发生时间，scheduledTime 是预计时间；材料已有故事年份或纪年时必须保留，只有月日或相对时间时不得猜当前故事年或现实年份。不得改写摘要，不得输出人物资料。`;
+const QIANSHI_HISTORY_SYSTEM_PROMPT = `你是“千千结”的千事历史提取器。只输出 JSON：{"floors":[{"floorKey":"floor-N","qianshi":{"events":[],"order":[]}}]}。每个输入 floorKey 恰好返回一次；每楼必须检查并返回 qianshi，确无事件增量时返回空 events 和 order。qianshi 独立于 summary、普通 events、eventFragments 等字段，不因其他字段已记录材料而省略应记事件；matter=false 不表示没有事件增量。每个 qianshi.order 必须是对象数组，例如 [{"before":"event-1","after":"event-2","certainty":"explicit"}]；只写材料明确支持的先后关系，引用键沿用本楼和候选键合同。顶层 qianshiCandidates 是本批共享候选池，每楼只能使用其 qianshiCandidateKeys 列出的键。候选 candidateType=event 表示一次性事件，只能用于 context 或先后关系端点；只有持续事项候选才能用于 progress。每个事件正文必须放在 description 字段，事件对象示例：{"key":"event-1","title":"事件标题","description":"事件正文","status":"occurred","matter":false}；不得用 chatSummary 等自造字段替代 description。${QIANSHI_LINK_GUIDANCE}按对后续叙事有用的事件单位整理，不按每个动作逐条拆分；同一场景同一事项的连续动作合成一件完整事件。新计划、事项实质推进、完成、取消和关键变化仍须记录。只有计划、持续事项 matter=true；带来新事实或变化的一次性事件可为 matter=false。object 只填写对后续叙事有用的具体物品，多个物品用“、”分隔；人物写入 people，地点或建筑及事件主题应在相应事件正文信息中表达，不要混入 object，也不要凭空补物品；没有合适物品时 object 写 null。links 使用 candidateKey 和 kind=progress|context，倒叙补证必须用 context。跨来源楼判断是否推进同一具体目标或承诺，必须有明确进展证据；同一人物、同一天或相似主题不足以认定接续。没有真实关联证据时独立记录；仅当正文明确相关但不推进旧事项时才用 context。禁止把无效 progress 默默降级为 context。可让后楼引用同批更早楼事件，candidateKey 写“更早floorKey:该事件key”，不得跨 floorKey 合并事件来源。storyTime 是发生时间，scheduledTime 是预计时间；材料已有故事年份或纪年时必须保留，只有月日或相对时间时不得猜当前故事年或现实年份。不得改写摘要，不得输出人物资料。`;
 // 新请求只说明规范输出；等价旧字段仍由既有编译器兼容，不迁移旧存档。
 const QIANSHI_REJUDGE_SYSTEM_PROMPT = `你是“千千结”的已存千事重判器。重判现有事件的归线关系、整线状态与动作状态；仅可补充原楼材料明确发生但旧记录漏记的事件，不改写原事件事实，不因重新措辞新增重复记录。逐楼检查原文，不因摘要、普通事件或片段已记录材料而省略应记千事；一次性新事实或互动变化可记为 matter=false，计划与持续事项仍按 matter/progress 合同记录，不把实质进展当成一次性事件；无新增事实或进展的重复日常不另立事件。
 只输出 JSON，存在旧记录时审阅表必须非空且逐键齐全。结构示例：{"floors":[{"floorKey":"floor-3","qianshi":{"recordDecisions":[{"key":"record-1","status":"inProgress","actionStatus":"completed","matter":true,"following":false,"links":[]}]}}]}。示例仅说明字段，判断值必须依据实际材料，不照抄示例值。
-每个输入 floorKey 恰好返回一次。每楼 requiredRecordKeys 是必须审阅的旧键全集；recordDecisions 必须按这些键逐条填写，数量和键一一对应，即使无变化也完整返回判断，空表、缺条或只返回新事件均不算审阅完成。旧记录事实字段 title、description、object、people、storyTime、scheduledTime 不必重传，程序逐字保留。preserveLine=true 表示仍有范围外引用；保原归线时填 keepLine:true，照常填写 status、actionStatus 和跟进判断，matter、links 可省略，由程序保原归线与进展端点。不要改接别的事项或改为一次性事件。keepLine 只表示本次保留归线，不创建人工标记。
+每个输入 floorKey 恰好返回一次。每楼 requiredRecordKeys 是必须审阅的旧键全集；recordDecisions 必须按这些键逐条填写，数量和键一一对应，即使无变化也完整返回判断，空表、缺条或只返回新事件均不算审阅完成。旧记录事实字段 title、description、object、people、storyTime、scheduledTime 不必重传，程序逐字保留。preserveLine=true 表示归线受人工决定、事项影响归属或范围外引用约束；保原归线时填 keepLine:true，照常填写 status、actionStatus 和跟进判断，matter、links 可省略，由程序保原归线与进展端点。不要改接别的事项或改为一次性事件。keepLine 只表示本次保留归线，不创建人工标记。
 确有原楼明确漏记事件时另写 newEvents，key 仅用 event-N，并写 title、description 和有依据的时间；没有漏记可省略 newEvents。recordDecisions 仅用 record-N，newEvents 不得冒充旧记录。无新增事实或进展的重复日常不另立事件，不因措辞变化生成重复事件。顶层 qianshiCandidates 是共享池，qianshiCandidateKeys列出本楼优先相关候选。共享池其他编号仅在确属本楼之前已存在的同一稳定事项或事件时可用，不按标题猜身份，不选本楼或未来来源。后楼还可精确引用本批已审阅前楼的 record-N 或新 event-N，例如 floor-3:record-1；不得引用本楼或未来楼，不输出“更早”二字或 floorKey 占位字。按前楼本次新判理解归线和状态。
-除明确 keepLine:true 的受约束旧记录外，每条记录必须输出 status（本条进展后的整线状态）、actionStatus（局部动作状态）、matter 与 links。links 使用 [{"candidateKey":"candidate-1","kind":"progress"}]；每个事件最多关联一个旧事项候选（links 中最多一个 candidateKey）。同一叙事影响多个旧事项时，新增漏记事件按事项分别记录，不能把一个 record-N 复制成多条。只有正文明确表明这条记录推进同一具体目标、承诺或持续事项时才用本楼允许候选或具体前楼事件键的 progress；同一人物、同一天或相似主题不足以认定接续。没有真实关联证据时独立记录；仅当正文明确相关但不推进旧事项时才用 context，不能借 context 把记录归入该线。candidateType=event 只可 context 或作为先后关系端点。无链接且 matter=true 表示独立持续事项，matter=false 表示一次性事件。
+除明确 keepLine:true 的受约束旧记录外，每条记录必须输出 status（本条进展后的整线状态）、actionStatus（局部动作状态）、matter 与 links。links 使用 [{"candidateKey":"candidate-1","kind":"progress"}]；${QIANSHI_LINK_GUIDANCE} 不能把一个 record-N 复制成多条。已有 narrativeRecordKey 的影响记录只判断其原事项；同场已提供 effectRecordKeys 的场景记录保留一次性叙事，逐事项判断在对应影响记录中填写，不重复新增影响。只有正文明确表明这条记录推进同一具体目标、承诺或持续事项时才用本楼允许候选或具体前楼事件键的 progress；同一人物、同一天或相似主题不足以认定接续。没有真实关联证据时独立记录；仅当正文明确相关但不推进旧事项时才用 context，不能借 context 把记录归入该线。candidateType=event 只可 context 或作为先后关系端点。无链接且 matter=true 表示独立持续事项，matter=false 表示一次性事件。
 order 必须使用对象数组，例如 [{"before":"record-1","after":"event-1","certainty":"explicit"}]；引用只用本楼 record-N/event-N、明确指向单一旧事件的 candidate-N 或具体前楼键 floor-3:record-1。certainty 只用 explicit（材料明示）或 strong（可靠时间锚支持）；先后未知、同日不明或不可比较时不输出。不生成因果等其他关系。
 人工修订是权威材料，保留人工保护；不得输出或创建人工覆盖标记。不要输出摘要、CSE、人物资料或非千事字段。`;
 // 历史补齐和已存重判都明确要求规范状态；共用编译器另行兼容模型的等价表达。
@@ -127,7 +127,7 @@ const isolateSummaryBindings = (memory, invalid, preserveQianshi) => {
 const qianshiEventSemanticSignature = event => JSON.stringify({ id: event.id, matterId: event.matterId, updatesMatter: event.updatesMatter,
   title: event.title, description: event.description, status: event.status, actionStatus: event.actionStatus ?? null, ...(typeof event.following === 'boolean' ? { following: event.following } : {}), storyTime: event.storyTime,
   scheduledTime: event.scheduledTime, people: event.people, object: event.object, sourceFloorId: event.sourceFloorId,
-  continuesFromEventIds: event.continuesFromEventIds });
+  continuesFromEventIds: event.continuesFromEventIds, narrativeEventId: event.narrativeEventId ?? null });
 const PREPARED_WRITE_CONCURRENCY = 4;
 const MEMORY_REBASE_ATTEMPTS = 2;
 const STALE_MEMORY_CODES = new Set(['V3_MEMORY_STALE', 'V3_MEMORY_CANCELLED', 'V3_MEMORY_PREFIX_CHANGED']);
@@ -499,6 +499,8 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
   let awaitingFoundation = false;
   let foundationReload = null;
   let refreshInFlight = null;
+  let syncRevision = 0;
+  const refreshIsCurrent = () => refreshInFlight?.epoch === epoch && refreshInFlight?.chatId === currentHostChatId();
   let memorySnapshotStatus = 'unavailable';
   let memorySyncStatus = 'idle';
   let memorySyncError = null;
@@ -1204,7 +1206,7 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
       return true;
     } catch (error) {
       if (expectedEpoch === epoch && currentHostChatId() === value.root.chatId) {
-        lastFailure = Object.freeze({ floorId: error?.floorId ?? null, runId: null, phase: 'anchor', code: error?.code ?? 'V3_MESSAGE_ANCHOR_SAVE_FAILED', message: safeErrorMessage(error?.message ?? '摘要已保存，但消息标识尚未持久化；刷新可重试，无需重新摘要。'),
+        lastFailure = Object.freeze({ chatId: value.root.chatId, narrativeGeneration: value.root.narrativeGeneration, floorId: error?.floorId ?? null, runId: null, phase: 'anchor', code: error?.code ?? 'V3_MESSAGE_ANCHOR_SAVE_FAILED', message: safeErrorMessage(error?.message ?? '摘要已保存，但消息标识尚未持久化；刷新可重试，无需重新摘要。'),
           ...(['assistantSeq', 'messageIndex', 'markerStatus', 'bindingIssue', 'rawFingerprintMatches', 'canonicalFingerprintMatches']
             .filter(key => error?.[key] !== undefined).reduce((details, key) => ({ ...details, [key]: error[key] }), {})) });
       }
@@ -1551,19 +1553,21 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
   }
 
   const projectActivityState = (foundation, cse, stableCount) => {
+    const refreshing = refreshIsCurrent();
     const workPhase = workRun?.kind === 'auto' && !active
       ? (cse.activeCse ? 'analyzingCse' : workRun.phase === 'extracting' ? 'syncing' : workRun.phase) : workRun?.phase;
     return Object.freeze({
-      status: workRun || active || cse.activeCse ? 'running' : foundation.status,
+      status: workRun || active || cse.activeCse || refreshing ? 'running' : foundation.status,
       chatId: foundation.chatId,
+      lastError: refreshing ? null : foundation.lastError,
       memorySnapshotStatus,
-      memorySyncStatus,
-      memorySyncError,
+      memorySyncStatus: refreshing ? 'syncing' : memorySyncStatus,
+      memorySyncError: refreshing ? null : memorySyncError,
       stableCount,
-      busy: Boolean(workRun || active || cse.activeCse || qianshiHistoryRun || preparingQianshi || memorySyncStatus === 'syncing'),
-      phase: workPhase ?? active?.phase ?? cse.activeCse?.phase ?? (qianshiHistoryRun ? qianshiHistoryState.mode === 'rejudge' ? 'qianshiRejudge' : 'qianshiHistory' : preparingQianshi ? 'preparing' : memorySyncStatus === 'syncing' ? 'syncing' : null),
+      busy: Boolean(refreshing || workRun || active || cse.activeCse || qianshiHistoryRun || preparingQianshi || memorySyncStatus === 'syncing'),
+      phase: workPhase ?? active?.phase ?? cse.activeCse?.phase ?? (qianshiHistoryRun ? qianshiHistoryState.mode === 'rejudge' ? 'qianshiRejudge' : 'qianshiHistory' : preparingQianshi ? 'preparing' : refreshing || memorySyncStatus === 'syncing' ? 'syncing' : null),
       mainGenerationActive: mainGenerationActive(),
-      memoryWorkBusy: workRun !== null,
+      memoryWorkBusy: workRun !== null || refreshing,
       activeMemoryWork: workRun ? Object.freeze({ kind: workRun.kind, reason: workRun.reason, phase: workPhase, floorIds: Object.freeze([...workRun.floorIds]) }) : null,
       activeExtraction: active ? Object.freeze({ floorId: active.floorId, floorIds: Object.freeze([...(active.floorIds ?? [active.floorId])].filter(Boolean)), runId: active.runId, phase: active.phase }) : null,
       extractorRequest: requestSnapshot(active?.transportBudget?.diagnostic ?? lastExtractorRequest, active?.transportBudget?.used ?? lastExtractorRequest?.attempts),
@@ -1624,16 +1628,16 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
     }
     return next;
   }
-  async function synchronizeMemoryView(source, expectedEpoch, { readOnlyReview = false, skipSavedAnchors = false, skipCoverage = false } = {}) {
+  async function synchronizeMemoryView(source, expectedEpoch, { readOnlyReview = false, skipSavedAnchors = false, skipCoverage = false, revision = syncRevision } = {}) {
     let syncFailure = null;
     const steps = [() => cseRuntime.load(source),
       ...(!readOnlyReview && !skipSavedAnchors ? [() => ensureSavedAnchors(source, expectedEpoch)] : []),
       ...(!skipCoverage ? [() => refreshCoverage(expectedEpoch)] : [])];
     for (const step of steps) {
-      if (expectedEpoch !== epoch || reachable !== source) return false;
+      if (expectedEpoch !== epoch || reachable !== source || revision !== syncRevision) return false;
       try { await step(); } catch (error) { syncFailure ??= error; }
     }
-    if (expectedEpoch !== epoch || reachable !== source) return false;
+    if (expectedEpoch !== epoch || reachable !== source || revision !== syncRevision) return false;
     if (syncFailure) {
       memorySyncStatus = 'error';
       memorySyncError = Object.freeze({ code: syncFailure?.code ?? 'V3_MEMORY_SYNC_FAILED', message: safeErrorMessage(syncFailure?.message) });
@@ -1722,14 +1726,15 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
       backgroundSyncKey = null;
       return getState();
     }
+    const revision = ++syncRevision;
     backgroundSyncKey = syncKey;
     const source = nextReachable;
     const settlement = Promise.resolve().then(async () => {
-      const synchronized = await synchronizeMemoryView(source, expectedEpoch, { readOnlyReview, skipSavedAnchors, skipCoverage });
+      const synchronized = await synchronizeMemoryView(source, expectedEpoch, { readOnlyReview, skipSavedAnchors, skipCoverage, revision });
       if (synchronized && !readOnlyReview && hasAutomaticCatchupWork() && lastAutoRun?.status === 'caughtUp'
         && lastAutomaticInputKey !== currentInputKey()) void scheduleAutomation('postBoundaryCatchup');
     }).catch(error => {
-      if (expectedEpoch !== epoch || reachable !== source) return;
+      if (expectedEpoch !== epoch || reachable !== source || revision !== syncRevision) return;
       memorySyncStatus = 'error';
       memorySyncError = Object.freeze({ code: error?.code ?? 'V3_MEMORY_SYNC_FAILED', message: safeErrorMessage(error?.message) });
       if (!lastFailure || ['load', 'foundation'].includes(lastFailure.phase)) {
@@ -1829,30 +1834,52 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
       { skipSavedAnchors: recoverTailDeletion && !retryRecoveredAnchors });
   }
   function refreshStatus(options = {}) {
-    const preferCached = options.preferCached === true;
     const expectedEpoch = epoch;
     const expectedChatId = currentHostChatId();
+    const requested = { preferCached: options.preferCached === true, recoverTailDeletion: options.recoverTailDeletion === true, reconcileFoundation: options.reconcileFoundation === true };
+    let targetKey = expectedChatId;
+    try {
+      const host = hostAdapter.snapshot(), context = host.context ?? {};
+      targetKey = JSON.stringify([expectedChatId, String(host.chatId ?? ''),
+        String(context.characters?.[context.characterId]?.avatar ?? ''), String(context.userAvatar ?? '')]);
+    } catch { /* identity readiness is handled by the ordinary refresh path */ }
+    let configurationKey = null;
+    if (requested.recoverTailDeletion && requested.reconcileFoundation) {
+      try { configurationKey = JSON.stringify(sanitizerOptions()); } catch { /* the recovery path reports unavailable configuration */ }
+    }
+    const prior = refreshInFlight;
+    const sameScope = prior?.epoch === expectedEpoch && prior?.chatId === expectedChatId;
+    if (sameScope && prior.targetKey === targetKey
+      && (!(requested.recoverTailDeletion && requested.reconcileFoundation) || prior.configurationKey === configurationKey) && (!prior.options.preferCached || requested.preferCached)
+      && (prior.options.recoverTailDeletion || !requested.recoverTailDeletion)
+      && (prior.options.reconcileFoundation || !requested.reconcileFoundation)) return prior.promise;
     let recoveryTarget = null;
-    if (options.recoverTailDeletion === true && options.reconcileFoundation === true || options.preferCached === false) {
-      try { recoveryTarget = foundationRuntime.captureOrphanRecoveryTarget?.() ?? null; }
-      catch { recoveryTarget = null; }
+    if (requested.recoverTailDeletion && requested.reconcileFoundation || options.preferCached === false) {
+      try { recoveryTarget = foundationRuntime.captureOrphanRecoveryTarget?.() ?? null; } catch { /* ordinary reads can proceed without a fixed target */ }
     }
-    const sameScope = refreshInFlight?.epoch === expectedEpoch && refreshInFlight?.chatId === expectedChatId;
-    if (refreshInFlight && sameScope) {
-      if (options.recoverTailDeletion === true || options.reconcileFoundation === true && refreshInFlight.reconcileFoundation !== true || !preferCached && refreshInFlight.preferCached) {
-        const predecessor = refreshInFlight.promise;
-        const fresh = predecessor.then(() => performRefreshStatus({ ...options, preferCached: false }, expectedEpoch, expectedChatId, recoveryTarget));
-        const entry = { preferCached: false, reconcileFoundation: options.reconcileFoundation === true, epoch: expectedEpoch, chatId: expectedChatId, promise: null };
-        entry.promise = fresh.finally(() => { if (refreshInFlight === entry) refreshInFlight = null; });
-        refreshInFlight = entry;
-        return entry.promise;
+    const entry = { options: requested, epoch: expectedEpoch, chatId: expectedChatId, targetKey, configurationKey, promise: null };
+    // A newer refresh owns the visible synchronization state through its final projection.
+    if (requested.recoverTailDeletion || requested.reconcileFoundation) { ++syncRevision; backgroundSyncKey = null; }
+    const pending = (sameScope ? prior.promise.catch(() => {}) : Promise.resolve()).then(async () => {
+      try {
+        await performRefreshStatus(requested, expectedEpoch, expectedChatId, recoveryTarget);
+        const settlement = backgroundSync;
+        if ((requested.recoverTailDeletion || requested.reconcileFoundation) && expectedEpoch === epoch && expectedChatId === currentHostChatId() && settlement) await settlement;
+      } catch (error) {
+        if (expectedEpoch === epoch && expectedChatId === currentHostChatId()) {
+          memorySyncStatus = 'error';
+          memorySyncError = Object.freeze({ code: error?.code ?? 'V3_MEMORY_SYNC_FAILED', message: safeErrorMessage(error?.message) });
+          if (!reachable) memorySnapshotStatus = 'error';
+        }
       }
-      return refreshInFlight.promise;
-    }
-    const pendingRefresh = Promise.resolve().then(() => performRefreshStatus(options, expectedEpoch, expectedChatId, recoveryTarget));
-    const entry = { preferCached, reconcileFoundation: options.reconcileFoundation === true, epoch: expectedEpoch, chatId: expectedChatId, promise: null };
-    entry.promise = pendingRefresh.finally(() => { if (refreshInFlight === entry) refreshInFlight = null; });
+    });
+    entry.promise = pending.then(() => {
+      if (refreshInFlight === entry) { refreshInFlight = null; notify(); }
+      return getState();
+    });
     refreshInFlight = entry;
+    if (lastFailure?.floorId === null && ['load', 'foundation'].includes(lastFailure.phase)) lastFailure = null;
+    notify();
     return entry.promise;
   }
   async function prepareCurrent({ preferCached = true, rootResult = null, allowRefresh = true, reuseInFlight = false } = {}) {
@@ -2782,7 +2809,7 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
       transportAttempts: received?.transportAttempts, responseFingerprint: received?.responseFingerprint,
       validationErrors: received?.validationErrors, ...error?.extractorDiagnostics };
     if (details.sessionCandidate) rememberSessionCandidate(operation.floorId, details.sessionCandidate);
-    lastFailure = Object.freeze({ floorId: operation.floorId, runId: operation.runId, phase: 'retryableError', code: String(error?.code ?? 'V3_EXTRACTOR_FAILED').slice(0, 120), httpStatus: Number.isSafeInteger(details.httpStatus ?? error?.httpStatus ?? error?.status) ? (details.httpStatus ?? error.httpStatus ?? error.status) : null, providerError: sanitizeDiagnosticValue(details.providerError ?? error?.providerError ?? null), formatStage: details.formatStage ?? error?.formatStage ?? null, attempts: details.attempts ?? 1, transportAttempts: details.transportAttempts ?? null, validationErrors: sanitizeDiagnosticValue(details.validationErrors ?? []), api: safeApi(details.metadata ?? error?.taskMetadata), message: safeErrorMessage(error?.message) });
+    lastFailure = Object.freeze({ chatId: oldReachable.root.chatId, narrativeGeneration: oldReachable.root.narrativeGeneration, floorId: operation.floorId, runId: operation.runId, phase: 'retryableError', code: String(error?.code ?? 'V3_EXTRACTOR_FAILED').slice(0, 120), httpStatus: Number.isSafeInteger(details.httpStatus ?? error?.httpStatus ?? error?.status) ? (details.httpStatus ?? error.httpStatus ?? error.status) : null, providerError: sanitizeDiagnosticValue(details.providerError ?? error?.providerError ?? null), formatStage: details.formatStage ?? error?.formatStage ?? null, attempts: details.attempts ?? 1, transportAttempts: details.transportAttempts ?? null, validationErrors: sanitizeDiagnosticValue(details.validationErrors ?? []), api: safeApi(details.metadata ?? error?.taskMetadata), message: safeErrorMessage(error?.message) });
     rememberFloorFailure(oldReachable, lastFailure);
     try {
       const nowValue = nowIso(now);
@@ -3110,7 +3137,7 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
       if (error?.name !== 'AbortError' && !STALE_MEMORY_CODES.has(error?.code)) await persistFailure(operation, error, source);
       else {
         const prefixDifference = error?.code === 'V3_MEMORY_PREFIX_CHANGED' ? safePrefixDifference(error.prefixDifference) : null;
-        lastFailure = Object.freeze({ floorId: operation.floorId, runId: operation.runId, phase: 'stale', code: error?.code === 'V3_MEMORY_PREFIX_CHANGED' ? 'V3_MEMORY_PREFIX_CHANGED' : 'V3_MEMORY_STALE', attempts: 0, validationErrors: [], api: null, ...(prefixDifference ? { prefixDifference } : {}), message: safeErrorMessage(error?.message ?? '聊天、插件状态或正文分支已变化，迟到结果没有写入。') });
+        lastFailure = Object.freeze({ chatId: source.root.chatId, narrativeGeneration: source.root.narrativeGeneration, floorId: operation.floorId, runId: operation.runId, phase: 'stale', code: error?.code === 'V3_MEMORY_PREFIX_CHANGED' ? 'V3_MEMORY_PREFIX_CHANGED' : 'V3_MEMORY_STALE', attempts: 0, validationErrors: [], api: null, ...(prefixDifference ? { prefixDifference } : {}), message: safeErrorMessage(error?.message ?? '聊天、插件状态或正文分支已变化，迟到结果没有写入。') });
       }
       logger?.warn?.('[qianqianjie] V3 extractor failed', { code: error?.code ?? error?.name ?? 'V3_EXTRACTOR_FAILED' });
     } finally {
@@ -3383,6 +3410,24 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
     if (!floor || !view) throw errorWith('V3_DIAGNOSTIC_FLOOR_MISSING', '找不到该楼诊断。');
     const memory = view.memory;
     const provenanceEntry = floorProvenance(reachable)[floorId] ?? {};
+    const savedFailure = failureScopeMatches(reachable.root) ? failureScope.failures[floorId] ?? null : null;
+    const transientFailure = lastFailure?.floorId === floorId && lastFailure.chatId === reachable.root.chatId
+      && lastFailure.narrativeGeneration === reachable.root.narrativeGeneration ? lastFailure : null;
+    const running = active?.floorId === floorId && active.epoch === epoch ? active : null;
+    const failure = transientFailure || savedFailure;
+    // 保存提示只有失败累计，不能代替模型尝试数或执行阶段；本次请求也不能借用旧摘要的运行信息。
+    const runId = running ? running.runId ?? null : failure ? (transientFailure ?? savedFailure).runId ?? null : view.runId ?? null;
+    const api = running ? (running.identityResult?.metadata ? safeApi(running.identityResult.metadata) : null)
+      : failure ? transientFailure?.api ?? null : view.api ?? null;
+    const attempts = running ? running.identityResult?.attempts ?? running.transportBudget?.used ?? null
+      : failure ? transientFailure?.attempts ?? null : view.attempts;
+    const transportAttempts = running ? running.identityResult?.transportAttempts ?? running.transportBudget?.used ?? null
+      : failure ? transientFailure?.transportAttempts ?? null : provenanceEntry.transportAttempts ?? null;
+    const failureHint = transientFailure ? savedFailure?.runId && savedFailure.runId === transientFailure.runId ? savedFailure : null : savedFailure;
+    const error = failure ? { ...(failureHint ?? {}), message: failureHint?.lastReason ?? transientFailure.message,
+      ...(transientFailure ? { code: transientFailure.code, httpStatus: transientFailure.httpStatus ?? null,
+        providerError: transientFailure.providerError ?? null, formatStage: transientFailure.formatStage,
+        validationErrors: transientFailure.validationErrors, message: transientFailure.message, runId: transientFailure.runId } : {}) } : null;
     const evidenceSafe = evidence => ({ ...evidence, quotedText: full ? evidence.quotedText : `[已隐藏原文 · ${evidence.quotedText.length} 字]` });
     const memoryCopy = memory ? clone(memory) : null;
     if (memoryCopy && !full) {
@@ -3396,7 +3441,7 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
       for (const field of ['containments', 'positions', 'features', 'relations']) memoryCopy.spatialFacts?.[field]?.forEach(item => { item.evidenceRefs = (item.evidenceRefs ?? []).map(evidenceSafe); });
       memoryCopy.exactAnchors = memoryCopy.exactAnchors.map(anchor => ({ ...anchor, exactText: `[已隐藏原文 · ${anchor.exactText.length} 字]` }));
     }
-    const payload = { plugin: 'ST-QianQianJie', schemaVersion: 3, promptVersion: EXTRACTOR_PROMPT_VERSION, extractorVersion: provenanceEntry.extractorVersion ?? memory?.extractorVersion ?? EXTRACTOR_VERSION, chatId: reachable.root.chatId, narrativeGeneration: reachable.root.narrativeGeneration, floorId, runId: view.runId ?? lastFailure?.runId ?? null, checkpointId: reachable.root.headCheckpointId, memoryId: view.memoryId, status: view.status, stage: active?.floorId === floorId ? active.phase : (lastFailure?.floorId === floorId ? lastFailure.phase : 'settled'), api: view.api ?? lastFailure?.api ?? null, attempts: view.attempts || lastFailure?.attempts || 0, transportAttempts: provenanceEntry.transportAttempts ?? lastFailure?.transportAttempts ?? null, responseFingerprint: provenanceEntry.responseFingerprint ?? null, error: lastFailure?.floorId === floorId ? { code: lastFailure.code, httpStatus: lastFailure.httpStatus ?? null, providerError: lastFailure.providerError ?? null, formatStage: lastFailure.formatStage, validationErrors: lastFailure.validationErrors, message: lastFailure.message } : null, structuredCounts: view.counts, floorMemory: memoryCopy, ...(full ? { canonicalContent: floor.content.canonicalContent, sessionCandidate: sessionCandidates.get(floorId) ?? null } : {}) };
+    const payload = { plugin: 'ST-QianQianJie', schemaVersion: 3, promptVersion: EXTRACTOR_PROMPT_VERSION, extractorVersion: provenanceEntry.extractorVersion ?? memory?.extractorVersion ?? EXTRACTOR_VERSION, chatId: reachable.root.chatId, narrativeGeneration: reachable.root.narrativeGeneration, floorId, runId, checkpointId: reachable.root.headCheckpointId, memoryId: view.memoryId, status: view.status, stage: running?.phase ?? transientFailure?.phase ?? (savedFailure ? null : 'settled'), api, attempts, transportAttempts, responseFingerprint: running ? running.identityResult?.responseFingerprint ?? null : failure ? null : provenanceEntry.responseFingerprint ?? null, error, structuredCounts: view.counts, floorMemory: memoryCopy, ...(full ? { canonicalContent: floor.content.canonicalContent, sessionCandidate: sessionCandidates.get(floorId) ?? null } : {}) };
     return JSON.stringify(sanitizeDiagnosticValue(payload), null, 2);
   }
   const copySafeDiagnostic = floorId => diagnostic(floorId, { full: false });
@@ -5247,7 +5292,7 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
               const event = savedEvent;
               earlierBindings.push({
               key: `${value.item.input.floorKey}:${localKey}`, kind: event.matterId !== null && event.updatesMatter ? 'matter' : 'event',
-              matterId: event.matterId, latestEventIds: [event.id], stale: false,
+              matterId: event.matterId, title: event.title, latestEventIds: [event.id], stale: false,
               semanticSignature: qianshiEventSemanticSignature(event),
               sourceFloorId: event.sourceFloorId, sourceAssistantSeq: value.floor.assistantSeq,
               latestStoryTime: event.storyTime, latestScheduledTime: event.scheduledTime });
@@ -5580,7 +5625,9 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
           sourceUserInputSnapshot: memory.sourceUserInputSnapshot ?? null, effectiveSummary: effectiveSummary(memory) || '',
           records: qianshiRejudgeRecords(source, memory).map(({ event, key }) => ({ event: { ...event,
             ...delta.manualEventOverrides?.find(override => override.eventId === event.id) }, key })).map(({ event, key }) => ({
-            key, title: event.title, description: event.description, object: event.object,
+            key, ...(event.narrativeEventId ? { narrativeRecordKey: qianshiRejudgeRecords(source, memory).find(row => row.event.id === event.narrativeEventId)?.key } : {}),
+            ...(delta.events.some(row => row.narrativeEventId === event.id) ? { effectRecordKeys: qianshiRejudgeRecords(source, memory).filter(row => row.event.narrativeEventId === event.id).map(row => row.key) } : {}),
+            title: event.title, description: event.description, object: event.object,
             people: (event.people ?? []).map(person => person.name), status: manualStatusByMatter.get(event.matterId) ?? event.status, actionStatus: event.actionStatus ?? null,
             ...(manualStatusByMatter.has(event.matterId) || delta.manualEventOverrides?.some(override => override.eventId === event.id
               && (Object.hasOwn(override, 'status') || Object.hasOwn(override, 'actionStatus'))) ? { manualStatus: true } : {}),
@@ -5622,6 +5669,7 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
     const selectedEventIds = new Set(items.flatMap(item => memories.get(item.floorId).qianshiDelta.events.map(event => event.id)));
     const protectedEventIds = new Set(externalReferences ? externalReferences.map(reference => reference.originEventId) : selectedEventIds);
     for (const memory of source.floorMemories) for (const event of memory.qianshiDelta?.events ?? []) {
+      if (event.narrativeEventId || manualStatusByMatter.has(event.matterId) || trackingByMatter.has(event.matterId)) protectedEventIds.add(event.id);
       if (source.followingReviewEventIds?.includes(event.id)) for (const id of event.continuesFromEventIds) protectedEventIds.add(id);
     }
     const validProgress = new Map(manualProjection.relations.filter(relation => relation.type === 'progress').map(relation => [relation.id, relation]));
@@ -5982,6 +6030,8 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
                 && compilationIssues.every(issue => ['QIANSHI_EVENT_REFERENCE_INVALID', 'QIANSHI_EVENT_PROGRESS_TARGET_INVALID'].includes(issue.code))
                 && rawEvents.every(event => originalByKey.has(event.key));
               if (delta.status === 'pending' && !onlyOldReferenceErrors) throw errorWith('QIANSHI_REJUDGE_COMPILE_FAILED', delta.reason || '本楼结果未通过整理，原记录保留。');
+              const unresolvedRecordKeys = new Set(compilationIssues.filter(issue => issue.code === 'QIANSHI_EVENT_REFERENCE_INVALID')
+                .map(issue => rawEvents[issue.index]?.key).filter(key => originalByKey.has(key)));
               const bindingByKey = new Map(recordBindings.map(binding => [binding.key, binding.event]));
               const returnedKeys = new Set(rawEvents.map(event => String(event?.key ?? '')));
               const missingRecordKeys = [], protectedRecordKeys = new Set(), preservedLineRecordKeys = new Set();
@@ -6000,7 +6050,7 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
                 const missingMatterDecision = incompleteRecordKeys.has(binding.localKey)
                   && !input?.links?.some(link => link.kind === 'progress');
                 return { ...event, ...(oldMemory.qianshiDelta.manualEventIds?.includes(old.id)?{matterId:old.matterId,updatesMatter:old.updatesMatter,continuesFromEventIds:old.continuesFromEventIds,status:old.status,actionStatus:old.actionStatus}:{}), ...(missingMatterDecision ? { matterId: old.matterId, updatesMatter: old.updatesMatter } : {}),
-                  ...(preserveLine ? { matterId: old.matterId, updatesMatter: old.updatesMatter, continuesFromEventIds: clone(old.continuesFromEventIds) } : {}), title: old.title, description: old.description, object: old.object,
+                  ...(preserveLine ? { matterId: old.matterId, updatesMatter: old.updatesMatter, continuesFromEventIds: clone(old.continuesFromEventIds) } : {}), ...(old.narrativeEventId ? { narrativeEventId: old.narrativeEventId } : {}), title: old.title, description: old.description, object: old.object,
                   people: clone(old.people ?? []), storyTime: old.storyTime, scheduledTime: old.scheduledTime, sourceFloorId: old.sourceFloorId };
               });
               const keptIds = new Set(factsPreserved.map(event => event.id));
@@ -6012,7 +6062,7 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
               const retainedOldRelations = (oldMemory.qianshiDelta.relations ?? []).filter(relation =>
                 retainedIds.has(relation.fromEventId) && retainedIds.has(relation.toEventId)
                 && (!storedEvents.some(event => event.id === relation.fromEventId) || !storedEvents.some(event => event.id === relation.toEventId)
-                  || [...recordBindings].some(binding => missingRecordKeys.includes(binding.key)
+                  || [...recordBindings].some(binding => (missingRecordKeys.includes(binding.key) || unresolvedRecordKeys.has(binding.key))
                     && (binding.event.id === relation.fromEventId || binding.event.id === relation.toEventId))));
               const protectedIds = new Set(recordBindings.filter(binding => preservedLineRecordKeys.has(binding.key)).map(binding => binding.event.id));
               const acceptedRelations = delta.relations.filter(relation => relation.type !== 'progress' || !protectedIds.has(relation.toEventId));
@@ -6041,7 +6091,11 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
               if (unresolvedReview) issues.push('旧审阅仍有待决候选，原资料保留。');
               const deletedIds = new Set(oldMemory.qianshiDelta.deletedEventIds ?? []);
               factsPreserved.push(...oldMemory.qianshiDelta.events.filter(event => deletedIds.has(event.id)).map(clone));
-              const nextDelta = validateQianshiDelta({ ...delta, ...manualState, status: missingRecordKeys.length || incompleteCount || unresolvedReview || invalidOrderReferences || delta.status === 'partial' ? 'partial' : delta.status,
+              // 单项坏引用若整条可靠保旧，仍沿原质量保旧合同收口；未解决的旧缺口和多事项判断继续待核。
+              const reliableOldReferencesRetained = onlyOldReferenceErrors && !hasUnfinishedQianshiHistory(oldMemory)
+                && !missingRecordKeys.length && !incompleteCount && !unresolvedReview
+                && rawEvents.every(event => normalizeQianshiEventLinks(event).filter(link => link.kind === 'progress').length <= 1);
+              const nextDelta = validateQianshiDelta({ ...delta, ...(reliableOldReferencesRetained ? { associationReviewRequired: false } : {}), ...manualState, status: missingRecordKeys.length || incompleteCount || unresolvedReview || invalidOrderReferences || delta.status === 'partial' ? 'partial' : delta.status,
                 reason: issues.length ? issues.join('；').slice(0, 500) : null, events: factsPreserved, relations: combinedRelations }, { floorIds: [floor.id] });
               const nowValue = nowIso(now), newId = await deterministicUuid(['v3-qianshi-rejudge-memory', oldMemory.id, nextDelta, jobId]);
               const replacement = validateFloorMemory({ ...oldMemory, id: newId, qianshiDelta: nextDelta, updatedAt: nowValue,
@@ -6057,7 +6111,7 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
                 const event = { ...storedEvent, ...manual };
                 delete event.eventId;
                 stagedEventSignatures.set(event.id, qianshiEventSemanticSignature(event));
-                earlierBindings.push({ key: `${item.input.floorKey}:${localKey}`,
+                earlierBindings.push({ key: `${item.input.floorKey}:${localKey}`, title: event.title,
                   kind: event.matterId && event.updatesMatter ? 'matter' : 'event', matterId: event.matterId,
                   originEventId: event.id, latestEventIds: [event.id], sourceFloorId: floor.id, sourceAssistantSeq: floor.assistantSeq,
                   latestStoryTime: event.storyTime, latestScheduledTime: event.scheduledTime,

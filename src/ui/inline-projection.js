@@ -508,6 +508,7 @@ export function projectInlineMemoryFloor(state, messageIndex, fallbackAssistantS
     const waitingCopy = ({
       emptyAfterSanitizing: ['正文未识别', '原文经包裹符清洗后没有可提取正文。请检查原文包裹符及「设置 → 通用设置 → 提示词与包裹符 → 包裹符」中的“保留包裹符”和“清洗包裹符”。'],
       waitingNextUser: ['等待下一条用户消息', '这一楼尚未摘要。发送下一条用户消息后会重新检查。'],
+      pendingRegistration: ['等待登记楼层', '本楼已符合稳定条件，点击「记忆管理 → 刷新状态」登记后可继续补齐摘要。'],
       waitingEarlierFloor: ['等待前面楼层处理', '这一楼尚未摘要。前面的 AI 楼尚未确认，当前不会进入摘要处理。'],
       consecutiveAssistant: ['连续 AI，尚待确认', '这一楼尚未摘要。请到「千结」页顶部，点击「确认连续 AI 并分别记录」。'],
       registrationNeedsReview: ['消息对应关系待核对', '这一楼尚未摘要。消息与已有记忆的对应关系需要先核对。'],

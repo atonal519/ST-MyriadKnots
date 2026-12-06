@@ -39,13 +39,15 @@ function coverageProjection(snapshot, runtimeState) {
   const processable = coverage.processable ?? coverage;
   const complete = Number(processable.completeFloors) || 0, eligible = Number(processable.eligibleFloors) || 0;
   const pending = Number(processable.pendingFloors) || 0;
-  // 有可用事件的partial仍计入complete；刷新后的整理状态沿既有逐楼存档读取。
+  // 已存事件和未决关联分别统计；可靠保旧的质量差异不再送审。
   const retainedPartial = incompleteQianshiFloors(runtimeState).length;
   const actionEligible = eligible;
   const frozenFloors = Number(processable.frozenFloors) || 0;
   const unavailable = Number(processable.unavailableFloors) || 0;
   if (frozenFloors && actionEligible === 0) return { tone: 'checking', copy: '当前没有可处理楼' };
   const uniqueIncomplete = Math.max(0, eligible - complete) + unavailable;
+  const associationReviews = Number(processable.associationReviewFloors) || 0;
+  if (associationReviews) return { tone: 'checking', copy: [`${associationReviews} 楼有记录待核对关联`, pending ? `${pending} 楼待补` : '', uniqueIncomplete > associationReviews + pending ? `${uniqueIncomplete - associationReviews - pending} 楼待核对` : ''].filter(Boolean).join('，') };
   if (pending > 0 && (pending === uniqueIncomplete || uniqueIncomplete === 0)) return { tone: 'checking', copy: `待覆盖 ${pending} 楼` };
   if (uniqueIncomplete > 0) return { tone: 'checking', copy: `有 ${uniqueIncomplete} 楼未确认完成` };
   if (retainedPartial > 0) return { tone: 'checking', copy: `有 ${retainedPartial} 楼本次待继续` };
@@ -154,7 +156,7 @@ export function createQianshiTimelineView({ runtime, dialog = null, documentRef 
   };
   const visibleEvents = () => {
     const needle = text(query).trim();
-    return (snapshot?.events ?? []).filter(event => !event.followingReviewOfEventId && (!needle || searchText(event).includes(needle)));
+    return (snapshot?.events ?? []).filter(event => !event.followingReviewOfEventId && !event.narrativeEventId && (!needle || searchText(event).includes(needle)));
   };
   const todoEntries = () => {
     if (snapshot?.events === todoSourceEvents && snapshot?.matters === todoSourceMatters) return todoProjectionEntries;
@@ -242,7 +244,7 @@ export function createQianshiTimelineView({ runtime, dialog = null, documentRef 
   };
   function matterHistory(event, matterEvents) {
     if (!event.matterId) return null;
-    const events = (matterEvents.get(event.matterId) ?? []).filter(item => !item.followingReviewOfEventId);
+    const events = (matterEvents.get(event.matterId) ?? []).filter(item => !item.followingReviewOfEventId && !item.narrativeEventId);
     if (!events.length) return null;
     const section = element('details', 'qqj-qianshi-matter');
     const summary = element('summary', 'qqj-qianshi-matter-summary', `这件事的经过 · ${events.length} 条`);
@@ -549,6 +551,16 @@ export function createQianshiTimelineView({ runtime, dialog = null, documentRef 
     const body = element('div', 'qqj-qianshi-expanded');
     body.append(eventDetails(event, 'qqj-qianshi-event-detail'));
     const history = matterHistory(event, matterEvents); if (history) body.append(history);
+    for (const effect of snapshot?.events ?? []) if (effect.narrativeEventId === event.id) {
+      const section = element('section', 'qqj-qianshi-matter'); section.dataset.effectEventId = effect.id;
+      const heading = element('p', 'qqj-qianshi-matter-summary', effect.title);
+      heading.append(statusBadge(effect, { currentMatter: true })); section.append(heading);
+      section.append(element('p', 'qqj-qianshi-description', effect.description));
+      const menu = eventOperationMenu(effect, { cardId: event.id, currentMatter: () => true }); if (menu) section.append(menu);
+      const note = statusSaveNote(effect.id); if (note) section.append(note);
+      const history = matterHistory(effect, matterEvents); if (history) section.append(history);
+      body.append(section);
+    }
     return body;
   }
 
@@ -699,17 +711,20 @@ export function createQianshiTimelineView({ runtime, dialog = null, documentRef 
 
   function navigateToTodo(entry) {
     dialog?.cancelTop?.();
-    query = ''; feedback = ''; openIds.add(entry.eventId);
+    const target = snapshot?.events?.find(event => event.id === entry.eventId);
+    const cardId = target?.narrativeEventId ?? entry.eventId;
+    query = ''; feedback = ''; openIds.add(cardId);
     for (const segment of snapshot?.timeline?.segments ?? []) {
-      const group = (segment.groups ?? []).find(item => item.eventIds?.includes(entry.eventId));
+      const group = (segment.groups ?? []).find(item => item.eventIds?.includes(cardId));
       if (group) { openDayStates.set(dayStateId(segment, group), true); break; }
     }
-    if ((snapshot?.timeline?.undatedEventIds ?? []).includes(entry.eventId)) undatedOpenState = true;
+    if ((snapshot?.timeline?.undatedEventIds ?? []).includes(cardId)) undatedOpenState = true;
     render();
-    const card = findDescendant(container, node => node.className === 'qqj-qianshi-event' && node.dataset?.eventId === entry.eventId);
+    const card = findDescendant(container, node => node.className === 'qqj-qianshi-event' && node.dataset?.eventId === cardId);
     const summary = Array.from(card?.children ?? []).find(child => child.className === 'qqj-qianshi-event-summary');
     summary?.focus?.({ preventScroll: true });
-    summary?.scrollIntoView?.({ block: 'center' });
+    const effect = target?.narrativeEventId ? findDescendant(card, node => node.dataset?.effectEventId === target.id) : null;
+    (effect ?? summary)?.scrollIntoView?.({ block: 'center' });
   }
 
   function openTodos() {

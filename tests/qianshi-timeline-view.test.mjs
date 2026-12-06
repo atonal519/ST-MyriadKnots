@@ -2686,3 +2686,29 @@ test('历史一楼完整保存与一楼聚合略过同时按生产计数字段�
   const health = flatten(h.container).find(node => node.className.startsWith('qqj-page-health'));
   assert.match(health.textContent, /已完整保存 1 楼.*聚合记忆 1 楼未替换/u);
 });
+
+test('同场多个待办各自跳到影响操作，结束其中一件不改另一件', async () => {
+  const snapshot=fixture(), fact={...snapshot.events[0],id:'scene',matterId:null,updatesMatter:false,title:'同场准备',status:'occurred',sourceAssistantSeq:8};
+  const a={...fact,id:'impact-a',narrativeEventId:'scene',matterId:'a',updatesMatter:true,title:'准备家宴',description:'家宴仍在筹备',status:'inProgress'};
+  const b={...a,id:'impact-b',matterId:'b',title:'准备搬家',description:'搬家仍在整理'};
+  snapshot.events=[fact,a,b];snapshot.matters=[a,b].map(e=>({matterId:e.matterId,title:e.title,status:e.status,following:true,currentEventId:e.id,currentNarrativeEventId:e.id,recordIds:[e.id],eventIds:[e.id]}));
+  snapshot.timeline={segments:[],undatedEventIds:['scene']};
+  const h=harness({initialSnapshot:snapshot,manualActions:true});h.view.activate();
+  const writes=[];h.runtime.setQianshiMatterStatus=async input=>{writes.push(input);return{status:'saved'};};
+  byText(h.container,'待办事项（2）').fire('click');
+  const row=flatten(h.dialogContent()).find(n=>n.className==='qqj-qianshi-todo-row'&&copy(n).includes('准备搬家'));
+  row.fire('click');await tick();
+  const impact=flatten(h.container).find(n=>n.dataset.effectEventId==='impact-b');
+  assert.ok(impact,'跳转展开同一场景里的对应待办');assert.match(copy(impact),/搬家仍在整理/u);
+  const menu=flatten(impact).find(n=>n.dataset.qianshiEventId==='impact-b');
+  byText(menu,'修改状态').fire('click');await tick();await tick();
+  const completed=flatten(h.dialogContent()).find(n=>n.tag==='input'&&n.value==='completed');completed.fire('change');
+  await h.saveEditor();await tick();await tick();
+  assert.equal(writes.length,1);assert.equal(writes[0].matterId,'b');assert.equal(writes[0].status,'completed');
+  assert.equal(snapshot.matters[0].status,'inProgress');
+});
+
+test('覆盖提示区分有事件的未决关联与无事件待补楼',()=>{
+ const snapshot=fixture();snapshot.coverage={eligibleFloors:144,completeFloors:120,partialFloors:23,associationReviewFloors:23,pendingFloors:1,unavailableFloors:0};
+ const h=harness({initialSnapshot:snapshot});h.view.activate();assert.match(copy(h.container),/23 楼有记录待核对关联，1 楼待补/u);
+});

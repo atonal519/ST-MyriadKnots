@@ -28,7 +28,8 @@ const uuid = value => typeof value === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[1-
 export function validateQianshiDelta(input, { floorId = null, floorIds = null } = {}) {
   const value = structuredClone(input);
   exactKeysWithOptional(value, ['schemaVersion', 'status', 'reason', 'compiledAt', 'candidateStats', 'events', 'relations'],
-    ['historyReview', 'trackingOverrides', 'deletedEventIds', 'manualEventOverrides', 'manualMatterStatusOverrides', 'manualEventIds'], 'qianshiDelta');
+    ['historyReview', 'trackingOverrides', 'deletedEventIds', 'manualEventOverrides', 'manualMatterStatusOverrides', 'manualEventIds', 'associationReviewRequired'], 'qianshiDelta');
+  if (Object.hasOwn(value, 'associationReviewRequired') && typeof value.associationReviewRequired !== 'boolean') fail('qianshiDelta.associationReviewRequired');
   if (value.schemaVersion !== QIANSHI_SCHEMA_VERSION || !DELTA_STATUSES.has(value.status)) fail('qianshiDelta.status');
   if (value.reason !== null && (!clean(value.reason, 500) || value.reason.length > 500)) fail('qianshiDelta.reason');
   if (!Number.isFinite(Date.parse(value.compiledAt))) fail('qianshiDelta.compiledAt');
@@ -87,8 +88,9 @@ export function validateQianshiDelta(input, { floorId = null, floorIds = null } 
   const eventIds = new Set();
   for (const [index, event] of value.events.entries()) {
     const path = `qianshiDelta.events[${index}]`;
-    exactKeysWithOptional(event, ['id', 'matterId', 'updatesMatter', 'title', 'description', 'status', 'storyTime', 'scheduledTime', 'people', 'object', 'sourceFloorId', 'continuesFromEventIds'], ['important', 'actionStatus', 'following'], path);
+    exactKeysWithOptional(event, ['id', 'matterId', 'updatesMatter', 'title', 'description', 'status', 'storyTime', 'scheduledTime', 'people', 'object', 'sourceFloorId', 'continuesFromEventIds'], ['important', 'actionStatus', 'following', 'narrativeEventId'], path);
     if (!uuid(event.id) || eventIds.has(event.id) || event.matterId !== null && !uuid(event.matterId) || typeof event.updatesMatter !== 'boolean') fail(`${path}.id`);
+    if (Object.hasOwn(event, 'narrativeEventId') && (!uuid(event.narrativeEventId) || event.narrativeEventId === event.id)) fail(`${path}.narrativeEventId`);
     if (Object.hasOwn(event, 'important') && typeof event.important !== 'boolean') fail(`${path}.important`);
     if (Object.hasOwn(event, 'following') && typeof event.following !== 'boolean') fail(`${path}.following`);
     if (event.updatesMatter && event.matterId === null) fail(`${path}.updatesMatter`);

@@ -225,6 +225,15 @@ export function createBackendClient({ fetchImpl, headers = () => ({}), baseUrl =
       return result;
     },
     async list(collection, { signal } = {}) { return request(collectionKey(collection), { signal }, { method: 'GET', recordType: 'collection' }, listTimeoutMs); },
+    async listRecordIds(collection, { signal } = {}) {
+      await negotiateCapabilities();
+      if (signal?.aborted) throw signal.reason ?? new DOMException('Aborted', 'AbortError');
+      // A missing directory capability must never download all stored vectors.
+      if (capabilities?.recordIdList !== true) return null;
+      const ids = await request(recordIdsKey(collection), { signal }, { method: 'GET', recordType: 'collection' }, listTimeoutMs);
+      if (!Array.isArray(ids) || ids.some(id => typeof id !== 'string')) throw new Error('后端没有返回有效的记录 ID 清单');
+      return ids;
+    },
     async get(collection, recordId, { signal } = {}) { return request(key(collection, recordId), { signal }, { method: 'GET', recordType: recordTypeFromId(recordId) }); },
     async getMany(collection, recordIds, { signal, negotiate = true } = {}) {
       if (!Array.isArray(recordIds) || recordIds.length < 1 || recordIds.length > 64 || recordIds.some(id => typeof id !== 'string')) throw new TypeError('recordIds must contain 1..64 strings');
