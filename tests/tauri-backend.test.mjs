@@ -1091,3 +1091,149 @@ test('TT custom baseUrl and ordinary SillyTavern stay on HTTP', async t => {
   assert.equal((await createBackendClient().health()).http, true);
   assert.equal(calls[1].url, '/api/plugins/st-bainiaodata/v1/health');
 });
+
+test('TT reuses native listings across GC pages without changing sweep results', async t => {
+  const f = await fixture(t);
+  const previous = globalThis.__TAURITAVERN__;
+  globalThis.__TAURITAVERN__ = f.globalRef.__TAURITAVERN__;
+  t.after(() => { if (previous === undefined) delete globalThis.__TAURITAVERN__; else globalThis.__TAURITAVERN__ = previous; });
+  const client = createBackendClient();
+  const collections = ['gc-a', 'gc-b'].sort((a, b) =>
+    nativeKey(JSON.stringify(['qianqianjie', a])) < nativeKey(JSON.stringify(['qianqianjie', b])) ? -1 : 1);
+  for (const [index, collection] of collections.entries()) {
+    const ids = index === 0 ? ['first', 'second'] : ['first', 'second', 'third', 'fourth'];
+    for (const id of ids) await client.put(collection, id, { id }, 0);
+  }
+  const originalTables = f.store.listTables, originalKeys = f.store.listKeys;
+  let tableCalls = 0, keyCalls = 0;
+  f.store.listTables = options => { tableCalls++; return originalTables(options); };
+  f.store.listKeys = options => { keyCalls++; return originalKeys(options); };
+  const sweep = async scanId => {
+    let cursor = null;
+    const pages = [];
+    do {
+      const page = await client.collectExpiredTrash('qianqianjie', { limit: 2, cursor, scanId });
+      pages.push(page);
+      cursor = page.nextCursor;
+    } while (cursor);
+    return pages;
+  };
+  const baseline = await sweep();
+  assert.equal(tableCalls, 3);
+  assert.equal(keyCalls, 5);
+  tableCalls = 0;
+  keyCalls = 0;
+  f.resetReads();
+  assert.equal(baseline[0].nextCursor.table, nativeKey(JSON.stringify(['qianqianjie', collections[0]])));
+  assert.equal(baseline[1].nextCursor.table, nativeKey(JSON.stringify(['qianqianjie', collections[1]])));
+  assert.deepEqual(await sweep('gc-test'), baseline);
+  assert.equal(tableCalls, 1);
+  assert.equal(keyCalls, 2);
+  assert.equal(f.reads(), 6);
+});
+
+test('TT GC abort drains its native read before a concurrent writer and resumes from the confirmed cursor', { timeout: 5000 }, async t => {
+  const f = await fixture(t);
+  const collection = 'gc-concurrent', namespace = 'qianqianjie';
+  const ids = ['alpha', 'bravo', 'charlie'].sort((a, b) => nativeKey(a) < nativeKey(b) ? -1 : 1);
+  const [, recordId] = ids;
+  for (const id of ids) await f.client.put(collection, id, { id }, 0);
+  await f.client.remove(collection, recordId, 1);
+  await f.client.put(collection, recordId, { revision: 2 }, 0);
+  await f.client.remove(collection, recordId, 1);
+  await f.client.put(collection, recordId, { revision: 3 }, 0);
+  const table = nativeKey(JSON.stringify([namespace, collection])), key = nativeKey(recordId);
+  const location = { namespace: 'qqj-bainiao-v1', table, key };
+  const slot = JSON.parse((await f.store.tryGetJson(location)).value.serialized);
+  slot.trash[0].expiresAt = '2026-01-01T00:00:00.000Z';
+  await f.store.setJson({ ...location, value: slot });
+  const sweep = async (cursor, signal) => {
+    const response = await f.fetchImpl(API_BASE + '/v1/trash/' + namespace + '/collect-expired', {
+      method: 'POST', body: JSON.stringify({ limit: 1, cursor, scanId: 'concurrent-gc' }), signal,
+    });
+    assert.equal(response.status, 200);
+    return response.json();
+  };
+  let listings = 0;
+  const listTables = f.store.listTables;
+  f.store.listTables = options => { listings++; return listTables(options); };
+  const first = await sweep(null);
+  assert.equal(first.nextCursor.key, nativeKey(ids[0]));
+
+  let announce, release;
+  const entered = new Promise(resolve => { announce = resolve; });
+  const blocked = new Promise(resolve => { release = resolve; });
+  t.after(release);
+  const get = f.store.tryGetJson;
+  let pause = true;
+  f.store.tryGetJson = async options => {
+    if (pause && options.key === key) {
+      pause = false;
+      announce();
+      await blocked;
+    }
+    return get(options);
+  };
+  const controller = new AbortController();
+  const stopped = sweep(first.nextCursor, controller.signal);
+  await entered;
+  const writer = createBackendClient({ fetchImpl: createTauriBackendFetch({ globalRef: f.globalRef }) });
+  const previousWrites = f.writes();
+  const write = writer.put(collection, recordId, { afterGcAbort: true }, 1);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(f.writes(), previousWrites, 'native GC read still owns the namespace lock');
+  controller.abort();
+  await assert.rejects(stopped, { name: 'AbortError' });
+  const requeuedPage = sweep(first.nextCursor);
+  release();
+
+  const saved = await write;
+  const resumed = await requeuedPage;
+  assert.equal(resumed.nextCursor.key, key);
+  assert.deepEqual([resumed.scanned, resumed.deleted, resumed.failed], [1, 1, 0]);
+  assert.equal(listings, 2, 'an aborted cache entry triggers fresh enumeration');
+  assert.deepEqual(await f.client.get(collection, recordId), saved);
+  const retained = await (await f.request('trash/qianqianjie')).json();
+  assert.deepEqual(retained.map(item => item.trashId), [slot.trash[1].trashId]);
+});
+
+test('TT GC re-enumerates after foreground key changes and when a client reopens mid-sweep', async t => {
+  const f = await fixture(t);
+  const collection = 'gc-reopen', namespace = 'qianqianjie';
+  const ids = ['one', 'two', 'three', 'four'].sort((a, b) => nativeKey(a) < nativeKey(b) ? -1 : 1);
+  for (const index of [0, 2, 3]) await f.client.put(collection, ids[index], index, 0);
+  let listings = 0;
+  const listTables = f.store.listTables;
+  f.store.listTables = options => { listings++; return listTables(options); };
+  const sweep = async (fetchImpl, cursor) => {
+    const response = await fetchImpl(API_BASE + '/v1/trash/' + namespace + '/collect-expired', {
+      method: 'POST', body: JSON.stringify({ limit: 1, cursor, scanId: 'reopen-gc' }),
+    });
+    assert.equal(response.status, 200);
+    return response.json();
+  };
+  const first = await sweep(f.fetchImpl, null);
+  assert.equal(first.nextCursor.key, nativeKey(ids[0]));
+  const reopened = createTauriBackendFetch({ globalRef: f.globalRef });
+  const writer = createBackendClient({ fetchImpl: reopened });
+  await writer.put(collection, ids[1], 1, 0);
+  await writer.removePermanent(collection, ids[2], 1);
+  const second = await sweep(f.fetchImpl, first.nextCursor);
+  assert.equal(second.nextCursor.key, nativeKey(ids[1]));
+  assert.equal(listings, 2);
+  const third = await sweep(reopened, second.nextCursor);
+  assert.deepEqual(third, { scanned: 1, deleted: 0, failed: 0, nextCursor: null, complete: true });
+  assert.equal(listings, 3);
+});
+
+test('HTTP GC requests retain their original body when given a local scan ID', async () => {
+  const expected = { limit: 8, cursor: { table: 'table', key: 'key' } };
+  const client = createBackendClient({
+    fetchImpl: async (url, options) => {
+      assert.equal(url, API_BASE + '/v1/trash/qianqianjie/collect-expired');
+      assert.deepEqual(JSON.parse(options.body), expected);
+      return { ok: true, status: 200, json: async () => ({ complete: true }) };
+    },
+  });
+  assert.deepEqual(await client.collectExpiredTrash('qianqianjie', { ...expected, scanId: 'local-only' }), { complete: true });
+});

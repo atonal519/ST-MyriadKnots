@@ -32,7 +32,7 @@ import { createChatSession } from './src/chat-session.js';
 import { createChatIdentityCoordinator } from './src/chat-identity.js';
 import { readHostState, cloneHostJsonMetadata, createHostChatList } from './src/host-context.js';
 import { createChatMemoryManagement } from './src/chat-memory-management.js';
-import { createStorageManagement } from './src/storage-management.js';
+import { createStorageManagement, createTauriTrashGcProgressStore } from './src/storage-management.js';
 import { createMemoryTransfer } from './src/memory-transfer.js';
 import { createPluginLifecycle } from './src/plugin-lifecycle.js';
 import { createSourcePermissionController } from './src/source-permission.js';
@@ -498,7 +498,11 @@ const chatMemoryManagement = createChatMemoryManagement({
   createHistoricalRebuild,
   isMainGenerationActive: isMemoryWorkBlocked,
 });
+const trashGcProgressStore = createTauriTrashGcProgressStore();
 const storageManagement = createStorageManagement({
+  trashGcProgressStore,
+  isTrashGcForegroundBusy: () => Boolean(trashGcProgressStore && (session.getActivityState().busy
+    || foundationRuntime.hasStudioBlockingActivity() || v3MemoryRuntime.hasForegroundStorageActivity())),
   client: backendClient,
   store: foundationStore,
   session,
@@ -507,7 +511,7 @@ const storageManagement = createStorageManagement({
   memoryRuntime: v3MemoryRuntime,
   foundationRuntime,
   vectorRuntime: vectorIndex,
-  activitySources: [vectorIndex, foundationRuntime, v3RecallRuntime, peopleWorkspaceRuntime, timeRuntime, chatMemoryManagement],
+  activitySources: [session, vectorIndex, foundationRuntime, v3RecallRuntime, peopleWorkspaceRuntime, timeRuntime, chatMemoryManagement],
   isEnabled: () => settings.isEnabled(),
   isBusy: () => {
     const memory = v3MemoryRuntime.getActivityState(), management = chatMemoryManagement.getState();

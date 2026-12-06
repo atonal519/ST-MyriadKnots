@@ -51,3 +51,22 @@ test('身份准备真实Promise开始亮灯，失败后自然熄灯，新聊天�
   assert.equal(activity.getState().busy, false);
   activity.dispose();
 });
+
+test('回收站检查公布扫描进度，暂停时清除忙碌提示', () => {
+  let gc = { busy: true, phase: 'trashGc', scanned: 32, deleted: 1 };
+  const source = createActivitySignal(() => gc);
+  const activity = createPluginActivity([source]), changes = [];
+  activity.subscribe(value => changes.push(value));
+  assert.equal(activity.getState().copy, '正在检查回收站 · 已查 32 项，清理 1 项');
+  gc = { ...gc, scanned: 64, deleted: 2 }; source.notifyActivity();
+  assert.deepEqual(activity.getState().trashGc, { scanned: 64, deleted: 2 });
+  assert.match(activity.getState().copy, /已查 64 项，清理 2 项/u);
+  source.notifyActivity();
+  assert.equal(changes.length, 1);
+  gc = { ...gc, busy: false }; source.notifyActivity();
+  assert.deepEqual(activity.getState(), { busy: false, phase: null, copy: '' });
+  gc = { ...gc, busy: true }; source.notifyActivity();
+  assert.equal(activity.getState().phase, 'trashGc');
+  assert.match(activity.getState().copy, /已查 64 项，清理 2 项/u);
+  activity.dispose();
+});

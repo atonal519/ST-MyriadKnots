@@ -14324,12 +14324,14 @@ test('千窗真实savePlace同HEAD刷新名称描述，召回与下一次knownPl
  const saving = h.runtime.savePlace(id,{name:'人工房间',description:'独立卫浴',relations:'一楼走廊末端',parentEntityId:null},h.runtime.getPlaceEditContext(id));
  try {
    await savingStarted.promise;
+   assert.equal(h.runtime.hasForegroundStorageActivity(), true);
    assert.equal(h.runtime.getStudioRewriteWaits(), null, '千窗正在保存地点时拦截 Studio');
  } finally {
    releaseSave.resolve();
    await saving;
    h.backend.setBeforePut(null);
  }
+ assert.equal(h.runtime.hasForegroundStorageActivity(), false);
  assert.deepEqual(h.runtime.getStudioRewriteWaits(), []);
  const after=h.runtime.getQianchuangSnapshot();assert.equal(after.rootRevision,head);assert.equal(after.places[0].displayName,'人工房间');assert.deepEqual(after.places[0].features.map(item=>item.text),['独立卫浴']);assert.deepEqual(after.mapRootIds,[id]);
  const value=await h.placeWorkspaceStore.read({chatId:CHAT}),source=await readRecallSource({store:h.store,now:()=>new Date(NOW),identityProjection:{placeWorkspace:value.data,placeWorkspaceRevision:value.revision}});assert.equal(source.entities.find(entity=>entity.entityId===id).displayName,'人工房间');assert.equal(source.floorMemories[0].spatialFacts.features.length,0);
@@ -15870,12 +15872,11 @@ test('地点候选算法异常局限地点，正常召回首轮保摘要且筛�
 });
 
 test('共享父级算法整体故障时正常摘要分析及非地点召回继续，必需域仍走原验证', async t => {
-  const { cp, mkdtemp, writeFile, symlink, rm } = await import('node:fs/promises');
+  const { cp, mkdtemp, writeFile, rm } = await import('node:fs/promises');
   const { pathToFileURL } = await import('node:url');
-  const temporary = await mkdtemp('/tmp/qqj-place-parent-fault-');
+  const temporary = await mkdtemp(new URL('./.tmp-place-parent-fault-', import.meta.url));
   t.after(() => rm(temporary, { recursive: true, force: true }));
   await cp(new URL('../src', import.meta.url), `${temporary}/src`, { recursive: true });
-  await symlink(new URL('../node_modules', import.meta.url).pathname, `${temporary}/node_modules`);
   const parentUrl = new URL('../src/v3/place-parent.js', import.meta.url).href;
   await writeFile(`${temporary}/src/v3/place-parent.js`, `import { resolvePlaceParentBatch as original } from '${parentUrl}';
 let armed = false;

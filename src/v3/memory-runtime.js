@@ -554,7 +554,10 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
   let pendingCommits = 0;
   const commitGate = task => {
     pendingCommits += 1;
-    const pending = commitTail.then(task).finally(() => { pendingCommits -= 1; });
+    const pending = commitTail.then(task).finally(() => {
+      pendingCommits -= 1;
+      if (!pendingCommits) activity.notifyActivity();
+    });
     commitTail = pending.catch(() => {});
     return pending;
   };
@@ -681,7 +684,10 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
   }
   function savePlace(entityId,fields,context,options={}){
     manualPlaceWrites += 1;
-    return savePlaceRecord(entityId,fields,context,options).finally(() => { manualPlaceWrites -= 1; });
+    return savePlaceRecord(entityId,fields,context,options).finally(() => {
+      manualPlaceWrites -= 1;
+      if (!manualPlaceWrites) activity.notifyActivity();
+    });
   }
   async function savePlaceRecord(entityId, fields, context, { remove = false, createdEntity = null, childIds = [] } = {}) {
     if (!placeWorkspaceStore || !context?.chatId || context.chatId!==currentHostChatId()) throw errorWith('QQJ_PLACE_UNAVAILABLE', '当前环境无法保存地点资料。');
@@ -1770,7 +1776,11 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
       }
       notify();
     }).finally(() => {
-      if (backgroundSync === settlement) { backgroundSync = null; backgroundSyncKey = null; }
+      if (backgroundSync === settlement) {
+        backgroundSync = null;
+        backgroundSyncKey = null;
+        activity.notifyActivity();
+      }
     });
     backgroundSync = settlement;
     return getState();
@@ -1861,6 +1871,11 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
     return load(expectedEpoch, foundation.status === 'uninitialized' ? { status: 'uninitialized' } : reusable,
       { skipSavedAnchors: recoverTailDeletion && !retryRecoveredAnchors });
   }
+  function finishStatusRefresh(entry) {
+    if (refreshInFlight !== entry) return;
+    refreshInFlight = null;
+    activity.notifyActivity();
+  }
   function refreshStatus(options = {}) {
     const preferCached = options.preferCached === true;
     const expectedEpoch = epoch;
@@ -1876,7 +1891,7 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
         const predecessor = refreshInFlight.promise;
         const fresh = predecessor.then(() => performRefreshStatus({ ...options, preferCached: false }, expectedEpoch, expectedChatId, recoveryTarget));
         const entry = { preferCached: false, reconcileFoundation: options.reconcileFoundation === true, epoch: expectedEpoch, chatId: expectedChatId, promise: null };
-        entry.promise = fresh.finally(() => { if (refreshInFlight === entry) refreshInFlight = null; });
+        entry.promise = fresh.finally(() => finishStatusRefresh(entry));
         refreshInFlight = entry;
         return entry.promise;
       }
@@ -1884,7 +1899,7 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
     }
     const pendingRefresh = Promise.resolve().then(() => performRefreshStatus(options, expectedEpoch, expectedChatId, recoveryTarget));
     const entry = { preferCached, reconcileFoundation: options.reconcileFoundation === true, epoch: expectedEpoch, chatId: expectedChatId, promise: null };
-    entry.promise = pendingRefresh.finally(() => { if (refreshInFlight === entry) refreshInFlight = null; });
+    entry.promise = pendingRefresh.finally(() => finishStatusRefresh(entry));
     refreshInFlight = entry;
     return entry.promise;
   }
@@ -4171,7 +4186,10 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
             notify();
           }
         }
-      }).finally(() => { foundationReload = null; });
+      }).finally(() => {
+        foundationReload = null;
+        activity.notifyActivity();
+      });
       return foundationReload;
     };
     let observedContentProjection = null;
@@ -6446,6 +6464,7 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
         currentStoryTime: [storyDate, storyClock].filter(Boolean).join(' ') || null, anchor });
     },
     waitForCurrentSummary,
+    hasForegroundStorageActivity: () => Boolean(pendingCommits || manualPlaceWrites || refreshInFlight || foundationReload || backgroundSync),
     prepareQianshiHistory, startQianshiHistory, stopQianshiHistory, prepareQianshiRejudge, startQianshiRejudge, getState: () => getState(), getActivityState, getStudioRewriteWaits, getDiagnosticState,
     subscribe(listener) { subscribers.add(listener); return () => subscribers.delete(listener); } });
 }
