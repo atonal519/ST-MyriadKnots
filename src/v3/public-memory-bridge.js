@@ -1,3 +1,4 @@
+import { cseQuantificationFields } from './cse-quantification.js';
 import { identityBriefFields } from './identity-brief.js';
 import { formatChronologyAnchor, projectRecallSource, readRecallSource } from './recall-source.js';
 import { PEOPLE_PROFILE_FIELDS } from './people-profile-fields.js';
@@ -50,7 +51,7 @@ export function formatPublicMemoryProjection(source) {
   const entityById = new Map(entities.map(entity => [entity.entityId, entity]));
   const lines = [
     '<qqj_memory_context>',
-    '以下是千千结已经正式保存的长期记忆与人物状态，只作剧情参考；与当前正文冲突时以正文为准。',
+    '以下是千千结已经正式保存的长期记忆与人物状态。人工校准为最高依据。自动资料结合其来源与当前剧情理解。',
   ];
 
   const people = entities.filter(entity => entity.entityType === 'person' && entity.displayName);
@@ -145,7 +146,7 @@ const sameReachableRoot = (value, rootResult) => rootResult?.status === 'ready'
   && rootResult.data?.narrativeGeneration === value?.root?.narrativeGeneration
   && rootResult.data?.sourceSnapshotFingerprint === value?.root?.sourceSnapshotFingerprint;
 
-const publicStateItem = value => ({
+const publicStateItem = (value, category) => ({
   id: value?.id ?? null,
   text: value?.text ?? '',
   visibility: value?.visibility ?? null,
@@ -155,14 +156,15 @@ const publicStateItem = value => ({
   towardDisplayName: value?.towardDisplayName ?? null,
   sourceFloorId: value?.sourceFloorId ?? null,
   sourceAssistantSeq: value?.sourceAssistantSeq ?? null,
+  ...cseQuantificationFields(value, category),
 });
 
 const publicSubject = value => ({
   subjectEntityId: value?.subjectEntityId ?? null,
   displayName: value?.displayName ?? '未知人物',
-  core: (value?.core ?? []).map(publicStateItem),
-  adaptive: (value?.adaptive ?? []).map(publicStateItem),
-  situational: (value?.situational ?? []).map(publicStateItem),
+  core: (value?.core ?? []).map(item => publicStateItem(item, 'core')),
+  adaptive: (value?.adaptive ?? []).map(item => publicStateItem(item, 'adaptive')),
+  situational: (value?.situational ?? []).map(item => publicStateItem(item, 'situational')),
 });
 
 const emptyMemorySnapshot = (status = 'not-ready', syncStatus = 'idle') => ({
@@ -218,8 +220,8 @@ function publicCseSnapshot(value, chatId) {
           changes: (subject.changes ?? []).map(change => ({
             category: change.category,
             action: change.action,
-            before: change.before ? publicStateItem(change.before) : null,
-            after: change.after ? publicStateItem(change.after) : null,
+            before: change.before ? publicStateItem(change.before, change.category) : null,
+            after: change.after ? publicStateItem(change.after, change.category) : null,
           })),
         })) : null,
         savedSubjects: (cse.record?.endStateSubjects ?? []).map(publicSubject),
@@ -253,7 +255,7 @@ function publicPeopleSnapshot(value, chatId) {
   };
 }
 
-export function createPublicMemoryBridge({ session, store, hostAdapter, foundationRuntime = null, memoryRuntime = null, peopleRuntime = null, recallRuntime = null, isEnabled = true, sanitizerOptions = () => ({}), identityProjectionProvider = null, readWorldInfoProvider = null, readSource = readRecallSource } = {}) {
+export function createPublicMemoryBridge({ session, store, hostAdapter, foundationRuntime = null, memoryRuntime = null, peopleRuntime = null, recallRuntime = null, isEnabled = true, sanitizerOptions = () => ({}), identityProjectionProvider = null, readWorldInfoProvider = null, readSource = readRecallSource, studioRewriteBlocker = null } = {}) {
   if (!session || typeof session.identity !== 'function' || typeof session.getState !== 'function') throw new TypeError('公共记忆桥 session 无效');
   if (!store || typeof store.readReachable !== 'function') throw new TypeError('公共记忆桥 store 无效');
   if (!hostAdapter || typeof hostAdapter.snapshot !== 'function') throw new TypeError('公共记忆桥 hostAdapter 无效');
@@ -262,12 +264,68 @@ export function createPublicMemoryBridge({ session, store, hostAdapter, foundati
     try { return (typeof isEnabled === 'function' ? isEnabled() : isEnabled) === true; }
     catch { return false; }
   };
+  function getStudioRewriteBlocker(target) {
+    if (!enabled()) return '';
+    if (typeof studioRewriteBlocker !== 'function') return undefined;
+    try { return studioRewriteBlocker(target); }
+    catch { return '千千结暂时无法核对当前记忆任务，请稍候。'; }
+  }
   const localStatus = () => {
     if (!enabled()) return frozen({ status: 'disabled', message: '千千结当前已关闭。' });
     const state = session.getState();
     if (state?.status !== 'ready' || !state.identity) return frozen({ status: 'not-ready', message: '千千结尚未准备好当前聊天身份。' });
     return frozen({ status: 'ready', identity: publicIdentity(state.identity) });
   };
+  const readinessListeners = new Set();
+  let readinessMemory = null, stopReadiness = null;
+  function projectReadiness(value, { afterMessageIndex = -1 } = {}) {
+    const local = localStatus();
+    if (local.status !== 'ready') return local;
+    const waiting = (status = 'not-ready') => frozen({ status, identity: local.identity, readyThroughMessageIndex: null });
+    if (!value || value.chatId !== local.identity.qqjChatId) return waiting();
+    if (value.memorySnapshotStatus !== 'ready') return waiting(value.memorySnapshotStatus === 'error' ? 'error' : 'not-ready');
+    if (hostAdapter.snapshot()?.chatId !== local.identity.hostChatId || !Array.isArray(value.floors)) return waiting();
+    const after = Number.isSafeInteger(afterMessageIndex) && afterMessageIndex >= -1 ? afterMessageIndex : -1;
+    const byIndex = new Map();
+    for (const floor of value.floors) {
+      const indexes = Array.isArray(floor.sourceMessageIndexes) && floor.sourceMessageIndexes.length
+        ? floor.sourceMessageIndexes : [floor.messageIndex];
+      if (indexes.some(index => !Number.isSafeInteger(index) || index < 0)) return waiting();
+      const excluded = floor.memoryExcluded === true;
+      const savedCse = ['ready', 'noChange'].includes(floor.cse?.status) && typeof floor.cse?.deltaId === 'string' && floor.cse.deltaId.length > 0;
+      const archivedCse = floor.frozen === true && floor.cse?.status === 'archived';
+      const ready = excluded || floor.sourceUnavailable !== true && floor.memory?.recordStatus === 'active' && (savedCse || archivedCse);
+      for (const index of indexes) if (index > after) byIndex.set(index, (byIndex.get(index) ?? true) && ready);
+    }
+    let readyThroughMessageIndex = null, pendingMessageIndex = null;
+    for (const [index, ready] of [...byIndex].sort(([a], [b]) => a - b)) {
+      if (!ready) { pendingMessageIndex = index; break; }
+      readyThroughMessageIndex = index;
+    }
+    return frozen({ status: 'ready', identity: local.identity, readyThroughMessageIndex, pendingMessageIndex });
+  }
+  function getReadiness(options) {
+    try { return projectReadiness(stopReadiness ? readinessMemory : memoryRuntime?.getState?.(), options); }
+    catch { return frozen({ status: 'error', readyThroughMessageIndex: null }); }
+  }
+  function subscribeReadiness(listener) {
+    if (typeof listener !== 'function') throw new TypeError('就绪监听器须为函数');
+    readinessListeners.add(listener);
+    if (!stopReadiness && typeof memoryRuntime?.subscribe === 'function') {
+      try { readinessMemory = memoryRuntime.getState(); } catch { readinessMemory = null; }
+      stopReadiness = memoryRuntime.subscribe(value => {
+        // Reuse the runtime notification: never reread or clone people, CSE or memory text.
+        readinessMemory = value;
+        let progress;
+        try { progress = projectReadiness(value); } catch { progress = frozen({ status: 'error', readyThroughMessageIndex: null }); }
+        for (const notify of readinessListeners) { try { notify(progress); } catch { /* Consumer isolation. */ } }
+      }) ?? (() => {});
+    }
+    return () => {
+      readinessListeners.delete(listener);
+      if (!readinessListeners.size) { stopReadiness?.(); stopReadiness = null; readinessMemory = null; }
+    };
+  }
   async function readMemory() {
     const status = localStatus();
     if (status.status !== 'ready') return status;
@@ -277,7 +335,7 @@ export function createPublicMemoryBridge({ session, store, hostAdapter, foundati
     try {
       const hostSnapshot = hostAdapter.snapshot();
       const currentSanitizerOptions = typeof sanitizerOptions === 'function' ? sanitizerOptions() : sanitizerOptions;
-      const identityProjectionValue = typeof identityProjectionProvider === 'function' ? await identityProjectionProvider() : null;
+      const identityProjectionValue = typeof identityProjectionProvider === 'function' ? await identityProjectionProvider(before, { allowUnavailable: true }) : null;
       const identityProjection = identityProjectionValue?.data ?? identityProjectionValue;
       const foundationSnapshot = completeFoundationSnapshot(foundationRuntime);
       let source = null;
@@ -321,20 +379,18 @@ export function createPublicMemoryBridge({ session, store, hostAdapter, foundati
   function getSnapshot() {
     const status = localStatus();
     if (status.status !== 'ready') return status;
-    try {
-      const memoryState = typeof memoryRuntime?.getState === 'function' ? memoryRuntime.getState() : null;
-      const peopleState = typeof peopleRuntime?.getState === 'function' ? peopleRuntime.getState() : null;
-      return structuredClone({
-        status: 'ready',
-        identity: status.identity,
-        memory: publicMemorySnapshot(memoryState, status.identity.qqjChatId),
-        cse: publicCseSnapshot(memoryState, status.identity.qqjChatId),
-        people: publicPeopleSnapshot(peopleState, status.identity.qqjChatId),
-      });
-    } catch (error) {
-      return frozen({ status: 'error', message: publicErrorMessage(error, { fallback: '千千结快照读取失败。' }), identity: status.identity });
-    }
+    let memoryState = null, memoryFailed = false;
+    try { memoryState = typeof memoryRuntime?.getState === 'function' ? memoryRuntime.getState() : null; }
+    catch { memoryFailed = true; }
+    const partition = (project, empty) => { try { return structuredClone(project()); } catch { return empty(); } };
+    return frozen({
+      status: 'ready', identity: status.identity,
+      memory: partition(() => memoryFailed ? emptyMemorySnapshot('error') : publicMemorySnapshot(memoryState, status.identity.qqjChatId), () => emptyMemorySnapshot('error')),
+      cse: partition(() => publicCseSnapshot(memoryState, status.identity.qqjChatId), emptyCseSnapshot),
+      people: partition(() => publicPeopleSnapshot(typeof peopleRuntime?.getState === 'function' ? peopleRuntime.getState() : null, status.identity.qqjChatId), () => emptyPeopleSnapshot('error')),
+    });
   }
+
   function getPromptSnapshot() {
     const status = localStatus();
     if (status.status !== 'ready') return status;
@@ -390,7 +446,11 @@ export function createPublicMemoryBridge({ session, store, hostAdapter, foundati
     if (status.status !== 'ready') return status;
     if (typeof readWorldInfoProvider !== 'function') return frozen({ status: 'unavailable', message: '当前版本暂不支持读取千千结允许使用的世界书。', identity: status.identity, worldbook: [] });
     try {
+      const before = session.identity();
       const value = await readWorldInfoProvider();
+      const after = localStatus();
+      if (after.status !== 'ready') return frozen({ ...after, worldbook: [] });
+      if (!sameIdentity(before, session.identity())) return frozen({ status: 'stale', message: '读取期间当前聊天已变化。', identity: after.identity, worldbook: [] });
       if (value?.status && value.status !== 'ready') return frozen({ status: value.status, message: value.message ?? '千千结世界书尚未准备好。', identity: status.identity, worldbook: [] });
       const worldbook = (Array.isArray(value?.worldbook) ? value.worldbook : Array.isArray(value) ? value : []).map(entry => ({
         uid: String(entry?.uid ?? ''), comment: String(entry?.comment ?? ''), keys: Array.isArray(entry?.keys) ? entry.keys.map(String) : [],
@@ -401,7 +461,10 @@ export function createPublicMemoryBridge({ session, store, hostAdapter, foundati
       return frozen({ status: 'error', message: publicErrorMessage(error, { fallback: '千千结世界书读取失败。' }), identity: status.identity, worldbook: [] });
     }
   }
-  async function readContext({ query = '', entityIds = [], maxCharacters = 12000 } = {}) {
+  async function readContext({
+    query = '', focusQuery = '', entityIds = [], participantNames = [],
+    maxCharacters = 12000, maxSummaries = null, summaryCharacters = null, recentSummaries = 0,
+  } = {}) {
     const empty = state => ({ ...state, anchor: null, routerText: '', actors: [], coverage: { partial: false, selectedCharacters: 0, maxCharacters: 0 } });
     const status = localStatus();
     if (status.status !== 'ready') return empty(status);
@@ -420,17 +483,21 @@ export function createPublicMemoryBridge({ session, store, hostAdapter, foundati
         ? { status: 'error', message: inspected.lastError || '千千结已存记忆读取失败。', identity: status.identity }
         : { status: 'not-ready', message: '千千结记忆尚未准备好。', identity: status.identity });
       if (reachable.root.chatId !== before.chatId) return empty({ status: 'stale', message: '已存记忆与当前聊天身份不匹配。', identity: status.identity });
-      const peopleState = typeof peopleRuntime?.getState === 'function' ? peopleRuntime.getState() : null;
+      let peopleState;
+      try { peopleState = typeof peopleRuntime?.getState === 'function' ? peopleRuntime.getState() : null; }
+      catch { peopleState = { status: 'error', people: [] }; }
       const requested = Array.isArray(entityIds) ? entityIds.filter(id => typeof id === 'string').slice(0, 100) : [];
-      const currentStates = typeof memoryRuntime?.getCurrentSubjectStates === 'function'
-        ? memoryRuntime.getCurrentSubjectStates(requested) : { status: 'not-ready', subjects: [] };
-      const result = buildPublicContext({ reachable, peopleState, currentStates, identity: status.identity, query: String(query ?? '').slice(0, 8000), entityIds: requested, maxCharacters });
+      const result = buildPublicContext({ reachable, peopleState, identity: status.identity,
+        currentStateProvider: ids => typeof memoryRuntime?.getCurrentSubjectStates === 'function'
+          ? memoryRuntime.getCurrentSubjectStates(ids) : { status: 'not-ready', subjects: [] },
+        query: String(query ?? '').slice(0, 8000), focusQuery, entityIds: requested, participantNames,
+        maxCharacters, maxSummaries, summaryCharacters, recentSummaries });
       return result;
     } catch (error) {
       return frozen({ status: 'error', message: publicErrorMessage(error, { fallback: '千千结人物记忆读取失败。' }), identity: status.identity, anchor: null, routerText: '', actors: [], coverage: { partial: false, selectedCharacters: 0, maxCharacters: 0 } });
     }
   }
-  return frozen({ schemaVersion: 1, kind: 'qqj-public-memory-bridge', getStatus: localStatus, readMemory, getPromptSnapshot, getSnapshot, getPeopleSnapshot, getPeopleAvatars, readWorldInfo, readContext });
+  return frozen({ schemaVersion: 1, kind: 'qqj-public-memory-bridge', getStatus: localStatus, getReadiness, subscribeReadiness, getStudioRewriteBlocker, readMemory, getPromptSnapshot, getSnapshot, getPeopleSnapshot, getPeopleAvatars, readWorldInfo, readContext });
 }
 
 export function installPublicMemoryBridge({ globalRef = globalThis, ...options } = {}) {

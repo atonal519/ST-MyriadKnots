@@ -1,3 +1,4 @@
+import { annotateQianshiFollowingReviews } from './qianshi-domain.js';
 import { isUuid } from '../identity.js';
 import { recordWriteBatches } from '../backend-client.js';
 import {
@@ -456,7 +457,7 @@ export function createFoundationStore({ client, contextProvider, isEnabled = tru
       let completed = 0;
       for (const group of recordWriteBatches(prepared.map(({ validator, ...item }) => item))) {
         const response = !group.single && typeof client.putMany === 'function'
-          ? await client.putMany(collection(current), group.records, { signal }) : null;
+          ? await client.putMany(collection(current), group.records, { signal, negotiate: group.records.length > 1 }) : null;
         const batchResults = new Array(group.records.length); let firstError = null;
         if (response === null) {
           let cursor = 0;
@@ -488,7 +489,7 @@ export function createFoundationStore({ client, contextProvider, isEnabled = tru
             try {
               const expected = group.records[index];
               if (item?.recordId !== expected.recordId) fail('V3_STORE_BATCH_RESPONSE_INVALID');
-              if (item.status !== 409) throw Object.assign(new Error('分支记忆保存失败，请到“记忆管理”页复制状态诊断反馈。'), { status: item.status });
+              if (item.status !== 409) throw Object.assign(new Error('记忆保存失败，请到“记忆管理”页复制状态诊断反馈。'), { status: item.status });
               const winner = await read(current, item.recordId, byId.get(item.recordId).validator);
               if (winner.status === 'ready' && sameFoundationRecordContent(winner.data, expected.data)) {
                 stageCoreRecord(current, item.recordId, expected.data.recordType, winner.rawEnvelope, operation.cacheScope);
@@ -614,6 +615,13 @@ export function createFoundationStore({ client, contextProvider, isEnabled = tru
         const envelope = await client.put(collection(current), V3_ROOT_RECORD_ID, safe, expectedRevision, { signal });
         const saved = validateEnvelope(envelope, validateFoundationRoot, current.chatId);
         if (!sameJson(saved.data, safe)) fail('V3_STORE_RESPONSE_MISMATCH');
+        const reachable = await annotateQianshiFollowingReviews(buildReachableResult({
+          root: saved.data,
+          rootRevision: saved.revision,
+          ...validatedGraph,
+          indexesComplete: true,
+          readMode: V3_READ_MODES.full,
+        }));
         pruneConfirmed(current, saved.data, validatedGraph.checkpoint);
         const reachableCore = [
           ...validatedGraph.floorResults, ...validatedGraph.memoryResults, ...validatedGraph.entityResults,
@@ -639,13 +647,7 @@ export function createFoundationStore({ client, contextProvider, isEnabled = tru
           status: 'saved',
           ...saved,
           recordId: V3_ROOT_RECORD_ID,
-          reachable: buildReachableResult({
-            root: saved.data,
-            rootRevision: saved.revision,
-            ...validatedGraph,
-            indexesComplete: true,
-            readMode: V3_READ_MODES.full,
-          }),
+          reachable,
         };
       } catch (error) {
         clearStagedIdentity(current);
@@ -848,7 +850,7 @@ export function createFoundationStore({ client, contextProvider, isEnabled = tru
           () => verifyCacheRootGeneration(current, signal))).catch(() => {});
       }
     }
-    return reachable;
+    return annotateQianshiFollowingReviews(reachable);
     }, identityOverride, signal);
   }
   const forIdentity = identityValue => {

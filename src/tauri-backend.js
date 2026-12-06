@@ -4,9 +4,11 @@ import { API_BASE } from './constants.js';
 // This transport is private to the BaiNiao client; it never replaces window.fetch.
 const STORAGE_NAMESPACE = 'qqj-bainiao-v1';
 const LOCKS = Symbol.for('qqj.bainiao.tt.locks.v1');
+const LISTING_VERSIONS = Symbol.for('qqj.bainiao.tt.listings.v1');
 const error = (status, message) => Object.assign(new Error(message), { status });
 const abort = signal => { if (signal?.aborted) throw signal.reason ?? new DOMException('Aborted', 'AbortError'); };
 const encoder = new TextEncoder();
+const BATCH_WRITE_LIMIT = 64, BATCH_WRITE_BYTES = 1048576, WRITE_CONCURRENCY = 4;
 const compareText = (left, right) => left < right ? -1 : left > right ? 1 : 0;
 
 // Rust JSON maps may reorder object fields. Upstream fingerprints include their
@@ -43,9 +45,13 @@ function abortable(operation, signal) {
   });
 }
 
+export function isTauriStorageSegment(value) {
+  return typeof value === 'string' && value.length > 0 && value.length <= 128 && encoder.encode(value).length <= 512
+    && value !== '.' && value !== '..' && !/[/\\\u0000-\u001f\u007f]/u.test(value);
+}
+
 function segment(value) {
-  if (typeof value !== 'string' || !value || value.length > 128 || encoder.encode(value).length > 512
-    || value === '.' || value === '..' || /[/\\\u0000-\u001f\u007f]/u.test(value)) throw error(400, 'Invalid record key');
+  if (!isTauriStorageSegment(value)) throw error(400, 'Invalid record key');
   return value;
 }
 function revision(value) {
@@ -79,6 +85,8 @@ export function isTauriTavern(globalRef = globalThis) {
 }
 
 export function createTauriBackendFetch({ globalRef = globalThis } = {}) {
+  const listingVersions = globalRef[LISTING_VERSIONS] ??= new WeakMap();
+  let trashSweep = null;
   const ready = async () => {
     await (globalRef.__TAURITAVERN__?.ready ?? globalRef.__TAURITAVERN_MAIN_READY__);
     const store = globalRef.__TAURITAVERN__?.api?.extension?.store;
@@ -119,6 +127,21 @@ export function createTauriBackendFetch({ globalRef = globalThis } = {}) {
     if (result?.found !== true) throw error(500, 'Invalid storage response');
     return unpack(result.value, namespace, collection, recordId);
   };
+  const emptySlot = (namespace, collection, recordId) => ({ format: 'qqj-tt-record-v1', namespace, collection, recordId, current: null, trash: [] });
+  const saveSlot = async (store, table, key, slot, body, signal) => {
+    const expected = revision(body?.expectedRevision), actual = slot.current?.revision ?? 0;
+    if (actual !== expected) throw error(409, 'Revision conflict');
+    if (!Object.hasOwn(body, 'data') || actual === Number.MAX_SAFE_INTEGER) throw error(400, 'Invalid record data or revision');
+    const timestamp = new Date().toISOString();
+    const generationId = slot.current?.generationId ?? globalRef.SillyTavern?.getContext?.()?.uuidv4?.() ?? globalRef.crypto?.randomUUID?.();
+    if (!generationId) throw error(500, 'UUID unavailable');
+    slot.current = { schemaVersion: 1, revision: actual + 1, generationId,
+      createdAt: slot.current?.createdAt ?? timestamp, updatedAt: timestamp, data: body.data };
+    abort(signal);
+    if (!actual && !slot.trash.length) listingVersions.set(store, {});
+    await store.setJson({ ...options(table, key), value: encodeSlot(slot) });
+    return slot.current;
+  };
   const dispatch = async (url, init) => {
     if (typeof url !== 'string' || !url.startsWith(`${API_BASE}/v1/`)) throw error(400, 'Unsupported local backend URL');
     const parts = url.slice(`${API_BASE}/v1/`.length).split('/').map(value => {
@@ -133,7 +156,7 @@ export function createTauriBackendFetch({ globalRef = globalThis } = {}) {
       await store.listTables({ namespace: STORAGE_NAMESPACE });
       return { ok: true, plugin: { id: 'st-bainiaodata', name: 'Bainiao Data (TT)', version: '0.1.0-tt.3' },
         api: { current: 1, supported: [1] }, storage: { scope: 'tauritavern-data-root', envelopeSchemaVersion: 1 },
-        capabilities: { records: true, recordList: true, recordBatchRead: true, optimisticRevision: true, atomicReplace: true, trash: true,
+        capabilities: { records: true, recordList: true, recordBatchRead: true, recordBatchWrite: true, optimisticRevision: true, atomicReplace: true, trash: true,
           trashRestore: true, permanentDelete: true, trashGc: true, pagination: false, batchTransactions: false },
         adapter: { version: 3, revisionScope: 'single-app-runtime' } };
     }
@@ -147,6 +170,47 @@ export function createTauriBackendFetch({ globalRef = globalThis } = {}) {
       return records.sort((a, b) => a.recordId.localeCompare(b.recordId));
     }
     if (parts[0] === 'record-batch' && parts.length === 3) {
+      if (method === 'PUT') {
+        if (typeof init.body !== 'string' || encoder.encode(init.body).length > BATCH_WRITE_BYTES) throw error(400, 'Batch exceeds 1MiB');
+        let body;
+        try { body = JSON.parse(init.body); } catch { throw error(400, 'Invalid JSON'); }
+        if (!Array.isArray(body?.records) || body.records.length < 1 || body.records.length > BATCH_WRITE_LIMIT) throw error(400, 'Invalid batch');
+        const collection = segment(parts[2]);
+        const records = body.records.map(item => {
+          if (!item || !Object.hasOwn(item, 'data')) throw error(400, 'Invalid record data');
+          return { recordId: segment(item.recordId), expectedRevision: revision(item.expectedRevision), data: item.data };
+        });
+        if (new Set(records.map(item => item.recordId)).size !== records.length) throw error(400, 'Duplicate record ID');
+        return locked(globalRef, lockName, async () => {
+          abort(signal);
+          const table = await tableFor(namespace, collection), results = new Array(records.length);
+          let cursor = 0;
+          async function worker() {
+            while (cursor < records.length) {
+              abort(signal);
+              const index = cursor++, item = records[index];
+              try {
+                const key = await keyFor(item.recordId);
+                abort(signal);
+                const slot = await read(store, table, key, namespace, collection, item.recordId) ?? emptySlot(namespace, collection, item.recordId);
+                abort(signal);
+                results[index] = { recordId: item.recordId, status: 200, envelope: await saveSlot(store, table, key, slot, item, signal) };
+              } catch (cause) {
+                abort(signal);
+                const status = [400, 409].includes(cause?.status) ? cause.status : 500;
+                results[index] = { recordId: item.recordId, status, error: status === 409 ? 'revision_conflict' : 'storage_error',
+                  message: status === 409 ? 'Revision conflict' : 'Unable to save record' };
+              }
+            }
+          }
+          // Submitted native writes cannot be cancelled; drain every worker before releasing the namespace queue.
+          const workers = await Promise.allSettled(Array.from({ length: Math.min(WRITE_CONCURRENCY, records.length) }, worker));
+          abort(signal);
+          const failed = workers.find(item => item.status === 'rejected');
+          if (failed) throw failed.reason;
+          return results;
+        });
+      }
       if (method !== 'POST') throw error(405, 'Unsupported method');
       let body;
       try { body = JSON.parse(init.body); } catch { throw error(400, 'Invalid JSON'); }
@@ -196,18 +260,47 @@ export function createTauriBackendFetch({ globalRef = globalThis } = {}) {
         if (cursor !== null && (!cursor || typeof cursor !== 'object' || Array.isArray(cursor))) throw error(400, 'Invalid collection cursor');
         const afterTable = cursor === null ? null : segment(cursor.table);
         const afterKey = cursor === null ? null : segment(cursor.key);
-        const tables = await store.listTables({ namespace: STORAGE_NAMESPACE });
-        if (!Array.isArray(tables)) throw error(500, 'Invalid storage listing');
-        let scanned = 0, deleted = 0, failed = 0, nextCursor = null, hasMore = false;
-        const orderedTables = [...tables].map(segment).sort(compareText);
-        outer: for (const table of orderedTables) {
+        const scanId = body?.scanId == null ? null : segment(body.scanId);
+        const version = listingVersions.get(store);
+        const previous = trashSweep;
+        trashSweep = null;
+        const resumed = scanId !== null && previous?.scanId === scanId && previous.store === store
+          && previous.namespace === namespace && previous.version === version
+          && previous.cursor.table === afterTable && previous.cursor.key === afterKey;
+        let tables, startTable = 0, startKey = 0;
+        if (resumed) {
+          tables = previous.tables;
+          startTable = previous.tableIndex;
+          startKey = previous.keyIndex;
+        } else {
+          const listedTables = await store.listTables({ namespace: STORAGE_NAMESPACE });
+          abort(signal);
+          if (!Array.isArray(listedTables)) throw error(500, 'Invalid storage listing');
+          tables = [...listedTables].map(segment).sort(compareText);
+        }
+        let scanned = 0, deleted = 0, failed = 0, nextCursor = null, hasMore = false, continuation = null;
+        outer: for (let tableIndex = startTable; tableIndex < tables.length; tableIndex += 1) {
+          const table = tables[tableIndex];
           if (afterTable !== null && compareText(table, afterTable) < 0) continue;
-          const listedKeys = await store.listKeys({ namespace: STORAGE_NAMESPACE, table });
-          if (!Array.isArray(listedKeys)) throw error(500, 'Invalid storage listing');
-          const keys = [...listedKeys].map(segment).sort(compareText);
-          for (const key of keys) {
-            if (afterTable !== null && (compareText(table, afterTable) < 0 || (table === afterTable && compareText(key, afterKey) <= 0))) continue;
-            if (scanned >= limit) { hasMore = true; break outer; }
+          let keys;
+          if (resumed && tableIndex === startTable) {
+            keys = previous.keys;
+          } else {
+            const listedKeys = await store.listKeys({ namespace: STORAGE_NAMESPACE, table });
+            abort(signal);
+            if (!Array.isArray(listedKeys)) throw error(500, 'Invalid storage listing');
+            keys = [...listedKeys].map(segment).sort(compareText);
+          }
+          for (let keyIndex = tableIndex === startTable ? startKey : 0; keyIndex < keys.length; keyIndex += 1) {
+            const key = keys[keyIndex];
+            if (!resumed && table === afterTable && compareText(key, afterKey) <= 0) continue;
+            if (scanned >= limit) {
+              hasMore = true;
+              if (scanId !== null) continuation = {
+                scanId, store, namespace, version, cursor: nextCursor, tables, tableIndex, keys, keyIndex,
+              };
+              break outer;
+            }
             abort(signal);
             let found;
             try { found = await store.tryGetJson(options(table, key)); }
@@ -252,6 +345,9 @@ export function createTauriBackendFetch({ globalRef = globalThis } = {}) {
             } catch { failed += expired.length; }
           }
         }
+        abort(signal);
+        // Only enumerate once per sweep; every slot is still read under the lock.
+        trashSweep = continuation;
         return { scanned, deleted, failed, nextCursor: hasMore ? nextCursor : null, complete: !hasMore };
       }
       if (parts[0] === 'records' && ([3, 4].includes(parts.length) || permanent)) {
@@ -261,7 +357,7 @@ export function createTauriBackendFetch({ globalRef = globalThis } = {}) {
         const recordId = segment(parts[3]);
         const key = await keyFor(recordId);
         const slot = await read(store, table, key, namespace, collection, recordId)
-          ?? { format: 'qqj-tt-record-v1', namespace, collection, recordId, current: null, trash: [] };
+          ?? emptySlot(namespace, collection, recordId);
         if (method === 'GET') {
           if (!slot.current) throw error(404, 'Record not found');
           return slot.current;
@@ -269,6 +365,7 @@ export function createTauriBackendFetch({ globalRef = globalThis } = {}) {
         if (!['PUT', 'DELETE'].includes(method)) throw error(405, 'Unsupported method');
         let body;
         try { body = JSON.parse(init.body); } catch { throw error(400, 'Invalid JSON'); }
+        if (method === 'PUT') return saveSlot(store, table, key, slot, body, signal);
         const expected = revision(body?.expectedRevision);
         if (method === 'DELETE' && !slot.current) throw error(404, 'Record not found');
         const actual = slot.current?.revision ?? 0;
@@ -279,30 +376,23 @@ export function createTauriBackendFetch({ globalRef = globalThis } = {}) {
           slot.current = null;
           abort(signal);
           if (slot.trash.length) await store.setJson({ ...options(table, key), value: encodeSlot(slot) });
-          else await store.deleteJson(options(table, key));
+          else {
+            listingVersions.set(store, {});
+            await store.deleteJson(options(table, key));
+          }
           return { permanentlyDeleted: true, deletedRevision: actual };
         }
         const timestamp = new Date().toISOString();
-        let result;
-        if (method === 'PUT') {
-          if (!Object.hasOwn(body, 'data') || actual === Number.MAX_SAFE_INTEGER) throw error(400, 'Invalid record data or revision');
-          const generationId = slot.current?.generationId ?? globalRef.SillyTavern?.getContext?.()?.uuidv4?.() ?? globalRef.crypto?.randomUUID?.();
-          if (!generationId) throw error(500, 'UUID unavailable');
-          slot.current = { schemaVersion: 1, revision: actual + 1, generationId,
-            createdAt: slot.current?.createdAt ?? timestamp, updatedAt: timestamp, data: body.data };
-          result = slot.current;
-        } else {
-          const current = slot.current;
-          const trashId = `${current.generationId}-${current.revision}`;
-          const trash = { trashId, namespace, collection, recordId, generationId: current.generationId, revision: current.revision,
-            originalPath: `${namespace}/${collection}/${recordId}.json`, deletedAt: timestamp, deletedRevision: current.revision,
-            expiresAt: new Date(Date.now() + 30 * 86400000).toISOString(), envelope: current };
-          const existing = slot.trash.find(item => item.trashId === trashId);
-          if (existing && JSON.stringify(existing.envelope) !== JSON.stringify(current)) throw error(409, 'Trash conflict');
-          if (!existing) slot.trash.push(trash);
-          slot.current = null;
-          result = { trashId, deletedAt: (existing ?? trash).deletedAt, deletedRevision: current.revision };
-        }
+        const current = slot.current;
+        const trashId = `${current.generationId}-${current.revision}`;
+        const trash = { trashId, namespace, collection, recordId, generationId: current.generationId, revision: current.revision,
+          originalPath: `${namespace}/${collection}/${recordId}.json`, deletedAt: timestamp, deletedRevision: current.revision,
+          expiresAt: new Date(Date.now() + 30 * 86400000).toISOString(), envelope: current };
+        const existing = slot.trash.find(item => item.trashId === trashId);
+        if (existing && JSON.stringify(existing.envelope) !== JSON.stringify(current)) throw error(409, 'Trash conflict');
+        if (!existing) slot.trash.push(trash);
+        slot.current = null;
+        const result = { trashId, deletedAt: (existing ?? trash).deletedAt, deletedRevision: current.revision };
         // Current record and deleted generations live in ONE file: delete cannot
         // lose data between a separate trash write and an unlink on iOS suspension.
         abort(signal);

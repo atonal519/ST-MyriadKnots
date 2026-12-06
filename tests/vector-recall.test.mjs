@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createVectorApiClient, normalizeVectorConfig, resolveVectorConfig, VECTOR_DEFAULT_URL, VECTOR_DEFAULT_MODEL } from '../src/vector-api.js';
+import { createVectorApiClient, normalizeVectorConfig, resolveVectorConfig, vectorRequestBatchSize, VECTOR_DEFAULT_URL, VECTOR_DEFAULT_MODEL } from '../src/vector-api.js';
 import { createVectorIndex, rawSourceChunks, VECTOR_INDEX_ID, VECTOR_SHARD_PREFIX } from '../src/v3/vector-index.js';
 import { createVectorAutoUpdater } from '../src/v3/vector-auto-update.js';
 import { createRawSourceLookup, projectVectorSources, rawWitnessValid, summaryCandidateText, summaryWitnessValid } from '../src/v3/vector-source.js';
@@ -2562,4 +2562,204 @@ test('HTML正文聚合只凭每个成员snapshot自己的raw，不借anchor或�
  memory.sourceFloorSnapshots.pop();result = await projectVectorSources([memory], floors);assert.deepEqual(result.rawSources.map(s=>s.floorId), ['member-a']);
  memory.sourceFloorSnapshots.push({ floorId: 'member-b', canonicalContent: '第二楼故事', rawFingerprint: rawB });result = await projectVectorSources([memory], floors);assert.deepEqual(result.rawSources.map(s=>s.canonicalContent), ['第一楼故事','第二楼故事']);
  assert.equal(rawSourceChunks(result).map(chunk=>chunk.text).join('|'), '第一楼故事|第二楼故事');
+});
+
+test('百炼v4官方兼容端点按10条请求，保16行分片及顺序和缓存', async t => {
+  for (const url of ['https://dashscope.aliyuncs.com/compatible-mode/v1', 'https://dashscope-intl.aliyuncs.com/compatible-mode/v1',
+    'https://dashscope-us.aliyuncs.com/compatible-mode/v1', 'https://cn-hongkong.dashscope.aliyuncs.com/compatible-mode/v1',
+    ...['cn-beijing', 'ap-southeast-1', 'cn-hongkong', 'eu-central-1', 'ap-northeast-1', 'us-east-1'].map(region => `https://workspace-123.${region}.maas.aliyuncs.com/compatible-mode/v1`)]) {
+    await t.test(url, async () => {
+      const source = await sourceFixture();
+      source.rawSources = await Promise.all(Array.from({ length: 17 }, (_, index) => rawFloor(source, index + 1, `batch-row-${index + 1}`)));
+      const requests = [];
+      const api = createVectorApiClient({ fetchImpl: async (target, options) => {
+        const body = JSON.parse(options.body); requests.push({ target, body });
+        if (body.input.length > 10) return Response.json({ error: { code: 'InvalidParameter' } }, { status: 400 });
+        return Response.json({ data: body.input.map((text, index) => ({ index, embedding: [Number(text.split('-').at(-1)), 1] })).reverse() });
+      } });
+      const h = harness(source, { api }); h.setConfig(normalizeVectorConfig({ url, key: 'fixture-key', model: 'text-embedding-v4' }));
+      assert.equal((await h.index.build()).status, 'ready');
+      assert.deepEqual(requests.map(request => request.body.input.length), [10, 6, 1]);
+      assert.ok(requests.every(request => request.target === `${url}/embeddings`));
+      assert.deepEqual(requests.flatMap(request => request.body.input), source.rawSources.map(raw => raw.canonicalContent));
+      const manifest = h.records.get(VECTOR_INDEX_ID).data;
+      assert.equal(manifest.chunkCount, 17); assert.equal(manifest.dimensions, 2);
+      const shards = manifest.shardIds.map(id => h.records.get(id).data);
+      assert.deepEqual(shards.map(shard => shard.rows.length), [16, 1]);
+      for (const [index, row] of shards.flatMap(shard => shard.rows).entries()) {
+        assert.equal(row.witness.floorId, source.rawSources[index].floorId);
+        assert.equal(Buffer.from(row.vector, 'base64').readFloatLE(0), Math.fround((index + 1) / Math.hypot(index + 1, 1)));
+      }
+      const oldIds = [...manifest.shardIds], before = requests.length;
+      assert.equal((await h.index.build()).status, 'ready');
+      assert.equal(requests.length, before);
+      assert.deepEqual(h.records.get(VECTOR_INDEX_ID).data.shardIds, oldIds);
+    });
+  }
+});
+
+test('百炼v4请求容量只应用官方HTTPS兼容地址和精确模型', async () => {
+  const official = 'https://dashscope.aliyuncs.com/compatible-mode/v1';
+  for (const url of ['https://vector.invalid/v1', 'http://dashscope.aliyuncs.com/compatible-mode/v1',
+    'https://dashscope.aliyuncs.com:8443/compatible-mode/v1', 'https://dashscope.aliyuncs.com/v1',
+    'https://dashscope.aliyuncs.com/compatible-mode/v1?other=1', 'https://dashscope.aliyuncs.com/compatible-mode/v1#other',
+    'https://user:pass@dashscope.aliyuncs.com/compatible-mode/v1', 'https://sub.dashscope.aliyuncs.com/compatible-mode/v1',
+    'https://dashscope.aliyuncs.com.invalid/compatible-mode/v1', 'https://extra.workspace.cn-beijing.maas.aliyuncs.com/compatible-mode/v1',
+    'https://cn-beijing.maas.aliyuncs.com/compatible-mode/v1', 'not a URL']) {
+    assert.equal(vectorRequestBatchSize({ url, model: 'text-embedding-v4' }), 16, url);
+  }
+  for (const model of ['text-embedding-v3', 'TEXT-EMBEDDING-V4', 'vendor/text-embedding-v4', 'Qwen/Qwen3-Embedding-8B']) {
+    assert.equal(vectorRequestBatchSize({ url: official, model }), 16, model);
+  }
+  for (const [url, model] of [['https://vector.invalid/v1', 'text-embedding-v4'], [official, 'text-embedding-v3']]) {
+    const source = await sourceFixture();
+    source.rawSources = await Promise.all(Array.from({ length: 16 }, (_, index) => rawFloor(source, index + 1)));
+    const counts = [], api = createVectorApiClient({ fetchImpl: async (_target, options) => {
+      const body = JSON.parse(options.body); counts.push(body.input.length);
+      return Response.json({ data: body.input.map((_, index) => ({ index, embedding: [1, 0] })) });
+    } });
+    const h = harness(source, { api }); h.setConfig(normalizeVectorConfig({ url, key: 'fixture', model }));
+    assert.equal((await h.index.build()).status, 'ready');
+    assert.deepEqual(counts, [16]);
+  }
+});
+
+test('百炼v4部分缓存仅嵌缺项，子请求失败或取消保原16行原子分片', async t => {
+  const route = normalizeVectorConfig({ url: 'https://workspace.cn-hongkong.maas.aliyuncs.com/compatible-mode/v1', key: 'fixture', model: 'text-embedding-v4' });
+  const source = await sourceFixture();
+  source.rawSources = await Promise.all(Array.from({ length: 16 }, (_, index) => rawFloor(source, index + 1)));
+  const counts = [];
+  const api = createVectorApiClient({ fetchImpl: async (_target, options) => {
+    const body = JSON.parse(options.body); counts.push(body.input.length);
+    return Response.json({ data: body.input.map((_, index) => ({ index, embedding: [1, 0] })) });
+  } });
+  const h = harness(source, { api }); h.setConfig(route);
+  await h.index.build();
+  const changed = { ...source, rawSources: await Promise.all(source.rawSources.map((raw, index) => index < 11 ? rawFloor(source, index + 1, '修改后的原文'+index) : raw)) };
+  h.setSource(changed); await h.index.build();
+  assert.deepEqual(counts, [10, 6, 10, 1]);
+  assert.equal(h.records.get(h.records.get(VECTOR_INDEX_ID).data.shardIds[0]).data.rows.length, 16);
+
+  for (const interruption of ['http400', 'cancel', 'changedConfig']) await t.test(interruption, async () => {
+    let index, currentRoute = route;
+    const requests = [];
+    const api = createVectorApiClient({ fetchImpl: async (_target, options) => {
+      const body = JSON.parse(options.body); requests.push(body.input);
+      if (interruption === 'http400' && requests.length === 2) return Response.json({ error: { code: 'InvalidParameter' } }, { status: 400 });
+      if (requests.length === 1) {
+        if (interruption === 'cancel') index.abortAll();
+        if (interruption === 'changedConfig') currentRoute = { ...route, model: 'different-model' };
+      }
+      return Response.json({ data: body.input.map((_, position) => ({ index: position, embedding: [1, 0] })) });
+    } });
+    const saved = harness(source);
+    index = createVectorIndex({ client: saved.client, api, configProvider: () => currentRoute, identityProvider: () => ({ chatId: source.chatId }), sourceProvider: async () => source });
+    await assert.rejects(index.build(), { code: interruption === 'http400' ? 'VECTOR_HTTP_ERROR' : 'VECTOR_ABORTED' });
+    assert.deepEqual(requests.map(input => input.length), interruption === 'http400' ? [10, 6] : [10]);
+    assert.equal(saved.records.size, 0);
+    if (interruption === 'http400') {
+      const diagnostic = index.getState().buildDiagnostic;
+      assert.equal(diagnostic.inputCount, 6); assert.equal(diagnostic.httpStatus, 400);
+    }
+  });
+});
+
+test('第七批向量：订阅异常隔离构建增量冷读暖查，健康订阅和下一操作继续', async t => {
+  for (const phase of ['build', 'incremental', 'cold', 'warm']) await t.test(phase, async () => {
+    const source = await sourceFixture(), h = harness(source);
+    let index = h.index;
+    if (['cold', 'warm', 'incremental'].includes(phase)) await index.build();
+    if (phase === 'incremental') {
+      const canonicalContent = '苹果新的计划';
+      source.rawSources.push({ ...source.rawSources[0], floorId: 'floor-2', assistantSeq: 2, floorMemoryId: 'memory-2',
+        memoryFloorId: 'floor-2', memoryAssistantSeq: 2, canonicalContent, fingerprint: await hash(canonicalContent) });
+    }
+    if (phase === 'cold') index = createVectorIndex({ client: h.client, api: { embed: async (_config, texts) => vectors(texts) },
+      configProvider: () => config, identityProvider: () => ({ chatId: source.chatId }), sourceProvider: async () => source });
+    let healthy = 0;
+    const unsubscribe = index.subscribe(() => { throw new Error('TEST_LISTENER'); });
+    index.subscribe(() => { healthy++; });
+    if (phase === 'build') assert.equal((await index.build()).status, 'ready');
+    else if (phase === 'incremental') assert.equal((await index.updateIncrementally()).status, 'ready');
+    else {
+      const result = await index.query({ source, queryContext: { text: '苹果' } });
+      assert.equal(result.diagnostic.status, 'ready'); assert.ok(result.candidates.length > 0);
+    }
+    assert.equal(index.getActivityState().busy, false);
+    assert.ok(healthy > 0);
+    unsubscribe();
+    assert.equal((await index.query({ source, queryContext: { text: '苹果' } })).diagnostic.status, 'ready');
+    assert.equal(index.getActivityState().busy, false);
+  });
+});
+
+test('328manifest已存丢回执同页建立复用全部已提交分片，初建与增量零重嵌入',async t=>{
+ for(const incremental of [false,true])await t.test(incremental?'增量1行':'初建17行',async()=>{
+  const base=await sourceFixture();const all=Array.from({length:17},(_,i)=>({...base.rawSources[0],floorId:`floor-${i+1}`,floorMemoryId:`memory-${i+1}`,memoryFloorId:`floor-${i+1}`,assistantSeq:i+1,memoryAssistantSeq:i+1}));let inputs=0;
+  const h=harness({...base,rawSources:incremental?all.slice(0,16):all},{api:{embed:async(c,texts)=>{inputs+=texts.length;return texts.map(()=>[1,0]);}}});
+  const put=h.client.put;let lose=!incremental;
+  h.client.put=async(...args)=>{const value=await put(...args);if(lose&&args[1]===VECTOR_INDEX_ID){lose=false;throw Object.assign(Error('lost'),{code:'BACKEND_NETWORK'});}return value;};
+  if(incremental){await h.index.build();h.setSource({...base,rawSources:all});lose=true;assert.equal((await h.index.updateIncrementally()).status,'error');}else await assert.rejects(h.index.build());
+  const before=inputs;assert.equal((await h.index.build()).status,'ready');assert.equal(inputs,before);assert.equal(h.records.get(VECTOR_INDEX_ID).data.chunkCount,17);assert.equal(h.index.getState().status,'ready');
+ });
+});
+
+test('328冷坏缺分片原建立只修坏片并结算忙态，权限网络不作缺片',async t=>{
+ for(const kind of ['missing','invalid','owner','permission','network'])await t.test(kind,async()=>{
+  const base=await sourceFixture(),all=Array.from({length:17},(_,i)=>({...base.rawSources[0],floorId:`floor-${i+1}`,floorMemoryId:`memory-${i+1}`,memoryFloorId:`floor-${i+1}`,assistantSeq:i+1,memoryAssistantSeq:i+1}));let inputs=0;
+  const h=harness({...base,rawSources:all},{api:{embed:async(c,texts)=>{inputs+=texts.length;return texts.map(()=>[1,0]);}}});await h.index.build();
+  const manifest=h.records.get(VECTOR_INDEX_ID),id=manifest.data.shardIds[1];if(kind==='missing')h.records.delete(id);if(kind==='invalid')h.records.get(id).data.rows[0].vector='AAAA';if(kind==='owner')h.records.get(id).data.chatId='other';
+  const get=h.client.get;h.client.get=async(c,key)=>{if(key===id&&['permission','network'].includes(kind))throw Object.assign(Error('offline'),kind==='permission'?{status:403}:{code:'BACKEND_NETWORK'});return get(c,key);};
+  const cold=createVectorIndex({client:h.client,api:{embed:async(c,texts)=>{inputs+=texts.length;return texts.map(()=>[1,0]);}},configProvider:()=>config,identityProvider:()=>({chatId:base.chatId}),sourceProvider:async()=>({...base,rawSources:all})});const before=inputs;
+  if(['permission','network'].includes(kind)){await assert.rejects(cold.build());assert.equal(inputs,before);assert.equal(cold.getState().status,'error');}
+  else {assert.equal((await cold.build()).status,'ready');assert.equal(inputs-before,1);assert.equal(cold.getState().status,'ready');}
+  assert.notEqual(cold.getState().status,'building');
+ });
+});
+
+test('TT讯飞代理授权取消仅识别宿主500纯文本，其他HTTP与来源保持原错误', async () => {
+  const cancelled = 'Endpoint authorization cancelled by user';
+  const maas = version => normalizeVectorConfig({ url: `https://maas-api.cn-huabei-1.xf-yun.com/${version}`, key: 'test-key', model: 'embedding-test' });
+  for (const version of ['v1', 'v2']) {
+    const diagnostics = [];
+    const api = createVectorApiClient({ globalRef: { __TAURITAVERN__: {} }, fetchImpl: async url => {
+      assert.match(url, /^\/proxy\//u);
+      return new Response(cancelled, { status: 500 });
+    } });
+    await assert.rejects(api.embed(maas(version), ['测试'], { onDiagnostic: value => diagnostics.push(value) }), {
+      code: 'VECTOR_PROXY_AUTH_CANCELLED', message: '已取消讯飞代理授权，可再次点击“测试”完成授权。',
+    });
+    assert.equal(diagnostics[0].httpStatus, 500);
+  }
+  for (const { globalRef = { __TAURITAVERN__: {} }, config: target = maas('v2'), status = 500, body = cancelled, contentType = 'text/plain' } of [
+    { globalRef: {} }, { config }, { config: normalizeVectorConfig({ url: 'https://maas-api.cn-huabei-1.xf-yun.com.evil.test/v2', key: 'test-key' }) },
+    { status: 403 }, { status: 404 }, { body: 'ordinary upstream failure' }, { body: cancelled + ' later' },
+    { body: JSON.stringify({ error: cancelled }), contentType: 'application/json' }, { contentType: 'application/json' },
+  ]) {
+    const api = createVectorApiClient({ globalRef, fetchImpl: async () => new Response(body, { status, headers: { 'Content-Type': contentType } }) });
+    await assert.rejects(api.embed(target, ['测试']), error => error.code === 'VECTOR_HTTP_ERROR' && error.status === status);
+  }
+});
+
+test('TT取消代理授权的索引失败保留提示，召回沿既有硬错误路径且不补试', async () => {
+  const source = await sourceFixture(); let requests = 0, cancelled = true;
+  const maas = normalizeVectorConfig({ url: 'https://maas-api.cn-huabei-1.xf-yun.com/v2', key: 'test-key', model: 'embedding-test' });
+  const api = createVectorApiClient({ globalRef: { __TAURITAVERN_MAIN_READY__: Promise.resolve() }, fetchImpl: async (_url, options) => {
+    requests++;
+    if (cancelled) return new Response('Endpoint authorization cancelled by user', { status: 500 });
+    return Response.json({ data: vectors(JSON.parse(options.body).input).map((embedding, index) => ({ index, embedding })) });
+  } });
+  const h = harness(source, { api }); h.setConfig(maas);
+  await assert.rejects(h.index.build(), { code: 'VECTOR_PROXY_AUTH_CANCELLED' });
+  assert.match(h.index.getState().error, /已取消.*再次点击“测试”/u);
+  assert.equal(h.index.getState().buildDiagnostic.httpStatus, 500);
+  assert.equal(requests, 1); assert.equal(h.records.size, 0);
+  cancelled = false; await h.index.build(); const before = requests; cancelled = true;
+  const signal = new AbortController().signal;
+  const result = await h.index.query({ source, queryContext: { text: '苹果' }, signal });
+  assert.equal(result.diagnostic.status, 'VECTOR_PROXY_AUTH_CANCELLED'); assert.deepEqual(result.candidates, []);
+  assert.equal(result.diagnostic.retryOutcome, 'not_retried'); assert.equal(result.diagnostic.requestCount, 1);
+  assert.equal(result.diagnostic.request.httpStatus, 500); assert.equal(requests, before + 1);
+  await h.index.query({ source, queryContext: { text: '苹果' }, signal });
+  assert.equal(requests, before + 1, '同轮终态沿既有规则不重复请求');
 });

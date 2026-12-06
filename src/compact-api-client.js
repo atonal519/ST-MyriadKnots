@@ -7,6 +7,7 @@ import { normalizeRetryCount, parseAdditionalParams } from './settings.js';
 import { stripMemoryTagBlocks } from './memory-content-sanitizer.js';
 
 const PROTECTED_BODY_KEYS = new Set(['chat_completion_source', 'reverse_proxy', 'proxy_password', 'model', 'messages', 'json_schema']);
+const REASONING_MODEL = /^(?:openai\/)?(?:gpt-[56]|o[134])(?:$|[.-])/iu;
 const DEFAULT_MODEL = 'gpt-4o-mini';
 const DEFAULT_TIMEOUT = 180;
 const HTTP_ERROR_BODY_LIMIT = 4096;
@@ -18,6 +19,16 @@ export function normalizeApiUrl(value) {
   if (/\/chat\/completions$/i.test(url)) return url.replace(/\/chat\/completions$/i, '');
   if (/^https?:\/\/[^/?#]+$/i.test(url)) return `${url}/v1`;
   return url;
+}
+
+function applyOutputTokenLimit(body, additional, maxTokens, excludedParams) {
+  let field = 'max_tokens';
+  if (Object.hasOwn(additional, 'max_completion_tokens')) field = 'max_completion_tokens';
+  else if (!Object.hasOwn(additional, 'max_tokens') && REASONING_MODEL.test(String(body.model).trim())) field = 'max_completion_tokens';
+  const otherField = field === 'max_completion_tokens' ? 'max_tokens' : 'max_completion_tokens';
+  delete body[otherField];
+  delete additional[otherField];
+  if (!Object.hasOwn(additional, field) && !excludedParams.has(field)) body[field] = maxTokens;
 }
 
 const timeoutSeconds = value => {
@@ -131,35 +142,39 @@ function throwResponseError(data, secrets = []) {
   throw safeError(code, 0, providerError ? { providerError } : {});
 }
 
-async function readLimitedErrorText(response, maximum = HTTP_ERROR_BODY_LIMIT) {
-  // 错误正文仅用于诊断；正文读取和取消异常尽量忽略。
+async function readLimitedErrorText(response, maximum = HTTP_ERROR_BODY_LIMIT, signal) {
+  // 错误正文只补充诊断，读取沿原请求取消；清理不等待宿主关闭连接。
   const reader = response?.body?.getReader?.();
   if (reader) {
-    const decoder = new TextDecoder(); let text = '';
+    const decoder = new TextDecoder(); let text = '', eof = false;
     try {
       while (text.length < maximum) {
-        const { done, value } = await reader.read();
-        if (done) { text += decoder.decode(); break; }
+        const { done, value } = await abortable(() => reader.read(), signal);
+        if (done) { eof = true; text += decoder.decode(); break; }
         if (!value) continue;
         const remaining = maximum - text.length;
         const chunk = typeof value.subarray === 'function' ? value.subarray(0, remaining) : value;
         text += decoder.decode(chunk, { stream: true });
-        if (text.length >= maximum || chunk.length < value.length) { try { await reader.cancel?.(); } catch {} break; }
+        if (text.length >= maximum || chunk.length < value.length) break;
       }
       return text.slice(0, maximum);
     } catch { return text.slice(0, maximum); }
+    finally {
+      if (!eof) try { Promise.resolve(reader.cancel?.()).catch(() => {}); } catch {}
+      try { reader.releaseLock?.(); } catch { /* 宿主可能仍持有原生读取。 */ }
+    }
   }
   if (typeof response?.text === 'function') {
-    try { return String(await response.text()).slice(0, maximum); } catch {}
+    try { return String(await abortable(() => response.text(), signal)).slice(0, maximum); } catch {}
   }
   if (typeof response?.json === 'function') {
-    try { return JSON.stringify(await response.json()).slice(0, maximum); } catch {}
+    try { return JSON.stringify(await abortable(() => response.json(), signal)).slice(0, maximum); } catch {}
   }
   return '';
 }
 
-async function readProviderError(response, secrets = []) {
-  const text = (await readLimitedErrorText(response)).trim();
+async function readProviderError(response, secrets = [], signal) {
+  const text = (await readLimitedErrorText(response, HTTP_ERROR_BODY_LIMIT, signal)).trim();
   if (!text) return null;
   let candidate = null;
   let malformedJson = false;
@@ -181,8 +196,6 @@ function completionDetails(data) {
   }
   return { text, finishReason };
 }
-
-export function extractCompletion(data) { return completionDetails(data).text; }
 
 export function balancedObjects(text) {
   const candidates = []; let objectDepth = 0, arrayDepth = 0, start = -1, quoted = false, escaped = false, unclosed = false;
@@ -213,15 +226,20 @@ export function balancedObjects(text) {
 
 export { repairJsonWithUniqueMissingObjectClose } from './json-symbol-repair.js';
 
-export function parseJsonOutput(value, { finishReason } = {}) {
-  if (value && typeof value === 'object' && !Array.isArray(value)) return value;
-  const normalizedFinishReason = normalizeFinishReason(finishReason);
-  if (truncatedFinishReason(normalizedFinishReason)) throw safeError('output-truncated', 0, { finishReason: normalizedFinishReason });
+export function stripLeadingJsonThought(value) {
   let text = String(value ?? '').trim();
   const leadingThought = /^<(think|reasoning)(?:\s[^>]*)?>[\s\S]*?<\/\1\s*>/iu;
   for (let prefix; (prefix = text.match(leadingThought));) {
     text = (stripMemoryTagBlocks(prefix[0], [prefix[1]]) + text.slice(prefix[0].length)).trim();
   }
+  return text;
+}
+
+export function parseJsonOutput(value, { finishReason } = {}) {
+  if (value && typeof value === 'object' && !Array.isArray(value)) return value;
+  const normalizedFinishReason = normalizeFinishReason(finishReason);
+  if (truncatedFinishReason(normalizedFinishReason)) throw safeError('output-truncated', 0, { finishReason: normalizedFinishReason });
+  const text = stripLeadingJsonThought(value);
   const failCompletion = () => { throw safeError('completion-json', 0, { finishReason: normalizedFinishReason }); };
   const parseObject = (candidate, { repair = false } = {}) => {
     if (!repair) {
@@ -282,11 +300,32 @@ function abortable(task, signal) {
   });
 }
 
-async function readSseResponse(response, { requireSse = false, signal, secrets = [] } = {}) {
+async function waitForReply(request, task, signal) {
+  try {
+    return await abortable(() => {
+      const reply = task();
+      request.waitingSignal = signal;
+      return reply;
+    }, signal);
+  } finally { request.waitingSignal = null; }
+}
+
+async function readJsonReply(response, readReply, signal) {
+  try {
+    if (typeof response.arrayBuffer !== 'function') return await abortable(() => response.json(), signal);
+    const bytes = await readReply(() => response.arrayBuffer());
+    return JSON.parse(new TextDecoder().decode(bytes));
+  } catch (error) {
+    if (signal?.aborted || error?.name === 'AbortError') throw abortError();
+    throw safeError('http-response-json');
+  }
+}
+
+async function readSseResponse(response, { requireSse = false, signal, secrets = [], readReply }) {
   const reader = response.body?.getReader?.();
   if (!reader) {
     if (requireSse) throw safeError('stream-protocol');
-    let data; try { data = await abortable(() => response.json(), signal); } catch (error) { if (signal?.aborted || error?.name === 'AbortError') throw abortError(); throw safeError('http-response-json'); }
+    const data = await readJsonReply(response, readReply, signal);
     throwResponseError(data, secrets);
     return completionDetails(data);
   }
@@ -311,7 +350,7 @@ async function readSseResponse(response, { requireSse = false, signal, secrets =
   };
   try {
     while (!complete) {
-      const { done, value } = await abortable(() => reader.read(), signal);
+      const { done, value } = await readReply(() => reader.read());
       if (done) { eof = true; buffer += decoder.decode(); if (buffer) line(buffer); flush(); break; }
       buffer += decoder.decode(value, { stream: true });
       const lines = buffer.split('\n'); buffer = lines.pop() || '';
@@ -328,13 +367,12 @@ async function readSseResponse(response, { requireSse = false, signal, secrets =
   return { text: output.trim(), finishReason };
 }
 
-export async function readSseContent(response) { return (await readSseResponse(response)).text; }
-
 function wait(ms, signal) {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) return reject(abortError());
-    const timer = setTimeout(resolve, ms);
-    signal?.addEventListener('abort', () => { clearTimeout(timer); reject(abortError()); }, { once: true });
+    const onAbort = () => { clearTimeout(timer); signal?.removeEventListener('abort', onAbort); reject(abortError()); };
+    const timer = setTimeout(() => { signal?.removeEventListener('abort', onAbort); resolve(); }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
   });
 }
 
@@ -367,6 +405,33 @@ function requestFailure(budget, error, cancelled = false) {
 export function createCompactApiClient({ fetchImpl, headers = () => ({}), retryWait = wait, timeoutMs = seconds => seconds * 1000, onBusyChange = () => {}, processingPrompt = () => getSharedProcessingPrompt((globalThis.SillyTavern ?? globalThis.Luker)?.getContext?.()?.extensionSettings) } = {}) {
   if (fetchImpl !== undefined && typeof fetchImpl !== 'function') throw new Error('fetch 不可用');
   let activeRequests = 0;
+  const studioRequests = new Map();
+  async function trackStudioRequest(budget, task) {
+    let active = studioRequests.get(budget);
+    if (!active) {
+      active = new Set();
+      studioRequests.set(budget, active);
+    }
+    const request = { waitingSignal: null };
+    active.add(request);
+    try { return await task(request); }
+    finally {
+      active.delete(request);
+      if (!active.size) studioRequests.delete(budget);
+    }
+  }
+  function isWaitingForReply(budget) {
+    if (!budget) return false;
+    const active = studioRequests.get(budget);
+    const signal = active?.size === 1 ? active.values().next().value.waitingSignal : null;
+    return Boolean(signal && !signal.aborted);
+  }
+  function hasStudioBlockingActivity(allowedBudgets) {
+    for (const budget of studioRequests.keys()) {
+      if (!allowedBudgets?.has(budget) || !isWaitingForReply(budget)) return true;
+    }
+    return false;
+  }
   const activity = createActivitySignal(() => ({ busy: activeRequests > 0, phase: activeRequests > 0 ? 'request' : null }));
   const changeBusy = delta => {
     const wasBusy = activeRequests > 0;
@@ -381,7 +446,7 @@ export function createCompactApiClient({ fetchImpl, headers = () => ({}), retryW
     if (typeof current !== 'function') throw new Error('fetch 不可用');
     return current;
   };
-  const request = async ({ path, body, config, signal, stream = false, retries = null, transportBudget = null }) => {
+  const request = async ({ path, body, config, signal, stream = false, retries = null, transportBudget = null }, studioRequest) => {
     if (!config?.url || !config?.key) throw safeError('config');
     const retryCount = normalizeRetryCount(config.qqjRetryCount) ?? 2;
     retries = Math.min(retries ?? retryCount, retryCount);
@@ -400,16 +465,21 @@ export function createCompactApiClient({ fetchImpl, headers = () => ({}), retryW
           transportBudget.used += 1;
         }
         const linked = linkedController(signal, config.timeoutSec, timeoutMs);
+        const readReply = task => waitForReply(studioRequest, task, linked.controller.signal);
         requestProgress(transportBudget, 'fetch', { attemptStartedAt: Date.now(), attemptEndedAt: null, timeoutMs: linked.timeoutMs, outcome: 'running', error: null, endedAt: null });
         try {
-          const response = await abortable(() => resolveFetch()(path, { method: 'POST', headers: { ...headers(), 'Content-Type': 'application/json' }, body: JSON.stringify(body), signal: linked.controller.signal }), linked.controller.signal);
+          const response = await readReply(() => resolveFetch()(path, { method: 'POST', headers: { ...headers(), 'Content-Type': 'application/json' }, body: JSON.stringify(body), signal: linked.controller.signal }));
           if (!response.ok) {
             if ((response.status === 429 || response.status >= 500) && attempt < retries && retryAvailable()) {
               requestFailure(transportBudget, mapHttpError(response.status));
+              try { Promise.resolve(response.body?.cancel?.()).catch(() => {}); } catch {}
               attempt += 1; linked.cleanup(); await retryWait(Math.min(400 * 2 ** attempt, 2000), signal); continue;
             }
             requestProgress(transportBudget, 'responseBody');
-            throw mapHttpError(response.status, await abortable(() => readProviderError(response, [config.key, config.url, normalizeApiUrl(config.url)]), linked.controller.signal));
+            let providerError = null;
+            try { providerError = await abortable(() => readProviderError(response, [config.key, config.url, normalizeApiUrl(config.url)], linked.controller.signal), linked.controller.signal); }
+            catch { if (signal?.aborted) throw abortError(); }
+            throw mapHttpError(response.status, providerError);
           }
           const secrets = [config.key, config.url, normalizeApiUrl(config.url)];
           if (stream) {
@@ -417,19 +487,19 @@ export function createCompactApiClient({ fetchImpl, headers = () => ({}), retryW
             // Streaming stays on SSE unless the server explicitly labels its response as JSON.
             if (contentType === 'application/json' || contentType.endsWith('+json')) {
               requestProgress(transportBudget, 'responseBody');
-              let data; try { data = await abortable(() => response.json(), linked.controller.signal); } catch (error) { if (linked.controller.signal.aborted || error?.name === 'AbortError') throw abortError(); throw safeError('http-response-json'); }
+              const data = await readJsonReply(response, readReply, linked.controller.signal);
               throwResponseError(data, secrets);
               return completionDetails(data);
             }
             requestProgress(transportBudget, 'sseBody');
-            return await abortable(() => readSseResponse(response, { requireSse: contentType === 'text/event-stream', signal: linked.controller.signal, secrets }), linked.controller.signal);
+            return await abortable(() => readSseResponse(response, { requireSse: contentType === 'text/event-stream', signal: linked.controller.signal, secrets, readReply }), linked.controller.signal);
           }
           requestProgress(transportBudget, 'responseBody');
-          let data; try { data = await abortable(() => response.json(), linked.controller.signal); } catch (error) { if (linked.controller.signal.aborted || error?.name === 'AbortError') throw abortError(); throw safeError('http-response-json'); }
+          const data = await readJsonReply(response, readReply, linked.controller.signal);
           throwResponseError(data, secrets);
           return data;
         } catch (error) {
-          if (linked.timedOut()) error = safeError('timeout');
+          if (linked.timedOut() && !error?.httpStatus) error = safeError('timeout');
           if (signal?.aborted || error?.name === 'AbortError') { requestFailure(transportBudget, abortError(), true); throw abortError(); }
           requestFailure(transportBudget, error);
           if ((error instanceof TypeError || error?.code === 'QQJ_TIMEOUT' || error?.retryableRecognitionFormat === true) && attempt < retries && retryAvailable()) {
@@ -444,8 +514,11 @@ export function createCompactApiClient({ fetchImpl, headers = () => ({}), retryW
       changeBusy(-1);
     }
   };
-  const generateTask = async ({ config, taskMessages, jsonSchema, signal, maxTokens = 12000, temperature = 0.2, systemPrompt, transportBudget = null, parseMode = 'strict' } = {}) => {
-    transportBudget ??= { remaining: 1 + (normalizeRetryCount(config?.qqjRetryCount) ?? 2), used: 0 };
+  const generateTask = async (options = {}) => {
+    const transportBudget = options.transportBudget ?? { remaining: 1 + (normalizeRetryCount(options.config?.qqjRetryCount) ?? 2), used: 0 };
+    return trackStudioRequest(transportBudget, studioRequest => generateWithBudget(options, transportBudget, studioRequest));
+  };
+  const generateWithBudget = async ({ config, taskMessages, jsonSchema, signal, maxTokens = 12000, temperature = 0.2, systemPrompt, parseMode = 'strict' }, transportBudget, studioRequest) => {
     requestProgress(transportBudget, 'preparing', { outcome: 'running', error: null, endedAt: null, attemptStartedAt: null, attemptEndedAt: null, timeoutMs: null });
     const compactMessages = [
       { role: 'system', content: typeof systemPrompt === 'string' && systemPrompt.trim()
@@ -460,19 +533,23 @@ export function createCompactApiClient({ fetchImpl, headers = () => ({}), retryW
     const configuredValue = config?.qqjTemperature;
     const configuredTemperature = configuredValue === null || configuredValue === undefined || typeof configuredValue === 'string' && configuredValue.trim() === ''
       ? null : typeof configuredValue === 'number' || typeof configuredValue === 'string' ? Number(configuredValue) : NaN;
-    const requestTemperature = Number.isFinite(configuredTemperature) && configuredTemperature >= 0 && configuredTemperature <= 2
-      ? configuredTemperature : temperature;
+    const hasConfiguredTemperature = Number.isFinite(configuredTemperature) && configuredTemperature >= 0 && configuredTemperature <= 2;
+    const requestTemperature = hasConfiguredTemperature ? configuredTemperature : temperature;
     const body = {
       chat_completion_source: 'openai', reverse_proxy: normalizeApiUrl(config?.url), proxy_password: config?.key,
       model: config?.model || DEFAULT_MODEL, messages: compactMessages, stream: config?.stream === true,
-      temperature: requestTemperature, max_tokens: maxTokens,
+      temperature: requestTemperature,
     };
     if (jsonSchema) body.json_schema = { name: jsonSchema.name || 'qianqianjie_task', value: jsonSchema.value || jsonSchema.schema, strict: jsonSchema.strict !== false };
     const additional = parseAdditionalParams(config?.qqjAdditionalParams);
+    const excludedParams = new Set();
     for (const item of config?.excludeParams || []) {
       const key = String(item).trim();
-      if (key && !PROTECTED_BODY_KEYS.has(key)) { delete body[key]; delete additional[key]; }
+      if (key && !PROTECTED_BODY_KEYS.has(key)) { excludedParams.add(key); delete body[key]; delete additional[key]; }
     }
+    applyOutputTokenLimit(body, additional, maxTokens, excludedParams);
+    if (REASONING_MODEL.test(String(body.model).trim()) && additional.reasoning_effort !== 'none'
+      && !hasConfiguredTemperature && !Object.hasOwn(additional, 'temperature')) delete body.temperature;
     if (Object.keys(additional).length) {
       // OpenAI 宿主通道只转发白名单；自定义通道的 JSON/YAML 扩展才会真正传给上游。
       // 凭证明确覆盖宿主自定义 Key，任务材料与 schema 保持原样，空配置仍走原通道。
@@ -484,7 +561,7 @@ export function createCompactApiClient({ fetchImpl, headers = () => ({}), retryW
     }
     for (;;) {
       try {
-        const response = await request({ path: '/api/backends/chat-completions/generate', body, config, signal, stream: body.stream === true, transportBudget });
+        const response = await request({ path: '/api/backends/chat-completions/generate', body, config, signal, stream: body.stream === true, transportBudget }, studioRequest);
         const completion = body.stream === true && typeof response?.text === 'string' ? response : completionDetails(response);
         const payload = parseMode === 'semantic'
           ? { textData: completion.text }
@@ -502,15 +579,16 @@ export function createCompactApiClient({ fetchImpl, headers = () => ({}), retryW
     await generateTask({ config, systemPrompt: withBaseProcessingPrompt('This is a plain-text connection check. Reply with a short confirmation.', processingPrompt), taskMessages: [{ role: 'user', content: 'Reply with OK.' }], signal, temperature: 0, parseMode: 'semantic' });
     return { ok: true, model: config?.model || DEFAULT_MODEL };
   };
-  const fetchModels = async ({ config, signal } = {}) => {
+  const fetchModels = async ({ config, signal } = {}) => trackStudioRequest(null, async studioRequest => {
     const body = { chat_completion_source: 'openai', reverse_proxy: normalizeApiUrl(config?.url), proxy_password: config?.key };
-    const data = await request({ path: '/api/backends/chat-completions/status', body, config, signal, retries: 1 });
+    const data = await request({ path: '/api/backends/chat-completions/status', body, config, signal, retries: 1 }, studioRequest);
     const models = (Array.isArray(data?.data) ? data.data : Array.isArray(data?.models) ? data.models : [])
       .map(item => typeof item === 'string' ? item : item?.id).filter(Boolean).map(String).sort();
     if (!models.length) throw safeError('models');
     return [...new Set(models)];
-  };
-  return { generateTask, testConnection, fetchModels, getActivityState: activity.getActivityState, subscribeActivity: activity.subscribeActivity };
+  });
+  return { generateTask, testConnection, fetchModels, isWaitingForReply, hasStudioBlockingActivity,
+    getActivityState: activity.getActivityState, subscribeActivity: activity.subscribeActivity };
 }
 
 export { PROTECTED_BODY_KEYS };

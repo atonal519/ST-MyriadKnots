@@ -1,3 +1,6 @@
+import { peoplePickerProjection } from './people-visibility.js';
+import { memoryParticipantsForDisplay, parseMemoryParticipantNames } from '../v3/memory-participants.js';
+import { sanitizeSensitiveText } from '../v3/safe-metadata.js';
 import { preparationContextDiagnostic } from '../v3/preparation-diagnostic.js';
 import { projectCseSubjectDiagnostic } from '../v3/cse-failure-diagnostic.js';
 import { safePrefixDifference } from '../v3/memory-prefix-diagnostic.js';
@@ -46,8 +49,8 @@ function statusCopy(value) {
   return ({
     uninitialized: '尚未开始记录', ready: '可用', running: '正在处理', empty: '完成 · 无需注入',
     skipped: '本轮已跳过', idle: '尚无生成记录', conflict: '并发冲突，未覆盖新数据', error: '处理失败，可重试',
-    disabled: '插件已关闭', stale: '正在等待最新结果', needsReview: '需要核对当前聊天记忆', unprocessed: '未处理',
-    failed: '失败可重试', partial: '部分完成，可继续补齐', pending: '待分析', noChange: '无实质变化', notApplicable: '尚无摘要',
+    disabled: '插件已关闭', stale: '状态待刷新', needsReview: '需要核对当前聊天记忆', unprocessed: '未处理',
+    failed: '失败可重试', partial: '部分完成，可继续补齐', pending: '待分析', noChange: '沿用前态', notApplicable: '尚无摘要', excluded: '不计入记忆', archived: '来源归档',
   })[value] ?? text(value, '尚未初始化');
 }
 
@@ -119,12 +122,14 @@ const waitingFloorCopy = value => ({
   waitingEarlierFloor: '等待前面楼层处理',
   consecutiveAssistant: '连续 AI，尚待确认',
   registrationNeedsReview: '消息对应关系待核对',
+  emptyAfterSanitizing: '正文未识别',
 })[value] ?? '尚待确认';
 const waitingFloorExplanation = value => ({
   waitingNextUser: '尚未摘要，发送下一条用户消息后检查。',
   waitingEarlierFloor: '尚未摘要，先确认前面的 AI 楼。',
   consecutiveAssistant: '尚未摘要，请到「千结」页顶部，点击「确认连续 AI 并分别记录」。',
   registrationNeedsReview: '尚未摘要，需核对楼层与记忆的对应关系。',
+  emptyAfterSanitizing: '原文经包裹符清洗后没有可提取正文。请检查原文包裹符及「设置 → 通用设置 → 提示词与包裹符 → 包裹符」中的“保留包裹符”和“清洗包裹符”。',
 })[value] ?? '这一楼尚未摘要，正在等待确认。';
 const reviewReasonCopy = value => {
   if (!value?.code) return '无';
@@ -157,22 +162,29 @@ const selectorFailureCopy = value => ({
 const skipReasonCopy = value => ({
   recentBodyOnly: '近期正文已覆盖，无需召回',
   coreBodyDuplicate: '已排除当前正文完整覆盖的摘要', partialAggregateBodyOverlap: '部分聚合摘要与当前正文来源重叠；整条材料仍参与相关性和预算筛选，可能重复，未逐成员拆分',
-  uninitialized: '尚未开始记录，本轮不注入记忆，正文继续生成',
+  uninitialized: '尚未开始记录，本轮不注入普通记忆，正文继续生成',
   noReliableMemoryMatch: '未找到可靠的远期匹配', persistentStateDuplicate: '已去除重复材料',
   dynamicStateCoverageIncomplete: '当前人物状态覆盖不完整，本轮只参考可信历史变化', cseReplayUnavailable: '人物状态重放不可用',
   memoryNotReady: '当前记忆仍有缺口', coverageUnconfirmed: '记忆与正文对应关系尚未确认', memoryRebuildFailed: '上次记忆补齐未完成',
-  historicalRebuildRequired: '仍有历史摘要缺口', memoryPreparationTimeout: '记忆准备超时，本轮召回失败并停止正文生成', memoryPreparationFailed: '记忆准备失败，本轮召回失败并停止正文生成',
+  historicalRebuildRequired: '仍有历史摘要缺口', memoryPreparationTimeout: '记忆准备超时', memoryPreparationFailed: '记忆准备失败',
+  sourceStale: '本次读取的记忆来源已失效', sourceUnavailable: '记忆来源暂不可用', memoryRebuilding: '历史记忆正在重建',
+  placeSourceUnavailable: '地点资料暂不可用', manualArtifactBudget: '关键原文超出本轮预算，全文未注入', emptyQuery: '没有可用的选材输入',
+  stopped: '召回已停止', superseded: '已由另一轮生成接管', disabled: '插件已关闭', error: '本轮召回失败',
+  chatChanged: '聊天已切换', userChanged: '用户输入已变化', narrativeChanged: '正文已变化', selectedRefsChanged: '已选材料发生变化',
+  optionalQianshiChanged: '已移除发生变化的千事材料', optionalQianshiDeletionUnavailable: '千事删除状态暂不可用，已移除相关材料',
+  quiet: '静默生成不使用召回', impersonate: '用户代写不使用召回', unsupportedGenerationType: '当前生成类型不使用召回', emptyUserInput: '尚无用户消息可供召回',
+  qianshiManuallyDeleted: '已移除手动删除的千事材料', timeManuallyEdited: '已移除手动修改前的时间材料',
 })[value] ?? text(value);
 const workBusy = state => Boolean(state.memoryWorkBusy || state.activeMemoryWork || state.activeAutoMemory || state.activeExtraction || state.activeCse);
 const memoryBusy = state => Boolean((state.activeExtraction && state.activeExtraction.phase !== 'analyzingCse') || ['revising', 'extracting', 'reconciling', 'committing'].includes(state.activeMemoryWork?.phase) || state.activeAutoMemory?.phase === 'extracting');
 const cseBusy = state => Boolean(state.activeCse || state.activeMemoryWork?.phase === 'analyzingCse' || state.activeAutoMemory?.phase === 'analyzingCse');
 const workPhaseCopy = state => ({ reconciling: '正在同步楼层', syncing: '正在同步记忆状态', extracting: '正在提取摘要', analyzingCse: '正在分析人物状态', revisingCse: '正在保存人物状态', committing: '正在保存结果', resetting: '正在重建后端数据', revising: '正在保存修订' })[state.activeMemoryWork?.phase ?? state.activeAutoMemory?.phase ?? state.activeExtraction?.phase ?? state.activeCse?.phase] ?? '正在处理';
 const DIAGNOSTIC_STATUS = new Set(['idle', 'preparing', 'ready', 'error', 'disabled', 'suspended', 'running', 'uninitialized', 'stale', 'needsReview', 'conflict', 'empty', 'skipped', 'failed', 'partial', 'pending', 'noChange', 'notApplicable', 'unavailable', 'syncing', 'caughtUp', 'waitingRealtime', 'pendingRebuild', 'rebuilding', 'paused', 'completed', 'deleting', 'historicalDebt', 'realtimeTail', 'notReady', 'unknown']);
-const DIAGNOSTIC_PHASE = new Set(['preparing', 'migrating', 'loading', 'inspecting', 'generating', 'generatingAvatar', 'building', 'sealing', 'savingProfile', 'savingSelection', 'savingAvatar', 'deleting', 'cleaning', 'scanning', 'checking', 'updating', 'request', 'capturing', 'completed', 'stale', 'retryableError', 'anchor', 'load', 'foundation', 'extracting', 'validating', 'committing', 'resetting', 'reconciling', 'syncing', 'analyzingCse', 'revisingCse', 'revising', 'baseline', 'analyzing', 'correcting', 'pending', 'input', 'source', 'selecting', 'receipt', 'starting', 'deletingRecords', 'deletingBinding', 'clearingHost', 'unknown']);
+const DIAGNOSTIC_PHASE = new Set(['preparing', 'migrating', 'loading', 'inspecting', 'generating', 'generatingAvatar', 'building', 'sealing', 'savingProfile', 'savingSelection', 'savingAvatar', 'deleting', 'deletingPerson', 'qianshiHistory', 'qianshiRejudge', 'organizingPlaces', 'cleaning', 'scanning', 'trashGc', 'checking', 'updating', 'request', 'capturing', 'completed', 'stale', 'retryableError', 'anchor', 'load', 'foundation', 'extracting', 'validating', 'committing', 'resetting', 'reconciling', 'syncing', 'analyzingCse', 'revisingCse', 'revising', 'baseline', 'analyzing', 'correcting', 'pending', 'input', 'source', 'selecting', 'receipt', 'starting', 'deletingRecords', 'deletingBinding', 'clearingHost', 'unknown']);
 const DIAGNOSTIC_KIND = new Set(['manual', 'auto', 'unknown']);
 const DIAGNOSTIC_REVIEW_REASON = new Set(['missingRoot', 'indexNeedsReseal', 'stableCountMismatch', 'candidateCountMismatch', 'locatorMismatch', 'markerMismatch', 'fingerprintMismatch']);
 const DIAGNOSTIC_MARKER_STATUS = new Set(['none', 'valid', 'foreign', 'invalid']);
-const DIAGNOSTIC_BINDING_ISSUE = new Set(['markerConflict', 'duplicateMarker', 'duplicateBinding', 'markerRejected']);
+const DIAGNOSTIC_BINDING_ISSUE = new Set(['markerConflict', 'duplicateMarker', 'duplicateBinding', 'markerRejected', 'ambiguousLocatorCanonical', 'ambiguousFingerprint', 'archiveFloorMissing']);
 const VECTOR_RUNTIME_STATUS = new Set(['idle', 'building', 'ready', 'error']);
 const VECTOR_BUILD_STATUS = new Set(['building', 'ready', 'failed', 'cancelled', 'skipped']);
 const VECTOR_BUILD_PHASE = new Set(['source', 'cache', 'embedding', 'verification', 'save', 'complete']);
@@ -259,7 +271,6 @@ function automationErrorDiagnostic(value, sourceKnown = true) {
   };
 }
 const diagnosticVersion = value => typeof value === 'string' && /^[0-9A-Za-z][0-9A-Za-z.-]{0,39}$/.test(value) ? value : 'unknown';
-const splitPeople = value => [...new Set(String(value ?? '').split(/[、,，\n]/u).map(item => item.trim()).filter(Boolean))];
 const timeDisplay = chronology => [...new Set((chronology ?? []).map(item => item?.time?.sourceText || item?.time?.normalized || item?.description).map(item => String(item ?? '').trim()).filter(Boolean))].join('；');
 const floorTimeDisplay = (memory, floor) => {
   const chronology = memory?.chronology ?? [], saved = floor?.manualTime ? timeDisplay(chronology)
@@ -304,6 +315,7 @@ export function createV3FoundationView({ runtime, recallRuntime = null, vectorRu
   let container = null, active = false, epoch = 0, feedback = '', feedbackFailure = null, refreshFeedback = null, receiptFeedback = '', prequelFeedback = '', fallbackText = '', unsubscribe = null;
   let refreshRequestEpoch = null;
   let page = 'management';
+  let showTemporaryCsePeople = false, csePeopleQuery = '';
   let peopleMode = 'current', selectedCsePersonId = null, showMoreCsePeople = false;
   let foundationState = runtime.getState(), recallState = recallRuntime?.getState?.() ?? null, peopleState = peopleRuntime?.getState?.() ?? null, managementState = memoryManagement?.getState?.() ?? null, chatId = foundationState?.chatId ?? null, healthNode = null, pageFeedbackNode = null, managementFeedbackNode = null;
   let vectorIndexLink = null, vectorIndexReadErrorNode = null;
@@ -357,14 +369,14 @@ export function createV3FoundationView({ runtime, recallRuntime = null, vectorRu
     if (value !== '') node.textContent = value;
     return node;
   };
-  const currentSituationLine = value => { const line = element('span', 'qqj-current-situation-line'); line.append(element('small', 'qqj-current-situation-visibility', visibilityBadgeCopy(value.visibility)), element('span', 'v3-cse-item-text', cseReadingText(value.text))); return line; };
+  const currentSituationLine = value => { const line = element('span', 'qqj-current-situation-line'); line.append(element('span', 'v3-cse-item-text', cseReadingText(value.text)), element('small', 'qqj-current-situation-visibility', visibilityBadgeCopy(value.visibility))); return line; };
   const confirmHistoricalMode = async ({ fullRebuild = false } = {}) => {
     const title = fullRebuild ? '完全重构当前聊天记忆' : '补齐当前聊天记忆';
     const hasArchivedPrefix = typeof foundationState?.migrationDescriptorId === 'string' && foundationState.migrationDescriptorId.length > 0;
     const body = fullRebuild
       ? hasArchivedPrefix
-        ? '保留归档历史、千人人物资料（含头像与重要人物选择）和前情；重新整理当前部分的摘要与人物状态，并补查时间事项。聊天正文、其他插件数据和全局设置保留。时间事项按正文分批补查，完成后最多追加一次评估，失败不自动重试。'
-        : '删除本聊天全部千千结记录后，调用 API 从头重建。摘要、双丝网、千人人物资料、头像、重要人物选择、时间事项、前情及所有人工修改都会清除；聊天正文、其他插件和全局设置保留。时间事项按正文分批补查，完成后最多追加一次评估，失败不自动重试。'
+        ? '保留归档历史、千人人物资料（含头像与重要人物选择）和前情；重新整理当前部分的摘要与人物状态，并补查时间事项。聊天正文、其他插件数据和全局设置保留。时间事项使用召回 API 独立按正文分批补查，完成后最多追加一次评估，失败不自动重试。'
+        : '删除本聊天全部千千结记录后，调用 API 从头重建。摘要、双丝网、千人人物资料、头像、重要人物选择、时间事项、前情及所有人工修改都会清除；聊天正文、其他插件和全局设置保留。时间事项使用召回 API 独立按正文分批补查，完成后最多追加一次评估，失败不自动重试。'
       : '已有摘要和人物状态会保留，只处理缺失部分；刷新页面后不会自动续跑。';
     if (typeof chooseImpl !== 'function') {
       if (!fullRebuild) return Object.freeze({ aggregate: false });
@@ -400,7 +412,7 @@ export function createV3FoundationView({ runtime, recallRuntime = null, vectorRu
     if (chatId !== null) { prequelDraft = null; prequelFeedback = ''; }
     chatId = nextChatId;
     for (const [key, draft] of drafts) if (!draft.saving) drafts.delete(key);
-    cseDrafts.clear(); cseHistoryUi = null; openState.clear(); recentItemsOpen = false; recentItemsUi = null; memorySearchQuery = ''; memoryListPage = 0; cseSearchQuery = ''; peopleMode = 'current'; selectedCsePersonId = null; showMoreCsePeople = false; peopleScroll.set('current', 0); peopleScroll.set('history', 0); relationSwitcherNode = null; relationSwitcherSignature = null; relationSwitcherChatId = nextChatId; relationSwitcherScrollLeft = 0; fallbackText = ''; feedback = ''; refreshFeedback = null; refreshRequestEpoch = null;
+    cseDrafts.clear(); cseHistoryUi = null; openState.clear(); recentItemsOpen = false; recentItemsUi = null; memorySearchQuery = ''; memoryListPage = 0; cseSearchQuery = ''; peopleMode = 'current'; selectedCsePersonId = null; showMoreCsePeople = false;showTemporaryCsePeople=false;csePeopleQuery=''; peopleScroll.set('current', 0); peopleScroll.set('history', 0); relationSwitcherNode = null; relationSwitcherSignature = null; relationSwitcherChatId = nextChatId; relationSwitcherScrollLeft = 0; fallbackText = ''; feedback = ''; refreshFeedback = null; refreshRequestEpoch = null;
     return true;
   };
   const sourceChanged = (previous, next) => (previous?.chatId ?? null) !== (next?.chatId ?? null);
@@ -438,16 +450,29 @@ export function createV3FoundationView({ runtime, recallRuntime = null, vectorRu
     if (foundationStatus !== 'uninitialized' && peopleState && ['idle', 'stale', 'error', 'disabled'].includes(peopleState.status)) return `重要人物选择${statusCopy(peopleState.status)}`;
     return '';
   };
+  const currentCseError = state => {
+    const error = state.lastCseError;
+    if (!error?.floorId || !(state.activeCse?.floorId === error.floorId || state.floors?.some(floor => floor.floorId === error.floorId && floor.cse?.status === 'running'))) return error;
+    return null;
+  };
   const pageFailure = state => {
     const session = sessionErrorCopy(); if (session) return { source: 'session', error: readDiagnosticState(sessionStateProvider)?.error, copy: session };
-    const candidates = page === 'memories' ? [['extractor', state.lastExtractorError], ['foundation', state.lastError]]
-      : page === 'people' ? [['shared', peopleSharedError(state)], ['cse', state.lastCseError], ['cseReplay', state.cseReplayDiagnostic]]
-        : [['sync', state.memorySyncError], ['extractor', state.lastExtractorError], ['foundation', state.lastError], ['cse', state.lastCseError], ['cseReplay', state.cseReplayDiagnostic]];
-    for (const [source, error] of candidates) { const copy = errorMessage(error); if (copy) return { source, error: source === 'shared' ? state.lastError ?? peopleState?.lastError ?? error : error, copy }; }
+    const candidates = page === 'memories' ? [['sync', state.memorySyncError], ['foundation', state.lastError], ['extractor', state.lastExtractorError]]
+      : page === 'people' ? [['sync', state.memorySyncError], ['shared', peopleSharedError(state)], ['cse', currentCseError(state)], ['cseReplay', state.cseReplayDiagnostic]]
+        : [['sync', state.memorySyncError], ['foundation', state.lastError], ['extractor', state.lastExtractorError], ['cse', currentCseError(state)], ['cseReplay', state.cseReplayDiagnostic]];
+    for (const [source, error] of candidates) {
+      const floorTaskTransportFailure = ['extractor', 'cse'].includes(source) && error?.floorId
+        && error.phase !== 'anchor' && ['BACKEND_NETWORK', 'BACKEND_TIMEOUT'].includes(error.code);
+      if (state.memorySnapshotStatus === 'ready' && state.memorySyncStatus === 'idle' && floorTaskTransportFailure) continue;
+      const copy = errorMessage(error);
+      if (copy) return { source, error: source === 'shared' ? state.lastError ?? peopleState?.lastError ?? error : error, copy };
+    }
     return null;
   };
   const errorCopy = state => pageFailure(state)?.copy ?? '';
   const replayErrorCopy = state => pageFailure(state)?.source === 'cseReplay' ? '' : errorMessage(state.cseReplayDiagnostic);
+  const cseWorkCopy = state => [state.csePendingCount > 0 ? `待分析 ${state.csePendingCount} 楼` : '',
+    state.cseFailedCount > 0 ? `待重试 ${state.cseFailedCount} 楼` : ''].filter(Boolean).join(' · ') || '待分析 0 楼';
   const healthCopy = (state, timeSnapshot = null, errorSlot = null) => {
     const ownsError = copy => { if (errorSlot) errorSlot.source = pageFailure(state)?.source; return copy; };
     if (state.pluginEnabled === false) return '千千结已关闭';
@@ -464,32 +489,34 @@ export function createV3FoundationView({ runtime, recallRuntime = null, vectorRu
     if (page === 'memories') {
       if (state.activeMemoryWork?.kind === 'auto' && state.activeMemoryWork.phase === 'reconciling' && !state.activeExtraction) return `正在同步楼层 · 已记忆 ${state.rememberedCount ?? 0}/${state.stableCount ?? 0} 楼`;
       if (memoryBusy(state)) return `正在处理摘要 · ${state.rememberedCount ?? 0}/${state.stableCount ?? 0} 楼${state.activeAutoMemory?.cseBlocked ? ' · 人物状态待重试' : ''}`;
-      const error = errorCopy(state); if (error && state.lastExtractorError?.code === 'V3_MEMORY_PREFIX_CHANGED') return ownsError(error);
-      if (error) return ownsError(state.lastExtractorError?.phase === 'anchor'
-        ? `消息标识保存待重试 · ${error}`
-        : !state.lastExtractorError || state.lastExtractorError.floorId === null ? `记忆读取失败 · ${error}` : `摘要提取失败 · ${error}`);
+      const failure = pageFailure(state), error = failure?.copy;
+      if (error && failure.source === 'extractor' && state.lastExtractorError?.code === 'V3_MEMORY_PREFIX_CHANGED') return ownsError(error);
+      if (error) return ownsError(failure.source !== 'extractor' || state.lastExtractorError.floorId === null ? `记忆读取失败 · ${error}`
+        : state.lastExtractorError.phase === 'anchor' ? `消息标识保存待重试 · ${error}` : `摘要提取失败 · ${error}`);
       if (cseBusy(state)) return `摘要已保存 · ${state.rememberedCount ?? 0}/${state.stableCount ?? 0} 楼 · 正在分析人物状态`;
       if (state.activeMemoryWork?.phase === 'syncing') return `摘要已保存 · ${state.rememberedCount ?? 0}/${state.stableCount ?? 0} 楼 · 正在同步记忆状态`;
       const uninitialized = uninitializedCopy(state); if (uninitialized) return uninitialized;
       const waiting = waitingForConfirmation(state);
-      return `已记忆 ${state.rememberedCount ?? 0}/${state.stableCount ?? 0} 楼${state.unprocessedCount > 0 ? ` · 待摘要 ${state.unprocessedCount} 楼` : ''}${waiting ? ` · ${waiting} 楼待确认` : ''}${state.memorySyncStatus === 'syncing' ? ' · 后台同步中' : ''}`;
+      return `已记忆 ${state.rememberedCount ?? 0}/${state.stableCount ?? 0} 楼${state.unprocessedCount > 0 ? ` · 待摘要 ${state.unprocessedCount} 楼` : ''}${state.failedCount > 0 ? ` · 摘要待重试 ${state.failedCount} 楼` : ''}${waiting ? ` · ${waiting} 楼待登记` : ''}${state.memorySyncStatus === 'syncing' ? ' · 后台同步中' : ''}`;
     }
     if (page === 'people') {
-      if (cseBusy(state)) return `正在分析人物状态 · 待分析 ${state.csePendingCount ?? 0} 楼`;
+      if (cseBusy(state)) return `正在分析人物状态 · 待分析 ${state.csePendingCount ?? 0} 楼${state.cseFailedCount > 0 ? ` · 待重试 ${state.cseFailedCount} 楼` : ''}`;
       const error = errorCopy(state); if (error) return ownsError(`人物状态需要处理 · ${error}`);
       const uninitialized = uninitializedCopy(state); if (uninitialized) return uninitialized;
       const complete = Math.max(0, (state.rememberedCount ?? 0) - (state.csePendingCount ?? 0) - (state.cseFailedCount ?? 0));
-      return `人物状态 ${complete}/${state.rememberedCount ?? 0} 楼 · 待分析 ${state.csePendingCount ?? 0} 楼${state.memorySyncStatus === 'syncing' ? ' · 后台同步中' : ''}`;
+      return `人物状态 ${complete}/${state.rememberedCount ?? 0} 楼 · ${cseWorkCopy(state)}${state.memorySyncStatus === 'syncing' ? ' · 后台同步中' : ''}`;
     }
     if (workBusy(state) || state.status === 'running') return `${workPhaseCopy(state)} · ${state.rebuildCompletedCount ?? state.rememberedCount ?? 0}/${state.rebuildTotalCount ?? state.stableCount ?? 0} 楼${state.activeAutoMemory?.cseBlocked ? ' · 人物状态待重试' : ''}`;
-    const error = errorCopy(state); if (error) return ownsError(state.lastExtractorError?.code === 'V3_MEMORY_PREFIX_CHANGED' ? error : `需要处理 · ${error}`);
+    const failure = pageFailure(state), error = failure?.copy; if (error) return ownsError(failure.source === 'extractor' && state.lastExtractorError?.code === 'V3_MEMORY_PREFIX_CHANGED' ? error : `需要处理 · ${error}`);
     const uninitialized = uninitializedCopy(state); if (uninitialized) return '';
-    return `已记忆 ${state.rememberedCount ?? 0}/${state.stableCount ?? 0} 楼 · 人物状态 ${state.cseReady ? '已跟上' : `待分析 ${state.csePendingCount ?? 0} 楼`}${time?.status === 'completed' ? ` · 时间推演完成 ${time.last?.items ?? 0} 项，未纳入 ${time.last?.omitted ?? 0} 项` : ''}`;
+    return `已记忆 ${state.rememberedCount ?? 0}/${state.stableCount ?? 0} 楼${state.failedCount > 0 ? ` · 摘要待重试 ${state.failedCount} 楼` : ''} · 人物状态 ${state.cseReady ? '已跟上' : cseWorkCopy(state)}${time?.status === 'completed' ? ` · 时间推演完成 ${time.last?.items ?? 0} 项，未纳入 ${time.last?.omitted ?? 0} 项` : ''}`;
   };
   const healthClass = state => {
     if (errorCopy(state)) return 'qqj-page-health error';
     const checking = state.pluginEnabled === false || state.memorySnapshotStatus === 'syncing'
       || workBusy(state) || state.status === 'running'
+      || (page !== 'people' && (state.failedCount > 0 || state.unprocessedCount > 0))
+      || (page !== 'memories' && (state.csePendingCount > 0 || state.cseFailedCount > 0))
       || (page === 'memories' && waitingForConfirmation(state) > 0)
       || !['ready', 'uninitialized'].includes(effectiveStatus(state));
     return `qqj-page-health ${checking ? 'checking' : 'healthy'}`;
@@ -516,7 +543,7 @@ export function createV3FoundationView({ runtime, recallRuntime = null, vectorRu
     stableCount: state?.stableCount ?? null, rememberedCount: state?.rememberedCount ?? null,
     unprocessedCount: state?.unprocessedCount ?? null, failedCount: state?.failedCount ?? null,
     pendingAssistantSeq: state?.pending?.assistantSeq ?? null, pendingMessageIndex: state?.pending?.messageIndex ?? null,
-    unregisteredCandidates: state?.unregisteredCandidates, consecutiveAssistantConfirmation: state?.consecutiveAssistantConfirmation,
+    unregisteredCandidates: state?.unregisteredCandidates, contentIssues: state?.contentIssues, contentIssuesChatId: state?.contentIssuesChatId, consecutiveAssistantConfirmation: state?.consecutiveAssistantConfirmation, bindingIssues: state?.bindingIssues,
     lastExtractorError: state?.lastExtractorError,
     lastCseError: state?.lastCseError ? `${state.lastCseError.floorId ?? ''}|${state.lastCseError.code ?? ''}|${state.lastCseError.message ?? ''}|${state.lastCseError.lastFailedAt ?? ''}` : '',
     lastError: state?.lastError, lastAutoMemory: state?.lastAutoMemory });
@@ -540,8 +567,8 @@ export function createV3FoundationView({ runtime, recallRuntime = null, vectorRu
     const floor = (state?.floors ?? []).find(item => item.floorId === floorId);
     if (!floor) return;
     const userEdited = floor.summarySource === 'user' && floor.status === 'ready';
-    view.card.className = `qqj-memory-card status-${floor.status}`;
-    view.statusNode.textContent = running ? workPhaseCopy(state) : userEdited ? '人工修订' : statusCopy(floor.status);
+    view.card.className = `qqj-memory-card status-${view.hasContentIssue ? 'error' : floor.status}`;
+    view.statusNode.textContent = view.hasContentIssue ? '正文未识别' : running ? workPhaseCopy(state) : floor.sourceUnavailable ? '来源待核' : userEdited ? '人工修订' : statusCopy(floor.status);
     view.statusNode.className = `v3-memory-status${userEdited ? ' is-user' : ''}`;
   };
   const updateMemoryFloorStatuses = state => {
@@ -556,6 +583,9 @@ export function createV3FoundationView({ runtime, recallRuntime = null, vectorRu
   const managementBusy = state => Boolean(workBusy(state) || managementState?.workBusy || ['deleting', 'failed'].includes(managementState?.status));
   const reviewCopy = state => {
     const reason = state?.reviewReason;
+    if (state?.memorySnapshotStatus === 'ready' && (state.bindingIssues?.length || state.floors?.some(floor => floor.sourceUnavailable))) {
+      return '异常楼已跳过，原记录保留。其余已确认楼可继续摘要。可在本页查看对应楼，或复制状态诊断。';
+    }
     const copy = ({ stableCountMismatch: '当前消息楼与已存记忆尚未同步。', markerMismatch: '有消息的记忆标记无法对应。', candidateCountMismatch: '有已存记忆楼尚未对应当前消息。', locatorMismatch: '有已存记忆楼的位置尚未对应。', fingerprintMismatch: '有消息与已存记录的正文版本依据不一致。', memoryExclusionChanged: '无需记录的楼标记尚未同步。', indexNeedsReseal: '记忆索引尚待同步。', missingRoot: '当前记忆记录尚未就绪。' })[reason?.code] || '当前记忆的对应关系尚未确认。';
     return copy + (managementBusy(state) || pluginActivity.busy ? '当前任务仍在进行，请等待结束后再刷新状态。'
       : '请点击“刷新状态”。');
@@ -567,11 +597,10 @@ export function createV3FoundationView({ runtime, recallRuntime = null, vectorRu
     const error = errorCopy(state); if (error) return error;
     if (pluginActivity.busy && ['memories', 'management'].includes(page)) return '';
     if (['memories', 'management'].includes(page) && !refreshSyncing(state) && (effectiveStatus(state) === 'needsReview' || state.memorySyncStatus === 'needsReview')) return reviewCopy(state);
+    if (page === 'management' && refreshRequestEpoch === null && !refreshSyncing(state)) return '';
     return feedback === statusCopy('running') ? '' : feedback;
   };
   const errorAlreadyInHealth = state => {
-    // The settings host hides the standalone management heading; its visible status row owns the error.
-    if (page === 'management' && String(container?.className ?? '').split(/\s+/u).includes('qqj-settings-management')) return false;
     const owner = {}; healthCopy(state, null, owner);
     return Boolean(owner.source && owner.source === pageFailure(state)?.source);
   };
@@ -717,6 +746,9 @@ export function createV3FoundationView({ runtime, recallRuntime = null, vectorRu
         history: history ? {
           status: enumDiagnostic(history.status, new Set(['idle', 'running', 'completed', 'partial', 'stopped', 'failed'])),
           request: requestDiagnostic(history.request),
+          failure: history.failure ? { ...errorDiagnostic(history.failure),
+            detail: typeof history.failure.detail === 'string' ? sanitizeSensitiveText(history.failure.detail).slice(0, 500) : null,
+            stage: enumDiagnostic(history.failure.stage, new Set(['preparing', 'history', 'followup', 'validating', 'saving'])) } : null,
           mode: enumDiagnostic(history.mode, new Set(['history', 'rejudge'])),
           committing: booleanDiagnostic(history.committing),
           commitStatus: enumDiagnostic(history.commitStatus, new Set(['notAttempted', 'attempted', 'saved', 'unknown', 'conflict'])),
@@ -724,7 +756,7 @@ export function createV3FoundationView({ runtime, recallRuntime = null, vectorRu
           calls: countDiagnostic(history.calls), attemptedFloors: countDiagnostic(history.attemptedFloors),
           savedCompleteFloors: countDiagnostic(history.savedCompleteFloors), savedPartialFloors: countDiagnostic(history.savedPartialFloors),
           savedFloors: countDiagnostic(history.savedFloors), failedFloors: countDiagnostic(history.failedFloors),
-          skippedFloors: countDiagnostic(history.skippedFloors),
+          skippedFloors: countDiagnostic(history.skippedFloors), aggregateSkippedCount: countDiagnostic(history.aggregateSkippedCount),
           outcomes: outcomes.filter(item => item?.status !== 'saved-complete').map(item => {
             return {
               messageIndex: countDiagnostic(item?.messageIndex), assistantSeq: countDiagnostic(item?.assistantSeq),
@@ -794,6 +826,9 @@ export function createV3FoundationView({ runtime, recallRuntime = null, vectorRu
         chatIdPresent: presenceDiagnostic(memory, 'chatId'),
         headCheckpointPresent: presenceDiagnostic(memory, 'headCheckpointId'),
         reviewReason: reviewReasonDiagnostic(memory?.reviewReason, memoryKnown),
+        bindingIssues: (memory?.bindingIssues ?? []).map(issue => ({ code: enumDiagnostic(issue.code, DIAGNOSTIC_BINDING_ISSUE),
+          messageIndex: countDiagnostic(issue.messageIndex), assistantSeq: countDiagnostic(issue.assistantSeq),
+          markerStatus: enumDiagnostic(issue.markerStatus, DIAGNOSTIC_MARKER_STATUS) })),
         activeRun: memoryKnown ? operationDiagnostic(memory.activeRun) : { present: 'unknown', phase: 'unknown' },
         lastError: errorDiagnostic(memory?.lastError, memoryKnown),
       },
@@ -881,7 +916,8 @@ export function createV3FoundationView({ runtime, recallRuntime = null, vectorRu
       ui: {
         syncingOverlayActive: Boolean(syncingChatId && syncingChatId === foundationState?.chatId),
         workBusy: memoryKnown ? workBusy(memory) : 'unknown',
-        pluginActivity: { busy: pluginActivity.busy === true, phase: pluginActivity.busy ? enumDiagnostic(pluginActivity.phase, DIAGNOSTIC_PHASE) : null },
+        pluginActivity: { busy: pluginActivity.busy === true, phase: pluginActivity.busy ? enumDiagnostic(pluginActivity.phase, DIAGNOSTIC_PHASE) : null,
+          ...(pluginActivity.trashGc ? { trashGc: { scanned: countDiagnostic(pluginActivity.trashGc.scanned), deleted: countDiagnostic(pluginActivity.trashGc.deleted) } } : {}) },
         deleting,
         deletePending,
       },
@@ -929,10 +965,11 @@ export function createV3FoundationView({ runtime, recallRuntime = null, vectorRu
       return { status: 'error', error };
     }
   }
-  const floorActionResult = (label, floorId, kind = 'extract') => (state, beforeState) => {
-    const floor = state?.floors?.find(item => item.floorId === floorId);
-    const beforeFloor = beforeState?.floors?.find(item => item.floorId === floorId);
-    const targetFloor = floorCopy(state, floor ?? { floorId }, '目标楼');
+  const floorActionResult = (label, floorId, kind = 'extract') => (state, beforeState, result) => {
+    const actualFloorId = kind === 'extract' ? result?.extractionFloorId ?? floorId : floorId;
+    const floor = state?.floors?.find(item => item.floorId === actualFloorId);
+    const beforeFloor = beforeState?.floors?.find(item => item.floorId === actualFloorId);
+    const targetFloor = floorCopy(state, floor ?? { floorId: actualFloorId }, '目标楼');
     if (kind === 'cse') {
       const changed = Boolean(floor?.cse?.deltaId && floor.cse.deltaId !== beforeFloor?.cse?.deltaId);
       if (!changed || !['ready', 'noChange'].includes(floor?.cse?.status)) return `${label}未完成：${targetFloor} · ${errorMessage(state?.lastCseError) || errorMessage(floor?.cse?.error) || '人物状态尚未保存。'}`;
@@ -1071,10 +1108,18 @@ export function createV3FoundationView({ runtime, recallRuntime = null, vectorRu
     let saved = false;
     void Promise.resolve(customImpl({ title: `编辑摘要 · ${floorCopy(state, floor)}`, content: editor, confirmText: '保存', cancelText: '取消', submit: async () => {
       const payload = { summary: draft.summary, timeText: draft.timeText, originalTimeText: draft.originalTimeText, timeChanged: String(draft.timeText ?? '').trim() !== String(draft.originalTimeText ?? '').trim(), locations: draft.locations,
-        ...(draft.peopleText !== draft.originalParticipantNames.join('、') ? { participantNames: splitPeople(draft.peopleText) } : {}),
+        ...(draft.peopleText !== draft.originalParticipantNames.join('、') ? { participantNames: parseMemoryParticipantNames(draft.peopleText, draft.originalParticipantNames) } : {}),
         exactAnchors: draft.exactAnchors, revisionNote: draft.note };
       if (unchangedDraft(draft, payload)) { saved = true; drafts.delete(key); return true; }
-      const task = typeof runtime.editMemory === 'function' ? () => runtime.editMemory(floor.floorId, payload) : () => runtime.editSummary(floor.floorId, payload.summary, payload.revisionNote);
+      const changes = {
+        ...(String(payload.summary ?? '').trim() !== String(draft.originalSummary ?? '').trim() ? { summary: payload.summary } : {}),
+        ...(payload.timeChanged ? { timeText: payload.timeText, originalTimeText: payload.originalTimeText, timeChanged: true } : {}),
+        ...(!sameList(comparableLocations(payload.locations), comparableLocations(draft.originalLocations)) ? { locations: payload.locations } : {}),
+        ...(Object.hasOwn(payload, 'participantNames') ? { participantNames: payload.participantNames } : {}),
+        ...(!sameList(payload.exactAnchors, draft.originalExactAnchors) ? { exactAnchors: payload.exactAnchors } : {}),
+        ...(payload.revisionNote ? { revisionNote: payload.revisionNote } : {}),
+      };
+      const task = typeof runtime.editMemory === 'function' ? () => runtime.editMemory(floor.floorId, changes) : () => runtime.editSummary(floor.floorId, payload.summary, payload.revisionNote);
       let failure = null;
       await run('保存本楼记忆', task, { after: () => { drafts.delete(key); saved = true; return true; }, failed: error => { draft.saveError = `保存失败：${publicErrorMessage(error, { fallback: '本楼记忆没有保存，请重试。' })}`; failure = error; return true; } });
       if (failure) { draw(); throw failure; }
@@ -1158,38 +1203,40 @@ export function createV3FoundationView({ runtime, recallRuntime = null, vectorRu
     return labelsByFloor;
   }
 
-  function renderMemoryFloor(floor, state, locationLabelsByFloor) {
+  function renderMemoryFloor(floor, state, locationLabelsByFloor, contentIssues = []) {
     const key = `${state.chatId ?? 'no-chat'}:${floor.floorId}`;
     const title = memoryFloorTitle(state, floor);
-    const card = setDetailsState(element('details', `qqj-memory-card status-${floor.status}`), `memory:${key}`, false);
+    const card = setDetailsState(element('details', `qqj-memory-card status-${contentIssues.length ? 'error' : floor.status}`), `memory:${key}`, false);
     card.setAttribute('data-qqj-floor-id', floor.floorId);
     const head = element('summary', `qqj-memory-card-head${floor.frozen ? ' is-archived' : ''}`);
     const memory = floor.memory;
     const times = floorTimeDisplay(memory, floor) || '时间未明确';
     const timeNode = element('span', 'qqj-floor-time', times); timeNode.setAttribute('title', times);
-    const floorStatus = floor.frozen ? '来源归档 · 只读' : floor.summarySource === 'user' && floor.status === 'ready' ? '人工修订' : statusCopy(floor.status);
+    const floorStatus = contentIssues.length ? '正文未识别' : floor.frozen ? '来源归档 · 只读' : floor.sourceUnavailable ? '来源待核' : floor.summarySource === 'user' && floor.status === 'ready' ? '人工修订' : statusCopy(floor.status);
     const statusNode = element('span', `v3-memory-status${floor.summarySource === 'user' && floor.status === 'ready' ? ' is-user' : ''}`, floorStatus);
-    const chevron = element('span', 'qqj-memory-chevron', '›'); chevron.setAttribute('aria-hidden', 'true');
+    const chevron = element('span', 'qqj-memory-chevron'); chevron.setAttribute('aria-hidden', 'true');
     const numberNode = element('strong', 'qqj-floor-number', title);
     if (floor.frozen && floor.sourceOrigin?.sourceHostChatId) numberNode.setAttribute('title', floor.sourceOrigin.sourceHostChatId);
     head.append(numberNode, timeNode, statusNode, chevron);
     card.append(head);
-    memoryCardStatusViews.set(floor.floorId, { card, statusNode, frozen: floor.frozen === true });
+    memoryCardStatusViews.set(floor.floorId, { card, statusNode, frozen: floor.frozen === true, hasContentIssue: contentIssues.length > 0 });
     let body = null;
     const buildBody = () => {
       if (body) return;
       const currentState = syncingDisplayState(foundationState ?? state);
       body = element('div', 'qqj-memory-card-body');
+      if (contentIssues.length) body.append(element('p', 'v3-foundation-feedback error', `${contentIssues.map(issue => `第 ${issue.messageIndex} 楼`).join('、')}的正文未识别。${waitingFloorExplanation('emptyAfterSanitizing')}${floor.memoryId ? '已保存摘要可继续查看。' : ''}`));
       if (floor.frozen) {
         const sourceName = typeof floor.sourceOrigin?.sourceHostChatId === 'string' ? floor.sourceOrigin.sourceHostChatId : '';
         body.append(element('p', 'settings-hint qqj-memory-source', `来源：${sourceName || '未记录'}；来源聊天的已保存资料在此只读展示。`));
       }
+      if (floor.sourceUnavailable) body.append(element('p', 'settings-hint', '本楼来源暂无法确认，自动任务已跳过，原记录保留。其余已确认楼可继续处理。'));
       if (memory) {
-        const locations = (memory.locations ?? []).map((item, index) => locationLabelsByFloor.get(floor.floorId)?.[index] ?? item.name).filter(Boolean).join('、') || '未提取';
+        const locations = (memory.locations ?? []).map((item, index) => locationLabelsByFloor.get(floor.floorId)?.[index] ?? item.name).filter(Boolean).join('、') || '未记录';
         const names = new Map((currentState.memoryEntities ?? []).flatMap(entity => [entity.entityId, ...(entity.memberEntityIds ?? [])].map(id => [id, entity.displayName])));
         const canonicalEntityByMemberId = new Map((currentState.memoryEntities ?? []).flatMap(entity => (entity.memberEntityIds ?? [entity.entityId]).map(id => [id, entity])));
         for (const [entityId, displayName] of Object.entries(floor.memoryEntityNames ?? {})) names.set(entityId, displayName);
-        const people = [...new Set((memory.participants ?? []).map(item => canonicalEntityByMemberId.get(item.entityId)?.entityId ?? item.entityId))].map(id => names.get(id) ?? '未知人物').join('、') || '未提取';
+        const people = memoryParticipantsForDisplay(currentState, memory, floor).map(entry => entry.displayName).join('、') || '未记录';
         body.append(element('p', 'qqj-memory-main', floor.summary || '暂无摘要。'));
         const meta = element('div', 'qqj-memory-meta');
         const metaItem = (label, value) => { const item = element('span', 'qqj-memory-meta-item'); item.append(element('strong', '', label), element('span', '', value)); return item; };
@@ -1229,15 +1276,24 @@ export function createV3FoundationView({ runtime, recallRuntime = null, vectorRu
       } else if (floor.memoryId) {
         const edit = element('button', 'qqj-memory-menu-action', '编辑'); edit.type = 'button'; edit.disabled = workBusy(currentState);
         trackMemoryRowWorkControl({ node: edit, disabled: current => workBusy(current) });
-        edit.addEventListener('click', () => { const latest = foundationState ?? currentState; const names = new Map((latest.memoryEntities ?? []).flatMap(entity => [entity.entityId, ...(entity.memberEntityIds ?? [])].map(id => [id, entity.displayName]))); const canonicalByMember = new Map((latest.memoryEntities ?? []).flatMap(entity => (entity.memberEntityIds ?? [entity.entityId]).map(id => [id, entity.entityId]))); const normalizeKnownIds = values => [...new Set((values ?? []).map(id => canonicalByMember.get(id) ?? id))].sort(); const originalTimeText = floorTimeDisplay(memory, floor); const locations = (memory?.locations ?? []).map(item => ({ itemId: item.itemId, name: item.name ?? '' })); const participantNames = [...new Set((memory?.participants ?? []).map(item => canonicalByMember.get(item.entityId) ?? item.entityId))].map(id => names.get(id)).filter(Boolean); const exactAnchors = (memory?.exactAnchors ?? []).map(item => ({ anchorId: item.anchorId, carrier: item.carrier ?? '', exactText: item.exactText, knownEntityIds: normalizeKnownIds(item.knownEntityIds) })); const draft = { floorId: floor.floorId, canonicalFingerprint: floor.canonicalFingerprint, rawFingerprint: floor.rawFingerprint, summary: floor.summary, originalSummary: floor.summary, timeText: originalTimeText, originalTimeText, locations, originalLocations: locations.map(item => ({ ...item })), peopleText: participantNames.join('、'), originalParticipantNames: participantNames, exactAnchors, originalExactAnchors: structuredClone(exactAnchors), note: '', saving: false, saveError: '' }; void openMemoryEditor(floor, latest, key, draft); });
+        edit.addEventListener('click', () => { const latest = foundationState ?? currentState; const canonicalByMember = new Map((latest.memoryEntities ?? []).flatMap(entity => (entity.memberEntityIds ?? [entity.entityId]).map(id => [id, entity.entityId]))); const normalizeKnownIds = values => [...new Set((values ?? []).map(id => canonicalByMember.get(id) ?? id))].sort(); const originalTimeText = floorTimeDisplay(memory, floor); const locations = (memory?.locations ?? []).map(item => ({ itemId: item.itemId, name: item.name ?? '' })); const participantNames = memoryParticipantsForDisplay(latest, memory, floor).map(entry => entry.displayName); const exactAnchors = (memory?.exactAnchors ?? []).map(item => ({ anchorId: item.anchorId, carrier: item.carrier ?? '', exactText: item.exactText, knownEntityIds: normalizeKnownIds(item.knownEntityIds) })); const draft = { floorId: floor.floorId, canonicalFingerprint: floor.canonicalFingerprint, rawFingerprint: floor.rawFingerprint, summary: floor.summary, originalSummary: floor.summary, timeText: originalTimeText, originalTimeText, locations, originalLocations: locations.map(item => ({ ...item })), peopleText: participantNames.join('、'), originalParticipantNames: participantNames, exactAnchors, originalExactAnchors: structuredClone(exactAnchors), note: '', saving: false, saveError: '' }; void openMemoryEditor(floor, latest, key, draft); });
         const extract = element('button', 'qqj-memory-menu-action', '重新提取'); extract.type = 'button'; extract.disabled = workBusy(currentState) || typeof runtime.extractFloor !== 'function';
         trackMemoryRowWorkControl({ node: extract, disabled: current => workBusy(current) || typeof runtime.extractFloor !== 'function' });
-        extract.addEventListener('click', async () => { const latest = foundationState ?? currentState; const ranged = (floor.sourceFloorIds?.length ?? 0) > 1; if (!await Promise.resolve(confirmImpl({ title: ranged ? '重新提取整段压缩记忆' : '重新提取本楼摘要', body: `${ranged ? `${floorCopy(latest, floor)}将整体重新压缩。` : '将重新提取本楼摘要。'}已有的人物状态和其他楼不变；千事按字段保留人工修订，无法匹配时保留旧千事并提示。`, confirmText: '重新提取', cancelText: '取消' }))) { feedback = '已取消重新提取。'; render(foundationState); return; } void run('重新提取', () => runtime.extractFloor(floor.floorId), { resultCopy: floorActionResult('重新提取', floor.floorId) }); });
+        extract.addEventListener('click', async () => { const latest = foundationState ?? currentState; const ranged = (floor.sourceFloorIds?.length ?? 0) > 1;
+          let extractionTarget;
+          try { if (!ranged) extractionTarget = runtime.captureExtractionTarget?.(floor.floorId); }
+          catch (error) { void run('重新提取', () => Promise.reject(error)); return; }
+          if (!await Promise.resolve(confirmImpl({ title: ranged ? '重新提取整段压缩记忆' : '重新提取本楼摘要', body: `${ranged ? `${floorCopy(latest, floor)}将整体重新压缩。` : '将重新提取本楼摘要。'}已有的人物状态和其他楼不变；千事按字段保留人工修订，无法匹配时保留旧千事并提示。`, confirmText: '重新提取', cancelText: '取消' }))) { feedback = '已取消重新提取。'; render(foundationState); return; } void run('重新提取', () => extractionTarget ? runtime.extractFloor(floor.floorId, { extractionTarget }) : runtime.extractFloor(floor.floorId), { resultCopy: floorActionResult('重新提取', floor.floorId) }); });
         menuBody.append(edit, extract);
       } else {
         const extract = element('button', 'qqj-memory-menu-action', '提取摘要'); extract.type = 'button'; extract.disabled = workBusy(currentState) || typeof runtime.extractFloor !== 'function';
         trackMemoryRowWorkControl({ node: extract, disabled: current => workBusy(current) || typeof runtime.extractFloor !== 'function' });
-        extract.addEventListener('click', () => { void run('提取摘要', () => runtime.extractFloor(floor.floorId), { resultCopy: floorActionResult('提取摘要', floor.floorId) }); });
+        extract.addEventListener('click', () => {
+          let extractionTarget;
+          try { extractionTarget = runtime.captureExtractionTarget?.(floor.floorId); }
+          catch (error) { void run('提取摘要', () => Promise.reject(error)); return; }
+          void run('提取摘要', () => extractionTarget ? runtime.extractFloor(floor.floorId, { extractionTarget }) : runtime.extractFloor(floor.floorId), { resultCopy: floorActionResult('提取摘要', floor.floorId) });
+        });
         menuBody.append(extract);
       }
       actions.append(menuToggle, menuBody); body.append(actions);
@@ -1250,10 +1306,10 @@ export function createV3FoundationView({ runtime, recallRuntime = null, vectorRu
   }
   function renderWaitingMemoryFloor(candidate, state) {
     const key = `${state.chatId ?? 'no-chat'}:waiting:${candidate.messageIndex}`;
-    const card = setDetailsState(element('details', 'qqj-memory-card status-pending'), `memory:${key}`, false);
+    const card = setDetailsState(element('details', `qqj-memory-card status-${candidate.reason === 'emptyAfterSanitizing' ? 'error' : 'pending'}`), `memory:${key}`, false);
     const head = element('summary', 'qqj-memory-card-head');
     const statusNode = element('span', 'v3-memory-status', waitingFloorCopy(candidate.reason));
-    const chevron = element('span', 'qqj-memory-chevron', '›'); chevron.setAttribute('aria-hidden', 'true');
+    const chevron = element('span', 'qqj-memory-chevron'); chevron.setAttribute('aria-hidden', 'true');
     head.append(element('strong', 'qqj-floor-number', floorCopy(state, candidate)), element('span', 'qqj-floor-time', '未提取'), statusNode, chevron);
     const body = element('div', 'qqj-memory-card-body');
     body.append(element('p', 'qqj-memory-main is-empty', waitingFloorExplanation(candidate.reason)));
@@ -1264,7 +1320,7 @@ export function createV3FoundationView({ runtime, recallRuntime = null, vectorRu
     if (!active || page !== 'memories' || !recentItemsUi) return;
     const { toggle, body, status, organize, retryRead, reason, list, addItem, stoppedToggle, stop, batchEntry, batchControls, batchAll, batchProblems, batchActions, batchDelete, clockReminder } = recentItemsUi;
     const state = timeSnapshot ?? timeRuntime?.getState?.(), result = state?.last, tracked = state?.trackedItems, stopped = state?.stoppedItems, annual = state?.annualItems;
-    if(addItem)addItem.disabled=state?.canOrganize!==true||Boolean(recentItemDraft)||typeof timeRuntime?.createItem!=='function';
+    if(addItem)addItem.disabled=(state?.canEdit??state?.canOrganize)!==true||Boolean(recentItemDraft)||typeof timeRuntime?.createItem!=='function';
     const selectable = new Map(((showStoppedItems ? stopped : tracked) ?? []).map(item => [item.id, item]));
     if (state?.pendingDeletionCount > 0) selectedRecentItems.clear();
     for (const [id, key] of selectedRecentItems) if (selectable.get(id)?.observationKey !== key) selectedRecentItems.delete(id);
@@ -1294,7 +1350,7 @@ export function createV3FoundationView({ runtime, recallRuntime = null, vectorRu
     batchEntry.textContent = recentBatchMode ? '取消批量' : '批量管理';
     batchEntry.disabled = recentItemDraft !== null || Boolean(recentItemsUi.pendingAction) || !Array.isArray(showStoppedItems ? stopped : tracked);
     batchControls.hidden = !recentBatchMode;
-    const batchBusy = state?.canOrganize !== true || Boolean(recentItemsUi.pendingAction);
+    const batchBusy = (state?.canEdit ?? state?.canOrganize) !== true || Boolean(recentItemsUi.pendingAction);
     batchAll.disabled = batchBusy || state?.pendingDeletionCount > 0 || !selectable.size;
     batchProblems.hidden = showStoppedItems;
     batchProblems.disabled = batchBusy || !(tracked ?? []).some(item => item.failureReason || item.assessmentReason || item.reviewStatus === 'unanswered');
@@ -1313,7 +1369,7 @@ export function createV3FoundationView({ runtime, recallRuntime = null, vectorRu
       || (failureNotice ? `事项更新未完成，可点击“${organize.textContent}”重试。` : '')
       || (state?.status === 'waiting' ? '记忆同步后读取近期事项。' : coverageCopy);
     if (recentItemDraft) {
-      for (const control of recentItemDraft.controls) control.disabled = recentItemDraft.saving || state?.canOrganize !== true;
+      for (const control of recentItemDraft.controls) control.disabled = recentItemDraft.saving || (state?.canEdit ?? state?.canOrganize) !== true;
       organize.disabled = true;
       return;
     }
@@ -1321,7 +1377,7 @@ export function createV3FoundationView({ runtime, recallRuntime = null, vectorRu
     const message = !Array.isArray(visibleItems) ? state?.status === 'disabled' ? '时间推演已关闭；已有记录保留。' : result?.reason === 'read' ? '时间清单读取失败，请点击“重试读取”。' : '等待当前聊天记忆同步与时间记录读取。' : showStoppedItems ? '当前没有停止的时间事项。' : '当前没有追踪中的时间事项。';
     const displayItems = (Array.isArray(visibleItems) ? visibleItems : []).map(item => {
       const stoppedLabel = { completed: '已完成', paused: '已暂停', cancelled: '已移除' }[item.status];
-      const statusLabel = item.mergedInto ? '已归并' : stoppedLabel;
+      const statusLabel = item.mergedInto ? '已归并' : item.following === false ? '随关联待办停止跟进' : stoppedLabel;
       const times = [];
       if (item.occurrenceTime?.date) times.push(`发生：${formatStoryTime(item.occurrenceTime)}`);
       if (item.dueTime?.date) times.push(`${item.type === 'cycle' ? '预计周期日' : item.type === 'deadline' ? '约定时间' : '预计节点'}：${formatStoryTime(item.dueTime)}`);
@@ -1338,7 +1394,7 @@ export function createV3FoundationView({ runtime, recallRuntime = null, vectorRu
         keywords,
         results,
         times,
-        readOnly: '',
+        readOnly: item.following === false ? '此项随关联待办的跟进选择显示。' : '',
         issue: item.status === 'active' && Boolean(item.failureReason || item.type !== 'deadline' && item.assessmentReason),
       };
     });
@@ -1354,7 +1410,7 @@ export function createV3FoundationView({ runtime, recallRuntime = null, vectorRu
     const titleIssues = displayItems.map(item => item.issue);
     const visibleProjection = displayItems.map(({ title, description, keywords, results, times, readOnly, issue }) => ({ title, description, keywords, results, times, readOnly, issue }));
     const signature = JSON.stringify([displayItems.length ? visibleProjection : message, titleIssues, recentBatchMode, [...selectedRecentItems], state?.pendingDeletionCount ?? 0, (visibleItems ?? []).map(item => [item.id, item.observationKey]), (annual ?? []).map(item => [item.id, item.status, item.nextDate])]);
-    if (recentItemsUi.listSignature === signature) { for (const control of recentItemsUi.itemControls) control.disabled = state?.canOrganize !== true || Boolean(recentItemsUi.pendingAction) || showStoppedItems && state?.pendingDeletionCount > 0; return; }
+    if (recentItemsUi.listSignature === signature) { for (const control of recentItemsUi.itemControls) control.disabled = (state?.canEdit ?? state?.canOrganize) !== true || Boolean(recentItemsUi.pendingAction) || showStoppedItems && state?.pendingDeletionCount > 0; return; }
     recentItemsUi.listSignature = signature;
     list.replaceChildren();
     recentItemsUi.itemControls = [];
@@ -1387,11 +1443,11 @@ export function createV3FoundationView({ runtime, recallRuntime = null, vectorRu
       const menuToggle = element('summary', 'qqj-profile-menu-toggle', '⋮'); menuToggle.setAttribute('aria-label', `${item.label}事项操作`); menuToggle.setAttribute('title', '事项操作'); menuToggle.setAttribute('aria-haspopup', 'menu');
       const menuBody = element('div', 'qqj-profile-menu-pop'); menuBody.setAttribute('role', 'menu');
       const actionFeedback = element('p', 'settings-result error');
-      const addAction = (label, callback) => { const button = element('button', `qqj-profile-menu-action${label === '移除' ? ' danger' : ''}`, label); button.type = 'button'; button.setAttribute('role', 'menuitem'); button.disabled = state?.canOrganize !== true || Boolean(recentItemsUi.pendingAction); button.addEventListener('click', () => { if (button.disabled) return; actions.open = false; return callback(); }); menuBody.append(button); recentItemsUi.itemControls.push(button); };
+      const addAction = (label, callback) => { const button = element('button', `qqj-profile-menu-action${label === '移除' ? ' danger' : ''}`, label); button.type = 'button'; button.setAttribute('role', 'menuitem'); button.disabled = (state?.canEdit ?? state?.canOrganize) !== true || Boolean(recentItemsUi.pendingAction); button.addEventListener('click', () => { if (button.disabled) return; actions.open = false; return callback(); }); menuBody.append(button); recentItemsUi.itemControls.push(button); };
       if (typeof timeRuntime?.editItem === 'function' && !recentBatchMode) {
         addAction('编辑事项', () => startRecentEdit(item));
-        if (item.status === 'active') for (const [label, value] of [['完成', 'completed'], ['暂停', 'paused'], ['移除', 'cancelled']]) addAction(label, () => changeRecentStatus(item, value, actionFeedback));
-        else addAction('恢复追踪', () => changeRecentStatus(item, 'active', actionFeedback));
+        if (item.status === 'active' && item.following !== false) for (const [label, value] of [['完成', 'completed'], ['暂停', 'paused'], ['移除', 'cancelled']]) addAction(label, () => changeRecentStatus(item, value, actionFeedback));
+        else if (item.following !== false) addAction('恢复追踪', () => changeRecentStatus(item, 'active', actionFeedback));
         actions.append(menuToggle, menuBody); head.append(actions); entry.append(actionFeedback);
       }
     }
@@ -1400,7 +1456,7 @@ export function createV3FoundationView({ runtime, recallRuntime = null, vectorRu
     const ui = recentItemsUi, originalChatId = chatId, mine = epoch;
     const action = { completed: '完成', paused: '暂停', cancelled: '移除', active: '恢复追踪' }[status];
     const currentUi = () => active && page === 'memories' && recentItemsUi === ui && chatId === originalChatId && epoch === mine && runtime.getState()?.chatId === originalChatId;
-    const canSave = () => { const state = timeRuntime.getState(); return currentUi() && !recentItemDraft && state.canOrganize === true && [...(state.trackedItems ?? []), ...(state.stoppedItems ?? [])].some(value => value.id === item.id && value.observationKey === item.observationKey); };
+    const canSave = () => { const state = timeRuntime.getState(); return currentUi() && !recentItemDraft && (state.canEdit ?? state.canOrganize) === true && [...(state.trackedItems ?? []), ...(state.stoppedItems ?? [])].some(value => value.id === item.id && value.observationKey === item.observationKey); };
     if (ui.pendingAction || !canSave()) return;
     const pending = {}; ui.pendingAction = pending; actionFeedback.textContent = ''; updateRecentItems();
     try {
@@ -1416,7 +1472,7 @@ export function createV3FoundationView({ runtime, recallRuntime = null, vectorRu
     const currentUi = () => active && page === 'memories' && recentItemsUi === ui && chatId === originalChatId && epoch === mine && runtime.getState()?.chatId === originalChatId;
     const canSave = () => {
       const state = timeRuntime.getState(), current = new Map((state.trackedItems ?? []).map(item => [item.id, item]));
-      return currentUi() && recentBatchMode && !recentItemDraft && state.canOrganize === true && selected.length > 0
+      return currentUi() && recentBatchMode && !recentItemDraft && (state.canEdit ?? state.canOrganize) === true && selected.length > 0
         && selected.every(edit => current.get(edit.itemId)?.observationKey === edit.observationKey);
     };
     if (ui.pendingAction || typeof timeRuntime?.editItems !== 'function' || !canSave()) return;
@@ -1436,7 +1492,7 @@ export function createV3FoundationView({ runtime, recallRuntime = null, vectorRu
     const currentUi = () => active && page === 'memories' && recentItemsUi === ui && chatId === originalChatId && epoch === mine && runtime.getState()?.chatId === originalChatId;
     const canDelete = () => {
       const state = timeRuntime.getState(), current = new Map((state.stoppedItems ?? []).map(item => [item.id, item]));
-      return currentUi() && showStoppedItems && recentBatchMode && !recentItemDraft && state.canOrganize === true
+      return currentUi() && showStoppedItems && recentBatchMode && !recentItemDraft && (state.canEdit ?? state.canOrganize) === true
         && (state.pendingDeletionCount > 0 || selected.length > 0 && selected.every(item => current.get(item.itemId)?.observationKey === item.observationKey));
     };
     if (ui.pendingAction || typeof timeRuntime?.deleteItems !== 'function' || !canDelete()) return;
@@ -1578,7 +1634,7 @@ export function createV3FoundationView({ runtime, recallRuntime = null, vectorRu
         if (!plan || !active || recentItemsUi !== ui || epoch !== mine || chatId !== originalChatId) return;
         if (!plan.apiCalls) { ui.planFeedback = plan.annualSetting?.pending ? `有 ${plan.annualSetting.pending} 个年度设定来源超过单次输入预算，未截断、未标记为已处理；请缩短对应基础资料后重试。` : '当前正文与年度设定已检查，暂无需要补算的事项。'; return; }
         const confirmed = await confirmRecentAction({ title: plan.retryCurrentReview ? '重新更新当前事项' : plan.supplement ? '更新当前时间事项' : '补查历史正文',
-          body: `${plan.floorCount} 个 AI 楼，正文 ${plan.bodyBatchCount ?? plan.batchCount} 批；最多调用摘要 API ${plan.apiCalls} 次。${plan.currentReview ? '含一次当前事项评估。' : ''}${plan.annualSetting?.shouldRequest ? '含一次年度设定读取。' : ''}${plan.supplement ? '正文已查，本次只更新活跃事项一次。' : '每批最多20楼，长楼分片；失败、部分完成或停止后暂停，已保存结果保留。'}不自动重试，未评估或依据不足的事项会列出。`, confirmText: '开始补查', cancelText: '取消' }, ui, originalChatId, mine);
+          body: `${plan.floorCount} 个 AI 楼，正文 ${plan.bodyBatchCount ?? plan.batchCount} 批；最多独立调用召回 API ${plan.apiCalls} 次。${plan.currentReview ? '含一次当前事项评估。' : ''}${plan.annualSetting?.shouldRequest ? '含一次年度设定读取。' : ''}${plan.supplement ? '正文已查，本次只更新活跃事项一次。' : '每批最多20楼，长楼分片；失败、部分完成或停止后暂停，已保存结果保留。'}不自动重试，未评估或依据不足的事项会列出。`, confirmText: '开始补查', cancelText: '取消' }, ui, originalChatId, mine);
         if (confirmed && active && recentItemsUi === ui && epoch === mine && chatId === originalChatId) await timeRuntime.organize(plan);
       } catch (error) { if (recentItemsUi === ui) ui.planFeedback = publicErrorMessage(error, { fallback: '历史计划读取失败，请重试。' }); }
       finally { if (ui.pendingAction === pending) ui.pendingAction = null; updateRecentItems(); }
@@ -1597,21 +1653,31 @@ export function createV3FoundationView({ runtime, recallRuntime = null, vectorRu
     const floors = [...(state.floors ?? [])];
     const locationLabelsByFloor = memoryLocationLabelsByFloor(state, floors);
     const registeredMessageIndexes = new Set(floors.filter(floor => floor.frozen !== true).map(floor => floor.messageIndex).filter(validMessageIndex));
-    const waiting = (state.unregisteredCandidates ?? []).filter(candidate => validMessageIndex(candidate?.messageIndex) && !registeredMessageIndexes.has(candidate.messageIndex));
+    const issuesByIndex = new Map((state.contentIssues ?? []).filter(issue => validMessageIndex(issue?.messageIndex)).map(issue => [issue.messageIndex, issue]));
+    const issuesByFloor = new Map(floors.map(floor => {
+      const indexes = floor.frozen ? [] : floor.sourceMessageIndexes ?? [floor.messageIndex];
+      indexes.filter(validMessageIndex).forEach(index => registeredMessageIndexes.add(index));
+      return [floor.floorId, indexes.map(index => issuesByIndex.get(index)).filter(Boolean)];
+    }));
+    const waiting = [
+      ...(state.unregisteredCandidates ?? []).filter(candidate => validMessageIndex(candidate?.messageIndex) && !registeredMessageIndexes.has(candidate.messageIndex) && !issuesByIndex.has(candidate.messageIndex)),
+      ...[...issuesByIndex.values()].filter(issue => !registeredMessageIndexes.has(issue.messageIndex)),
+    ];
     const consecutive = waiting.filter(candidate => candidate.reason === 'consecutiveAssistant');
     const hasWaitingTail = waiting.some(candidate => candidate.reason === 'waitingNextUser');
     const confirmationScope = state.consecutiveAssistantConfirmation;
     const confirmationCandidates = Array.isArray(confirmationScope?.candidates) ? confirmationScope.candidates : [];
+    const requiredConfirmationCandidates = confirmationCandidates.filter(candidate => candidate.confirmationRequired === true);
     if (consecutive.length && confirmationCandidates.length && typeof runtime.confirmConsecutiveAssistants === 'function') {
       const action = element('div', 'qqj-inline-panel');
-      action.append(element('p', 'settings-hint', `本次确认 ${confirmationCandidates.length} 个连续 AI 回复，按顺序分别摘要。${hasWaitingTail ? '最新 AI 楼仍等待下一条用户消息，不在本次范围内。' : ''}`));
+      const registrationCopy = `本次登记范围共 ${confirmationCandidates.length} 楼，确认后继续补齐当前聊天的历史摘要和人物状态。${hasWaitingTail ? '最新 AI 楼等待下一条用户消息。' : ''}`;
+      action.append(element('p', 'settings-hint', `有 ${requiredConfirmationCandidates.length} 个 AI 楼需要确认。${registrationCopy}`));
       const confirm = element('button', 'secondary-action', '确认连续 AI 并分别记录'); confirm.type = 'button'; confirm.disabled = workBusy(state);
       memoryWorkControls.push({ node: confirm, disabled: current => workBusy(current) });
       confirm.addEventListener('click', async () => {
-        const first = confirmationCandidates[0].messageIndex, last = confirmationCandidates.at(-1).messageIndex;
-        const range = first === last ? `第 ${first} 楼` : `第 ${first}–${last} 楼`;
+        const indexes = requiredConfirmationCandidates.map(candidate => candidate.messageIndex).join('、');
         const accepted = await Promise.resolve(confirmImpl({ title: '确认连续 AI 回复',
-          body: `${range}，共 ${confirmationCandidates.length} 个 AI 回复，将按顺序分别摘要；正文不删除或合并。${hasWaitingTail ? '最新 AI 楼等待下一条用户消息，不在本次范围内。' : ''}`, confirmText: '确认并分别记录', cancelText: '取消' }));
+          body: `第 ${indexes} 楼需要确认，共 ${requiredConfirmationCandidates.length} 楼。${registrationCopy}`, confirmText: '确认并分别记录', cancelText: '取消' }));
         if (!accepted) { feedback = '已取消连续 AI 确认。'; render(foundationState); return; }
         void run('确认连续 AI', () => runtime.confirmConsecutiveAssistants(confirmationScope));
       });
@@ -1675,8 +1741,8 @@ export function createV3FoundationView({ runtime, recallRuntime = null, vectorRu
         return;
       }
       appendPagination(rows.length, '摘要页码');
-      for (const item of rows.slice(memoryListPage * pageSize, (memoryListPage + 1) * pageSize)) list.append(item.kind === 'registered' ? renderMemoryFloor(item.value, state, locationLabelsByFloor) : renderWaitingMemoryFloor(item.value, state));
-      if (!rows.length) list.append(element('div', 'qqj-inline-empty', '这里还没有已保存摘要。最新 AI 楼将在下一条用户消息发出后开始摘要。'));
+      for (const item of rows.slice(memoryListPage * pageSize, (memoryListPage + 1) * pageSize)) list.append(item.kind === 'registered' ? renderMemoryFloor(item.value, state, locationLabelsByFloor, issuesByFloor.get(item.value.floorId)) : renderWaitingMemoryFloor(item.value, state));
+      if (!rows.length) list.append(element('div', 'qqj-inline-empty', state.autoMemoryEnabled === false ? '这里还没有已保存摘要。自动摘要已关闭，可到记忆管理中点击“补齐缺失”。' : '这里还没有已保存摘要。最新 AI 楼将在下一条用户消息发出后开始摘要。'));
     };
     const memorySearch = searchControl({ value: memorySearchQuery, placeholder: '搜索全部摘要', ariaLabel: '搜索当前聊天的全部摘要', onInput: value => { if (value !== memorySearchQuery) memoryListPage = 0; memorySearchQuery = value; fillList(); }, onClear: () => { memorySearchQuery = ''; memoryListPage = 0; fillList(); } });
     const toolbar = element('div', 'qqj-memory-toolbar'); toolbar.append(paginationSlot);
@@ -1734,6 +1800,8 @@ export function createV3FoundationView({ runtime, recallRuntime = null, vectorRu
   }
   function openCseEditor(key, draft, state, title) {
     if (typeof customImpl !== 'function') return;
+    draft.original ??= Object.fromEntries(['core', 'adaptive', 'situational'].map(field => [field, draft[field].map(item => ({ ...item }))]));
+    draft.anchorFloorId ??= state.replayedCurrentState?.headFloorId;
     cseDrafts.set(key, draft);
     const content = element('div');
     const redraw = (expandedField = null) => { const previous = Array.from(content.children[0]?.children ?? []).find(node => (node.tag === 'details' || node.tagName?.toLowerCase() === 'details') && node.open); content.replaceChildren(); renderCseEditor(content, draft, foundationState ?? state, redraw, expandedField ?? previous?.qqjCategory ?? null); };
@@ -1743,7 +1811,12 @@ export function createV3FoundationView({ runtime, recallRuntime = null, vectorRu
       if (draft.saving) return false;
       if (workBusy(foundationState ?? state)) throw new Error('后台记忆仍在整理，请稍后再保存人物状态。');
       const cloneItems = items => items.map(item => ({ ...item }));
-      const payload = { expectedCurrentStateId: draft.expectedCurrentStateId, expectedCurrentStateFingerprint: draft.expectedCurrentStateFingerprint, core: cloneItems(draft.core), adaptive: cloneItems(draft.adaptive), situational: cloneItems(draft.situational) };
+      const payload = { expectedChatId: draft.chatId, anchorFloorId: draft.anchorFloorId,
+        expectedCurrentStateId: draft.expectedCurrentStateId, expectedCurrentStateFingerprint: draft.expectedCurrentStateFingerprint, original: draft.original };
+      const meaning = items => items.map(item => [item.itemId, item.text, item.visibility, item.towardEntityId ?? null]);
+      for (const field of ['core', 'adaptive', 'situational']) {
+        if (JSON.stringify(meaning(draft[field])) !== JSON.stringify(meaning(draft.original[field]))) payload[field] = cloneItems(draft[field]);
+      }
       const currentDraft = () => cseDrafts.get(key) === draft && (runtime.getState?.() ?? foundationState)?.chatId === draft.chatId;
       draft.saving = true; draft.saveError = ''; redraw();
       let failure = null;
@@ -1768,12 +1841,13 @@ export function createV3FoundationView({ runtime, recallRuntime = null, vectorRu
     const draft = cseDrafts.get(key);
     if (draft) card.className += ' qqj-manual-editor-host';
     if (subject) appendSubjectGroups(body, subject, state, ownOnly ? { adaptive: (subject.adaptive ?? []).filter(item => !item.towardEntityId), situational: (subject.situational ?? []).filter(item => !item.towardEntityId), showMeta: false, groupAdaptiveByTarget: false, showSituationalVisibility: true, empty: !relationNote } : { showSituationalVisibility: true });
-    else body.append(element('p', 'settings-hint', '这个人物还没有已保存的状态分析；后台摘要与 CSE 会继续正常处理。'));
+    else body.append(element('p', 'settings-hint', '这个人物暂无已保存状态。'));
     if (subject && !draft) {
       const edit = element('button', actionsContainer ? 'qqj-memory-menu-action' : 'secondary-action', '编辑状态'); edit.type = 'button'; edit.disabled = workBusy(state) || typeof runtime.correctSubjectState !== 'function' || !state.currentStateId || !state.currentStateFingerprint;
       edit.addEventListener('click', () => {
-        const copyItems = values => (values ?? []).map(item => ({ itemId: item.id, text: item.text, visibility: item.visibility, towardEntityId: item.towardEntityId ?? null }));
-        openCseEditor(key, { chatId: state.chatId, subjectEntityId: entityId, expectedCurrentStateId: state.currentStateId, expectedCurrentStateFingerprint: state.currentStateFingerprint, core: copyItems(subject.core), adaptive: copyItems(subject.adaptive), situational: copyItems(subject.situational), saving: false, saveError: '' }, state, `编辑人物状态 · ${displayName}`);
+        const copyItems = values => (values ?? []).map(item => ({ itemId: item.id, text: item.text, visibility: item.visibility, towardEntityId: item.towardEntityId ?? null, origin: item.origin }));
+        const original = { core: copyItems(subject.core), adaptive: copyItems(subject.adaptive), situational: copyItems(subject.situational) };
+        openCseEditor(key, { chatId: state.chatId, subjectEntityId: entityId, anchorFloorId: state.replayedCurrentState?.headFloorId, original, expectedCurrentStateId: state.currentStateId, expectedCurrentStateFingerprint: state.currentStateFingerprint, core: copyItems(subject.core), adaptive: copyItems(subject.adaptive), situational: copyItems(subject.situational), saving: false, saveError: '' }, state, `编辑人物状态 · ${displayName}`);
       });
       actions.append(edit);
     }
@@ -1819,10 +1893,14 @@ export function createV3FoundationView({ runtime, recallRuntime = null, vectorRu
       changed('origin', value => value ? originCopy(value) : '', '来源');
       return { main, details };
     };
+    const historyCountCopy = value => {
+      const running = Math.max((value.floors ?? []).filter(floor => floor.cse?.status === 'running').length, value.activeCse ? 1 : 0);
+      return `${value.csePendingCount ?? 0} 待分析 · ${running ? `${running} 处理中 · ` : ''}${value.cseFailedCount ?? 0} 待重试`;
+    };
     const section = element('section', 'qqj-page qqj-cse-history-page');
     const pageStatusNode = pageStatus(state); section.append(pageStatusNode);
     const headingNode = element('header', 'qqj-cse-page-heading');
-    const countStatusNode = element('span', 'v3-memory-status', `${state.csePendingCount ?? 0} 待分析 · ${state.cseFailedCount ?? 0} 失败`);
+    const countStatusNode = element('span', 'v3-memory-status', historyCountCopy(state));
     headingNode.append(element('strong', '', '分析记录'), countStatusNode);
     let fillList = () => {};
     const cseSearch = searchControl({ value: cseSearchQuery, placeholder: '搜索全部分析记录', ariaLabel: '搜索当前聊天的全部人物状态历史', onInput: value => { cseSearchQuery = value; fillList(); }, onClear: () => { cseSearchQuery = ''; fillList(); } });
@@ -1835,7 +1913,7 @@ export function createV3FoundationView({ runtime, recallRuntime = null, vectorRu
       const { body } = info, floor = info.floor, record = floor.cse?.record;
       body.replaceChildren();
       if (record) {
-        if (record.fixedChangesAvailable === false) {
+        if (record.fixedChangesAvailable === false || record.noMaterialChange === true) {
           const resultNode = element('section', 'qqj-cse-floor-result'); resultNode.append(element('strong', 'qqj-cse-floor-result-title', '本楼已保存状态'));
           const resultBody = element('div', 'qqj-cse-floor-state-body'), subjects = record.endStateSubjects ?? [];
           for (const subject of subjects) {
@@ -1843,9 +1921,9 @@ export function createV3FoundationView({ runtime, recallRuntime = null, vectorRu
             appendSubjectGroups(subjectNode, subject, currentState); resultBody.append(subjectNode);
           }
           if (!subjects.length) resultBody.append(element('p', 'settings-hint', '本楼没有已保存的人物状态快照。'));
-          resultBody.append(element('p', 'settings-hint', '旧记录未保存可核对的逐项变化；以上为本楼已保存状态快照。'));
+          if (record.fixedChangesAvailable === false) resultBody.append(element('p', 'settings-hint', '旧记录未保存可核对的逐项变化；以上为本楼已保存状态快照。'));
           if (record.isolationSummary) resultBody.append(element('p', 'qqj-cse-isolation-hint', record.noMaterialChange
-            ? `有内容未通过校验；本楼未产生人物状态变化（${record.isolationSummary.count} 项校验记录）。`
+            ? `有内容未通过校验；本楼沿用前态（${record.isolationSummary.count} 项校验记录）。`
             : `部分内容未通过校验，已保留有效结果（${record.isolationSummary.count} 项校验记录）。`));
           resultNode.append(resultBody); body.append(resultNode);
         } else {
@@ -1879,9 +1957,9 @@ export function createV3FoundationView({ runtime, recallRuntime = null, vectorRu
             } else subjectNode.append(element('p', 'settings-hint', '这个人物本楼没有记录到变化。'));
             changesBody.append(subjectNode);
           }
-          if (!changes.length) changesBody.append(element('p', 'settings-hint', '本楼无实质人物状态变化。'));
+          if (!changes.length) changesBody.append(element('p', 'settings-hint', '本楼没有记录到逐项变化。'));
           if (record.isolationSummary) changesBody.append(element('p', 'qqj-cse-isolation-hint', record.noMaterialChange
-            ? `有内容未通过校验；本楼未产生人物状态变化（${record.isolationSummary.count} 项校验记录）。`
+            ? `有内容未通过校验；本楼沿用前态（${record.isolationSummary.count} 项校验记录）。`
             : `部分内容未通过校验，已保留有效结果（${record.isolationSummary.count} 项校验记录）。`));
           changesNode.append(changesBody); body.append(changesNode);
           if (record.endStateSubjects) {
@@ -1898,7 +1976,8 @@ export function createV3FoundationView({ runtime, recallRuntime = null, vectorRu
         }
       }
       if (!record && !floor.cse?.error) body.append(element('p', 'settings-hint', '本楼还没有已保存的状态分析记录。'));
-      if (floor.cse?.error) body.append(element('p', 'v3-foundation-feedback error', errorMessage(floor.cse.error))); const action = cseActionFor(floor, currentState); if (action) body.append(action);
+      if (floor.cse?.status === 'running') body.append(element('p', 'settings-hint', '本次正在分析人物状态。'));
+      if (floor.cse?.error) body.append(element('p', floor.cse.status === 'running' ? 'settings-hint' : 'v3-foundation-feedback error', `${floor.cse.status === 'running' ? '上次分析未完成：' : ''}${errorMessage(floor.cse.error)}`)); const action = cseActionFor(floor, currentState); if (action) body.append(action);
     };
     const ensureBody = info => {
       if (!info.body) { info.body = element('div', 'qqj-cse-floor-body'); info.rowNode.append(info.body); }
@@ -2003,7 +2082,7 @@ export function createV3FoundationView({ runtime, recallRuntime = null, vectorRu
         pageStatusNode.replaceChildren(...updated.children);
         lastStatusKey = statusKey;
       }
-      const countCopy = `${nextState.csePendingCount ?? 0} 待分析 · ${nextState.cseFailedCount ?? 0} 失败`;
+      const countCopy = historyCountCopy(nextState);
       if (countStatusNode.textContent !== countCopy) countStatusNode.textContent = countCopy;
       const diagnostic = replayErrorCopy(nextState);
       if (!diagnosticNode && diagnostic) { diagnosticNode = element('p', 'v3-foundation-feedback error', diagnostic); section.append(diagnosticNode); }
@@ -2070,7 +2149,7 @@ export function createV3FoundationView({ runtime, recallRuntime = null, vectorRu
       appendSubjectGroups(anchor, userSubject, state, { situational: (userSubject.situational ?? []).filter(item => !item.towardEntityId), showMeta: false, groupAdaptiveByTarget: true, showSituationalVisibility: true });
       const editLabel = userEntity?.specialRole === 'user' ? '编辑我的状态' : '编辑人物状态';
       const edit = element('button', 'secondary-action qqj-cse-edit-action', editLabel); edit.type = 'button'; edit.disabled = workBusy(state) || typeof runtime.correctSubjectState !== 'function' || !state.currentStateId || !state.currentStateFingerprint;
-      edit.addEventListener('click', () => { const copyItems = values => (values ?? []).map(item => ({ itemId: item.id, text: item.text, visibility: item.visibility, towardEntityId: item.towardEntityId ?? null })); openCseEditor(key, { chatId: state.chatId, subjectEntityId: userSubject.subjectEntityId, expectedCurrentStateId: state.currentStateId, expectedCurrentStateFingerprint: state.currentStateFingerprint, core: copyItems(userSubject.core), adaptive: copyItems(userSubject.adaptive), situational: copyItems(userSubject.situational), saving: false, saveError: '' }, state, `${editLabel} · ${userEntity?.displayName || userSubject.displayName}`); });
+      edit.addEventListener('click', () => { const copyItems = values => (values ?? []).map(item => ({ itemId: item.id, text: item.text, visibility: item.visibility, towardEntityId: item.towardEntityId ?? null, origin: item.origin })); openCseEditor(key, { chatId: state.chatId, subjectEntityId: userSubject.subjectEntityId, expectedCurrentStateId: state.currentStateId, expectedCurrentStateFingerprint: state.currentStateFingerprint, core: copyItems(userSubject.core), adaptive: copyItems(userSubject.adaptive), situational: copyItems(userSubject.situational), saving: false, saveError: '' }, state, `${editLabel} · ${userEntity?.displayName || userSubject.displayName}`); });
       title.append(edit);
     }
     return anchor;
@@ -2098,10 +2177,54 @@ export function createV3FoundationView({ runtime, recallRuntime = null, vectorRu
         if (!customImpl || !peopleRuntime?.setPersonOrderEntityIds) return;
         void openPeopleOrderDialog({ customImpl, runtime: peopleRuntime, people: candidates, documentRef, chatId: peopleState?.chatId });
       });
-      pickerHeading.append(element('strong', '', '更多人物'), element('span', 'v3-memory-status', `${more.length} 位`), order); picker.append(pickerHeading);
-      const moreList = element('div', 'qqj-more-people-list');
-      for (const person of more) moreList.append(renderSubject(subjectById.get(person.entityId), state, { person, ownOnly: true }));
-      if (!more.length) moreList.append(element('p', 'settings-hint', '当前没有其他已识别人物。'));
+      const search = element('input', 'settings-input qqj-profile-picker-search');
+      const count = element('span', 'v3-memory-status qqj-profile-picker-count');
+      const temporaryToggle = element('button', 'secondary-action qqj-temporary-people-toggle');
+      search.type = 'search';
+      search.placeholder = '搜索人物';
+      search.value = csePeopleQuery;
+      search.setAttribute('aria-label', '搜索更多人物');
+      temporaryToggle.type = 'button';
+      pickerHeading.append(element('strong', '', '更多人物'), search, count, order, temporaryToggle);
+      picker.append(pickerHeading);
+      const moreList = element('div', 'qqj-more-people-list'), rows = [];
+      for (const person of more) {
+        const node = renderSubject(subjectById.get(person.entityId), state, { person, ownOnly: true });
+        moreList.append(node);
+        rows.push({ person, node });
+      }
+      const empty = element('p', 'settings-hint');
+      moreList.append(empty);
+      const paint = () => {
+        const projection = peoplePickerProjection(more, { query: csePeopleQuery, showTemporary: showTemporaryCsePeople });
+        const visibleIds = new Set(projection.visible.map(person => person.entityId));
+        for (const row of rows) row.node.hidden = !visibleIds.has(row.person.entityId);
+        count.textContent = `${projection.visible.length}/${more.length} 位`;
+        temporaryToggle.hidden = Boolean(csePeopleQuery.trim()) || !projection.collapsedCount;
+        temporaryToggle.textContent = showTemporaryCsePeople ? '收起临时人物' : `显示临时人物（${projection.collapsedCount}）`;
+        temporaryToggle.setAttribute('aria-pressed', String(showTemporaryCsePeople));
+        empty.hidden = projection.visible.length > 0;
+        empty.textContent = !more.length ? '当前没有其他已识别人物。' : csePeopleQuery.trim() ? '没有匹配的人物。'
+          : '临时人物已收起，可点击“显示临时人物”或搜索姓名、称呼。';
+      };
+      let composing = false;
+      search.addEventListener('compositionstart', () => { composing = true; });
+      search.addEventListener('compositionend', () => {
+        composing = false;
+        csePeopleQuery = search.value;
+        paint();
+      });
+      const update = () => {
+        csePeopleQuery = search.value;
+        if (!composing) paint();
+      };
+      search.addEventListener('input', update);
+      search.addEventListener('search', update);
+      temporaryToggle.addEventListener('click', () => {
+        showTemporaryCsePeople = !showTemporaryCsePeople;
+        paint();
+      });
+      paint();
       picker.append(moreList); pageNode.append(picker);
     } else if (selectedPerson && !userEntity) {
       pageNode.append(renderSubject(selectedSubject, state, { person: selectedPerson, ownOnly: true }));
@@ -2137,10 +2260,10 @@ export function createV3FoundationView({ runtime, recallRuntime = null, vectorRu
     const terminationStatus = record?.terminationEvent === 'GENERATION_STOPPED' ? '召回已停止'
       : record?.terminationEvent === 'GENERATION_ENDED' ? '生成已结束，召回未完成'
         : record?.status === 'stale' && record?.skipReasons?.includes('stopped') ? '召回已停止' : null;
-    const recallStatus = record?.legacyReadOnly ? '旧版只读记录 · 不代表本轮已注入' : record?.restoredReceipt ? '聊天记录中的回执 · 恢复显示' : terminationStatus ?? statusCopy(status);
+    const recallStatus = record?.legacyReadOnly ? '旧版只读记录 · 不代表本轮已注入' : record?.restoredReceipt ? '聊天记录中的回执 · 恢复显示' : terminationStatus ?? (status === 'stale' ? '本轮召回已失效' : statusCopy(status));
     const summary = element('summary', 'qqj-section-summary'); summary.append(element('strong', '', record?.restoredReceipt ? '最近一次召回结果' : '最近召回回执'), element('span', 'v3-memory-status', recallStatus)); drawer.append(summary);
     const body = element('div', 'qqj-management-drawer-body'); if (receiptFeedback) body.append(element('p', 'v3-foundation-feedback error', receiptFeedback));
-    if (!record) { body.append(element('p', 'settings-hint', state?.activeRecall ? `正在处理 ${state.activeRecall.generationType} · ${state.activeRecall.phase}` : '下一次正文生成后，这里会保留最近一次召回结果。')); drawer.append(body); return drawer; }
+    if (!record) { body.append(element('p', 'settings-hint', state?.activeRecall ? `正在处理${generationTypeCopy(state.activeRecall.generationType)}召回 · ${({ input: '准备输入', source: '读取来源', selecting: '选取材料', commit: '提交前核验', receipt: '保存回执' })[state.activeRecall.phase] ?? '处理中'}` : '尚无已记录的召回结果。')); drawer.append(body); return drawer; }
     const coverage = record.coverage, stages = record.stages, timings = record.timings, sourceReads = timings?.sourceReadAttempts;
     const uncommitted = ['error', 'stale'].includes(record.status);
     const phaseCopy = value => ({ input: '输入准备', source: '来源读取', selecting: '选材', commit: '提交前核验', receipt: '回执保存' })[value] ?? '未记录阶段';
@@ -2159,7 +2282,7 @@ export function createV3FoundationView({ runtime, recallRuntime = null, vectorRu
       ? `${Number.isSafeInteger(stages?.relevanceFilteredCount) ? ` → 相关性或锚依据不足 ${stages.relevanceFilteredCount}` : ''}${Number.isSafeInteger(stages?.budgetDroppedCount) ? ` → 总容量未选入 ${stages.budgetDroppedCount}` : ''}`
       : Number.isSafeInteger(stages?.budgetDroppedCount) ? ` → 未选入 ${stages.budgetDroppedCount}（含预算、条数或剧情线限制）` : '';
     const stageCopy = stages && [stages.recentSummaryCount, stages.distantHistoryItemCount, stages.stateCount].every(Number.isSafeInteger)
-      ? { main:`输入 ${stages.input} → 记忆楼 ${stages.candidates} → 近期摘要 ${stages.recentSummaryCount} → 远期旧事 ${stages.distantHistoryItemCount}${Number.isSafeInteger(stages.linkedHistoryItemCount) ? `（关联补入 ${stages.linkedHistoryItemCount}）` : ''} → 当前态 ${stages.currentStateCount ?? stages.stateCount} → 历史变化 ${stages.cseChangeCount ?? 0}${Number.isSafeInteger(stages.linkedCseChangeCount) ? `（关联补入 ${stages.linkedCseChangeCount}）` : ''}${[stages.timeCorrectionCount, stages.timeReminderCount].every(Number.isSafeInteger) ? ` → 时间参考 ${stages.timeCorrectionCount + stages.timeReminderCount}` : ''}${Number.isSafeInteger(stages.storylineCount) ? ` → 剧情线 ${stages.storylineCount}` : ''}${droppedCopy}${Number.isSafeInteger(stages.finalInjectionItemCount) ? ` → 最终材料 ${stages.finalInjectionItemCount}` : ''}`, token:Number.isSafeInteger(stages.estimatedTokenCount) && Number.isSafeInteger(stages.estimatedTokenBudget) ? `Token 保守估算 ${stages.estimatedTokenCount}/${stages.estimatedTokenBudget}` : '' }
+      ? { main:`输入 ${stages.input} → 记忆楼 ${stages.candidates} → 近期摘要 ${stages.recentSummaryCount} → 远期旧事 ${stages.distantHistoryItemCount}${Number.isSafeInteger(stages.backgroundItemCount) ? `（跨线背景 ${stages.backgroundLineCount ?? 0} 线 / ${stages.backgroundItemCount} 条）` : ''}${Number.isSafeInteger(stages.linkedHistoryItemCount) ? `（关联补入 ${stages.linkedHistoryItemCount}）` : ''} → 当前态 ${stages.currentStateCount ?? stages.stateCount} → 历史变化 ${stages.cseChangeCount ?? 0}${Number.isSafeInteger(stages.linkedCseChangeCount) ? `（关联补入 ${stages.linkedCseChangeCount}）` : ''}${[stages.timeCorrectionCount, stages.timeReminderCount].every(Number.isSafeInteger) ? ` → 时间参考 ${stages.timeCorrectionCount + stages.timeReminderCount}` : ''}${Number.isSafeInteger(stages.storylineCount) ? ` → 剧情线 ${stages.storylineCount}` : ''}${droppedCopy}${Number.isSafeInteger(stages.finalInjectionItemCount) ? ` → 最终材料 ${stages.finalInjectionItemCount}` : ''}`, token:Number.isSafeInteger(stages.estimatedTokenCount) && Number.isSafeInteger(stages.estimatedTokenBudget) ? `Token 保守估算 ${stages.estimatedTokenCount}/${stages.estimatedTokenBudget}` : '' }
       : { main:stages ? `输入 ${stages.input} → 记忆楼 ${stages.candidates} → 去近期 ${stages.dropRecent} → 去常驻重复 ${stages.dropPersistent ?? 0} → 去越界 ${stages.dropVisibility} → 选中楼 ${stages.selected}` : selectionCopy(record.selectionStatus), token:'' };
     if (uncommitted) stageCopy.main = `${record.diagnosticAttempt ? `第 ${record.diagnosticAttempt} 次尝试的` : ''}候选选材结果（本轮未注入） · ${stageCopy.main.replace('最终材料', '候选材料')}`;
     const selector = record.selectorDiagnostic;
@@ -2169,8 +2292,8 @@ export function createV3FoundationView({ runtime, recallRuntime = null, vectorRu
     const semanticStatus = status => semanticStatusCopy[status] ?? (String(status ?? '').startsWith('VECTOR_') ? '不可用' : '状态未记录');
     const hasExclusionCounts = ['historyExcludedCount', 'stateExcludedCount', 'historyRetainedCount', 'stateRetainedCount'].some(key => Number.isSafeInteger(selector?.[key]));
     let selectorCountCopy = hasExclusionCounts
-      ? `历史候选 ${selectorCount(selector?.historyCandidateCount)} → 模型排除 ${selectorCount(selector?.historyExcludedCount)} → 保留 ${selectorCount(selector?.historyRetainedCount)} → 关联补入 ${selectorCount(stages?.linkedHistoryItemCount)} → 最终远期 ${selectorCount(stages?.distantHistoryItemCount)} · 人物候选 ${selectorCount(selector?.stateCandidateCount)} → 模型排除 ${selectorCount(selector?.stateExcludedCount)} → 保留 ${selectorCount(selector?.stateRetainedCount)} → 关联补入 ${selectorCount(stages?.linkedCseChangeCount)} → 最终注入 ${Number.isSafeInteger(stages?.currentStateCount) && Number.isSafeInteger(stages?.cseChangeCount) ? stages.currentStateCount + stages.cseChangeCount : '未知'}`
-      : `历史候选 ${selectorCount(selector?.historyCandidateCount)} → 模型选择 ${selectorCount(selector?.historyModelSelectedCount)} → 最终远期 ${selectorCount(stages?.distantHistoryItemCount)} · 人物候选 ${selectorCount(selector?.stateCandidateCount)} → 模型选择 ${selectorCount(selector?.stateModelSelectedCount)} → 最终注入 ${Number.isSafeInteger(stages?.currentStateCount) && Number.isSafeInteger(stages?.cseChangeCount) ? stages.currentStateCount + stages.cseChangeCount : '未知'}`;
+      ? `历史候选 ${selectorCount(selector?.historyCandidateCount)} → 模型排除 ${selectorCount(selector?.historyExcludedCount)} → 保留 ${selectorCount(selector?.historyRetainedCount)} → 关联补入 ${selectorCount(stages?.linkedHistoryItemCount)} → 最终远期 ${selectorCount(stages?.distantHistoryItemCount)}${Number.isSafeInteger(stages?.backgroundItemCount) ? `（跨线背景 ${stages.backgroundLineCount ?? 0} 线 / ${stages.backgroundItemCount} 条）` : ''} · 人物候选 ${selectorCount(selector?.stateCandidateCount)} → 模型排除 ${selectorCount(selector?.stateExcludedCount)} → 保留 ${selectorCount(selector?.stateRetainedCount)} → 关联补入 ${selectorCount(stages?.linkedCseChangeCount)} → 最终注入 ${Number.isSafeInteger(stages?.currentStateCount) && Number.isSafeInteger(stages?.cseChangeCount) ? stages.currentStateCount + stages.cseChangeCount : '未知'}`
+      : `历史候选 ${selectorCount(selector?.historyCandidateCount)} → 模型选择 ${selectorCount(selector?.historyModelSelectedCount)} → 最终远期 ${selectorCount(stages?.distantHistoryItemCount)}${Number.isSafeInteger(stages?.backgroundItemCount) ? `（跨线背景 ${stages.backgroundLineCount ?? 0} 线 / ${stages.backgroundItemCount} 条）` : ''} · 人物候选 ${selectorCount(selector?.stateCandidateCount)} → 模型选择 ${selectorCount(selector?.stateModelSelectedCount)} → 最终注入 ${Number.isSafeInteger(stages?.currentStateCount) && Number.isSafeInteger(stages?.cseChangeCount) ? stages.currentStateCount + stages.cseChangeCount : '未知'}`;
     if (selector?.priority && selector.priority.status !== 'missing') {
       const priority = selector.priority;
       selectorCountCopy += ` · 优先证据 保留 ${priority.selectedKeys.length}/${priority.keys.length}${priority.status === 'timeGuard' ? ' · 时间材料参与，本轮原序' : priority.status === 'invalid' ? ' · 提示无效' : ''}`;
@@ -2200,7 +2323,7 @@ export function createV3FoundationView({ runtime, recallRuntime = null, vectorRu
     const filterReasons = (record.skipReasons ?? []).filter(value => value !== 'historySelectionFallback').map(skipReasonCopy);
     const selectorMetadataCopy = selector?.code ? `${selectorFailureCopy(selector.code)}${selector.httpStatus ? ` · HTTP ${selector.httpStatus}` : ''}${selector.formatStage ? ` · 格式阶段 ${selector.formatStage}` : ''}${selector.sourceStage ? ` · 阶段 ${selector.sourceStage}` : ''}${selector.finishReason ? ` · 结束原因 ${selector.finishReason}` : ''}${selector.sourceLabel && selector.sourceLabel !== '未命名 API' ? ` · 来源 ${selector.sourceLabel}` : ''}${selector.model && selector.model !== 'unknown' ? ` · 模型 ${selector.model}` : ''}${Number.isSafeInteger(selector.transportAttempts) ? ` · 网络尝试 ${selector.transportAttempts}` : ''}${Number.isSafeInteger(selector.requestCharacters) ? ` · 请求约 ${selector.requestCharacters} 字符 / ${selector.requestEstimatedTokens} token` : ''}` : '';
     const errorMetadataCopy = record.error ? `${record.error.code}${record.error.httpStatus ? ` · HTTP ${record.error.httpStatus}` : ''}${record.error.formatStage ? ` · 格式阶段 ${record.error.formatStage}` : ''}${record.error.sourceStage ? ` · 阶段 ${record.error.sourceStage}` : ''}${record.error.finishReason ? ` · 结束原因 ${record.error.finishReason}` : ''}${record.error.sourceLabel && record.error.sourceLabel !== '未命名 API' ? ` · 来源 ${record.error.sourceLabel}` : ''}${record.error.model && record.error.model !== 'unknown' ? ` · 模型 ${record.error.model}` : ''}${Number.isSafeInteger(record.error.transportAttempts) ? ` · 网络尝试 ${record.error.transportAttempts}` : ''}` : '';
-    const details = element('dl', 'v3-foundation-grid'); details.append(row('触发用户楼', userFloorCopy(record.userMessageIndex)), row('生成时间', localTimeCopy(record.createdAt)), row('生成类型', generationTypeCopy(record.generationType)), row('收据', record.legacyReadOnly ? '旧版只读记录' : record.restoredReceipt ? '从聊天记录读取 · 仅恢复历史展示，不会再次注入' : `${record.reusedReceipt ? '复用' : '新算'} · ${persistenceCopy[record.receiptPersistence] ?? record.receiptPersistence ?? '未知'}`), row('召回旧楼', floors), row('当前人物状态', states), row('人物状态历史变化', changes), row('覆盖范围', coverage ? `记忆 ${coverage.rememberedAiFloors}/${coverage.stableAiFloors} · ${coverage.cseThroughAssistantSeq ? `CSE 到${floorCopy(foundationState, { assistantSeq: coverage.cseThroughAssistantSeq }, '终点楼号未提供')}` : 'CSE 尚未覆盖'}` : '本轮未读取'), stageRow('筛选阶段', stageCopy), row('选材方式', selector?.code ? '智能选材失败' : selectorModeCopy(selector?.mode)), row('智能选材计数', selectorCountCopy), ...(selectorMetadataCopy ? [row('选材失败诊断', selectorMetadataCopy)] : []), ...(errorMetadataCopy ? [row('失败诊断', errorMetadataCopy)] : []), row('耗时', timingCopy), row('来源读取', sourceReadCopy), row('普通过滤说明', filterReasons.join('、') || '无'));
+    const details = element('dl', 'v3-foundation-grid'); details.append(row('触发用户楼', userFloorCopy(record.userMessageIndex)), row('生成时间', localTimeCopy(record.createdAt)), row('生成类型', generationTypeCopy(record.generationType)), row('收据', record.legacyReadOnly ? '旧版只读记录' : record.restoredReceipt ? '从聊天记录读取 · 本次仅恢复显示' : `${record.reusedReceipt ? '复用' : '新算'} · ${persistenceCopy[record.receiptPersistence] ?? record.receiptPersistence ?? '未知'}`), row('召回旧楼', floors), row('当前人物状态', states), row('人物状态历史变化', changes), row('覆盖范围', coverage ? `记忆 ${coverage.rememberedAiFloors}/${coverage.stableAiFloors} · ${coverage.cseThroughAssistantSeq ? `CSE 到${floorCopy(foundationState, { assistantSeq: coverage.cseThroughAssistantSeq }, '终点楼号未提供')}` : 'CSE 尚未覆盖'}` : '本轮未读取'), stageRow('筛选阶段', stageCopy), row('选材方式', selector?.code ? '智能选材失败' : selectorModeCopy(selector?.mode)), row('智能选材计数', selectorCountCopy), ...(selectorMetadataCopy ? [row('选材失败诊断', selectorMetadataCopy)] : []), ...(errorMetadataCopy ? [row('失败诊断', errorMetadataCopy)] : []), row('耗时', timingCopy), row('来源读取', sourceReadCopy), row('普通过滤说明', filterReasons.join('、') || '无'));
     if (record.diagnosticPhase) details.append(row('所示诊断阶段', `${record.diagnosticAttempt ? `第 ${record.diagnosticAttempt} 次尝试 · ` : ''}${phaseCopy(record.diagnosticPhase)} · ${selectionCopy(record.selectionStatus)}${record.pendingStep ? ` · ${terminationStatus ? '终止时步骤' : '正在'} ${stepCopy(record.pendingStep)}` : ''}${record.lastCompletedStep ? ` · 上一步 ${stepCopy(record.lastCompletedStep)}` : ''}${uncommitted ? ' · 本轮未注入' : ''}`));
     // 准备子阶段只展示枚举与计时；历史回执没有尝试列表时沿已封签的可选计时恢复。
     if (!record.attemptDiagnostics?.length && timings?.preparationAttempts?.length) details.append(row('准备等待', preparationCopy(timings.preparationAttempts)));
@@ -2276,13 +2399,13 @@ export function createV3FoundationView({ runtime, recallRuntime = null, vectorRu
       if ((record.skipReasons ?? []).includes('memoryNotReady')) body.append(element('p', 'settings-hint', '当前仍有摘要或人物状态缺口；本轮已注入能确认归属的已保存部分，正文继续生成。'));
     }
     else if (record.status === 'empty' || record.status === 'completed-empty') body.append(element('p', 'settings-hint', '本轮没有需要注入的记忆。'));
-    else if ((record.skipReasons ?? []).includes('uninitialized')) body.append(element('p', 'settings-hint', '尚未开始记录，本轮不注入记忆，正文继续生成。'));
-    else if ((record.skipReasons ?? []).includes('sourceStale')) body.append(element('p', 'settings-hint', '记忆来源正在更新，本轮已安全跳过召回注入。'));
-    else if ((record.skipReasons ?? []).includes('sourceUnavailable')) body.append(element('p', 'settings-hint', '记忆来源暂不可用；本轮召回失败，正文生成已停止。'));
-    else if ((record.skipReasons ?? []).includes('memoryPreparationTimeout')) body.append(element('p', 'settings-hint', '记忆在准备期限内未准备完成；本轮召回失败，正文生成已停止。'));
-    else if ((record.skipReasons ?? []).includes('memoryPreparationFailed')) body.append(element('p', 'settings-hint', '记忆准备失败；本轮召回失败，正文生成已停止。'));
+    else if ((record.skipReasons ?? []).includes('uninitialized')) body.append(element('p', 'settings-hint', '尚未开始记录，本轮不注入普通记忆，正文继续生成。'));
+    else if ((record.skipReasons ?? []).includes('sourceStale')) body.append(element('p', 'settings-hint', '本次读取的记忆来源已失效，本轮已跳过普通记忆注入。'));
+    else if ((record.skipReasons ?? []).includes('sourceUnavailable')) body.append(element('p', 'settings-hint', '记忆来源暂不可用，本轮未注入普通记忆。'));
+    else if ((record.skipReasons ?? []).includes('memoryPreparationTimeout')) body.append(element('p', 'settings-hint', '记忆在准备期限内未准备完成，本轮未注入普通记忆。'));
+    else if ((record.skipReasons ?? []).includes('memoryPreparationFailed')) body.append(element('p', 'settings-hint', '记忆准备失败，本轮未注入普通记忆。'));
     else if ((record.skipReasons ?? []).includes('memoryRebuilding')) body.append(element('p', 'settings-hint', '历史记忆正在后台重建；本轮没有注入不完整的记忆。'));
-    else if ((record.skipReasons ?? []).includes('memoryNotReady')) body.append(element('p', 'settings-hint', (record.skipReasons ?? []).includes('coverageUnconfirmed') ? '当前记忆与正文对应关系尚未确认；本轮未注入记忆，正文已继续生成。' : '当前存在历史记忆缺口；本轮没有找到可注入的已保存记忆，正文已继续生成。'));
+    else if ((record.skipReasons ?? []).includes('memoryNotReady')) body.append(element('p', 'settings-hint', (record.skipReasons ?? []).includes('coverageUnconfirmed') ? '当前记忆与正文对应关系尚未确认；本轮未注入普通记忆，正文已继续生成。' : '当前存在历史记忆缺口；本轮没有找到可注入的已保存普通记忆，正文已继续生成。'));
     drawer.append(body); return drawer;
   }
   function renderPrequelDetails() {
@@ -2340,7 +2463,9 @@ export function createV3FoundationView({ runtime, recallRuntime = null, vectorRu
     const body = element('div', 'qqj-management-drawer-body'), details = element('dl', 'v3-foundation-grid');
     if (feedback.includes('历史召回回执已独立处理')) details.append(row('最近读取结果', feedback));
     const rebuildCopy = ({ rebuilding: '正在重建', paused: '已暂停', waitingRealtime: '等待新楼', failed: '失败', caughtUp: '已追平', pendingRebuild: '等待开始', notReady: '覆盖待确认' })[state.rebuildStatus] ?? '尚未判断';
-    details.append(row('当前聊天编号', state.chatId), row('记忆状态', statusCopy(effectiveStatus(state))), row('待核对原因', reviewReasonCopy(state.reviewReason)), row('自动维护新楼', state.autoMemoryEnabled ? '已开启 · 每楼更新' : '已关闭'), row('历史重建', `${rebuildCopy} · ${state.rebuildCompletedCount ?? 0}/${state.rebuildTotalCount ?? state.stableCount ?? 0}`), row('CSE 待分析 / 失败', `${state.csePendingCount ?? 0} / ${state.cseFailedCount ?? 0}`), row('当前记忆快照', state.headCheckpointId), row('最近记忆错误', errorMessage(state.lastExtractorError) || errorMessage(state.lastError) || '无'), row('最近自动任务错误', errorMessage(state.lastAutomationError) || '无'), row('最近 CSE 错误', errorMessage(state.lastCseError) || '无')); body.append(details);
+    details.append(row('当前聊天编号', state.chatId), row('记忆状态', statusCopy(effectiveStatus(state))), row('待核对原因', reviewReasonCopy(state.reviewReason)), row('自动维护新楼', state.autoMemoryEnabled ? '已开启 · 每楼更新' : '已关闭'), row('历史重建', `${rebuildCopy} · ${state.rebuildCompletedCount ?? 0}/${state.rebuildTotalCount ?? state.stableCount ?? 0}`), row('CSE 待分析 / 失败', `${state.csePendingCount ?? 0} / ${state.cseFailedCount ?? 0}`), row('当前记忆快照', state.headCheckpointId), row('最近记忆错误', errorMessage(state.lastExtractorError) || errorMessage(state.lastError) || '无'), row('最近自动任务错误', errorMessage(state.lastAutomationError) || '无'), row('最近 CSE 错误', errorMessage(state.lastCseError) || '无'));
+    for (const issue of state.bindingIssues ?? []) details.append(row('来源待核', reviewReasonCopy({ ...issue, code: 'markerMismatch', bindingIssue: issue.code })));
+    body.append(details);
     const stateDiagnosticAction = element('div', 'qqj-ui-diagnostic-action');
     const copyState = element('button', 'secondary-action', '复制状态诊断'); copyState.type = 'button';
     copyState.addEventListener('click', () => { void copyStateDiagnostic(); });
@@ -2373,7 +2498,7 @@ export function createV3FoundationView({ runtime, recallRuntime = null, vectorRu
   }
   function updateManagementFeedback(state) {
     if (!managementFeedbackNode) return;
-    let copy = (currentFeedback(state) || errorCopy(state) || (pluginActivity.busy ? '' : '状态已显示。')).replace('；历史召回回执已独立处理。', '');
+    let copy = (currentFeedback(state) || errorCopy(state) || '').replace('；历史召回回执已独立处理。', '');
     const owned = ownedFailureFeedback(state); if (owned !== null) copy = owned;
     if (routineFeedback() && errorAlreadyInHealth(state)) copy = '';
     if (!errorCopy(state) && uninitializedCopy(state) && [uninitializedCopy(state), statusCopy('uninitialized'), statusCopy('idle'), '状态已显示。', '当前聊天尚未建立记忆，状态已读取完成。'].includes(copy)) copy = '';
@@ -2386,8 +2511,11 @@ export function createV3FoundationView({ runtime, recallRuntime = null, vectorRu
     if (taskState) state = { ...state, ...taskState };
     const pageNode = element('section', 'qqj-page qqj-management-page'); pageNode.append(heading('记忆管理', '管理当前聊天的现有记忆任务。', state));
     const cseResume = ['paused', 'failed'].includes(state.cseRebuildStatus);
+    const onlyCseGap = state.rememberedCount > 0 && state.rememberedCount === state.stableCount
+      && !(state.failedCount > 0) && !(state.unprocessedCount > 0) && (state.csePendingCount > 0 || state.cseFailedCount > 0);
     if (cseResume) pageNode.append(element('p', 'qqj-management-notice', `人物状态重构${state.cseRebuildStatus === 'paused' ? '已暂停' : '未完成'}，请点击“继续人物状态重构”。`));
-    else if (['pendingRebuild', 'paused', 'failed', 'partial'].includes(state.rebuildStatus) || (state.rebuildStatus === 'waitingRealtime' && state.rebuildHasActionableWork)) pageNode.append(element('p', 'qqj-management-notice', '记忆尚未完整。“补齐缺失”会保留已有结果，只处理摘要或人物状态缺口；刷新页面不会自动续跑旧档。'));
+    else if ((!onlyCseGap || ['paused', 'failed'].includes(state.rebuildStatus))
+      && (['pendingRebuild', 'paused', 'failed', 'partial'].includes(state.rebuildStatus) || (state.rebuildStatus === 'waitingRealtime' && state.rebuildHasActionableWork))) pageNode.append(element('p', 'qqj-management-notice', '记忆尚未完整。“补齐缺失”会保留已有结果，只处理摘要或人物状态缺口；刷新页面不会自动续跑旧档。'));
     const deleting = managementState?.status === 'deleting', deletePending = managementState?.status === 'failed';
     const actions = element('div', 'v3-foundation-actions qqj-management-actions'), busy = managementBusy(state);
     const refresh = element('button', 'secondary-action', '刷新状态'); refresh.type = 'button'; refresh.disabled = busy;
@@ -2398,7 +2526,7 @@ export function createV3FoundationView({ runtime, recallRuntime = null, vectorRu
     const pauseHistoricalRebuild = managementState?.pauseHistoricalRebuild ?? runtime.pauseHistoricalRebuild;
     if (state.rebuildStatus === 'rebuilding' && typeof pauseHistoricalRebuild === 'function') { const isTaskRebuild = typeof managementState?.pauseHistoricalRebuild === 'function'; const label = isTaskRebuild ? '暂停重构' : '暂停补齐'; const pause = element('button', 'primary-action', label); pause.type = 'button'; pause.disabled = !state.activeAutoMemory; pause.addEventListener('click', () => { void run(label, () => pauseHistoricalRebuild(), { resultCopy: automaticResult(isTaskRebuild ? '完全重构' : '补齐缺失') }); }); actions.append(pause); }
     else if (!hasRebuildTask && !['paused', 'failed'].includes(state.cseRebuildStatus)) { const begin = runtime.startHistoricalRebuild ?? runtime.retryAutomation; const proceedLabel = ['paused', 'failed', 'partial'].includes(state.rebuildStatus) ? '继续补齐' : '补齐缺失'; const proceed = element('button', 'primary-action', busy ? workPhaseCopy(state) : proceedLabel); proceed.type = 'button'; proceed.disabled = busy || typeof begin !== 'function' || !rebuildActionable; proceed.addEventListener('click', async () => { const mode = await confirmHistoricalMode(); if (!mode) { feedback = `已取消${proceedLabel}。`; render(foundationState); return; } void run(proceedLabel, () => begin === runtime.startHistoricalRebuild ? begin.call(runtime, mode) : begin.call(runtime), { resultCopy: automaticResult(proceedLabel) }); }); actions.append(proceed); }
-    const reset = element('button', 'secondary-action', pausedRebuildTask ? '继续完全重构' : '完全重构'); reset.type = 'button'; reset.disabled = (busy && !pausedRebuildTask) || typeof memoryManagement?.fullRebuild !== 'function'; reset.addEventListener('click', async () => { const mode = pausedRebuildTask ? {} : await confirmHistoricalMode({ fullRebuild: true }); if (!mode) { feedback = '已取消完全重构。'; render(foundationState); return; } const resetDraft = prequelDraft; void run(pausedRebuildTask ? '继续完全重构' : '完全重构', () => memoryManagement.fullRebuild(state.chatId, mode), { after: () => { if (prequelDraft === resetDraft) { prequelDraft = null; prequelFeedback = ''; } }, resultCopy: automaticResult('完全重构') }); }); actions.append(reset);
+    const reset = element('button', 'secondary-action', pausedRebuildTask ? '继续完全重构' : '完全重构'); reset.type = 'button'; reset.disabled = busy || typeof memoryManagement?.fullRebuild !== 'function'; reset.addEventListener('click', async () => { const mode = pausedRebuildTask ? {} : await confirmHistoricalMode({ fullRebuild: true }); if (!mode) { feedback = '已取消完全重构。'; render(foundationState); return; } const resetDraft = prequelDraft; void run(pausedRebuildTask ? '继续完全重构' : '完全重构', () => memoryManagement.fullRebuild(state.chatId, mode), { after: () => { if (prequelDraft === resetDraft) { prequelDraft = null; prequelFeedback = ''; } }, resultCopy: automaticResult('完全重构') }); }); actions.append(reset);
     const cseRunning = state.cseRebuildStatus === 'running' && state.activeAutoMemory?.mode === 'cseRebuild';
     const cseAction = element('button', 'secondary-action', cseRunning ? '暂停人物状态重构' : cseResume ? '继续人物状态重构' : '人物状态重构'); cseAction.type = 'button';
     cseAction.disabled = cseRunning ? typeof runtime.pauseCseRebuild !== 'function' || deleting : busy || typeof runtime.rebuildCse !== 'function' || (state.rememberedCount ?? 0) < 1;
@@ -2419,7 +2547,7 @@ export function createV3FoundationView({ runtime, recallRuntime = null, vectorRu
         : ['needsReview', 'error'].includes(effectiveStatus(state)) || sessionErrorCopy() ? ''
           : uninitializedCopy(state) || (!state.chatId ? '当前记忆状态尚未载入，请点击“刷新状态”。'
             : cseResume ? '完成后如仍有缺失，可继续补齐。'
-            : !rebuildActionable ? '当前没有需要补齐的稳定楼。'
+            : !rebuildActionable ? ''
               : '可用“补齐缺失”保留已有结果；“完全重构”会替换全部摘要与人物状态。');
     const progressCopy = element('span', 'settings-hint');
     refreshManagementProgress = () => { progressCopy.textContent = [pendingCopy, nextStepCopy()].filter(Boolean).join('。'); progressCopy.hidden = !progressCopy.textContent; };
@@ -2604,7 +2732,7 @@ export function createV3FoundationView({ runtime, recallRuntime = null, vectorRu
     }
     const prepare = page === 'management' || typeof runtime.prepareCurrent !== 'function'
       ? runtime.refreshStatus({ preferCached: page !== 'management' })
-      : runtime.prepareCurrent({ preferCached: true }).then(() => runtime.getState());
+      : runtime.prepareCurrent({ preferCached: true });
     const [foundationOutcome, receiptOutcome] = await Promise.allSettled([prepare, recallRuntime?.restorePersistedReceipt?.()]);
     if (!active || mine !== epoch) return { status: 'stale' };
     const peopleOutcome = page === 'people' && peopleRuntime?.refresh

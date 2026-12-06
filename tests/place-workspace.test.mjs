@@ -5,6 +5,20 @@ import * as place from '../src/v3/place-workspace.js';
 const chat='11111111-1111-4111-8111-111111111111',room='22222222-2222-4222-8222-222222222222',parent='33333333-3333-4333-8333-333333333333';
 const floor='44444444-4444-4444-8444-444444444444',next='55555555-5555-4555-8555-555555555555';
 const workspace=()=>({schemaVersion:1,kind:'qqj-v3-place-workspace',chatId:chat,placesByEntityId:{[room]:{scopes:Object.fromEntries(['name','description','relations','parentEntityId'].map(key=>[key,{knownThroughFloorId:floor,coveredFloorIds:[floor],coveredItemIds:['old']}])),name:'校准房间',description:'独立卫浴',relations:'走廊末端',parentEntityId:parent}},deletionsByEntityId:{}});
+
+test('无楼层人工资料和删除属于独立地图库，历史前缀保留且旧楼层边界照常截取', () => {
+ const data=workspace(),row=data.placesByEntityId[room];
+ row.scopes.name={knownThroughFloorId:null,coveredFloorIds:[],coveredItemIds:[]};
+ data.deletionsByEntityId[parent]={knownThroughFloorId:null,coveredFloorIds:[],coveredItemIds:[]};
+ assert.doesNotThrow(()=>place.validatePlaceWorkspace(data,chat));
+ const prior=place.placeWorkspaceForPrefix(data,new Set());
+ assert.equal(prior.placesByEntityId[room].name,'校准房间');
+ assert.equal(Object.hasOwn(prior.placesByEntityId[room],'description'),false);
+ assert.deepEqual(prior.deletionsByEntityId[parent],data.deletionsByEntityId[parent]);
+ const missing=structuredClone(data);delete missing.placesByEntityId[room].scopes.name.knownThroughFloorId;
+ assert.throws(()=>place.validatePlaceWorkspace(missing,chat),{code:'QQJ_PLACE_WORKSPACE_INVALID'});
+ assert.throws(()=>place.validatePlaceWorkspace(data,parent),{code:'QQJ_PLACE_WORKSPACE_INVALID'});
+});
 test('自动方位覆盖沿共享材料过滤，有限历史仍读旧方位且独立新项保留',()=>{
  const memory={floorId:floor,spatialFacts:{relations:[{itemId:'old-relation',placeEntityId:room,kind:'relative',text:'旧方位',evidenceRefs:[{floorId:floor}]},{itemId:'independent-relation',placeEntityId:room,kind:'relative',text:'另一个出口',evidenceRefs:[{floorId:floor}]}]}};
  const data={...workspace(),placesByEntityId:{},foundation:{schemaVersion:1,entities:[],facts:[{itemId:parent,kind:'relation',placeEntityId:room,text:'走廊末端',knownFromFloorId:next,replacesItemIds:['old-relation'],source:{kind:'body',floorId:next,quote:'走廊末端'}}]}};
@@ -83,4 +97,107 @@ test('地点合并身份后的自动覆盖、人工空清和删除沿声明redir
  const deleted={...ws,foundation:{facts:[]},deletionsByEntityId:{[room]:{coveredFloorIds:[floor]}}};assert.equal(place.filterPlaceMemory(memory,deleted,resolve).spatialFacts.features.length,0);
  const oldManual={...manual,placesByEntityId:{[old]:manual.placesByEntityId[room]}};assert.equal(place.filterPlaceMemory(memory,oldManual,resolve).spatialFacts.features.length,0);
  assert.equal(place.filterPlaceMemory(memory,ws).spatialFacts.features.length,1,'不提供redirect时仍按原身份合同');assert.equal(JSON.stringify(memory),original);
+});
+
+test('地点显式合并编译：链归一与重复幂等，坏键多目标和环局部隔离',()=>{
+ const bindings=[room,parent,floor,next].map((entityId,index)=>({entityKey:`p${index}`,entityId}));
+ const plan=place.compilePlaceMerges([{sourceKey:'p0',targetKey:'p1'},{sourceKey:'p1',targetKey:'p2'},{sourceKey:'p0',targetKey:'p1'},{sourceKey:'missing',targetKey:'p3'}],bindings);
+ assert.deepEqual(plan.redirects,{[room]:floor,[parent]:floor});assert.equal(plan.order.length,2);assert.equal(plan.order[0].source,parent);assert.equal(plan.isolated.length,1);
+ for(const entries of [[{sourceKey:'p0',targetKey:'p1'},{sourceKey:'p0',targetKey:'p2'}],[{sourceKey:'p0',targetKey:'p1'},{sourceKey:'p1',targetKey:'p0'}]]){
+  const bad=place.compilePlaceMerges([...entries,{sourceKey:'p2',targetKey:'p3'}],bindings);assert.deepEqual(bad.redirects,{[floor]:next});assert.equal(bad.isolated.length,2);
+ }
+ assert.deepEqual(place.compilePlaceMerges(undefined,bindings),{redirects:{},order:[],isolated:[]});
+});
+
+test('地点合并人工资料：target空值优先source补缺，作用域并集和原稿保留',async()=>{
+ const {normalizeIdentityProjection,resolveIdentityEntityId}=await import('../src/v3/entity-identity.js');
+ const data=workspace(),scope={knownThroughFloorId:next,coveredFloorIds:[next],coveredItemIds:['source-old']};
+ data.placesByEntityId[parent]={description:'',parentEntityId:null,scopes:{description:structuredClone(scope),parentEntityId:structuredClone(scope)}};
+ const plan=place.compilePlaceMerges([{sourceKey:'source',targetKey:'target'}],[{entityKey:'source',entityId:room},{entityKey:'target',entityId:parent}]);
+ const projection=normalizeIdentityProjection({placeWorkspace:{...data,identityRedirectsByEntityId:plan.redirects}}),resolve=id=>resolveIdentityEntityId(id,projection);
+ const merged=place.applyPlaceMerges(data,plan,{resolve});
+ assert.equal(merged.placesByEntityId[parent].description,'');assert.equal(merged.placesByEntityId[parent].parentEntityId,null);assert.equal(merged.placesByEntityId[parent].relations,'走廊末端');
+ assert.deepEqual(new Set(merged.placesByEntityId[parent].scopes.description.coveredItemIds),new Set(['source-old','old']));
+ assert.deepEqual(merged.placesByEntityId[room],data.placesByEntityId[room]);assert.equal(place.manualPlaceFacts(merged).length,1);assert.doesNotThrow(()=>place.validatePlaceWorkspace(merged,chat));
+});
+
+test('地点redirect读入统一身份同时保旧非法输入兼容，workspace拒循环而旧包仍可读',async()=>{
+ const {normalizeIdentityProjection,resolveIdentityEntityId}=await import('../src/v3/entity-identity.js');
+ for(const value of ['abc',[room,parent]])assert.deepEqual(normalizeIdentityProjection({identityRedirectsByEntityId:value}).identityRedirectsByEntityId,{});
+ const data={...workspace(),identityRedirectsByEntityId:{[room]:parent}};const projection=normalizeIdentityProjection({placeWorkspace:data});assert.equal(resolveIdentityEntityId(room,projection),parent);
+ data.identityRedirectsByEntityId[parent]=room;assert.throws(()=>place.validatePlaceWorkspace(data,chat));
+});
+
+test('地点合并人工父：映射自父沿已有链找外父，target人工null仍优先',async()=>{
+ const {normalizeIdentityProjection,resolveIdentityEntityId}=await import('../src/v3/entity-identity.js');
+ const data=workspace(),scope=data.placesByEntityId[room].scopes.parentEntityId;
+ data.placesByEntityId[parent]={parentEntityId:room,scopes:{parentEntityId:structuredClone(scope)}};
+ data.placesByEntityId[room].parentEntityId=next;
+ const plan=place.compilePlaceMerges([{sourceKey:'s',targetKey:'t'}],[{entityKey:'s',entityId:room},{entityKey:'t',entityId:parent}]);
+ const projection=normalizeIdentityProjection({placeWorkspace:{...data,identityRedirectsByEntityId:plan.redirects}}),resolve=id=>resolveIdentityEntityId(id,projection);
+ const merged=place.applyPlaceMerges(data,plan,{resolve,parents:new Map([[parent,room],[room,next]])});
+ assert.equal(merged.placesByEntityId[parent].parentEntityId,next);
+});
+
+test('纯地点合并分支和导入往返：无manual或fact也保source旧名与target身份种子',async()=>{
+ const {normalizeIdentityProjection,buildEntityIdentityDirectory,resolveIdentityEntityId}=await import('../src/v3/entity-identity.js');
+ const makeSeed=(id,name)=>({schemaVersion:3,recordType:'entity',id,chatId:chat,narrativeGeneration:chat,entityType:'place',displayName:name,aliases:[],specialRole:'none',firstSeenFloorId:floor,lastSeenFloorId:floor,status:'provisional',mergedIntoEntityId:null,mergeEvidenceRefs:[],baselineClaimIds:[],createdAt:'2026-11-07T00:00:00Z',updatedAt:'2026-11-07T00:00:00Z',recordStatus:'active',supersedes:null});
+ const entities=[makeSeed(room,'旧公寓'),makeSeed(parent,'新家')],records=new Map(),client={async get(collection,key){const value=records.get(collection+'/'+key);if(!value)throw Object.assign(Error('missing'),{status:404});return structuredClone(value);},async put(collection,key,data,revision){const value={data:structuredClone(data),revision:revision+1};records.set(collection+'/'+key,value);return structuredClone(value);}};
+ const store=place.createPlaceWorkspaceStore({client}),data={...place.emptyPlaceWorkspace(chat),identityRedirectsByEntityId:{[room]:parent}};await store.put({chatId:chat},data,0);
+ const copied=await store.copy({chatId:chat},{chatId:next},{sourceEntities:entities,targetFloors:[{id:next,assistantSeq:1}],narrativeGeneration:next});
+ assert.deepEqual(new Set(copied.data.foundation.entities.map(entity=>entity.id)),new Set([room,parent]));
+ const projection=normalizeIdentityProjection({placeWorkspace:copied.data});assert.equal(resolveIdentityEntityId(room,projection),parent);
+ const directory=buildEntityIdentityDirectory({entities:[],identityProjection:projection});assert.equal(directory.length,1);assert.equal(directory[0].entityId,parent);assert.ok(directory[0].aliases.includes('旧公寓'));
+ const roundTrip=place.rehomePlaceWorkspace(JSON.parse(JSON.stringify(place.validatePlaceWorkspace(copied.data,next))),chat,chat);const scoped=place.placeWorkspaceForPrefix(roundTrip,new Set([floor]));assert.deepEqual(new Set(scoped.foundation.entities.map(entity=>entity.id)),new Set([room,parent]));assert.equal(scoped.identityRedirectsByEntityId[room],parent);assert.ok(scoped.foundation.entities.every(entity=>entity.chatId===chat&&entity.narrativeGeneration===chat));
+});
+
+test('地点合并多源人工同字段：近target先承接，同级模型原序，target已有空值保留',async()=>{
+ const {normalizeIdentityProjection,resolveIdentityEntityId}=await import('../src/v3/entity-identity.js');
+ const scope = { knownThroughFloorId: floor, coveredFloorIds: [floor], coveredItemIds: [] };
+ const data = {
+  ...place.emptyPlaceWorkspace(chat),
+  placesByEntityId: {
+   [room]: { description: '远源', scopes: { description: structuredClone(scope) } },
+   [parent]: { description: '近源', scopes: { description: structuredClone(scope) } },
+  },
+ };
+ const bindings=[room,parent,next].map((entityId,index)=>({entityKey:`k${index}`,entityId})),plan=place.compilePlaceMerges([{sourceKey:'k0',targetKey:'k1'},{sourceKey:'k1',targetKey:'k2'}],bindings);
+ const projection=normalizeIdentityProjection({placeWorkspace:{...data,identityRedirectsByEntityId:plan.redirects}}),resolve=id=>resolveIdentityEntityId(id,projection);
+ assert.equal(place.applyPlaceMerges(data,plan,{resolve}).placesByEntityId[next].description,'近源');
+ const sameLevel=place.compilePlaceMerges([{sourceKey:'k0',targetKey:'k2'},{sourceKey:'k1',targetKey:'k2'}],bindings);assert.equal(place.applyPlaceMerges(data,sameLevel,{resolve}).placesByEntityId[next].description,'远源');
+ data.placesByEntityId[next]={description:'',scopes:{description:structuredClone(scope)}};assert.equal(place.applyPlaceMerges(data,plan,{resolve}).placesByEntityId[next].description,'');
+});
+
+
+test('prefix copy retains a deleted place identity only when its deletion scope travels', () => {
+ const seed={schemaVersion:3,recordType:'entity',id:room,chatId:chat,narrativeGeneration:parent,entityType:'place',displayName:'旧屋',aliases:[],specialRole:'none',firstSeenFloorId:null,lastSeenFloorId:null,status:'provisional',mergedIntoEntityId:null,mergeEvidenceRefs:[],baselineClaimIds:[],createdAt:'2026-11-12T00:00:00.000Z',updatedAt:'2026-11-12T00:00:00.000Z',recordStatus:'active',supersedes:null};
+ const data={...workspace(),placesByEntityId:{[room]:{scopes:{},createdEntity:seed}},
+   deletionsByEntityId:{[room]:{knownThroughFloorId:next,coveredFloorIds:[floor,next],coveredItemIds:[]}}};
+ place.validatePlaceWorkspace(data,chat);
+ const before=structuredClone(data);
+ const retained=place.placeWorkspaceForPrefix(data,new Set([floor,next]));
+ place.validatePlaceWorkspace(retained,chat);
+ assert.deepEqual(retained.placesByEntityId[room].createdEntity,seed);
+ assert.deepEqual(retained.deletionsByEntityId[room].coveredFloorIds,[floor,next]);
+ const prior=place.placeWorkspaceForPrefix(data,new Set([floor]));
+ assert.equal(prior.placesByEntityId[room].createdEntity,undefined);
+ assert.equal(prior.deletionsByEntityId[room],undefined);
+ assert.deepEqual(data,before);
+});
+
+test('328地点保存真未存与状态不明均不伪成功，正常读取可承接耐久结果',async t=>{
+ for(const durable of [false,true])await t.test(durable?'已存但确认也失败':'确实未存',async()=>{
+  let saved=null,blocked=false;const fault=()=>Object.assign(Error('network'),{code:'BACKEND_NETWORK'});
+  const store=place.createPlaceWorkspaceStore({client:{get:async()=>{if(blocked)throw fault();if(!saved)throw Object.assign(Error('missing'),{status:404});return structuredClone(saved);},put:async(c,id,data)=>{if(durable)saved={revision:1,data:structuredClone(data)};blocked=true;throw fault();}}});
+  await store.read({chatId:chat});await assert.rejects(store.put({chatId:chat},workspace(),0),{code:'BACKEND_NETWORK'});blocked=false;
+  const next=await store.read({chatId:chat});assert.equal(next.revision,durable?1:0);
+ });
+});
+
+test('328地点丢回执确认接受原生JSON键重排，真实字段差异仍拒绝',async t=>{
+ const reorder=value=>Array.isArray(value)?value.map(reorder):value&&typeof value==='object'?Object.fromEntries(Object.keys(value).sort().map(key=>[key,reorder(value[key])])):value;
+ for(const changed of [false,true])await t.test(changed?'字段真实变化':'等值键重排',async()=>{
+  let saved;const store=place.createPlaceWorkspaceStore({client:{put:async(c,id,data)=>{saved=reorder(data);if(changed)saved.placesByEntityId[room].description='后来人工';throw Object.assign(Error('lost'),{code:'BACKEND_NETWORK'});},get:async()=>({revision:1,data:saved})}});
+  if(changed)await assert.rejects(store.put({chatId:chat},workspace(),0),{code:'BACKEND_NETWORK'});else assert.equal((await store.put({chatId:chat},workspace(),0)).revision,1);
+ });
 });

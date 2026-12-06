@@ -1,3 +1,4 @@
+import { peoplePickerProjection } from './people-visibility.js';
 import { KNOT_ICON_SVG } from './brand.js';
 import { createOperationMenuController } from './operation-menu-controller.js';
 import { createInlineSelect } from './inline-select.js';
@@ -12,7 +13,7 @@ function fieldsFrom(person) {
   const profile = person?.profile;
   const result = emptyPeopleProfileFields();
   for (const field of PEOPLE_PROFILE_FIELDS) result[field] = profile?.[field] ?? '';
-  if (!profile) result.name = person?.entityDisplayName ?? '';
+  if (!profile) result.name = person?.displayName ?? person?.entityDisplayName ?? '';
   if (Array.isArray(person?.aliases)) result.aliases = person.aliases.join('、');
   return result;
 }
@@ -42,12 +43,15 @@ export function createPeopleProfilesView({ runtime, sessionStateProvider = null,
   if (!runtime || ['getState', 'refresh', 'setSelectedEntityIds', 'setPersonOrderEntityIds', 'saveProfile', 'saveAvatar', 'mergePeople', 'deletePerson', 'regenerateProfile'].some(name => typeof runtime[name] !== 'function')) throw new TypeError('千人人物资料 runtime 无效');
   if (!documentRef?.createElement) throw new TypeError('千人人物资料 documentRef 无效');
   let container = null, active = false, epoch = 0, unsubscribe = null, state = runtime.getState(), chatId = state.chatId ?? null, feedback = { source: 'read', text: '人物资料状态已显示。', error: state.lastError ?? null };
+  let showTemporaryPeople=false;
+  let peopleQuery='',pickerSearchNode=null,pickerComposing=false,pickerRenderDeferred=false;
   let currentEntityId = null, showMore = false, cropDraft = null, cropLoadId = 0, cropLoadController = null;
   let switcherNode = null, switcherSignature = null, switcherScrollLeft = 0;
   let renderedState = null, renderedNodes = null, busyControls = [], generationButtons = [];
   const drafts = new Map();
   const archivedHistory = new Map();
   const operationMenus = createOperationMenuController(documentRef);
+  const pickerFocused=()=>pickerSearchNode&&(pickerSearchNode.getRootNode?.()?.activeElement??documentRef.activeElement)===pickerSearchNode;
   const releaseCrop = draft => { draft?.source?.release?.(); if (cropDraft === draft) cropDraft = null; };
   const closeCrop = () => {
     cropLoadId += 1; cropLoadController?.abort(); cropLoadController = null;
@@ -106,7 +110,7 @@ export function createPeopleProfilesView({ runtime, sessionStateProvider = null,
   };
   function resetForChat(nextChatId) {
     if (chatId === nextChatId) return;
-    closeCrop(); chatId = nextChatId; drafts.clear(); archivedHistory.clear(); currentEntityId = null; showMore = false; switcherNode = null; switcherSignature = null; switcherScrollLeft = 0; feedback = readFeedback(state);
+    closeCrop(); chatId = nextChatId; showTemporaryPeople=false;peopleQuery='';pickerSearchNode=null;pickerComposing=false;pickerRenderDeferred=false;drafts.clear(); archivedHistory.clear(); currentEntityId = null; showMore = false; switcherNode = null; switcherSignature = null; switcherScrollLeft = 0; feedback = readFeedback(state);
   }
   async function run(label, task, { after = null, generationReport = false } = {}) {
     const mine = ++epoch, operationChatId = chatId; feedback = `${label}…`; render(state);
@@ -117,7 +121,7 @@ export function createPeopleProfilesView({ runtime, sessionStateProvider = null,
         const report = generationReport ? result?.lastGenerationReport : null;
         const details = report ? [report.missing ? `未返回 ${report.missing} 位` : '', report.conflicts ? `回复重复 ${report.conflicts} 位` : '', report.invalid ? `格式无效 ${report.invalid} 位` : '', report.unknown ? `无法对应人物 ${report.unknown} 项` : '', report.skipped ? `未更新 ${report.skipped} 位` : '',
           report.aliasesNotUpdated ? `别名未更新 ${report.aliasesNotUpdated} 位` : '',
-          Number.isSafeInteger(report.worldInfoMatched) ? `送入世界书 ${report.worldInfoMatched} 项` : '',
+          Number.isSafeInteger(report.worldInfoMatched) ? `参考世界书条目 ${report.worldInfoMatched} 项` : '',
           ].filter(Boolean) : [];
         feedback = report ? `保存 ${report.saved}/${report.requested} 位${details.length ? `；${details.join('；')}` : ''}。` : `${label}完成。`;
         render(state);
@@ -173,7 +177,7 @@ export function createPeopleProfilesView({ runtime, sessionStateProvider = null,
     const payload = Object.fromEntries(PEOPLE_PROFILE_FIELDS.filter(field => !person.profiled || draft.dirtyFields.has(field)).map(field => [field, draft[field]]));
     draft.saving = true; draft.notice = '保存中…'; draft.error = '';
     try {
-      await runtime.saveProfile(person.entityId, payload, { manualFields: [...draft.dirtyFields] });
+      await runtime.saveProfile(person.entityId, payload, { manualFields: [...draft.dirtyFields], original: draft.original });
       const next = runtime.getState(); state = next;
       if ((next.chatId ?? null) !== token.chatId || drafts.get(token.entityId) !== token.draft) return true;
       const updated = next.people.find(item => item.entityId === token.entityId);
@@ -206,8 +210,8 @@ export function createPeopleProfilesView({ runtime, sessionStateProvider = null,
   async function deletePerson(person) {
     if (!dialog?.confirm) { feedback = '当前环境无法打开删除确认窗口。'; render(state); return; }
     const operationChatId = chatId, name = person.displayName || person.entityDisplayName || '该人物';
-    const confirmed = await dialog.confirm({ title: `删除人物 · ${name}`, body: '删除人物档案、头像和重要人物选择，并从人物候选中隐藏。',
-      note: '正文、摘要和双丝网保留；剧情出现新的同名身份时，可能重新入列。', confirmText: '删除人物', cancelText: '取消' });
+    const confirmed = await dialog.confirm({ title: `删除人物 · ${name}`, body: '移除人物档案、头像绑定和重要人物选择，并从当前人物候选及双丝网中隐藏。',
+      note: '正文、摘要与历史人物状态保留，磁盘图片文件保留；剧情出现新的同名身份时，可能重新入列。', confirmText: '删除人物', cancelText: '取消' });
     if (!confirmed || chatId !== operationChatId || runtime.getState().chatId !== operationChatId) return;
     await run('删除人物', () => runtime.deletePerson(person.entityId), { after: () => {
       drafts.delete(person.entityId); if (currentEntityId === person.entityId) currentEntityId = null;
@@ -218,7 +222,7 @@ export function createPeopleProfilesView({ runtime, sessionStateProvider = null,
     const nameOf = value => value?.displayName || value?.entityDisplayName || '未命名人物';
     const profileChoice = value => `保留「${nameOf(value)}」的资料与头像${value?.profiled ? '' : '（尚未建档）'}`;
     const panel = element('section', 'qqj-merge-dialog');
-    panel.append(element('p', 'qqj-merge-dialog-intro', '保留双方正文、摘要和双丝网，统一人物归属；选择保留哪一方的资料和头像。'));
+    panel.append(element('p', 'qqj-merge-dialog-intro', '保留双方正文、摘要和双丝网，统一人物归属，保留目标人物姓名；其他资料和头像选择一方保留。'));
 
     const targetField = element('div', 'qqj-merge-field');
     targetField.append(element('span', 'qqj-merge-field-title', '合并目标'));
@@ -385,7 +389,7 @@ export function createPeopleProfilesView({ runtime, sessionStateProvider = null,
     const actions = element('div', 'qqj-editor-inline-actions');
     const toggle = element('button', 'secondary-action', '裁剪'); toggle.type = 'button';
     toggle.addEventListener('click', () => { if (draft.saving) return; pointer = null; draft.cropping = !draft.cropping; applyPreview(); });
-    const download = element('a', 'secondary-action', '保存原图'); download.href = draft.source.objectUrl;
+    const download = element('a', 'secondary-action', '下载原图'); download.href = draft.source.objectUrl;
     download.download = `头像原图.${draft.source.mimeType === 'image/jpeg' ? 'jpg' : draft.source.mimeType.split('/')[1]}`;
     actions.append(toggle, download); panel.append(actions);
     const zoomLabel = element('label', 'qqj-avatar-zoom'); zoomLabel.append(element('span', '', '缩放'));
@@ -427,7 +431,7 @@ export function createPeopleProfilesView({ runtime, sessionStateProvider = null,
     image.onload = () => { if (cropDraft === draft) { status.textContent = ''; status.hidden = true; } };
     image.onerror = () => { if (cropDraft === draft) status.textContent = '图片暂时无法读取，请关闭后重试。'; };
     image.src = path; frame.append(image); content.append(frame, status);
-    const download = element('a', 'secondary-action', person.avatarSource ? '保存原图' : '保存图片');
+    const download = element('a', 'secondary-action', person.avatarSource ? '下载原图' : '下载图片');
     download.href = path; download.download = `头像.${person.avatarSource?.mimeType === 'image/jpeg' ? 'jpg' : person.avatarSource?.mimeType?.split('/')[1] || 'webp'}`; content.append(download);
     void dialog.custom({ title: '头像大图', content, confirmText: '关闭', cancelText: '', submit: () => true,
       onClose: () => { draft.dialogOpen = false; releaseCrop(draft); } });
@@ -537,7 +541,12 @@ export function createPeopleProfilesView({ runtime, sessionStateProvider = null,
   function peoplePicker(people) {
     const picker = element('section', 'qqj-profile-picker'), heading = element('header', 'qqj-profile-picker-heading');
     const order = element('button', 'secondary-action qqj-people-order-open', '排序'); order.type = 'button'; order.disabled = Boolean(state.active) || people.length < 2; busyControl(order, () => Boolean(state.active) || people.length < 2); order.addEventListener('click', openOrderDialog);
-    heading.append(element('strong', '', '更多人物'), element('span', 'v3-memory-status', `${people.length} 位已识别人物`), order); picker.append(heading);
+    const search=element('input','settings-input qqj-profile-picker-search'),count=element('span','v3-memory-status qqj-profile-picker-count');
+    search.type='search';search.placeholder='搜索人物';search.value=peopleQuery;search.setAttribute('aria-label','搜索更多人物');
+    pickerSearchNode=search;const pickerChatId=chatId,rows=[];
+    const temporaryToggle = element('button', 'secondary-action qqj-temporary-people-toggle');
+    temporaryToggle.type = 'button';
+    heading.append(element('strong','','更多人物'),search,count,order,temporaryToggle);picker.append(heading);
     const list = element('div', 'qqj-more-people-list');
     for (const person of people) {
       const row = element('div', 'qqj-more-person-row'), copy = element('div', 'qqj-more-person-copy');
@@ -549,12 +558,53 @@ export function createPeopleProfilesView({ runtime, sessionStateProvider = null,
       toggle.setAttribute?.('aria-label', `${person.displayName || person.entityDisplayName}人物操作`);
       const menuBody = element('div', 'qqj-profile-menu-pop'); managementButtons(person, menuBody); menu.append(toggle, menuBody); actions.append(menu);
       row.append(copy, actions); list.append(row);
+      rows.push({row,menu,person});
     }
-    if (!people.length) list.append(element('p', 'settings-hint', '当前没有已识别人物。后续摘要和状态分析仍会正常发现人物。'));
-    picker.append(list); return picker;
+    const empty = element('p', 'settings-hint');
+    list.append(empty);
+    const paint = () => {
+      const query = peopleQuery.normalize('NFKC').trim().toLocaleLowerCase();
+      const projection = peoplePickerProjection(people, { query: peopleQuery, showTemporary: showTemporaryPeople });
+      const visibleIds = new Set(projection.visible.map(person => person.entityId));
+      let matched = 0;
+      temporaryToggle.hidden = Boolean(query) || !projection.collapsedCount;
+      temporaryToggle.textContent = showTemporaryPeople ? '收起临时人物' : `显示临时人物（${projection.collapsedCount}）`;
+      temporaryToggle.setAttribute('aria-pressed', String(showTemporaryPeople));
+      for (const item of rows) {
+        item.row.hidden = !visibleIds.has(item.person.entityId);
+        if (item.row.hidden) operationMenus.unregister(item.menu);
+        else { matched++; operationMenus.register(item.menu); }
+      }
+      count.textContent = query || matched !== people.length ? `${matched}/${people.length}位` : `${people.length}位`;
+      heading.setAttribute('aria-label', `更多人物，${matched}/${people.length}位`);
+      empty.textContent = people.length ? (query ? '没有匹配的人物。' : '临时人物已收起，可点击“显示临时人物”或搜索姓名、称呼。')
+        : '当前没有已识别人物。后续摘要和状态分析仍会正常发现人物。';
+      empty.hidden = matched > 0;
+    };
+    temporaryToggle.addEventListener('click', () => {
+      showTemporaryPeople = !showTemporaryPeople;
+      paint();
+    });
+    const update = () => {
+      if (chatId !== pickerChatId || pickerSearchNode !== search) return;
+      peopleQuery = search.value;
+      if (!pickerComposing) paint();
+    };
+    search.addEventListener('input', update);
+    search.addEventListener('search', update);
+    search.addEventListener('compositionstart', () => { if (pickerSearchNode === search) pickerComposing = true; });
+    search.addEventListener('compositionend', () => {
+      if (chatId !== pickerChatId || pickerSearchNode !== search) return;
+      pickerComposing = false;
+      peopleQuery = search.value;
+      if (pickerRenderDeferred) { pickerRenderDeferred = false; render(state); }
+      else paint();
+    });
+    paint();picker.append(list); return picker;
   }
   function render(next = runtime.getState()) {
     state = next; resetForChat(state.chatId ?? null); if (!container) return;
+    if(showMore&&pickerComposing&&pickerFocused()){pickerRenderDeferred=true;return;}
     const visibleFeedback = feedbackCopy(state);
     const active = state.active;
     const draft = currentEntityId ? drafts.get(currentEntityId) : null;
@@ -585,6 +635,8 @@ export function createPeopleProfilesView({ runtime, sessionStateProvider = null,
     }
     if (switcherNode) switcherScrollLeft = Number(switcherNode.scrollLeft) || 0;
     const previousChatId = chatId, previousSignature = switcherSignature;
+    const restorePickerFocus=showMore&&pickerFocused();
+    const pickerSelection=restorePickerFocus?[pickerSearchNode.selectionStart,pickerSearchNode.selectionEnd]:null;
     operationMenus.reset(); busyControls = []; generationButtons = [];
     const page = element('section', 'qqj-page qqj-profiles-page'), status = element('div', 'qqj-page-status');
     const health = element('p', healthClass(state), statusCopy(state));
@@ -611,6 +663,7 @@ export function createPeopleProfilesView({ runtime, sessionStateProvider = null,
     const unavailable = state.selectedEntityIds.length - selected.length;
     if (unavailable > 0) page.append(element('p', 'settings-hint', `${unavailable} 个旧人物暂未匹配，选择与资料仍保留。`));
     container.replaceChildren(page);
+    if(restorePickerFocus&&showMore&&pickerSearchNode){pickerSearchNode.focus?.({preventScroll:true});if(pickerSelection.every(Number.isInteger))pickerSearchNode.setSelectionRange?.(...pickerSelection);}
     nextSwitcher.scrollLeft = preserveSwitcherScroll ? switcherScrollLeft : 0;
     switcherNode = nextSwitcher; switcherSignature = nextSignature; switcherScrollLeft = nextSwitcher.scrollLeft;
     renderedNodes = { health, feedback: feedbackNode };
@@ -658,6 +711,6 @@ export function createPeopleProfilesView({ runtime, sessionStateProvider = null,
     }
     catch (error) { if (!active || mine !== epoch) return { status: 'stale' }; const next = runtime.getState(); if ((next.chatId ?? null) !== operationChatId) return { status: 'stale' }; state = next; resetForChat(state.chatId ?? null); feedback = { source: preparingIdentity ? 'operation' : 'read', error, text: `${preparingIdentity ? '聊天身份准备失败' : '读取失败'}：${publicErrorMessage(error, { fallback: preparingIdentity ? '当前聊天身份准备失败，请稍后重试。' : '人物资料暂时无法读取，请重试。' })}` }; render(state); return { status: 'error', error }; }
   }
-  function deactivate() { active = false; epoch += 1; closeCrop(); operationMenus.deactivate(); renderedState = null; renderedNodes = null; busyControls = []; generationButtons = []; switcherNode = null; unsubscribe?.(); unsubscribe = null; }
+  function deactivate() { active = false; pickerComposing=false;pickerRenderDeferred=false;epoch += 1; closeCrop(); operationMenus.deactivate(); renderedState = null; renderedNodes = null; busyControls = []; generationButtons = []; switcherNode = null; unsubscribe?.(); unsubscribe = null; }
   return Object.freeze({ mount, activate, deactivate, render });
 }

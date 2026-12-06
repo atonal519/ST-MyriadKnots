@@ -117,7 +117,7 @@ test('packed银行解包支持全部当前新ID，坏轮廓项不挡其余新图
   packed.assets = Object.fromEntries(Object.values(packed.assets).map(row => [row.id + '-packed', { ...row, id: row.id + '-packed', file: row.id + '-packed.svg' }]));
   packed.assets.broken = { ...structuredClone(packed.assets['modern-inland-packed']), id: 'broken', regions: null };
   const h = harness({ rows: packed, timeoutMs: 2000 }); await h.client.prepare();
-  assert.equal(Object.keys(h.assets).filter(id => id.endsWith('-packed')).length, 21); assert.equal(h.assets.broken, undefined);
+  assert.equal(Object.keys(h.assets).filter(id => id.endsWith('-packed')).length, 24); assert.equal(h.assets.broken, undefined);
   for (const asset of Object.values(QIANCHUANG_MAP_ASSETS)) assert.deepEqual(h.assets[asset.id + '-packed'].regions, asset.regions);
 });
 
@@ -130,7 +130,7 @@ test('全部当前原SVG按目录远端读取通过，不触本地降级并保�
     const text = await client.load(kind, asset, async () => { local++; return 'local'; });
     assert.equal(text, readFileSync(new URL('../assets/' + folder + '/' + asset.file, import.meta.url), 'utf8'), asset.id);
   }
-  assert.equal(local, 0); assert.equal(calls.length, 33);
+  assert.equal(local, 0); assert.equal(calls.length, 36);
 });
 
 test('正式两loader外链成功时不预读本地文件，保完整原图与单次下载', async () => {
@@ -153,8 +153,62 @@ test('旧远端目录缺新五图时保内置并读取各自本地SVG',async()=>
  assert.equal(local,5);assert.equal(calls.length,2);
 });
 
+test('旧线上31图目录缺校园时三张bundled图完整回本地，同ID远端不匹配也不替换',async()=>{
+ const ids=['campus-compact','campus-garden','campus-university'],genericAssets={...QIANCHUANG_MAP_ASSETS},cityAssets={...CITY_MAPS},calls=[];
+ const old=Object.values(QIANCHUANG_MAP_ASSETS).filter(a=>a.family!=='campus');
+ const client=catalogModule.createQianchuangMapCatalog({genericAssets,cityAssets,sanitizeSvg:x=>x,fetchImpl:async url=>{calls.push(url);return url.endsWith('/maps-library/catalog.json')?response(old):response({cities:Object.values(CITY_MAPS)});}});
+ await client.prepare();let local=0;
+ for(const id of ids){const a=genericAssets[id];assert.ok(a,id);const text=await client.load('generic',a,async()=>{local++;return readFileSync(new URL('../assets/maps-library/'+a.file,import.meta.url),'utf8');});assert.equal(digest(text),a.sha256);}
+ assert.equal(local,3);assert.equal(calls.length,2);
+ const first=genericAssets[ids[0]],bad={...first,width:123,sha256:'0'.repeat(64)},other=catalogModule.createQianchuangMapCatalog({genericAssets:{...genericAssets},cityAssets:{},sanitizeSvg:x=>x,fetchImpl:async url=>url.endsWith('/maps-library/catalog.json')?response([bad]):response({cities:[]})});
+ await other.prepare();assert.equal(await other.load('generic',first,async()=>'local-campus'),'local-campus');
+});
+
 
 test('旧远端目录没有本丸时保内置专用ID并读取已批准本地SVG',async()=>{
  const id='palace-courtyard-honmaru',assets={...QIANCHUANG_MAP_ASSETS},calls=[],rows=Object.values(assets).filter(a=>a.id!==id),client=catalogModule.createQianchuangMapCatalog({genericAssets:assets,cityAssets:{...CITY_MAPS},sanitizeSvg:s=>s,fetchImpl:async url=>{calls.push(url);return url.endsWith('/maps-library/catalog.json')?response(rows):response({cities:Object.values(CITY_MAPS)});}});
  await client.prepare();assert.equal(assets[id],QIANCHUANG_MAP_ASSETS[id]);let local=0;const svg=readFileSync(new URL('../assets/maps-library/'+assets[id].file,import.meta.url),'utf8');assert.equal(await client.load('generic',assets[id],async()=>{local++;return svg;}),svg);assert.equal(local,1);assert.equal(calls.length,2);
+});
+
+test('远端旧长方形同ID目录沿新本地方图读取，新长方图不加入候选',async()=>{
+ const generic=structuredClone(QIANCHUANG_MAP_ASSETS['old-town-plain']),city=structuredClone(CITY_MAPS.beijing),calls=[];
+ const oldGeneric={...generic,width:800,height:500,sha256:'9b4278a56b7119a34351b4406832bd75d65ec768d3296cf353c11818864fe549'};
+ const oldCity={...city,width:1000,height:1122,sha256:'907fff302b4bf375cd3c25eda6a50f4c8404620b81fc1d5cdade6d5cee166dc2'};
+ const genericAssets={[generic.id]:generic},cityAssets={[city.id]:city};
+ const client=catalogModule.createQianchuangMapCatalog({genericAssets,cityAssets,sanitizeSvg:value=>value,
+  fetchImpl:async url=>{calls.push(url);return response(url.includes('maps-real')?{cities:[oldCity,{...oldCity,id:'rectangular-city',file:'rectangular-city.svg'}]}:[oldGeneric,{...oldGeneric,id:'rectangular-town',file:'rectangular-town.svg'}]);},
+ });
+ await client.prepare();
+ assert.equal(await client.load('generic',generic,async()=>'local-square-town'),'local-square-town');
+ assert.equal(await client.load('city',city,async()=>'local-square-city'),'local-square-city');
+ assert.equal(calls.length,2);assert.deepEqual(Object.keys(genericAssets),[generic.id]);assert.deepEqual(Object.keys(cityAssets),[city.id]);
+});
+
+test('真实城市方形画幅与投影边界同步，可见槽与分区始终落在画幅内',()=>{
+ const cities=JSON.parse(readFileSync(new URL('../assets/maps-real/catalog.json',import.meta.url))).cities;
+ for(const city of cities){
+  assert.equal(city.width,city.height,city.id);
+  const svg=readFileSync(new URL('../assets/maps-real/'+city.file,import.meta.url),'utf8');
+  assert.ok(svg.includes(`viewBox="0 0 ${city.width} ${city.height}"`),city.id);
+  assert.equal(digest(svg),city.sha256,city.id);
+  const {scale,translate}=city.projection;
+  const project=([lon,lat])=>[lon*Math.PI/180*scale+translate[0],-Math.log(Math.tan(Math.PI/4+lat*Math.PI/360))*scale+translate[1]];
+  const [west,south,east,north]=city.bounds,topLeft=project([west,north]),bottomRight=project([east,south]);
+  assert.ok(Math.abs(topLeft[0])<1e-6&&Math.abs(topLeft[1])<1e-6,city.id);
+  assert.ok(Math.abs(bottomRight[0]-city.width)<1e-6&&Math.abs(bottomRight[1]-city.height)<1e-6,city.id);
+  for(const point of [...city.slots,...city.groups.flatMap(group=>group.slots)])assert.ok(point.every(value=>value>=5&&value<=95),city.id);
+  for(const {labelBox:b}of city.groups)assert.ok(b.x>=0&&b.y>=0&&b.x+b.w<=100&&b.y+b.h<=100,city.id);
+ }
+});
+
+
+
+test('同ID旧目录不遮真实片区，更新图各自一次本地读取',async()=>{
+ const updatedIds=["modern-coast","modern-radial","modern-town-plain","modern-town-river","modern-town-coast","old-town-inland","old-town-river","old-town-coast","old-town-plain","terrain-forest","terrain-coast","terrain-mountain","terrain-coast-relief","terrain-desert","terrain-snow","palace-axial","palace-courtyard-garden"],old=Object.fromEntries(updatedIds.map(id=>[id,'0'.repeat(64)])),assets=Object.fromEntries(Object.keys(old).map(id=>[id,structuredClone(QIANCHUANG_MAP_ASSETS[id])])),calls=[];
+ const client=catalogModule.createQianchuangMapCatalog({genericAssets:assets,cityAssets:{},sanitizeSvg:value=>value,fetchImpl:async url=>{
+  calls.push(url);assert.ok(url.endsWith('catalog.json'),'旧SHA目录不再发旧SVG请求');return response(url.includes('maps-real')?{cities:[]}:Object.values(assets).map(a=>({...a,sha256:old[a.id]})));
+ }});
+ await client.prepare();let local=0;
+ for(const asset of Object.values(assets)){const svg=await client.load('generic',asset,async()=>{local++;return readFileSync(new URL('../assets/maps-library/'+asset.file,import.meta.url),'utf8');});assert.equal(digest(svg),asset.sha256);assert.notEqual(asset.sha256,old[asset.id]);assert.match(svg,/vector-effect:non-scaling-stroke/u);}
+ assert.equal(local,updatedIds.length);assert.equal(calls.length,2);
 });

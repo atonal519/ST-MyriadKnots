@@ -1,3 +1,4 @@
+import { isTauriTavern } from './tauri-backend.js';
 import { createActivitySignal } from './plugin-activity.js';
 import { newIdentityUuid, sha256 } from './identity.js';
 
@@ -125,6 +126,18 @@ export function normalizeVectorConfig(value = {}) {
   return Object.freeze({ url: endpoint.href.replace(/\/+$/u, ''), key, model, dimensions: /^Qwen\/Qwen3-Embedding-/u.test(model) ? 1024 : null });
 }
 
+// 请求容量与索引的16行存储分片独立，百炼v4的官方兼容接口每次最多10行。
+export function vectorRequestBatchSize(config) {
+  if (config?.model !== 'text-embedding-v4') return 16;
+  try {
+    const endpoint = new URL(config.url);
+    const officialHost = ['dashscope.aliyuncs.com', 'dashscope-intl.aliyuncs.com', 'dashscope-us.aliyuncs.com', 'cn-hongkong.dashscope.aliyuncs.com'].includes(endpoint.hostname)
+      || /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.maas\.aliyuncs\.com$/u.test(endpoint.hostname);
+    return officialHost && endpoint.protocol === 'https:' && !endpoint.port && !endpoint.username && !endpoint.password
+      && !endpoint.search && !endpoint.hash && endpoint.pathname === '/compatible-mode/v1' ? 10 : 16;
+  } catch { return 16; }
+}
+
 export function usesNativeXfyunProxy(url) {
   try {
     const endpoint = new URL(String(url ?? '').trim().replace(/\/+$/u, '').replace(/\/embeddings$/u, ''));
@@ -147,7 +160,7 @@ export function normalizeVector(values) {
   return Float32Array.from(values, value => value / norm);
 }
 
-export function createVectorApiClient({ fetchImpl = globalThis.fetch, headers: requestHeadersProvider = () => ({}) } = {}) {
+export function createVectorApiClient({ fetchImpl = globalThis.fetch, headers: requestHeadersProvider = () => ({}), globalRef = globalThis } = {}) {
   const controllers = new Set();
   const activity = createActivitySignal(() => ({ busy: controllers.size > 0, phase: controllers.size ? 'request' : null }));
   return Object.freeze({ getActivityState: activity.getActivityState, subscribeActivity: activity.subscribeActivity,
@@ -234,6 +247,11 @@ export function createVectorApiClient({ fetchImpl = globalThis.fetch, headers: r
               throw fail('VECTOR_BASIC_AUTH_CONFLICT', '酒馆密码认证阻止了向量转发。');
             }
             const errorBody = await readSmallErrorBody(response, controller.signal);
+            if (isTauriTavern(globalRef) && usesNativeXfyunProxy(config.url) && response.status === 500
+              && /^text\/plain(?:;|$)/iu.test(response.headers?.get?.('content-type') ?? '')
+              && errorBody?.trim() === 'Endpoint authorization cancelled by user') {
+              throw fail('VECTOR_PROXY_AUTH_CANCELLED', '已取消讯飞代理授权，可再次点击“测试”完成授权。');
+            }
             if (usesNativeXfyunProxy(config.url) && response.status === 404) {
               if (errorBody?.trim() === 'CORS proxy is disabled. Enable it in config.yaml or use the --corsProxy flag.') {
                 throw fail('VECTOR_PROXY_DISABLED', '请开启酒馆 CORS 代理并重启。');

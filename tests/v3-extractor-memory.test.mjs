@@ -1,9 +1,11 @@
+import { projectQianchuangSnapshot } from '../src/v3/qianchuang-domain.js';
 import { createPlaceWorkspaceStore } from '../src/v3/place-workspace.js';
 import { processingTransport } from './fixtures/processing-transport.mjs';
 import { describePrefixDifference } from '../src/v3/memory-prefix-diagnostic.js';
 import { planAutoHide } from '../src/v3/auto-hide.js';
 import { createPluginActivity } from '../src/plugin-activity.js';
 import test from 'node:test';
+import { reviewedCsePacket } from './helpers/reviewed-cse-packet.mjs';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { createHostAdapter } from '../src/v3/host-adapter.js';
@@ -13,12 +15,13 @@ import { buildFoundationIndexes, createFoundationRuntime, projectFoundationPrefi
 import { createV3MemoryRuntime, projectMemoryPersonEntities, projectMemoryPlaceEntities } from '../src/v3/memory-runtime.js';
 import { createPublicQianshiBridge } from '../src/v3/public-qianshi-bridge.js';
 import { initializeMigrationGraph } from '../src/v3/memory-migration.js';
+import { persistMessageFloorAnchors } from '../src/v3/message-floor-anchor.js';
 import { scanAssistantCandidates } from '../src/v3/foundation-domain.js';
 import { createV3RecallRuntime } from '../src/v3/recall-runtime.js';
 import { createV3FoundationView } from '../src/ui/v3-foundation-view.js';
 import { createQianshiTimelineView } from '../src/ui/qianshi-timeline-view.js';
 import { readRecallSource } from '../src/v3/recall-source.js';
-import { cseSelectionContext, historySelectionContext, selectRecall } from '../src/v3/recall-selector.js';
+import { cseSelectionContext, estimateRecallTokens, historySelectionContext, selectRecall } from '../src/v3/recall-selector.js';
 import { selectRecallWithLlm } from '../src/v3/recall-llm-selector.js';
 import { buildExtractorSystemPrompt, buildHighFloorExtractorSystemPrompt, createExtractorEnvelope, DEFAULT_EXTRACTOR_GUIDANCE, EXTRACTOR_FIXED_CONTRACT, EXTRACTOR_OUTPUT_CONTRACT, EXTRACTOR_PROMPT_VERSION, EXTRACTOR_RESPONSE_SCHEMA, EXTRACTOR_SYSTEM_PROMPT, EXTRACTOR_VERSION, inferCanonicalCurrentTime, normalizeExtractorResponse, runExtractorRequest } from '../src/v3/extractor.js';
 import { buildCseSystemPrompt, CSE_FIXED_CONTRACT, CSE_SYSTEM_PROMPT, compileCseResponse, createCseEnvelope, DEFAULT_CSE_GUIDANCE, replayCurrentState } from '../src/v3/cse-engine.js';
@@ -28,8 +31,11 @@ import { projectInlineMemoryFloor } from '../src/ui/inline-projection.js';
 import { collectFloorMemoryEntityIds, collectStateDeltaEntityIds, validateEntityRecord, validateFloorMemory, validateMemoryGraph } from '../src/v3/memory-schema.js';
 import { captureFloorVariableReference } from '../src/v3/floor-variable-reference.js';
 import { readLocationReference } from '../src/v3/location-reference.js';
+import { resolveStoryClock } from '../src/story-clock.js';
 import { deterministicUuid } from '../src/v3/foundation-domain.js';
 import { createCompactApiClient } from '../src/compact-api-client.js';
+import { createPublicMemoryBridge } from '../src/v3/public-memory-bridge.js';
+import { readStudioRewriteBlocker } from '../src/v3/studio-rewrite-blocker.js';
 import { createTaskRouter } from '../src/api-routing.js';
 import { createChatIdentityCoordinator, CHAT_IDENTITY_COLLECTION } from '../src/chat-identity.js';
 import { createChatSession } from '../src/chat-session.js';
@@ -45,13 +51,110 @@ import { localForageHarness } from './helpers/indexeddb-harness.mjs';
 const CHAT = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
 const GENERATION = '22222222-2222-4222-8222-222222222222';
 const NOW = '2026-09-02T00:00:00.000Z';
+test('摘要和时间分属强摘要与轻召回API，同楼已有摘要在途时只等待这笔且不阻塞选材', async t => {
+  for (const mode of ['separate', 'subscribed', 'samePreset', 'invalidRecall', 'disabled', 'summaryFailure']) await t.test(mode, async () => {
+    let runtime, time, releaseSummary, summaryStarted;
+    const began = new Promise(resolve => { summaryStarted = resolve; }), gate = new Promise(resolve => { releaseSummary = resolve; });
+    const seen = [], timeBack = backendHarness();
+    const route = name => ({ kind: 'independent', source: name, sourceLabel: name, config: { id: name, url: `https://${name}.invalid/v1`, key: 'SYNTHETIC', model: name, qqjRetryCount: 0 } });
+    let baseGenerate;
+    const router = createTaskRouter({ resolver: { resolve: () => route('analysis'), resolveUtility: () => route('strong-summary'), resolveRecall: () => mode === 'invalidRecall' ? { kind: 'unavailable', reason: 'preset_missing' } : route(mode === 'samePreset' ? 'strong-summary' : 'light-recall') }, compactClient: { generateTask: async options => {
+      const request = JSON.parse(options.taskMessages[0].content); seen.push({ route: options.config.id, request });
+      if (request.task === 'select-recall') return { jsonData: { selected: [] } };
+      if (request.observations) {
+        if (mode === 'summaryFailure') return { jsonData: { changes: [] } };
+        assert.equal(request.currentTime.date, '2032-04-07', '时间只发一次，读取已存摘要的日期回退');
+        const person = request.people.find(person => person.name === '林舟'); assert.ok(person?.entityId, '已在途摘要确认新人物后才发时间');
+        return { jsonData: { changes: [{ itemId: null, subjectEntityId: person.entityId, subjectName: '林舟', type: 'deadline', label: '交钥匙', observation: '林舟约定交钥匙。', dueTime: '2032-04-09 17:00', occurrenceTime: '', periodDays: null, status: 'active', sourceKeys: [request.observations[0].sourceKey], stateRefs: [], progression: '' }] } };
+      }
+      summaryStarted(); await gate; return baseGenerate(options);
+    } } });
+    const h = harness({ modernAnchors: true, initialChat: [user('开始'), assistant('林舟约定周五交钥匙。'), user('稳定')], memoryRuntimeFactory: options => {
+      baseGenerate = options.generateUtilityTask;
+      time = createTimeRuntime({ store: createTimeStore({ client: timeBack.client }), foundationStore: options.store, hostAdapter: options.hostAdapter, session: { identity: () => ({ chatId: CHAT, hostChatId: 'host-chat' }) }, getReachable: () => options.foundationRuntime.getReachable(), getMemoryState: () => runtime?.getActivityState(), waitForCurrentSummary: (floorId, options) => runtime.waitForCurrentSummary(floorId, options), generateTimeTask: router.generateRecallTask, isEnabled: () => mode !== 'disabled', logger: { warn() {} } });
+      runtime = createV3MemoryRuntime({ ...options, generateUtilityTask: router.generateUtilityTask }); return runtime;
+    }, utility: () => mode === 'summaryFailure' ? { jsonData: {} } : ({ jsonData: { summary: '林舟约定周五交钥匙。', people: [{ name: '林舟' }], time: [{ sourceText: '2032-04-07 15:15', kind: 'explicit', precision: 'exact' }], qianshi: { events: [], order: [] } } }) });
+    await h.runtime.start();
+    const extracting = h.runtime.extractFloor(h.runtime.getState().floors[0].floorId, { analyzeState: false }); await began;
+    if (mode === 'subscribed') time.bind({ foundationRuntime: h.foundationRuntime });
+    const timing = time.runBatch(); await new Promise(resolve => setTimeout(resolve, 25));
+    assert.equal(seen.filter(call => call.request.observations).length, 0, '不能抢跑或另调一次强模型');
+    if (mode !== 'invalidRecall') await router.generateRecallTask({ taskMessages: [{ role: 'user', content: '{"task":"select-recall"}' }] });
+    releaseSummary(); await extracting; await timing;
+    assert.equal(seen.filter(call => call.request.task === 'extractFloorSemantics').length, 1);
+    assert.equal(seen.some(call => call.request.task === 'summary-and-time'), false);
+    const times = seen.filter(call => call.request.observations);
+    assert.equal(times.length, ['invalidRecall', 'disabled'].includes(mode) ? 0 : 1);
+    if (times.length) { assert.equal(times[0].route, mode === 'samePreset' ? 'strong-summary' : 'light-recall'); assert.equal(time.getState().last.status, mode === 'summaryFailure' ? 'empty' : 'completed'); }
+    if (mode === 'invalidRecall') assert.equal(time.getState().last.status, 'failed');
+    assert.equal((await h.store.readReachable({ mode: 'runtime' })).floorMemories.length, mode === 'summaryFailure' ? 0 : 1);
+  });
+});
+test('时间与选材共用召回配置但独立取消，时间等待摘要时关闭也不取消摘要', async t => {
+  for (const canceled of ['time', 'selector']) await t.test(canceled, async () => {
+    let runtime, time, releaseTime, releaseSelector, timeStarted, selectorStarted;
+    const timeGate = new Promise(resolve => { releaseTime = resolve; }), selectorGate = new Promise(resolve => { releaseSelector = resolve; });
+    const timeBegan = new Promise(resolve => { timeStarted = resolve; }), selectorBegan = new Promise(resolve => { selectorStarted = resolve; });
+    let timeSignal, selectorSignal;
+    const timeBack = backendHarness();
+    let generateSummary;
+    const config = { id: 'light', url: 'https://light.invalid', key: 'SYNTHETIC', model: 'light', qqjRetryCount: 0 };
+    const router = createTaskRouter({ resolver: { resolve: () => ({ kind: 'independent', config }), resolveUtility: () => ({ kind: 'independent', config: { ...config, id: 'strong' } }), resolveRecall: () => ({ kind: 'independent', config }) }, compactClient: { generateTask: async options => {
+      const request = JSON.parse(options.taskMessages[0].content);
+      if (!request.observations && request.task !== 'select-recall') return generateSummary(options);
+      const timing = Boolean(request.observations);
+      if (timing) { timeSignal = options.signal; timeStarted(); } else { selectorSignal = options.signal; selectorStarted(); }
+      await Promise.race([timing ? timeGate : selectorGate, new Promise((resolve, reject) => options.signal.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')), { once: true }))]);
+      return { jsonData: timing ? { changes: [] } : { selected: [] } };
+    } } });
+    const h = harness({ modernAnchors: true, initialChat: [user('开始'), assistant('2032年4月7日 15:15，林舟确认周五交钥匙。'), user('稳定')], memoryRuntimeFactory: options => {
+      generateSummary = options.generateUtilityTask;
+      time = createTimeRuntime({ store: createTimeStore({ client: timeBack.client }), foundationStore: options.store, hostAdapter: options.hostAdapter, session: { identity: () => ({ chatId: CHAT, hostChatId: 'host-chat' }) }, getReachable: () => options.foundationRuntime.getReachable(), getMemoryState: () => runtime?.getActivityState(), waitForCurrentSummary: (floorId, options) => runtime.waitForCurrentSummary(floorId, options), generateTimeTask: router.generateRecallTask, isEnabled: () => true, logger: { warn() {} } });
+      runtime = createV3MemoryRuntime({ ...options, generateUtilityTask: router.generateUtilityTask }); return runtime;
+    } });
+    await h.runtime.start(); await h.runtime.extractFloor(h.runtime.getState().floors[0].floorId, { analyzeState: false });
+    const timing = time.runBatch(); await timeBegan;
+    const selectorController = new AbortController();
+    const selecting = router.generateRecallTask({ taskMessages: [{ role: 'user', content: '{"task":"select-recall"}' }], signal: selectorController.signal }).then(value => ({ value }), error => ({ error }));
+    await selectorBegan; assert.notEqual(timeSignal, selectorSignal);
+    if (canceled === 'time') {
+      await time.stop(); assert.equal(timeSignal.aborted, true); assert.equal(selectorSignal.aborted, false);
+      releaseSelector(); assert.ok((await selecting).value);
+    } else {
+      selectorController.abort(); assert.equal((await selecting).error.name, 'AbortError'); assert.equal(timeSignal.aborted, false);
+      releaseTime(); await timing; assert.equal(time.getState().last.status, 'empty');
+    }
+    releaseTime(); releaseSelector(); await timing;
+  });
+  await t.test('waiting-summary-stop', async () => {
+    let runtime, time, release, entered, summarySignal; const gate = new Promise(resolve => { release = resolve; }), started = new Promise(resolve => { entered = resolve; }); let timeCalls = 0;
+    const h = harness({ utility: async options => { summarySignal = options.signal; entered(); await gate; return { jsonData: { summary: '摘要正常保存。' } }; }, memoryRuntimeFactory: options => {
+      time = createTimeRuntime({ store: createTimeStore({ client: backendHarness().client }), foundationStore: options.store, hostAdapter: options.hostAdapter, session: { identity: () => ({ chatId: CHAT, hostChatId: 'host-chat' }) }, getReachable: () => options.foundationRuntime.getReachable(), getMemoryState: () => runtime?.getActivityState(), waitForCurrentSummary: (id, options) => runtime.waitForCurrentSummary(id, options), generateTimeTask: async () => { timeCalls++; return { changes: [] }; }, isEnabled: () => true, logger: { warn() {} } });
+      runtime = createV3MemoryRuntime(options); return runtime;
+    } });
+    await h.runtime.start(); const extracting = h.runtime.extractFloor(h.runtime.getState().floors[0].floorId, { analyzeState: false }); await started;
+    const timing = time.runBatch(); await new Promise(resolve => setImmediate(resolve)); await time.stop();
+    assert.equal(summarySignal.aborted, false); release(); await extracting; await timing;
+    assert.equal(timeCalls, 0); assert.equal(h.runtime.getState().rememberedCount, 1);
+  });
+});
 const storedEvidenceRows=payload=>{const {columns,rows}=payload.storedPlaceEvidence;return rows.map(row=>Object.fromEntries(columns.map((key,i)=>[key,row[i]])));};
 const assistant = mes => ({ is_user: false, is_system: false, mes, swipes: [mes], swipe_id: 0 });
 const user = mes => ({ is_user: true, is_system: false, mes, send_date: `test-user:${mes}` });
+const rejudgeBatchResponse = (request, decide) => ({ jsonData: { floors: request.floors.map(floor => ({
+  floorKey: floor.floorKey, qianshi: decide({ ...floor, floor: floor.floorKey,
+    qianshiCandidates: request.qianshiCandidates.filter(candidate => floor.qianshiCandidateKeys.includes(candidate.key)) }),
+})) } });
 const assertQianshiLifecycleGuidance = prompt => {
-  assert.match(prompt, /正文明确表明某旧事项目标已实现或取消时，必须链接对应候选并将整线 status 更新为 completed 或 cancelled.*不能只把结果写进摘要/u);
-  assert.match(prompt, /局部动作 completed 本身不关闭整线/u);
-  assert.match(prompt, /若局部动作已完成而材料明确支持整线还有具体剩余目标/u);
+  assert.match(prompt, /普通临时事项.*主动结束跟进.*following:false/u);
+  assert.match(prompt, /新建 matter=true.*跨场景.*具体目标/u);
+  assert.match(prompt, /逐项检查全部旧候选/u);
+  assert.match(prompt, /保留原 status.*latestProgress.*storyTime.*scheduledTime/u);
+  assert.match(prompt, /仅调整跟进也用 progress/u);
+  assert.match(prompt, /债务、交付、长期承诺、关键伏笔.*未来约定/u);
+  assert.match(prompt, /manualStatus=true.*tracking=following/u);
+  assert.match(prompt, /局部动作结束也不关闭另一个剩余目标/u);
+  assert.match(prompt, /重要事项同样按后文明确蕴含的结果判断完成/u);
 };
 const legacyScanner = async (chat, options) => {
   const candidates = await scanAssistantCandidates(chat, options);
@@ -333,7 +436,7 @@ function browserStorage(initial = {}) {
   };
 }
 
-function harness({ withPlaces = false, onPlaceChanged = () => {}, placeWorldInfoProvider = null, filterWorldInfoSources = sources => sources, text = '裴晚生提醒你带伞。', initialChat = null, utility, host = 'official', automation = { enabled: false, batchSize: 2 }, notifyUser, isMainGenerationActive, readMainGenerationState, onAutomaticSummaryCommitted = () => {}, onMemoryBatchCommitted = () => {}, extractorPromptGuidance, csePromptGuidance, processingPrompt, storyClockReferenceTags = '', sanitizerOptions = () => ({}), foundationRefresh, foundationFetch = undefined, hasTimeFloorReference = null, eventTypes = null, sharedBackend = null, sharedContext = null, modernAnchors = false, persistAnchors = null, readOnlyLifecycle = false, storeIdentityProvider = null, identityProjectionProvider = null, captureBusinessIdentity = null, prepareSession = null, qianshiExternalReferenceProvider = () => [], qianshiCandidatePreparer = undefined, qianshiCandidateIndexFactory = undefined, qianshiGraphProjector = undefined, failureStorage = undefined, coreRecordCache = null, now = () => new Date(NOW), foundationNow = () => new Date(NOW) } = {}) {
+function harness({ memoryRuntimeFactory = createV3MemoryRuntime, withPlaces = false, onPlaceChanged = () => {}, placeWorldInfoProvider = null, filterWorldInfoSources = sources => sources, text = '裴晚生提醒你带伞。', initialChat = null, utility, todoReview, host = 'official', automation = { enabled: false, batchSize: 2 }, notifyUser, isMainGenerationActive, readMainGenerationState, extractorPromptGuidance, csePromptGuidance, processingPrompt, storyClockReferenceTags = '', sanitizerOptions = () => ({}), foundationRefresh, foundationFetch = undefined, hasTimeFloorReference = null, eventTypes = null, sharedBackend = null, sharedContext = null, modernAnchors = false, persistAnchors = null, readOnlyLifecycle = false, storeIdentityProvider = null, identityProjectionProvider = null, captureBusinessIdentity = null, prepareSession = null, qianshiExternalReferenceProvider = () => [], qianshiCandidatePreparer = undefined, qianshiCandidateIndexFactory = undefined, qianshiGraphProjector = undefined, failureStorage = undefined, coreRecordCache = null, now = () => new Date(NOW), foundationNow = () => new Date(NOW) } = {}) {
   let enabled = true;
   const handlers = new Map();
   const warnings = [];
@@ -368,17 +471,32 @@ function harness({ withPlaces = false, onPlaceChanged = () => {}, placeWorldInfo
     ...(typeof foundationRefresh === 'function' ? { refreshStatus: () => foundationRefresh(foundationBase) } : {}),
   };
   const calls = [];
-  const generateUtilityTask = async options => {
-    calls.push(options);
+  const generateModelTask = async options => {
+    const request = JSON.parse(options.taskMessages[0].content);
+    if (request.task === 'qianshi-history-and-followup') {
+      const historyOptions = { ...options, systemPrompt: options.systemPrompt.split('【历史整理】\n')[1].split('\n【末尾跟进】')[0],
+        taskMessages: [{ role: 'user', content: JSON.stringify(request.history) }], combinedPreview: true };
+      const history = await generateModelTask(historyOptions);
+      let followup;
+      try { followup = await generateModelTask({ ...options, systemPrompt: options.systemPrompt.split('【末尾跟进】\n')[1],
+        taskMessages: [{ role: 'user', content: JSON.stringify(request.followup) }], combinedPreview: true }); }
+      catch (error) { if (options.signal?.aborted) throw error; followup = { jsonData: { incomplete: true } }; }
+      return { textData: JSON.stringify({ history: history.jsonData ?? JSON.parse(history.textData), followup: followup.jsonData ?? JSON.parse(followup.textData) }), taskMetadata: history.taskMetadata ?? { finishReason: 'stop' } };
+    }
+    if (request.task === 'reviewQianshiFollowingV1') return todoReview ? todoReview(request, options)
+      : { jsonData: { decisions: request.matters.map(matter => ({ key: matter.key, status: matter.status,
+        following: matter.following, reason: '维持当前判断。', evidenceFloorKeys: [] })) } };
     if (utility) {
       const request = JSON.parse(options.taskMessages[0].content);
       return utility(options, calls.length);
     }
+    if (request.task === 'understandCharacterStateAfterFloor') return { jsonData: reviewedCsePacket(options) };
     return { jsonData: { summary: '裴晚生提醒用户带伞。', people: [{ name: '裴晚生' }, { name: '你', role: 'user' }], events: [{ title: '带伞提醒', description: '裴晚生提醒用户带伞。' }] }, taskMetadata: { source: 'shared-utility', sourceLabel: '机械副 API', model: 'mock-model', finishReason: 'stop' } };
   };
+  const generateUtilityTask = options => { calls.push(options); return generateModelTask(options); };
   const placeWorkspaceStore = withPlaces ? createPlaceWorkspaceStore({ client: backend.client }) : null;
-  const placeProvider = withPlaces ? async identity => { const value = await placeWorkspaceStore.read(identity ?? { chatId: CHAT }); return { placeWorkspace: value.data, placeWorkspaceRevision: value.revision }; } : identityProjectionProvider;
-  const runtime = createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, generateAnalysisTask: generateUtilityTask, generateUtilityTask, isEnabled: () => enabled, automationSettings: () => automation, notifyUser, isMainGenerationActive, readMainGenerationState, onAutomaticSummaryCommitted, onMemoryBatchCommitted, extractorPromptGuidance: () => typeof extractorPromptGuidance === 'function' ? extractorPromptGuidance() : '', csePromptGuidance: () => typeof csePromptGuidance === 'function' ? csePromptGuidance() : '', processingPrompt: () => typeof processingPrompt === 'function' ? processingPrompt() : (processingPrompt ?? ''), storyClockReferenceTags: () => typeof storyClockReferenceTags === 'function' ? storyClockReferenceTags() : storyClockReferenceTags, sanitizerOptions: currentSanitizerOptions, persistAnchors, identityProjectionProvider: placeProvider, placeWorkspaceStore, onPlaceChanged, placeWorldInfoProvider, filterWorldInfoSources, captureBusinessIdentity, qianshiExternalReferenceProvider, ...(qianshiCandidatePreparer ? { qianshiCandidatePreparer } : {}), ...(qianshiCandidateIndexFactory ? { qianshiCandidateIndexFactory } : {}), ...(qianshiGraphProjector ? { qianshiGraphProjector } : {}), failureStorage, now, newUuid: uuidFactory(), logger: { warn(...args) { warnings.push(args); } } });
+  const placeProvider = identityProjectionProvider ?? (withPlaces ? async identity => { const value = await placeWorkspaceStore.read(identity ?? { chatId: CHAT }); return { placeWorkspace: value.data, placeWorkspaceRevision: value.revision }; } : null);
+  const runtime = memoryRuntimeFactory({ foundationRuntime, store, hostAdapter, generateAnalysisTask: generateUtilityTask, generateUtilityTask, isEnabled: () => enabled, automationSettings: () => automation, notifyUser, isMainGenerationActive, readMainGenerationState, extractorPromptGuidance: () => typeof extractorPromptGuidance === 'function' ? extractorPromptGuidance() : '', csePromptGuidance: () => typeof csePromptGuidance === 'function' ? csePromptGuidance() : '', processingPrompt: () => typeof processingPrompt === 'function' ? processingPrompt() : (processingPrompt ?? ''), storyClockReferenceTags: () => typeof storyClockReferenceTags === 'function' ? storyClockReferenceTags() : storyClockReferenceTags, sanitizerOptions: currentSanitizerOptions, persistAnchors, identityProjectionProvider: placeProvider, placeWorkspaceStore, onPlaceChanged, placeWorldInfoProvider, filterWorldInfoSources, captureBusinessIdentity, qianshiExternalReferenceProvider, ...(qianshiCandidatePreparer ? { qianshiCandidatePreparer } : {}), ...(qianshiCandidateIndexFactory ? { qianshiCandidateIndexFactory } : {}), ...(qianshiGraphProjector ? { qianshiGraphProjector } : {}), failureStorage, now, newUuid: uuidFactory(), logger: { warn(...args) { warnings.push(args); } } });
   runtime.bind({ eventSource: context.eventSource, eventTypes: context.eventTypes });
   const emit = (name, ...args) => (handlers.get(name) ?? []).forEach(listener => listener(...args));
   return { runtime, foundationRuntime, store, backend, context, hostAdapter, placeWorkspaceStore, calls, warnings, emit, readReachableModes, snapshotCount: () => snapshotCalls,
@@ -401,7 +519,7 @@ test('人工摘要保存后等待 CSE 时保持摘要可用并展示 CSE 阶段'
       if (cseReleased) throw Object.assign(new Error('API 请求超时'), { code: 'QQJ_TIMEOUT' });
       return new Promise((resolve, reject) => { finishCse = () => {
         cseReleased = true;
-        if (outcome === 'success') resolve({ jsonData: { noMaterialChange: true } });
+        if (outcome === 'success') resolve({ jsonData: reviewedCsePacket(options) });
         else reject(Object.assign(new Error('API 请求超时'), { code: 'QQJ_TIMEOUT' }));
       }; });
     } });
@@ -430,6 +548,68 @@ const registeredGraphCaughtUp = state => state.stableCount > 0
   && state.rebuildCompletedCount === state.stableCount
   && ['caughtUp', 'waitingRealtime'].includes(state.rebuildStatus);
 
+test('切页快照复用楼层派生，工作状态与人工摘要变化仍即时可见', async () => {
+  let release;
+  const h = harness({ initialChat: [assistant('合成人物与用户在庭院交谈。'), user('确认本楼')], utility: options => new Promise(resolve => { release = resolve; }) });
+  await h.runtime.start();
+  const idle = h.runtime.getState(), floorId = idle.floors[0].floorId;
+  assert.equal(h.runtime.getState().floors, idle.floors);
+  assert.equal(h.runtime.getState().cseFloors, idle.cseFloors);
+  h.setAutomation({ enabled: true, batchSize: 3 });
+  assert.equal(h.runtime.getState().autoMemoryEnabled, true);
+  const pending = h.runtime.extractFloor(floorId, { analyzeState: false });
+  await waitFor(() => typeof release === 'function');
+  const busy = h.runtime.getState();
+  assert.equal(busy.memoryWorkBusy, true);
+  assert.equal(busy.floors[0].status, 'running');
+  assert.notEqual(busy.floors, idle.floors);
+  release({ jsonData: { summary: '完成后的合成摘要。', people: [{ name: '合成人物' }] }, taskMetadata: { source: 'fixture', model: 'fixture-model' } });
+  await pending;
+  const completed = h.runtime.getState();
+  assert.equal(completed.memoryWorkBusy, false);
+  assert.equal(completed.floors[0].summary, '完成后的合成摘要。');
+  assert.ok(Object.isFrozen(completed.floors[0].counts));
+  assert.ok(Object.isFrozen(completed.floors[0].api));
+  assert.equal(completed.floors[0].api.model, 'fixture-model');
+  assert.throws(() => { completed.floors[0].api.model = 'polluted'; }, TypeError);
+  assert.throws(() => { completed.floors[0].counts.actions = 999; }, TypeError);
+  assert.equal(h.runtime.getState().floors, completed.floors);
+  await h.runtime.editSummary(floorId, '人工修改后的摘要。');
+  const edited = h.runtime.getState();
+  assert.notEqual(edited.floors, completed.floors);
+  assert.equal(edited.floors[0].summary, '人工修改后的摘要。');
+  assert.equal(completed.floors[0].summary, '完成后的合成摘要。');
+  const person = edited.memoryEntities.find(entity => entity.specialRole !== 'user');
+  h.runtime.setIdentityProjection({ currentNamesByEntityId: { [person.entityId]: '缓存后改名' } });
+  assert.equal(h.runtime.getState().memoryEntities.find(entity => entity.entityId === person.entityId).displayName, '缓存后改名');
+  assert.notEqual(person.displayName, '缓存后改名');
+  h.runtime.invalidate();
+  assert.equal(h.runtime.getState().floors.length, 0);
+});
+
+test('切页快照复用期间实际请求elapsed继续增长，完成后忙态立即复位', async () => {
+  let started, release;
+  const ready = new Promise(resolve => { started = resolve; });
+  const client = createCompactApiClient({ timeoutMs: () => 10000, fetchImpl: async () => ({ ok: true, json: () => new Promise(resolve => {
+    release = () => resolve({ choices: [{ message: { content: JSON.stringify({ summary: '等待后保存的摘要。' }) }, finish_reason: 'stop' }] }); started();
+  }) }) });
+  const h = harness({ initialChat: [assistant('合成等待原文'), user('确认')], utility: options => client.generateTask({ ...options,
+    config: { url: 'https://offline.test', key: 'fixture', model: 'fixture', timeoutSec: 10 } }) });
+  await h.runtime.start();
+  const pending = h.runtime.extractFloor(h.runtime.getState().floors[0].floorId, { analyzeState: false });
+  try {
+    await ready;
+    const first = h.runtime.getState();
+    await new Promise(resolve => setTimeout(resolve, 15));
+    const next = h.runtime.getState();
+    assert.equal(next.floors, first.floors);
+    assert.equal(next.memoryWorkBusy, true);
+    assert.ok(next.extractorRequest.elapsedMs > first.extractorRequest.elapsedMs);
+  } finally { release(); await pending; }
+  assert.equal(h.runtime.getState().memoryWorkBusy, false);
+  assert.equal(h.runtime.getState().extractorRequest.outcome, 'completed');
+});
+
 async function primeRealtimeTail(h) {
   await h.runtime.start();
   assert.equal(h.calls.length, 0, 'runtime 启动只检测历史覆盖，不得调用记忆 API');
@@ -449,7 +629,7 @@ test('实时自动 CSE 提交后只核验root，不重复读取整图', async ()
       if (options.systemPrompt === EXTRACTOR_SYSTEM_PROMPT) return { jsonData: { summary: '已保存一段中性摘要。' } };
       cseCalls += 1;
       readsAtCse = h.readReachableModes.length;
-      return { jsonData: { noMaterialChange: true } };
+      return { jsonData: reviewedCsePacket(options) };
     } });
   await primeRealtimeTail(h);
   h.context.chat.push(user('确认上一条回复'));
@@ -550,7 +730,7 @@ test('1000楼 production store 含完整摘要/CSE与五类core，缓存重载�
     generatedMemories.push(memory);
     const cseEnvelope = createCseEnvelope({ floor, floorMemory: memory, baseline: initialGraph.baseline,
       currentState: null, trackedSubjects: [], entities: initialGraph.entities });
-    const { delta } = await compileCseResponse({ response: { noMaterialChange: true }, envelope: cseEnvelope,
+    const { delta } = await compileCseResponse({ response: { subjects: [] }, envelope: cseEnvelope,
       previousCurrentState: null, now: NOW, deltaId: newId() });
     generatedDeltas.push(delta);
   }
@@ -765,7 +945,7 @@ test('1000楼 production store 含完整摘要/CSE与五类core，缓存重载�
 
 test('千事迁移补齐计划只包含当前聊天的待处理楼', async () => {
   const task = options => options.systemPrompt === EXTRACTOR_SYSTEM_PROMPT
-    ? { jsonData: { summary: '已整理的中性摘要。' } } : { jsonData: { noMaterialChange: true } };
+    ? { jsonData: { summary: '已整理的中性摘要。' } } : { jsonData: reviewedCsePacket(options) };
   const source = harness({ initialChat: [user('旧开场'), assistant('归档历史事实。'), user('确认归档楼')], utility: task });
   await source.runtime.start();
   for (const floor of source.runtime.getState().floors) await source.runtime.extractFloor(floor.floorId);
@@ -800,7 +980,7 @@ test('CSE提交后root版本再次推进时重新读取实际图', async () => {
       utility: options => {
         if (options.systemPrompt === EXTRACTOR_SYSTEM_PROMPT) return { jsonData: { summary: '已保存的中性摘要。' } };
         readsAtCse = h.readReachableModes.length;
-        return { jsonData: { noMaterialChange: true } };
+        return { jsonData: reviewedCsePacket(options) };
       } });
     await h.runtime.start();
     const floor = h.runtime.getState().floors[0];
@@ -826,7 +1006,7 @@ test('连续 AI 显式确认后按楼顺序接入现有摘要流水，确认前�
       const request = JSON.parse(options.taskMessages[0].content);
       return request.task === 'extractFloorSemantics'
         ? { jsonData: { summary: `摘要：${request.payload.canonicalContent}` } }
-        : { jsonData: { noMaterialChange: true } };
+        : { jsonData: reviewedCsePacket(options) };
     },
   });
   await h.runtime.start();
@@ -859,7 +1039,7 @@ test('启动与正文投影只提醒最早未确认连续 AI 卡点，尾部增�
     notifyUser: value => notices.push(value),
     utility: options => JSON.parse(options.taskMessages[0].content).task === 'extractFloorSemantics'
       ? { jsonData: { summary: '已确认摘要' } }
-      : { jsonData: { noMaterialChange: true } },
+      : { jsonData: reviewedCsePacket(options) },
   });
 
   await h.runtime.start();
@@ -959,7 +1139,7 @@ test('正常逐楼摘要准备复用增量千事索引，连续新增楼只做�
     qianshiCandidateIndexFactory: () => createQianshiCandidateIndex({ projector: (...args) => { projections += 1; return projectQianshiGraph(...args); } }),
     utility: options => JSON.parse(options.taskMessages[0].content).task === 'extractFloorSemantics'
       ? { jsonData: { summary: `摘要 ${JSON.parse(options.taskMessages[0].content).payload.canonicalContent}` } }
-      : { jsonData: { noMaterialChange: true } },
+      : { jsonData: reviewedCsePacket(options) },
   });
   await h.runtime.start();
   await h.runtime.extractFloor(h.runtime.getState().floors[0].floorId);
@@ -993,11 +1173,81 @@ async function primeEarlyGenerationTail(h) {
   h.calls.splice(0);
 }
 
+test('Studio independent generation and native swipe wait for a real user confirmation', async t => {
+  const runtimeKey = Symbol.for('st.auto-rewrite-studio.runtime');
+  const previous = globalThis[runtimeKey];
+  t.after(() => {
+    if (previous === undefined) delete globalThis[runtimeKey];
+    else globalThis[runtimeKey] = previous;
+  });
+
+  for (const [route, stopped] of [['independent', false], ['native swipe', false], ['independent', true], ['native swipe', true]]) await t.test(stopped ? `${route} stopped` : route, async () => {
+    const h = harness({ modernAnchors: true, initialChat: [assistant('previous floor'), user('confirmed'), assistant('Studio draft')],
+      automation: { enabled: true, batchSize: 1 },
+      utility: options => options.systemPrompt === EXTRACTOR_SYSTEM_PROMPT
+        ? { jsonData: { summary: 'saved summary' } } : { jsonData: reviewedCsePacket(options) } });
+    await primeEarlyGenerationTail(h);
+    const chat = h.context.chat;
+    const draftIndex = 2;
+    let pending = null;
+    globalThis[runtimeKey] = {
+      isRewriteOutputPending: (candidateChat, index, message) => candidateChat === chat && index === draftIndex && pending === message,
+    };
+    const priorRevision = h.foundationRuntime.getReachable().rootRevision;
+    const revisionId = 'rewrite-job';
+    if (route === 'independent') {
+      chat.push({ ...user('temporary rewrite instruction'), extra: { auto_rewrite_temporary: { id: revisionId, sourceIndex: draftIndex } } });
+      h.emit('MESSAGE_SENT', 3);
+      h.emit('GENERATION_STARTED', 'normal', { automatic_trigger: true });
+      chat.push(assistant('temporary preview'));
+      h.emit('STREAM_TOKEN_RECEIVED', 'preview token');
+      h.emit('MESSAGE_UPDATED', 4);
+      h.emit('MESSAGE_RECEIVED', 4, 'normal');
+    } else {
+      h.emit('GENERATION_STARTED', 'swipe');
+      pending = chat[draftIndex];
+      pending.mes = 'temporary native swipe';
+      pending.swipes.push(pending.mes);
+      pending.swipe_id = 1;
+      h.emit('MESSAGE_SWIPED', draftIndex, { pendingGeneration: true, previousSwipeId: 0, nextSwipeId: 1 });
+      h.emit('STREAM_TOKEN_RECEIVED', 'preview token');
+      h.emit('MESSAGE_UPDATED', draftIndex);
+      h.emit('MESSAGE_RECEIVED', draftIndex, 'swipe');
+    }
+    if (stopped) h.emit('GENERATION_STOPPED');
+    h.emit('GENERATION_ENDED');
+
+    const message = { ...assistant('Studio saved rewrite'), swipes: ['Studio draft', 'Studio saved rewrite'], swipe_id: 1,
+      extra: { auto_rewrite_revision: { id: revisionId, rewrittenSwipe: 1, stopped } } };
+    chat.splice(draftIndex, chat.length - draftIndex, message);
+    pending = message;
+    if (route === 'independent') h.emit('MESSAGE_DELETED', chat.length);
+    else h.emit('MESSAGE_SWIPED', draftIndex);
+    h.emit('MESSAGE_UPDATED', draftIndex);
+    if (!stopped) {
+      message.swipes.shift();
+      message.swipe_id = message.extra.auto_rewrite_revision.rewrittenSwipe = 0;
+      h.emit('MESSAGE_SWIPE_DELETED', { messageId: draftIndex, swipeId: 0, newSwipeId: 0 });
+    }
+    pending = null;
+    if (!stopped) h.emit('auto-rewrite-studio:rewrite-saved', { chat, messageId: draftIndex, message, swipeId: 0, revisionId });
+    await waitFor(() => h.foundationRuntime.getPendingCandidate()?.canonicalContent === message.mes);
+    assert.equal(h.foundationRuntime.getReachable().rootRevision, priorRevision, 'Studio saves only refresh the pending floor');
+    assert.equal(h.calls.length, 0, 'temporary events cannot start model work');
+
+    chat.push(user('real continuation'));
+    h.emit('MESSAGE_SENT', draftIndex + 1);
+    await waitFor(() => h.runtime.getState().rememberedCount === 2 && !h.runtime.getState().activeAutoMemory);
+    assert.equal(h.foundationRuntime.getReachable().floors.at(-1).content.canonicalContent, message.mes);
+    assert.deepEqual(h.calls.map(call => call.systemPrompt), [EXTRACTOR_SYSTEM_PROMPT, CSE_SYSTEM_PROMPT]);
+  });
+});
+
 test('实际聚合记忆状态进入自动隐藏时按来源楼覆盖并在批次内部保留最近正文', async () => {
   const h = harness({ modernAnchors: true, readOnlyLifecycle: true,
     initialChat: Array.from({ length: 12 }, (_, index) => [assistant(`剧情段落 ${index + 1}`), user(`确认 ${index + 1}`)]).flat(),
     utility: options => JSON.parse(options.taskMessages[0].content).task === 'extractFloorSemantics'
-      ? { jsonData: { summary: '已记录的剧情摘要。' } } : { jsonData: { noMaterialChange: true } },
+      ? { jsonData: { summary: '已记录的剧情摘要。' } } : { jsonData: reviewedCsePacket(options) },
   });
   h.context.chatMetadata.integrity = 'offline-full-chat';
   assert.equal((await h.foundationRuntime.reconcile('autoHideSeed')).status, 'ready');
@@ -1046,7 +1296,7 @@ test('等待诊断边界普通单楼摘要已提交后只等CSE，摘要完成�
     const request = JSON.parse(JSON.parse(options.body).messages.at(-1).content);
     const reply = value => ({ choices: [{ message: { content: JSON.stringify(value) }, finish_reason: 'stop' }] });
     return { ok: true, json: () => request.task === 'extractFloorSemantics' ? Promise.resolve(reply({ summary: '已保存摘要' }))
-      : new Promise(resolve => { release = () => resolve(reply({ noMaterialChange: true })); started(); }) };
+      : new Promise(resolve => { release = () => resolve(reply(reviewedCsePacket(request))); started(); }) };
   } });
   const h = harness({ initialChat: [assistant('普通单楼'), user('稳定')], utility: options => client.generateTask({ ...options,
     config: { url: 'https://offline.test', key: 'PRIVATE', model: 'PRIVATE', timeoutSec: 5 } }) });
@@ -1070,7 +1320,7 @@ test('等待诊断真实摘要CSE并发各有owner，暂停留阶段且新轮不
     }) };
     if (request.task !== 'extractFloorSemantics' && content === '等待楼2' && holdCse) return { ok: true, status: 200,
       headers: { get: () => 'text/event-stream' }, body: { getReader: () => ({ read: () => { cseStarted(); return new Promise(() => {}); }, cancel() {}, releaseLock() {} }) } };
-    return response(request.task === 'extractFloorSemantics' ? { summary: `${content}摘要` } : { noMaterialChange: true });
+    return response(request.task === 'extractFloorSemantics' ? { summary: `${content}摘要` } : reviewedCsePacket(request));
   } });
   const route = { kind: 'independent', source: 'test', config: { url: 'https://offline.test', key: 'PRIVATE_WAIT', model: 'PRIVATE_WAIT', timeoutSec: 5, stream: true } };
   const router = createTaskRouter({ resolver: { resolve: () => route, resolveUtility: () => route }, compactClient: client });
@@ -1095,6 +1345,136 @@ test('等待诊断真实摘要CSE并发各有owner，暂停留阶段且新轮不
   assert.equal(fresh.outcome, 'running'); assert.equal(fresh.attempts, 1); assert.equal(fresh.lastAttemptError, null);
   releaseSummary(); await next;
   assert.equal(h.runtime.getState().extractorRequest.outcome, 'completed');
+});
+
+test('正文未识别在正常投影可见且合并提醒一次，规则修正消退后可再次反馈', async () => {
+  let keepTags = 'content';
+  const notices = [];
+  const h = harness({ modernAnchors: true, readOnlyLifecycle: true,
+    initialChat: [assistant('<story>私密失败原文</story>'), user('确认'), assistant('<content>健康正文</content>'), user('确认健康')],
+    sanitizerOptions: () => ({ keepTags }), notifyUser: value => notices.push(value) });
+  await h.runtime.start();
+  assert.equal(h.runtime.getState().chatId, null, '无root开局仍按已提供的QQJ身份投影问题');
+  assert.equal(h.runtime.getState().contentIssuesChatId, CHAT);
+  assert.deepEqual(h.runtime.getState().contentIssues.map(issue => issue.messageIndex), [0]);
+  assert.equal(notices.length, 1);
+  assert.equal(notices[0].action, 'openMemory');
+  assert.match(notices[0].text, /第 0 楼.*正文未识别.*包裹符/);
+  assert.doesNotMatch(notices[0].text, /私密失败原文/);
+  await h.runtime.refreshStatus();
+  h.context.chat.push(assistant('健康尾楼'), user('确认尾楼'));
+  await h.runtime.refreshStatus();
+  assert.equal(notices.length, 1, '同组问题及健康尾部增长不重复提醒');
+  keepTags = 'content,story'; await h.runtime.refreshStatus();
+  assert.deepEqual(h.runtime.getState().contentIssues, []);
+  keepTags = 'content'; await h.runtime.refreshStatus();
+  assert.equal(notices.length, 2, '修正后再次改坏可提醒');
+  assert.equal(h.calls.length, 0, '识别反馈不初始化记忆或调用模型');
+});
+
+test('正文未识别流式尾楼结束后立即提醒，生成中只保留历史坏楼', async () => {
+  const notices = [];
+  const h = harness({ modernAnchors: true, readOnlyLifecycle: true,
+    initialChat: [assistant('<story>历史坏楼</story>'), user('确认历史')], notifyUser: value => notices.push(value) });
+  await h.runtime.start(); notices.length = 0;
+  h.emit('GENERATION_STARTED', 'normal', {}, false);
+  h.context.chat.push(assistant('<story>流式尾楼</story>'));
+  h.emit('MESSAGE_RECEIVED', 2);
+  await waitFor(() => h.foundationRuntime.getState().contentIssues?.length === 2, '最后消息应沿原扫描投影诊断');
+  assert.deepEqual(h.runtime.getState().contentIssues.map(issue => issue.messageIndex), [0]);
+  assert.equal(notices.length, 0, '生成中不弹警告');
+  h.emit('GENERATION_ENDED');
+  await waitFor(() => notices.length === 1, '生成结束应立即提醒，无须再发USER');
+  assert.deepEqual(h.runtime.getState().contentIssues.map(issue => issue.messageIndex), [0, 2]);
+  assert.equal(h.calls.length, 0);
+  assert.match(notices[0].text, /第 0、2 楼/);
+});
+
+test('正文未识别通知失败或插件关闭不影响健康投影，切聊清除旧问题', async () => {
+  const notices = [];
+  const h = harness({ modernAnchors: true, readOnlyLifecycle: true, initialChat: [assistant('<story>坏正文</story>')],
+    notifyUser: value => { notices.push(value); throw new Error('toast unavailable'); } });
+  await h.runtime.start();
+  assert.equal(notices.length, 1);
+  assert.equal(h.runtime.getState().contentIssues.length, 1);
+  h.setEnabled(false); h.context.chat[0].mes = '<story>改变的坏正文</story>'; h.context.chat[0].swipes = [h.context.chat[0].mes];
+  await h.runtime.refreshStatus(); assert.equal(notices.length, 1);
+  h.setEnabled(true);
+  h.context.chatId = 'healthy-chat'; h.context.chatMetadata.qianqianjie.chatId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+  h.context.chat = [assistant('健康正文'), user('确认健康')]; h.emit('CHAT_CHANGED');
+  await h.runtime.refreshStatus();
+  assert.deepEqual(h.runtime.getState().contentIssues, []);
+  assert.equal(notices.length, 1);
+  assert.equal(h.calls.length, 0);
+});
+
+test('正文未识别流式暂态被健康最终正文替代时不误报', async () => {
+  const notices = [];
+  const h = harness({ modernAnchors: true, readOnlyLifecycle: true, initialChat: [user('开始')], notifyUser: value => notices.push(value) });
+  await h.runtime.start(); h.emit('GENERATION_STARTED', 'normal', {}, false);
+  h.context.chat.push(assistant('<story>尚未完结</story>')); h.emit('MESSAGE_RECEIVED', 1);
+  await waitFor(() => h.foundationRuntime.getState().contentIssues?.length === 1);
+  h.context.chat[1].mes = '<content>健康最终正文</content>'; h.context.chat[1].swipes = [h.context.chat[1].mes];
+  h.emit('MESSAGE_RECEIVED', 1); h.emit('GENERATION_ENDED');
+  await waitFor(() => h.foundationRuntime.getState().contentIssues?.length === 0);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(h.runtime.getState().contentIssues, []);
+  assert.equal(notices.length, 0);
+});
+
+test('正文未识别反馈不为健康重复扫描派生memory通知，无身份切聊仍独立提醒', async () => {
+  const notices = [];
+  const h = harness({ modernAnchors: true, readOnlyLifecycle: true, initialChat: [assistant('健康正文'), user('确认')], notifyUser: value => notices.push(value) });
+  await h.runtime.start(); let updates = 0;
+  const release = h.runtime.subscribe(() => { updates += 1; });
+  await h.foundationRuntime.inspect('unchanged', { allowCached: true });
+  release(); assert.equal(updates, 0, '相同健康投影不增加memory派生通知');
+  delete h.context.chatMetadata.qianqianjie; h.context.chat = [assistant('<story>同样坏正文</story>')];
+  h.emit('CHAT_CHANGED'); await h.runtime.refreshStatus();
+  assert.equal(notices.length, 1);
+  h.context.chatId = 'another-unprepared-chat'; h.emit('CHAT_CHANGED'); await h.runtime.refreshStatus();
+  assert.equal(notices.length, 2, '无QQJ身份的两个聊天各自提醒');
+});
+
+test('正文未识别END先于宿主外层空闲时延后结算已扫描反馈，不重扫历史', async () => {
+  let generating = false, historyReads = 0;
+  const historical = assistant('健康历史');
+  Object.defineProperty(historical, 'swipes', { get() { historyReads += 1; return ['健康历史']; } });
+  const notices = [];
+  const h = harness({ modernAnchors: true, readOnlyLifecycle: true, initialChat: [historical, user('确认历史')],
+    readMainGenerationState: () => generating, notifyUser: value => notices.push(value) });
+  await h.runtime.start(); generating = true; h.emit('GENERATION_STARTED', 'normal', {}, false);
+  h.context.chat.push(assistant('<story>完整但未识别的尾楼</story>')); h.emit('MESSAGE_RECEIVED', 2);
+  await waitFor(() => h.foundationRuntime.getState().contentIssues?.length === 1 && !h.foundationRuntime.getActivityState().busy);
+  historyReads = 0; h.emit('GENERATION_ENDED'); await Promise.resolve();
+  assert.deepEqual(h.runtime.getState().contentIssues, []); assert.equal(notices.length, 0);
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(notices.length, 0, '内层END后宿主仍生成时继续等待，不提前报错');
+  generating = false;
+  await new Promise(resolve => setTimeout(resolve, 35));
+  assert.deepEqual(h.runtime.getState().contentIssues.map(issue => issue.messageIndex), [2]);
+  assert.equal(notices.length, 1, '宿主外层返回后，无下一条USER也应提醒');
+  assert.equal(historyReads, 0, 'END只消费已扫描metadata，不重新遍历历史正文');
+});
+
+test('正文未识别保留marker对应已存摘要与编号，大批旧坏楼只合并一次提醒', async () => {
+  let keepTags = 'story';
+  const h = harness({ modernAnchors: true, readOnlyLifecycle: true, initialChat: [assistant('<story>真实保存正文</story>'), user('确认')], sanitizerOptions: () => ({ keepTags }) });
+  await h.foundationRuntime.reconcile('seed'); await h.runtime.start(); await h.runtime.extractNext();
+  const before = await h.store.readReachable({ mode: 'runtime' }), calls = h.calls.length;
+  h.context.chat[0].extra = { qianqianjie_floor: { schemaVersion: 1, chatId: CHAT, floorId: before.floors[0].id } };
+  keepTags = 'content'; const state = await h.runtime.refreshStatus();
+  assert.deepEqual(state.contentIssues.map(issue => issue.messageIndex), [0]);
+  assert.equal(state.floors.length, 1);
+  assert.equal(state.floors[0].summary, before.floorMemories[0].summary.aiText);
+  assert.deepEqual((await h.store.readReachable({ mode: 'runtime' })).floorMemories, before.floorMemories);
+  assert.equal(h.calls.length, calls, '清洗反馈不重新调用摘要或人物模型');
+  const notices = [];
+  const many = harness({ modernAnchors: true, readOnlyLifecycle: true, initialChat: Array.from({ length: 8 }, () => assistant('<story>旧坏楼私文</story>')), notifyUser: value => notices.push(value) });
+  await many.runtime.start();
+  assert.equal(many.runtime.getState().contentIssues.length, 8);
+  assert.equal(notices.length, 1);
+  assert.match(notices[0].text, /等 8 楼/); assert.doesNotMatch(notices[0].text, /旧坏楼私文/);
 });
 
 test('等待诊断outer超时重试共享budget，第二次取消不覆盖先前timeout', async () => {
@@ -1145,7 +1525,7 @@ test('四十楼历史流水在30楼等待后正常与Abort及旧paused恢复失�
     const active = { summary: 0, cse: 0 }, max = { summary: 0, cse: 0 }, batchSizes = [];
     const controlled = (options, kind) => {
       let resolve, reject;
-      const control = { signal: options.signal, settled: false,
+      const control = { options, signal: options.signal, settled: false,
         resolve: value => resolve(value), reject: error => reject(error) };
       const promise = new Promise((yes, no) => { resolve = yes; reject = no; });
       const abort = () => reject(new DOMException('offline operation cancelled', 'AbortError'));
@@ -1168,7 +1548,7 @@ test('四十楼历史流水在30楼等待后正常与Abort及旧paused恢复失�
           }
           cses += 1;
           if (cses === 3) return await controlled(options, kind);
-          return { jsonData: { noMaterialChange: true } };
+          return { jsonData: reviewedCsePacket(options) };
         } finally { active[kind] -= 1; }
       } });
     await h.runtime.start();
@@ -1192,7 +1572,7 @@ test('四十楼历史流水在30楼等待后正常与Abort及旧paused恢复失�
     h.runtime.setIdentityProjection({});
     h.runtime.setIdentityProjection({});
     assert.equal(summaryPending.signal.aborted, false, '等价身份投影本身不取消正在进行的摘要');
-    csePending.resolve({ jsonData: { noMaterialChange: true } });
+    csePending.resolve({ jsonData: reviewedCsePacket(csePending.options) });
     await waitFor(() => active.cse === 0 && !h.runtime.getState().activeCse, '真实CSE3没有自然收尾');
     assert.equal(summaryPending.signal.aborted, false, '并行CSE正常提交不取消摘要4');
     let pausedSeed = null;
@@ -1253,7 +1633,7 @@ test('高楼压缩把 23 个连续 AI 楼按 10/10/3 写成三份记忆并各分
           { text: '共同原句', sourceFloorKey: 'floor-2', why: '跨楼同句二' },
         ] } : {}) } };
       }
-      return { jsonData: { noMaterialChange: true } };
+      return { jsonData: reviewedCsePacket(options) };
     },
   });
   await h.runtime.start();
@@ -1310,7 +1690,7 @@ test('聚合旧摘要在清洗范围变化但原文未变时刷新恢复并给�
     persistAnchors: async () => {},
     utility: options => JSON.parse(options.taskMessages[0].content).task === 'extractFloorSemantics'
       ? { jsonData: { summary: '十楼聚合摘要' } }
-      : { jsonData: { noMaterialChange: true } },
+      : { jsonData: reviewedCsePacket(options) },
   });
   await seed.runtime.start();
   await seed.runtime.startHistoricalRebuild({ aggregate: true });
@@ -1360,7 +1740,7 @@ test('历史同版本循环复用已同步图，每份新摘要仍各执行一�
     automation: { enabled: false, batchSize: 1 },
     utility: options => JSON.parse(options.taskMessages[0].content).task === 'extractFloorSemantics'
       ? { jsonData: { summary: '同版本批摘要' } }
-      : { jsonData: { noMaterialChange: true } },
+      : { jsonData: reviewedCsePacket(options) },
   });
   await h.runtime.start();
   const anchorsAfterStart = anchorSyncs;
@@ -1390,12 +1770,11 @@ test('同版本但挂标同步未恢复时拒绝快路，完整同步成功后�
         if (h.calls.length > 1) assert.ok(anchorSyncs >= 2, '下一摘要发出前必须先重试同版本失败的同步');
         return { jsonData: { summary: '同步健康后摘要' } };
       }
-      return { jsonData: { noMaterialChange: true } };
+      return { jsonData: reviewedCsePacket(options) };
     },
   });
   await h.runtime.start();
-  const first = h.runtime.getState().floors[0];
-  await h.runtime.extractFloor(first.floorId, { analyzeState: false });
+  await h.runtime.extractNext();
   assert.equal(h.runtime.getState().lastExtractorError?.phase, 'anchor');
   await h.runtime.startHistoricalRebuild();
   await waitFor(() => registeredGraphCaughtUp(h.runtime.getState()) && !h.runtime.getState().memoryWorkBusy);
@@ -1437,14 +1816,14 @@ test('旧单楼 CSE 悬挂时高楼摘要仍连续保存，较早 CSE 不读取�
         const response = await new Promise(resolve => {
           releaseOldCse = () => {
             oldCseReleased = true;
-            resolve({ jsonData: { noMaterialChange: true } });
+            resolve({ jsonData: reviewedCsePacket(options) });
           };
         });
         cseInFlight -= 1;
         return response;
       }
       cseInFlight -= 1;
-      return { jsonData: { noMaterialChange: true } };
+      return { jsonData: reviewedCsePacket(options) };
     },
   });
   await h.runtime.start();
@@ -1479,7 +1858,7 @@ test('旧单楼 CSE 悬挂时高楼摘要仍连续保存，较早 CSE 不读取�
   assert.ok(graph.floorMemories.some(memory => memory.summary?.aiText === '并行第二批摘要'));
 });
 
-test('普通历史 CSE 在途失败时合并新摘要唤醒额度，仍从原楼单路按序接续', async () => {
+test('普通历史 CSE 在途失败后本批保旧，用户继续从原楼单路接续', async () => {
   let releaseDebt;
   let debtStartedResolve;
   let holdDebt = true;
@@ -1504,7 +1883,7 @@ test('普通历史 CSE 在途失败时合并新摘要唤醒额度，仍从原楼
         throw new Error('模拟在途欠账 CSE 失败');
       }
       cseInFlight -= 1;
-      return { jsonData: { noMaterialChange: true } };
+      return { jsonData: reviewedCsePacket(options) };
     },
   });
   await h.runtime.start();
@@ -1518,13 +1897,16 @@ test('普通历史 CSE 在途失败时合并新摘要唤醒额度，仍从原楼
   assert.equal(cseInFlight, 1);
   releaseDebt();
   await rebuilding;
+  await waitFor(() => h.runtime.getState().lastAutoMemory?.status === 'partial' && !h.runtime.getState().memoryWorkBusy);
+  assert.deepEqual(cseContents, ['基线楼', '欠账楼', '新摘要甲', '新摘要乙'], '本批失败楼不重复，其他健康楼继续');
+  await h.runtime.startHistoricalRebuild();
   await waitFor(() => registeredGraphCaughtUp(h.runtime.getState()) && !h.runtime.getState().memoryWorkBusy);
-  assert.deepEqual(cseContents, ['基线楼', '欠账楼', '欠账楼', '新摘要甲', '新摘要乙'],
-    '失败后必须先重试原欠账楼，成功后才能处理后楼');
+  assert.deepEqual(cseContents, ['基线楼', '欠账楼', '新摘要甲', '新摘要乙', '欠账楼'],
+    '用户继续只补原失败楼，不重复健康后楼');
   assert.equal(maxCseInFlight, 1, '摘要提交期间也只能有一条 CSE 请求在途');
 });
 
-test('CSE 前置读取在途报错不吞掉同期新摘要额度，并从同一欠账楼恢复', async () => {
+test('CSE 前置读取在途报错保已存摘要，本批停止并由用户继续原欠账楼', async () => {
   let enableArm = false;
   let refreshCalls = 0;
   let holdRootRead = false;
@@ -1546,7 +1928,7 @@ test('CSE 前置读取在途报错不吞掉同期新摘要额度，并从同一�
       const request = JSON.parse(options.taskMessages[0].content);
       if (request.task === 'extractFloorSemantics') return { jsonData: { summary: `摘要-${request.payload.canonicalContent}` } };
       cseContents.push(request.payload.canonicalContent);
-      return { jsonData: { noMaterialChange: true } };
+      return { jsonData: reviewedCsePacket(options) };
     },
   });
   await h.runtime.start();
@@ -1568,7 +1950,15 @@ test('CSE 前置读取在途报错不吞掉同期新摘要额度，并从同一�
   await waitFor(() => h.runtime.getState().rememberedCount === 4);
   releaseRead();
   await rebuilding;
+  await waitFor(() => !h.runtime.getState().memoryWorkBusy);
+  assert.equal(h.runtime.getState().rememberedCount, 4);
+  assert.equal(h.runtime.getState().lastAutoMemory.status, 'partial');
+  assert.equal(registeredGraphCaughtUp(h.runtime.getState()), false);
+  assert.deepEqual(cseContents, ['同步基线'], '本批核心读取失败后停止人物派发');
+  const summaryCalls = h.calls.filter(call => call.systemPrompt === EXTRACTOR_SYSTEM_PROMPT).length;
+  await h.runtime.startHistoricalRebuild();
   await waitFor(() => registeredGraphCaughtUp(h.runtime.getState()) && !h.runtime.getState().memoryWorkBusy);
+  assert.equal(h.calls.filter(call => call.systemPrompt === EXTRACTOR_SYSTEM_PROMPT).length, summaryCalls, '新批继续只补人物欠账');
   assert.equal(readFailures, 1);
   assert.deepEqual(cseContents, ['同步基线', '同步欠账', '同步新甲', '同步新乙'],
     '前置读取失败本身不发模型请求，恢复后仍从原欠账楼开始且不重复成功楼');
@@ -1582,7 +1972,7 @@ test('删除压缩批内成员会回退到该批之前，丢弃本批与后续�
     automation: { enabled: false, batchSize: 1 },
     utility: options => JSON.parse(options.taskMessages[0].content).task === 'extractFloorSemantics'
       ? { jsonData: { summary: '范围摘要' } }
-      : { jsonData: { noMaterialChange: true } },
+      : { jsonData: reviewedCsePacket(options) },
   });
   h.context.chatMetadata.integrity = 'complete';
   await h.runtime.start();
@@ -1609,7 +1999,7 @@ test('删除压缩批成员会保留其后的普通单楼摘要，但清掉破�
     automation: { enabled: false, batchSize: 1 },
     utility: options => JSON.parse(options.taskMessages[0].content).task === 'extractFloorSemantics'
       ? { jsonData: { summary: '聚合后单楼摘要' } }
-      : { jsonData: { noMaterialChange: true } },
+      : { jsonData: reviewedCsePacket(options) },
   });
   h.context.chatMetadata.integrity = 'complete';
   await h.runtime.start();
@@ -1632,7 +2022,7 @@ test('删除压缩批成员会保留其后的普通单楼摘要，但清掉破�
   assert.equal(after.stateDeltas.length, 0, '从破损聚合起的全部 CSE 都必须清除，包括后续普通单楼 CSE');
 });
 
-test('高楼压缩首批 CSE 失败后由下一份摘要唤醒同楼并自动按序追平', async () => {
+test('高楼压缩首批 CSE 失败保摘要，用户继续再按序补齐', async () => {
   let failCse = true;
   let extractorCalls = 0, cseCalls = 0;
   const h = harness({
@@ -1644,14 +2034,17 @@ test('高楼压缩首批 CSE 失败后由下一份摘要唤醒同楼并自动按
       if (task === 'extractFloorSemantics') { extractorCalls += 1; return { jsonData: { summary: '已保存的范围摘要' } }; }
       cseCalls += 1;
       if (failCse) { failCse = false; throw new Error('模拟批末 CSE 失败'); }
-      return { jsonData: { noMaterialChange: true } };
+      return { jsonData: reviewedCsePacket(options) };
     },
   });
   await h.runtime.start();
   await h.runtime.startHistoricalRebuild({ aggregate: true });
+  await waitFor(() => h.runtime.getState().lastAutoMemory?.status === 'partial' && !h.runtime.getState().memoryWorkBusy);
+  assert.deepEqual([h.runtime.getState().rememberedCount, extractorCalls, cseCalls], [20, 2, 2]);
+  await h.runtime.startHistoricalRebuild({ aggregate: true });
   await waitFor(() => registeredGraphCaughtUp(h.runtime.getState()));
   assert.deepEqual([h.runtime.getState().rememberedCount, extractorCalls, cseCalls], [20, 2, 3],
-    '每份压缩摘要只提供一次机会，第二批提交应先重试第一批再处理第二批');
+    '用户继续不重提两份摘要，只补失败的CSE');
   assert.equal((await h.store.readReachable({ mode: 'runtime' })).stateDeltas.length, 2);
   await h.runtime.refreshStatus();
   await new Promise(resolve => setTimeout(resolve, 20));
@@ -1665,7 +2058,7 @@ test('高楼压缩摘要失败时整批不产生部分记忆并立即暂停', as
     automation: { enabled: false, batchSize: 1 },
     utility: options => {
       if (JSON.parse(options.taskMessages[0].content).task === 'extractFloorSemantics') throw new Error('模拟整批摘要失败');
-      return { jsonData: { noMaterialChange: true } };
+      return { jsonData: reviewedCsePacket(options) };
     },
   });
   await h.runtime.start();
@@ -1686,7 +2079,7 @@ test('压缩范围重提在途时编辑非末楼成员会拒绝迟到结果', as
     automation: { enabled: false, batchSize: 1 },
     utility: options => {
       const task = JSON.parse(options.taskMessages[0].content).task;
-      if (task !== 'extractFloorSemantics') return { jsonData: { noMaterialChange: true } };
+      if (task !== 'extractFloorSemantics') return { jsonData: reviewedCsePacket(options) };
       if (!holdReextract) return { jsonData: { summary: '原范围摘要' } };
       signal = options.signal; startedResolve();
       return new Promise(resolve => { release = () => resolve({ jsonData: { summary: '不得写入的迟到范围摘要' } }); });
@@ -1721,7 +2114,7 @@ test('已有单楼会截断高楼压缩分组，混合档续跑不覆盖也不�
         sourceBatchSizes.push(request.payload.sourceFloors?.length ?? 1);
         return { jsonData: { summary: `混合摘要 ${sourceBatchSizes.length}` } };
       }
-      return { jsonData: { noMaterialChange: true } };
+      return { jsonData: reviewedCsePacket(options) };
     },
   });
   await h.runtime.start();
@@ -1776,7 +2169,7 @@ async function seedContinuousSummaryTail(debtCount, { coreRecordCache = null, in
       ? { jsonData: { summary: `摘要-${JSON.parse(options.taskMessages[0].content).payload.canonicalContent}`, ...(includeCse ? { people: [{ name: '裴晚生' }] } : {}) } }
       : { jsonData: includeCse
         ? { subjects: JSON.parse(options.taskMessages[0].content).payload.trackedSubjects.map(subject => ({ subject: subject.name, situational: [{ text: '中性持续状态', reason: '中性测试事件', visibility: 'observable' }] })) }
-        : { noMaterialChange: true } },
+        : reviewedCsePacket(options) },
   });
   await seed.runtime.start();
   await seed.runtime.startHistoricalRebuild();
@@ -1809,6 +2202,57 @@ async function direct(response, { content = '裴晚生提醒你带伞。', entit
   const envelope = await createExtractorEnvelope({ batchId, chatId: CHAT, narrativeGeneration: GENERATION, checkpointId: null, floor, entities, userIdentity, sourceUserInputSnapshot, storyClock, previousFloorContext, placeWorldbookSources });
   return normalizeExtractorResponse({ response, finishReason, envelope, floor, existingEntities: entities, now: NOW, preservedSummary, expectedScope: envelope.scope });
 }
+
+test('普通空间ownershipChanged贯穿Core改回祖先与撤销，旧边ID绑定且非显式空父隔离', async () => {
+  const entities=[precisionPlace(701,'主楼'),precisionPlace(702,'三楼'),precisionPlace(703,'客房')];
+  const content='先前三楼归属记错了，客房直接属于主楼。',floor={id:'11111111-1111-4111-8111-111111111111',chatId:CHAT,narrativeGeneration:GENERATION,assistantSeq:2,content:{canonicalContent:content}};
+  const originalEnvelope=await createExtractorEnvelope({batchId:'33333333-3333-4333-8333-333333333333',chatId:CHAT,narrativeGeneration:GENERATION,checkpointId:null,floor,entities,userIdentity:null});
+  const key=id=>originalEnvelope.scope.placeCatalogBindings.find(x=>x.entityId===id).entityKey;
+  const prior={itemId:'70000000-0000-4000-8000-000000000001',placeEntityId:entities[2].id,parentEntityId:entities[1].id};
+  const env={...originalEnvelope,scope:{...originalEnvelope.scope,parentEntityIdsByPlaceId:new Map([[entities[2].id,new Set([entities[1].id])],[entities[1].id,new Set([entities[0].id])]]),placeParentFactBindings:[prior]}};
+  const ev={source:'canonicalContent',sourceFloorKey:env.request.payload.sourceFloorKey,exactQuote:content};
+  for(const parentPlaceKey of ['place-mention-2',null]){
+    const response={summary:content,spatialFacts:{places:[{key:'place-mention-1',name:'客房',identity:'existing',sameAsPlaceKey:key(entities[2].id),identityChange:'ownershipChanged',...ev},{key:'place-mention-2',name:'主楼',identity:'existing',sameAsPlaceKey:key(entities[0].id),...ev}],containments:[{placeKey:'place-mention-1',parentPlaceKey,...ev}],positions:[]}};
+    const compiled=await normalizeExtractorResponse({response,envelope:env,floor,existingEntities:entities,now:NOW,expectedScope:env.scope});
+    assert.deepEqual(compiled.isolated,[]);const fact=compiled.memory.spatialFacts.containments[0];assert.ok(fact);
+    assert.equal(fact.parentEntityId,parentPlaceKey?entities[0].id:null);assert.equal(fact.identityChange,'ownershipChanged');assert.deepEqual(fact.replacesItemIds,[prior.itemId]);
+    assert.doesNotThrow(()=>validateFloorMemory(compiled.memory,{expectedChatId:CHAT}));
+    if(parentPlaceKey===null){delete response.spatialFacts.places[0].identityChange;const bad=await normalizeExtractorResponse({response,envelope:env,floor,existingEntities:entities,now:NOW,expectedScope:env.scope});assert.ok(bad.isolated.length);assert.equal(bad.memory.spatialFacts?.containments?.length??0,0);}
+  }
+});
+
+test('空间证据复用已有floorKey别名与唯一引文定位，不因重复前门隔离合法父边',async()=>{
+ const content='林岚进入甲楼三楼的客房，客房内有书桌。';
+ for(const hint of [{floorKey:'floor-1'},{}]){
+  const ev={source:'canonicalContent',exactQuote:content,...hint};
+  const result=await direct({summary:'林岚进入客房。',people:[{name:'林岚',entityKind:'individual'}],spatialFacts:{
+   places:['甲楼','三楼','客房'].map((name,i)=>({key:`place-mention-${i+1}`,name,identity:'new',...ev})),
+   containments:[{placeKey:'place-mention-3',parentPlaceKey:'place-mention-2',...ev},{placeKey:'place-mention-2',parentPlaceKey:'place-mention-1',...ev}],
+   positions:[{subject:'林岚',placeKey:'place-mention-3',status:'confirmed',...ev}],
+   features:[{key:'feature-1',placeKey:'place-mention-3',kind:'stable',text:'客房内有书桌。',replacesKeys:[],...ev}],
+  }},{content});
+  assert.equal(result.memory.spatialFacts.containments.length,2);assert.equal(result.memory.spatialFacts.positions.length,1,JSON.stringify(result.isolated));
+  assert.equal(result.memory.spatialFacts.features.length,1);assert.equal(result.isolated.length,0);
+ }
+});
+
+test('空间隔离保留准确子原因，跨USER与AI或聚合重复引文不默认来源',async()=>{
+ const content='甲楼内有客房。',ev={source:'canonicalContent',sourceFloorKey:'floor-1',exactQuote:content};
+ const places=[{key:'place-mention-1',name:'甲楼',identity:'new',...ev},{key:'place-mention-2',name:'客房',identity:'new',...ev}];
+ const result=await direct({summary:'查看甲楼与客房。',spatialFacts:{places,positions:[],containments:[
+  {placeKey:'place-mention-2',...ev},
+  {placeKey:'place-mention-2',parentPlaceKey:'place-mention-99',...ev},
+  {placeKey:'place-mention-2',parentPlaceKey:'place-mention-1',source:'canonicalContent',sourceFloorKey:'floor-1',exactQuote:'原文没有这句话。'},
+ ]}},{content});
+ assert.deepEqual(result.isolated.filter(x=>x.field==='spatialFacts.containments').map(x=>x.reason),['parentPlaceKeyMissing','unknownParentPlaceKey','sourceQuoteUnlocated']);
+ const ambiguous=await direct({summary:content,spatialFacts:{places:[{key:'place-mention-1',name:'甲楼',identity:'new',exactQuote:content}],containments:[],positions:[]}},
+  {content,sourceUserInputSnapshot:{messages:[{content,messageIndex:0}]}});
+ assert.ok(ambiguous.isolated.some(x=>x.reason==='ambiguousSourceQuote'));
+ const sources=[1,2].map(n=>({floor:{id:`0000000${n}-1111-4111-8111-111111111111`,chatId:CHAT,narrativeGeneration:GENERATION,assistantSeq:n,content:{canonicalContent:content,rawFingerprint:'sha256:'+createHash('sha256').update('spatial-source-'+n).digest('hex')}}}));
+ const floor=sources[1].floor,envelope=await createExtractorEnvelope({batchId:'33333333-3333-4333-8333-333333333333',chatId:CHAT,narrativeGeneration:GENERATION,floor,sourceFloors:sources});
+ const grouped=await normalizeExtractorResponse({response:{summary:content,spatialFacts:{places:[{key:'place-mention-1',name:'甲楼',identity:'new',source:'canonicalContent',exactQuote:content}],containments:[],positions:[]}},envelope,floor,expectedScope:envelope.scope,now:NOW});
+ assert.ok(grouped.isolated.some(x=>x.reason==='ambiguousSourceQuote'));
+});
 
 test('正常结束别名：聚合semantic保十个来源楼与完整台词且仅请求一次', async () => {
   const sources = Array.from({ length: 10 }, (_, index) => ({
@@ -1859,7 +2303,7 @@ test('用户权威：明确user的普通人物sameAs键不能改投用户归属'
 test('用户权威：摘要元信息保存使用当前canonical人物并保留人工映射', async () => {
   const h = harness({ utility: options => options.systemPrompt === EXTRACTOR_SYSTEM_PROMPT
     ? { jsonData: { summary: '合成用户与同行者在场。', people: [{ name: '你', role: 'user', presence: 'present' }, { name: '同行者', presence: 'mentioned' }] } }
-    : { jsonData: { noMaterialChange: true } } });
+    : { jsonData: reviewedCsePacket(options) } });
   await h.runtime.start(); await h.runtime.extractNext();
   const state = h.runtime.getState(), floor = state.floors[0];
   const user = state.memoryEntities.find(entity => entity.specialRole === 'user');
@@ -1970,11 +2414,11 @@ test('NPC身份简介随正式people结果按变化写入本地实体，复用�
   const runtimeHarness = harness({ sharedBackend: backend, initialChat: [assistant('裴晚生在药铺学徒。'), user('确认楼层'), assistant('下一楼提到裴晚生。'), user('确认第二楼'), assistant('尾楼。')],
     utility: options => options.systemPrompt === EXTRACTOR_SYSTEM_PROMPT
       ? { jsonData: { summary: '裴晚生在药铺学徒。', people: [{ name: '裴晚生', identityBrief: '药铺学徒。', identityBriefEvidence: briefEvidence('裴晚生在药铺学徒。') }] } }
-      : { jsonData: { noMaterialChange: true } } });
+      : { jsonData: reviewedCsePacket(options) } });
   await runtimeHarness.runtime.start();
   await runtimeHarness.runtime.extractNext();
   assert.equal(runtimeHarness.calls.filter(call => call.systemPrompt === EXTRACTOR_SYSTEM_PROMPT).length, 1, '简介随既有单次提取结果保存，不增加模型请求');
-  const cold = harness({ sharedBackend: backend, sharedContext: runtimeHarness.context, utility: () => { throw new Error('冷读不调用模型'); } });
+  const cold = harness({ sharedBackend: backend, sharedContext: runtimeHarness.context, utility: options => { throw new Error('冷读不调用模型'); } });
   await cold.runtime.start();
   const coldReachable = await cold.store.readReachable({ mode: 'runtime' });
   const savedPerson = coldReachable.entities.find(entity => entity.displayName === '裴晚生');
@@ -2013,7 +2457,7 @@ test('同楼独立新增的同名房间保留各自ID与父级并可冷读', asy
   for (const host of ['official', 'luker']) await t.test(host, async () => {
     const text = '东区公寓内有卧室。西区公寓内也有卧室。';
     const h = harness({ host, modernAnchors: true, initialChat: [user('确认住处'), assistant(text), user('继续')], utility: options => {
-      if (options.systemPrompt !== EXTRACTOR_SYSTEM_PROMPT) return { jsonData: { noMaterialChange: true } };
+      if (options.systemPrompt !== EXTRACTOR_SYSTEM_PROMPT) return { jsonData: reviewedCsePacket(options) };
       const { sourceFloorKey } = JSON.parse(options.taskMessages[0].content).payload;
       return { jsonData: { summary: text, spatialFacts: {
         places: [
@@ -2218,7 +2662,7 @@ test('生产提取可用已知地点承接简称并将地点身份与来源保�
     .concat([user('继续'), assistant('之后的日常。')]);
   const extractorRequests = [];
   const h = harness({ modernAnchors: true, readOnlyLifecycle: true, initialChat, utility: options => {
-    if (options.systemPrompt !== EXTRACTOR_SYSTEM_PROMPT) return { jsonData: { noMaterialChange: true } };
+    if (options.systemPrompt !== EXTRACTOR_SYSTEM_PROMPT) return { jsonData: reviewedCsePacket(options) };
     const request = JSON.parse(options.taskMessages[0].content);
     const payload = request.payload;
     extractorRequests.push(request);
@@ -2287,7 +2731,7 @@ test('实际顺序提取从前楼 locations 提供地点名参照，但不把泛
   const currentContent = '林岚在厨房里整理物品。';
   const h = harness({ initialChat: [user('先安排住处'), assistant(oldRawLocation), user('继续整理'), assistant(currentContent), user('确认完成'), assistant('会话继续。')],
     utility: options => {
-      if (options.systemPrompt !== EXTRACTOR_SYSTEM_PROMPT) return { jsonData: { noMaterialChange: true } };
+      if (options.systemPrompt !== EXTRACTOR_SYSTEM_PROMPT) return { jsonData: reviewedCsePacket(options) };
       const request = JSON.parse(options.taskMessages[0].content);
       extractorRequests.push(request);
       if (request.payload.canonicalContent === oldLocation) return { jsonData: {
@@ -2340,7 +2784,7 @@ test('重提保留人工摘要时不从原消息恢复已清除的地点参照',
   const rawContent = `${content}<location>东区公寓·卧室</location>`;
   const requests = [];
   const h = harness({ initialChat: [user('记录这段经过'), assistant(rawContent), user('继续')], utility: options => {
-    if (options.systemPrompt !== EXTRACTOR_SYSTEM_PROMPT) return { jsonData: { noMaterialChange: true } };
+    if (options.systemPrompt !== EXTRACTOR_SYSTEM_PROMPT) return { jsonData: reviewedCsePacket(options) };
     const request = JSON.parse(options.taskMessages[0].content);
     requests.push(request);
     return { jsonData: { summary: '林岚仍记得前往钟楼。' } };
@@ -2374,7 +2818,7 @@ test('实际提取请求用上一楼绑定地点键区分不同住处的同名�
     const h = harness({ host, modernAnchors: true, readOnlyLifecycle: true,
       initialChat: scenes.flatMap((scene, index) => [user(`确认第${index + 1}段`), assistant(scene.content)]).concat([user('继续')]),
       utility: options => {
-        if (options.systemPrompt !== EXTRACTOR_SYSTEM_PROMPT) return { jsonData: { noMaterialChange: true } };
+        if (options.systemPrompt !== EXTRACTOR_SYSTEM_PROMPT) return { jsonData: reviewedCsePacket(options) };
         const request = JSON.parse(options.taskMessages[0].content);
         extractorRequests.push(request);
         const payload = request.payload;
@@ -2482,7 +2926,7 @@ test('真实高楼聚合提取只携带首个来源楼之前的地点绑定和�
     automation: { enabled: false, batchSize: 1 },
     utility: options => {
       const request = JSON.parse(options.taskMessages[0].content);
-      if (request.task !== 'extractFloorSemantics') return { jsonData: { noMaterialChange: true } };
+      if (request.task !== 'extractFloorSemantics') return { jsonData: reviewedCsePacket(options) };
       if (request.payload.sourceFloors?.length > 1) {
         aggregateRequests.push(request);
         return { jsonData: { summary: '聚合楼摘要。' } };
@@ -2519,7 +2963,7 @@ test('真实高楼聚合提取只携带首个来源楼之前的地点绑定和�
   const cold = harness({ sharedBackend: h.backend, sharedContext: h.context, modernAnchors: true, automation: { enabled: false, batchSize: 1 }, utility: options => {
     const request = JSON.parse(options.taskMessages[0].content);
     if (request.task === 'extractFloorSemantics') return { jsonData: { summary: request.payload.canonicalContent } };
-    return { jsonData: { noMaterialChange: true } };
+    return { jsonData: reviewedCsePacket(options) };
   } });
   await cold.runtime.start();
   const coldGraph = await cold.store.readReachable({ mode: 'runtime' });
@@ -2537,7 +2981,7 @@ test('真实高楼聚合提取只携带首个来源楼之前的地点绑定和�
   const nullCold = harness({ sharedBackend: h.backend, sharedContext: h.context, modernAnchors: true, automation: { enabled: false, batchSize: 1 }, utility: options => {
     const request = JSON.parse(options.taskMessages[0].content);
     if (request.task === 'extractFloorSemantics') return { jsonData: { summary: request.payload.canonicalContent } };
-    return { jsonData: { noMaterialChange: true } };
+    return { jsonData: reviewedCsePacket(options) };
   } });
   await nullCold.runtime.start();
   const nullGraph = await nullCold.store.readReachable({ mode: 'runtime' });
@@ -2558,7 +3002,7 @@ test('地点父关系按证据楼截止，后楼更新不覆盖早楼参照', as
     initialChat: [user('确认旧馆'), assistant(firstText), user('继续一'), assistant(targetText),
       user('确认调整'), assistant(correctionText), user('继续二'), assistant(targetText), user('稳定'), assistant('后续稳定楼。')],
     utility: options => {
-      if (options.systemPrompt !== EXTRACTOR_SYSTEM_PROMPT) return { jsonData: { noMaterialChange: true } };
+      if (options.systemPrompt !== EXTRACTOR_SYSTEM_PROMPT) return { jsonData: reviewedCsePacket(options) };
       const request = JSON.parse(options.taskMessages[0].content), payload = request.payload;
       if (payload.canonicalContent === targetText) targetRequests.push(request);
       if (payload.canonicalContent === firstText) return { jsonData: { summary: firstText, people: [{ name: '林岚', role: 'user', presence: 'present' }],
@@ -2610,7 +3054,7 @@ test('空间事实与召回来源保留内部地点身份和来源楼，用户�
     user('继续三'), assistant('第三楼抵达街口。'), user('继续四'), assistant('第四楼停下来。'),
     user('继续五'), assistant('第五楼结束。'), assistant('用于确认上一楼稳定。')];
   const h = harness({ initialChat, utility: async options => {
-    if (options.systemPrompt !== EXTRACTOR_SYSTEM_PROMPT) return { jsonData: { noMaterialChange: true } };
+    if (options.systemPrompt !== EXTRACTOR_SYSTEM_PROMPT) return { jsonData: reviewedCsePacket(options) };
     const payload = JSON.parse(options.taskMessages[0].content).payload;
     if (payload.canonicalContent !== content) return { jsonData: { summary: payload.canonicalContent } };
     return { jsonData: { summary: '林岚先进入钟楼，之后离开且去向未知。', people: [{ name: '林岚', role: 'user' }], locations: [{ name: '钟楼', change: 'left', people: ['林岚'] }], spatialFacts: {
@@ -2682,7 +3126,7 @@ test('楼末位置按实际离开者保存，送别对象保留最后所见状�
   const h = harness({ initialChat: [user('继续一'), assistant(content), user('继续二'), assistant('第二楼继续。'),
     user('继续三'), assistant('第三楼继续。'), user('继续四'), assistant('第四楼继续。'), assistant('用于确认上一楼稳定。')],
   utility: async options => {
-    if (options.systemPrompt !== EXTRACTOR_SYSTEM_PROMPT) return { jsonData: { noMaterialChange: true } };
+    if (options.systemPrompt !== EXTRACTOR_SYSTEM_PROMPT) return { jsonData: reviewedCsePacket(options) };
     const payload = JSON.parse(options.taskMessages[0].content).payload;
     if (payload.canonicalContent !== content) return { jsonData: { summary: payload.canonicalContent } };
     const sourceFloorKey = payload.sourceFloorKey;
@@ -2730,7 +3174,7 @@ test('聚合空间引文保留成员楼序号且用户界面隐藏空间细节',
   ]).flat();
   const h = harness({ modernAnchors: true, initialChat, utility: options => {
     const request = JSON.parse(options.taskMessages[0].content);
-    if (request.task !== 'extractFloorSemantics') return { jsonData: { noMaterialChange: true } };
+    if (request.task !== 'extractFloorSemantics') return { jsonData: reviewedCsePacket(options) };
     const target = request.payload.sourceFloors?.find(item => item.canonicalContent.includes(sourceText));
     if (!target) return { jsonData: { summary: '连续楼被安全压缩。' } };
     return { jsonData: { summary: sourceText, spatialFacts: {
@@ -2768,7 +3212,7 @@ test('人工编辑仅在摘要、地点或人物实质变化时降级本楼空�
       ? { jsonData: { summary: '林岚走进钟楼。', people: [{ name: '林岚', role: 'user', presence: 'present' }], locations: [{ name: '钟楼', change: 'entered', people: ['林岚'] }], spatialFacts: {
         places: [{ key: 'place-mention-1', name: '钟楼', identity: 'new', exactQuote: content, source: 'canonicalContent', sourceFloorKey: JSON.parse(options.taskMessages[0].content).payload.sourceFloorKey }],
         containments: [], positions: [{ subject: '林岚', placeKey: 'place-mention-1', status: 'confirmed', exactQuote: content, source: 'canonicalContent', sourceFloorKey: JSON.parse(options.taskMessages[0].content).payload.sourceFloorKey }],
-      } } } : { jsonData: { noMaterialChange: true } } });
+      } } } : { jsonData: reviewedCsePacket(options) } });
     await h.runtime.start();
     const floor = h.runtime.getState().floors[0]; await h.runtime.extractFloor(floor.floorId, { analyzeState: false });
     assert.doesNotMatch(h.runtime.copySafeDiagnostic(floor.floorId), /东区公寓·卧室/u, '普通诊断不泄露原消息地点标签');
@@ -2859,7 +3303,7 @@ test('pinned 人工修订允许点击前未同步到存档的普通正文编辑'
   } finally { targetStore.release(); }
 });
 
-test('pinned 人工修订拒绝保存开始后真实变化的目标正文', async () => {
+test('pinned 人工修订在正文变化后仍保存原明确目标', async () => {
   let h = null;
   h = harness({ captureBusinessIdentity: () => h ? ({
     hostChatId: h.context.chatId, chatId: h.context.chatMetadata.qianqianjie.chatId,
@@ -2881,11 +3325,11 @@ test('pinned 人工修订拒绝保存开始后真实变化的目标正文', asyn
   const source = h.context.chat.find(message => !message.is_user && message.mes.includes('裴晚生提醒你带伞'));
   source.mes = '保存开始后正文发生真实变化。'; source.swipes[0] = source.mes;
   releaseRead();
-  await assert.rejects(edit, error => error.code === 'V3_MEMORY_PREFIX_CHANGED');
+  await edit;
   const targetStore = h.store.forIdentity(initial);
   try {
     const saved = await targetStore.readReachable({ mode: 'runtime' });
-    assert.equal(saved.floorMemories.find(item => item.floorId === floor.floorId).summary.userText, null);
+    assert.equal(saved.floorMemories.find(item => item.floorId === floor.floorId).summary.userText, '不能覆盖保存开始后的来源编辑。');
   } finally { targetStore.release(); }
 });
 
@@ -2989,8 +3433,9 @@ test('Extractor 输入只含浅层语义提示，不暴露作用域、UUID 或�
   assert.match(buildExtractorSystemPrompt('自定义偏好'), /普通单楼 summary 通常以 200–300 字、3–5 句为目标/u);
   assertQianshiLifecycleGuidance(buildExtractorSystemPrompt('用户自定义偏好'));
   assert.doesNotMatch(buildHighFloorExtractorSystemPrompt(), /普通单楼 summary 通常以 200–300 字、3–5 句为目标/u);
-  assert.equal(EXTRACTOR_PROMPT_VERSION, 'qqj-v3-extractor-prompt-57');
-  assert.equal(EXTRACTOR_VERSION, 'qqj-v3-extractor-prompt-57/schema-3/semantic-compiler-28');
+  assert.match(call.systemPrompt, /summary、承诺与千事description保留原有知情范围/u);
+  assert.equal(EXTRACTOR_PROMPT_VERSION, 'qqj-v3-extractor-prompt-69');
+  assert.equal(EXTRACTOR_VERSION, 'qqj-v3-extractor-prompt-69/schema-3/semantic-compiler-38');
   assert.equal(EXTRACTOR_RESPONSE_SCHEMA.properties.people.items.properties.aliases.maxItems, 20);
   assert.equal(EXTRACTOR_RESPONSE_SCHEMA.properties.people.items.properties.identityBrief.maxLength, 400);
   assert.match(EXTRACTOR_RESPONSE_SCHEMA.properties.people.items.properties.identityBrief.description, /identityBriefEvidence.*identityFacts/u);
@@ -3067,7 +3512,7 @@ test('摘要字段合同示例经生产提取、保存、冷读和召回保留�
   const example = JSON.parse(sampleLine.slice(sampleLine.indexOf('{')));
   const h = harness({ text: '林岚把钥匙交给裴晚生，裴晚生拿到钥匙。林岚仍在核对清单。两人约定：若清单确认无误，则晚上八点在钟楼会合；正文结束时尚未出发。失联向导仍未找到。', utility: options => {
     const request = JSON.parse(options.taskMessages[0].content);
-    return request.task === 'extractFloorSemantics' ? { jsonData: example } : { jsonData: { noMaterialChange: true } };
+    return request.task === 'extractFloorSemantics' ? { jsonData: example } : { jsonData: reviewedCsePacket(options) };
   } });
   await h.runtime.start();
   await h.runtime.extractNext();
@@ -3093,7 +3538,7 @@ test('摘要字段合同示例经生产提取、保存、冷读和召回保留�
   assert.equal(memory.qianshiDelta.events[2].status, 'planned');
   assert.equal(memory.qianshiDelta.events[2].description, '已约定:若清单确认无误,则晚上八点会合;篇末尚未出发');
   assert.equal(memory.qianshiDelta.events[2].scheduledTime, '晚上八点');
-  const cold = harness({ sharedBackend: h.backend, sharedContext: h.context, utility: () => { throw new Error('冷读不得调用模型'); } });
+  const cold = harness({ sharedBackend: h.backend, sharedContext: h.context, utility: options => { throw new Error('冷读不得调用模型'); } });
   const coldStored = await cold.store.readReachable({ mode: 'runtime' });
   assert.equal(coldStored.floorMemories[0].qianshiDelta.events[1].actionStatus, 'inProgress');
   assert.equal(coldStored.floorMemories[0].qianshiDelta.events[2].scheduledTime, '晚上八点');
@@ -3121,7 +3566,7 @@ test('摘要目标不成为新的硬长度门槛，合法较长摘要仍经生�
   assert.ok(summary.length > 300 && summary.length < 4000);
   const h = harness({ text: '正文中有足够证据支撑这段摘要。', utility: options => {
     const request = JSON.parse(options.taskMessages[0].content);
-    return request.task === 'extractFloorSemantics' ? { jsonData: { summary } } : { jsonData: { noMaterialChange: true } };
+    return request.task === 'extractFloorSemantics' ? { jsonData: { summary } } : { jsonData: reviewedCsePacket(options) };
   } });
   await h.runtime.start();
   await h.runtime.extractNext();
@@ -3133,7 +3578,7 @@ test('破限、摘要与 CSE 指导按任务取最新快照，设置变化不追
   const guidance = { summary: '摘要自定义第一版', cse: 'CSE 自定义第一版' };
   let processing = '  破限自定义第一版\n';
   const getterReads = { summary: 0, cse: 0, processing: 0 };
-  const transport=processingTransport({processingPrompt:()=>processing,respond:options=>{const request=JSON.parse(options.taskMessages[0].content);return request.task==='extractFloorSemantics'?{jsonData:{summary:`摘要-${request.payload.canonicalContent}`}}:{jsonData:{noMaterialChange:true}};}});
+  const transport=processingTransport({processingPrompt:()=>processing,respond:options=>{const request=JSON.parse(options.taskMessages[0].content);return request.task==='extractFloorSemantics'?{jsonData:{summary:`摘要-${request.payload.canonicalContent}`}}:{jsonData:reviewedCsePacket(options)};}});
   const h = harness({
     initialChat: [user('开始'), assistant('第一楼'), assistant('第二楼'), assistant('第三楼'), assistant('用于确认第三楼稳定。')],
     extractorPromptGuidance: () => { getterReads.summary += 1; return guidance.summary; },
@@ -3309,6 +3754,31 @@ test('模型漏 time 时只从本楼开头或明确时间栏提取时间，不�
   assert.equal(appointment.memory.chronology[0].time.sourceText, '时间未明确');
 });
 
+test('正文开头有多个钟点时仍可保存楼层摘要', async t => {
+  const text = '1112-05-25 18:00—20:00\n他出门。';
+  const summary = '他在傍晚出门。';
+  const modelTime = { sourceText: '当日傍晚', kind: 'relative', precision: 'approximate' };
+  assert.equal(inferCanonicalCurrentTime(text)?.kind, 'ambiguous');
+
+  for (const [name, time, expected] of [
+    ['保留模型给出的主线时间', [modelTime], { sourceText: '当日傍晚', kind: 'relative', precision: 'approximate' }],
+    ['模型未给时间时保存时间未明确', [], { sourceText: '时间未明确', kind: 'unknown', precision: 'unresolved' }],
+  ]) await t.test(name, async () => {
+    const h = harness({ text, utility: () => ({ jsonData: { summary, time } }) });
+    await h.runtime.start();
+    const { floorId } = h.runtime.getState().floors[0];
+    await h.runtime.extractFloor(floorId, { analyzeState: false });
+
+    const state = h.runtime.getState();
+    assert.equal(state.lastExtractorError, null, JSON.stringify(state.lastExtractorError));
+    const saved = (await h.store.readReachable({ mode: 'runtime' })).floorMemories.find(memory => memory.floorId === floorId);
+    assert.equal(saved?.summary.aiText, summary);
+    assert.equal(saved.chronology.length, 1);
+    assert.deepEqual(saved.chronology[0].time, { ...expected, normalized: null, relativeToFloorId: null });
+    assert.equal(h.calls.length, 1);
+  });
+});
+
 test('正常 load 一次投影本楼正文明确时间，面板重复 getState 不重扫聊天', async () => {
   const h = harness({ text: '当前时间：10月4日 15:30\n钟声响起。' });
   await h.runtime.start();
@@ -3400,7 +3870,7 @@ test('浅层语义按人物绑定编译 presence、typed action/info、holder �
 });
 
 test('运行时首次需要时建立唯一 user Entity，重提取不重复创建', async () => {
-  const h = harness({ utility: () => ({ jsonData: { summary: '裴晚生提醒你带伞。', people: [{ name: '你', role: 'user' }, { name: '裴晚生' }] } }) });
+  const h = harness({ utility: options => ({ jsonData: { summary: '裴晚生提醒你带伞。', people: [{ name: '你', role: 'user' }, { name: '裴晚生' }] } }) });
   let state = await h.runtime.start().then(() => h.runtime.extractNext());
   assert.equal(state.rememberedCount, 1, JSON.stringify(state.lastExtractorError));
   let root = h.backend.records.get(`chat-${CHAT}/v3-root`).data;
@@ -3439,7 +3909,7 @@ test('人工身份映射贯穿真实 memory→extractor→保存链，模型误�
     locations: [], participantNames, exactAnchors: [{ anchorId: null, carrier: '旧称甲的折页', exactText: '只告诉旧称甲的内容。', knownEntityIds: [source.id] }] });
   projection = { identityRedirectsByEntityId: { [source.id]: target.id }, deletedEntityIds: [] };
   const cold = harness({ sharedBackend: h.backend, sharedContext: h.context, identityProjectionProvider: async () => projection,
-    utility: () => { throw new Error('身份合并后的编辑冷读不应调用模型'); } });
+    utility: options => { throw new Error('身份合并后的编辑冷读不应调用模型'); } });
   await cold.runtime.start();
   cold.runtime.setIdentityProjection(projection); // 模拟宿主既有 people workspace refresh → adopt → syncIdentityProjection 接线
   const coldState = cold.runtime.getState(), mergedPerson = coldState.memoryEntities.find(entity => entity.entityId === target.id);
@@ -3545,7 +4015,7 @@ test('群体多称谓沿不可变 merged 目录复用，成员保持独立且早
   const latestStates = cold.currentStates.at(-1)?.subjects ?? [];
   assert.ok(people.every(person => latestStates.some(subject => subject.subjectEntityId === person.id && subject.situational.some(item => item.text === `${person.displayName}的独立状态`))), '两个成员必须保持各自 CSE 状态');
 
-  const reloaded = harness({ sharedBackend: h.backend, sharedContext: h.context, utility: () => { throw new Error('别名召回冷读不得调用模型'); } });
+  const reloaded = harness({ sharedBackend: h.backend, sharedContext: h.context, utility: options => { throw new Error('别名召回冷读不得调用模型'); } });
   const recallSource = await readRecallSource({ store: reloaded.store, now: () => new Date(NOW) });
   const recalledByAlias = selectRecall({ source: recallSource, queryContext: { text: '保安组最初如何守夜', latestUserText: '保安组最初如何守夜', messageCount: 1 }, contextSize: 12000 });
   const recalledByCanonical = selectRecall({ source: recallSource, queryContext: { text: '守夜人最初如何守夜', latestUserText: '守夜人最初如何守夜', messageCount: 1 }, contextSize: 12000 });
@@ -3752,7 +4222,7 @@ test('千事引用经 runtime 保存和冷读保留，分支投影保留待审/C
           qianshi: { events: [{ key: 'event-1', title: '交付旧书', description: '沈砚将旧书交给顾舟。', status: 'occurred', matter: false, people: ['沈砚', '顾舟'] }] },
         } };
       }
-      return { jsonData: { noMaterialChange: true } };
+      return { jsonData: reviewedCsePacket(options) };
     },
   });
   h.context.chatMetadata.integrity = 'complete';
@@ -3903,7 +4373,7 @@ test('多行与连续空格原句经 normalize 和真实 runtime 保存后仍可
   const normalized = await direct(response, { content, sourceUserInputSnapshot });
   assertLiteralMemory(normalized.memory);
 
-  const h = harness({ initialChat: [user(userText), assistant(content), user('稳定确认')], utility: () => ({ jsonData: response }) });
+  const h = harness({ initialChat: [user(userText), assistant(content), user('稳定确认')], utility: options => ({ jsonData: response }) });
   await h.runtime.start();
   const floorId = h.runtime.getState().floors[0].floorId;
   const state = await h.runtime.extractFloor(floorId, { analyzeState: false });
@@ -4139,7 +4609,7 @@ test('只有完全没有可用语义文本才拒绝，损坏 JSON 仍不得降�
   assert.equal((await direct(balancedMidStructureNarrative)).memory.summary.aiText, balancedMidStructureNarrative);
   const prose = await direct('裴晚生提醒用户带伞。');
   assert.equal(prose.memory.summary.aiText, '裴晚生提醒用户带伞。');
-  const h = harness({ utility: () => ({ jsonData: { summary: '' } }) });
+  const h = harness({ utility: options => ({ jsonData: { summary: '' } }) });
   const state = await h.runtime.start().then(() => h.runtime.extractNext());
   assert.equal(state.rememberedCount, 0);
   assert.equal(state.floors[0].memoryId, null);
@@ -4162,7 +4632,7 @@ test('单次提取固定源图快照，envelope 间隙替换 root 不再制造 L
       swapped = true;
       return '保持简洁';
     },
-    utility: () => {
+    utility: options => {
       assert.equal(swapped, true);
       h.foundationRuntime.getReachable().root = originalRoot;
       return { jsonData: { summary: '快照内摘要。' } };
@@ -4177,7 +4647,7 @@ test('单次提取固定源图快照，envelope 间隙替换 root 不再制造 L
 test('未保存后楼正文变化仍保留既有 floor 身份，root 守卫保持当前世代', async () => {
   const h = harness({
     initialChat: [assistant('裴晚生提醒你带伞。'), assistant('旧的第二楼。'), assistant('用于确认第二楼稳定。')],
-    utility: () => ({ jsonData: { summary: '裴晚生提醒用户带伞。', people: [{ name: '裴晚生' }, { name: '你', role: 'user' }] } }),
+    utility: options => ({ jsonData: { summary: '裴晚生提醒用户带伞。', people: [{ name: '裴晚生' }, { name: '你', role: 'user' }] } }),
   });
   await h.runtime.start();
   const before = await h.store.readReachable();
@@ -4211,7 +4681,7 @@ test('未保存后楼正文变化仍保留既有 floor 身份，root 守卫保�
 test('提取期间 root revision 实质变化按 stale 丢弃且零写入', async () => {
   let release, startedResolve;
   const started = new Promise(resolve => { startedResolve = resolve; });
-  const h = harness({ utility: () => new Promise(resolve => {
+  const h = harness({ utility: options => new Promise(resolve => {
     release = () => resolve({ jsonData: { summary: '不应提交的迟到摘要。' } });
     startedResolve();
   }) });
@@ -4253,7 +4723,7 @@ test('CAS 冲突与聊天切换守卫仍使旧结果不可达，stale extractor 
 
   let release, startedResolve;
   const started = new Promise(resolve => { startedResolve = resolve; });
-  const stale = harness({ utility: () => new Promise(resolve => { release = () => resolve({ jsonData: { summary: '迟到摘要' } }); startedResolve(); }) });
+  const stale = harness({ utility: options => new Promise(resolve => { release = () => resolve({ jsonData: { summary: '迟到摘要' } }); startedResolve(); }) });
   await stale.runtime.start();
   const pending = stale.runtime.extractNext();
   await started;
@@ -4277,7 +4747,7 @@ test('special user 部分持久化后中断不会阻塞同楼重试，后续楼�
     utility: options => {
       const request = JSON.parse(options.taskMessages.at(-1).content);
       if (request.task === 'extractFloorSemantics') return { jsonData: { summary: '裴晚生提醒用户做好准备。', people: [{ name: '裴晚生' }, { name: '你', role: 'user' }], events: [{ title: '提醒', description: '裴晚生提醒用户做好准备。' }] } };
-      return { jsonData: { noMaterialChange: true } };
+      return { jsonData: reviewedCsePacket(options) };
     },
   });
   await h.runtime.start();
@@ -4518,7 +4988,7 @@ test('CHAT_CHANGED 与 start 并发发布同版本 foundation 快照时共用后
   const graph = {
     status: 'ready', rootRevision: 1,
     root: { chatId: CHAT, narrativeGeneration: GENERATION, headCheckpointId: '33333333-3333-4333-8333-333333333333', stableBoundary: { assistantSeq: 0 } },
-    floors: [], floorMemories: [], entities: [], indexes: [], stateDeltas: [],
+    floors: [], floorMemories: [], entities: [], indexes: [], stateDeltas: [], followingReviewEventIds: [],
   };
   let foundationState = { status: 'idle' };
   let foundationListener = null;
@@ -4781,7 +5251,7 @@ test('冷启动未读完即首次 MESSAGE_SENT 时召回等待同一准备，近
     automation: { enabled: false, batchSize: 1 },
     utility: options => options.systemPrompt === EXTRACTOR_SYSTEM_PROMPT
       ? { jsonData: { summary: JSON.parse(options.taskMessages[0].content).payload.canonicalContent } }
-      : { jsonData: { noMaterialChange: true } },
+      : { jsonData: reviewedCsePacket(options) },
   });
   await seed.runtime.start();
   const seedFloors = seed.runtime.getState().floors;
@@ -4792,7 +5262,7 @@ test('冷启动未读完即首次 MESSAGE_SENT 时召回等待同一准备，近
     sharedBackend: seed.backend,
     sharedContext: seed.context,
     automation: { enabled: false, batchSize: 1 },
-    utility: () => { throw new Error('冷启动准备不得调用摘要/CSE模型'); },
+    utility: options => { throw new Error('冷启动准备不得调用摘要/CSE模型'); },
   });
   let releaseRead, markReadStarted;
   const readStarted = new Promise(resolve => { markReadStarted = resolve; });
@@ -4859,7 +5329,7 @@ test('真实 store 冷读只为召回隔离坏 CSE，摘要仍可用且 strict �
           },
         };
         const subject = request.payload.trackedSubjects[0]?.name;
-        return { jsonData: subject ? { subjects: [{ subject, situational: [{ text: '记得钟楼旧雨伞', reason: '本楼明确交付', visibility: 'observable' }] }] } : { noMaterialChange: true } };
+        return { jsonData: subject ? { subjects: [{ subject, situational: [{ text: '记得钟楼旧雨伞', reason: '本楼明确交付', visibility: 'observable' }] }] } : reviewedCsePacket(options) };
       },
     });
     await seeded.runtime.start();
@@ -4885,7 +5355,7 @@ test('真实 store 冷读只为召回隔离坏 CSE，摘要仍可用且 strict �
     modernAnchors: true,
     sharedBackend: currentCase.seeded.backend,
     sharedContext: currentCase.seeded.context,
-    utility: () => { throw new Error('坏 CSE 的只读召回不得调用模型'); },
+    utility: options => { throw new Error('坏 CSE 的只读召回不得调用模型'); },
   });
   let selectedSource = null;
   const recall = createV3RecallRuntime({
@@ -5057,7 +5527,7 @@ test('已有聊天启动、绑定、面板刷新与开启自动维护都只检�
     automation: { enabled: true, batchSize: 2 },
     utility: options => options.systemPrompt === EXTRACTOR_SYSTEM_PROMPT
       ? { jsonData: { summary: `摘要-${JSON.parse(options.taskMessages[0].content).payload.canonicalContent}` } }
-      : { jsonData: { noMaterialChange: true } },
+      : { jsonData: reviewedCsePacket(options) },
   });
   await h.runtime.start();
   await h.runtime.refreshStatus();
@@ -5097,7 +5567,7 @@ test('重建展示进度按各楼 memory/delta 独立完成计数，摘要重提
     automation: { enabled: true, batchSize: 3 },
     utility: options => options.systemPrompt === EXTRACTOR_SYSTEM_PROMPT
       ? { jsonData: { summary: `摘要-${JSON.parse(options.taskMessages[0].content).payload.canonicalContent}` } }
-      : { jsonData: { noMaterialChange: true } },
+      : { jsonData: reviewedCsePacket(options) },
   });
   const progress = [];
   const unsubscribe = h.runtime.subscribe(state => {
@@ -5305,7 +5775,7 @@ test('root 保存失败的待保存结果可跨过另一楼成功提交后继续
     '两楼各生成一次；第一楼保存重试不得产生第三次模型请求');
 });
 
-test('待保存期间首次建立共享用户身份会重新生成，不复用旧身份目录的结果', async () => {
+test('待保存期间兼容新增共享用户身份沿当前绑定承接，不重调旧摘要', async () => {
   const h = harness({ initialChat: [assistant('第一楼'), assistant('第二楼'), assistant('用于确认第二楼稳定。')] });
   await h.runtime.start();
   const [firstFloor, secondFloor] = h.runtime.getState().floors;
@@ -5322,8 +5792,8 @@ test('待保存期间首次建立共享用户身份会重新生成，不复用�
   assert.ok(h.runtime.getState().memoryEntities.some(entity => entity.specialRole === 'user'));
   const state = await h.runtime.extractFloor(firstFloor.floorId, { analyzeState: false });
   assert.equal(state.rememberedCount, 2, JSON.stringify(state.lastExtractorError));
-  assert.equal(h.calls.filter(call => call.systemPrompt === EXTRACTOR_SYSTEM_PROMPT).length, 3,
-    '首次出现共享用户会改变身份依赖，不得把不同目录下的旧模型结果当作未变化');
+  assert.equal(h.calls.filter(call => call.systemPrompt === EXTRACTOR_SYSTEM_PROMPT).length, 2,
+    '兼容增加共享用户不改变已付费正文依赖，当前身份绑定在保存时承接');
 });
 
 test('待保存期间处理提示变化会重新生成，并按新提示记录来源指纹', async () => {
@@ -5385,7 +5855,7 @@ test('单楼与下一楼从冷地基点击到 fake 请求都只准备一轮整�
         }
         return options.systemPrompt === EXTRACTOR_SYSTEM_PROMPT
           ? { jsonData: { summary: `${entry} 单轮准备摘要。` } }
-          : { jsonData: { noMaterialChange: true } };
+          : { jsonData: reviewedCsePacket(options) };
       },
     });
     await h.runtime.start();
@@ -5406,7 +5876,7 @@ test('请求前 root 变化只重备一次，最终诊断记录点击到准备�
   let requestCount = 0;
   let modesAtRequest = null;
   h = harness({ utility: options => {
-    if (options.systemPrompt !== EXTRACTOR_SYSTEM_PROMPT) return { jsonData: { noMaterialChange: true } };
+    if (options.systemPrompt !== EXTRACTOR_SYSTEM_PROMPT) return { jsonData: reviewedCsePacket(options) };
     requestCount += 1;
     modesAtRequest = [...h.readReachableModes];
     return { jsonData: { summary: 'root 重备后摘要。' } };
@@ -5440,7 +5910,7 @@ test('请求前 root 变化只重备一次，最终诊断记录点击到准备�
 test('轻 root 等待期间切聊或正文变化都会在 fake 请求前作废', async () => {
   for (const scenario of ['chat', 'content']) {
     let requestCount = 0;
-    const h = harness({ utility: () => { requestCount += 1; return { jsonData: { summary: '不应发送。' } }; } });
+    const h = harness({ utility: options => { requestCount += 1; return { jsonData: { summary: '不应发送。' } }; } });
     await h.runtime.start();
     const floorId = h.runtime.getState().floors[0].floorId;
     let armed = true;
@@ -5461,7 +5931,7 @@ test('轻 root 等待期间切聊或正文变化都会在 fake 请求前作废',
 
 test('下一楼准备完成后在 active 通知中切聊，旧 prepared 不会被新 epoch 消费', async () => {
   let requestCount = 0;
-  const h = harness({ utility: () => { requestCount += 1; return { jsonData: { summary: '不应发送的旧 prepared。' } }; } });
+  const h = harness({ utility: options => { requestCount += 1; return { jsonData: { summary: '不应发送的旧 prepared。' } }; } });
   await h.runtime.start();
   let switched = false;
   const unsubscribe = h.runtime.subscribe(state => {
@@ -5509,18 +5979,16 @@ test('摘要 prepared 记录最多四路并发，run/checkpoint 等独立写完�
 
 test('历史按钮单楼失败后继续保存独立后楼并撤销授权；刷新零调用，再次点击只补失败楼', async () => {
   let failSecond = true;
-  const automaticSummaryReceipts = [];
   const h = harness({
     initialChat: [user('开始'), assistant('历史一'), assistant('历史二'), assistant('历史三'), assistant('待确认尾楼')],
     automation: { enabled: true, batchSize: 2 },
-    onAutomaticSummaryCommitted: receipt => { automaticSummaryReceipts.push(receipt); },
     utility: options => {
       if (options.systemPrompt === EXTRACTOR_SYSTEM_PROMPT) {
         const content = JSON.parse(options.taskMessages[0].content).payload.canonicalContent;
         if (content === '历史二' && failSecond) { failSecond = false; throw new Error('模拟历史第二楼失败'); }
         return { jsonData: { summary: `摘要-${content}` } };
       }
-      return { jsonData: { noMaterialChange: true } };
+      return { jsonData: reviewedCsePacket(options) };
     },
   });
   await h.runtime.start();
@@ -5528,11 +5996,7 @@ test('历史按钮单楼失败后继续保存独立后楼并撤销授权；刷�
   assert.equal(h.runtime.getState().rebuildStatus, 'partial');
   assert.equal(h.runtime.shouldBlockMainGeneration(), false, '历史重建失败后必须立即释放主生成门禁');
   assert.equal(h.runtime.getState().rememberedCount, 2, '失败楼后的独立摘要仍应在同批保存');
-  assert.equal(automaticSummaryReceipts.length, 2, '仅两楼正式成功提交发出通知，失败楼不通知');
-  assert.ok(automaticSummaryReceipts.every(receipt => receipt.chatId === CHAT
-    && h.runtime.getState().floors.some(floor => floor.floorId === receipt.floorId && floor.memoryId === receipt.memoryId && floor.status === 'ready')),
-  '自动通知必须携带当前 ready 摘要的 chatId/floorId/memoryId');
-  assert.equal(h.calls.filter(call => call.systemPrompt === CSE_SYSTEM_PROMPT).length, 1, '人物状态只处理摘要缺口之前，失败后的独立摘要保留待后续补齐');
+  assert.equal(h.calls.filter(call => call.systemPrompt === CSE_SYSTEM_PROMPT).length, 2, '缺摘要楼隔离，前后已存摘要分别分析一次');
   const callsAtFailure = h.calls.length;
   await h.runtime.refreshAutomation();
   await h.runtime.refreshStatus();
@@ -5541,7 +6005,6 @@ test('历史按钮单楼失败后继续保存独立后楼并撤销授权；刷�
   await h.runtime.startHistoricalRebuild();
   await waitFor(() => ['caughtUp', 'waitingRealtime'].includes(h.runtime.getState().rebuildStatus));
   assert.equal(h.runtime.getState().rememberedCount, 3);
-  assert.equal(automaticSummaryReceipts.length, 3, '失败楼后续成功时才补发一次通知');
   assert.equal(h.runtime.getState().cseReady, true);
 });
 
@@ -5561,7 +6024,7 @@ test('历史按钮收到 foundation 返回错误时明确失败且零模型调�
     },
     utility: options => options.systemPrompt === EXTRACTOR_SYSTEM_PROMPT
       ? { jsonData: { summary: '恢复后摘要' } }
-      : { jsonData: { noMaterialChange: true } },
+      : { jsonData: reviewedCsePacket(options) },
   });
   await h.runtime.start();
   failNextRefresh = true;
@@ -5581,7 +6044,7 @@ test('编辑器保存后 canonical 正文相同不产生 divergence，也不调�
     automation: { enabled: true, batchSize: 2 },
     utility: options => options.systemPrompt === EXTRACTOR_SYSTEM_PROMPT
       ? { jsonData: { summary: JSON.parse(options.taskMessages[0].content).payload.canonicalContent } }
-      : { jsonData: { noMaterialChange: true } },
+      : { jsonData: reviewedCsePacket(options) },
   });
   await h.runtime.start();
   await h.runtime.startHistoricalRebuild();
@@ -5607,7 +6070,7 @@ test('同楼隐藏时间戳变化不撤销已存时间，摘要与 CSE 分别显
     initialChat: [user('继续'), assistant(stamped('15:30', '16:00')), assistant('确认上一楼稳定。')],
     utility: options => {
       if (options.systemPrompt === EXTRACTOR_SYSTEM_PROMPT) return { jsonData: { summary: '裴晚生在钟楼等待用户。', time: [{ sourceText: '错误时间', description: '不应保留' }], locations: [{ name: '钟楼', change: 'present' }], people: [{ name: '裴晚生', presence: 'present' }, { name: '你', role: 'user', presence: 'present' }] } };
-      cseInputs.push(JSON.parse(options.taskMessages[0].content)); return { jsonData: { noMaterialChange: true } };
+      cseInputs.push(JSON.parse(options.taskMessages[0].content)); return { jsonData: reviewedCsePacket(options) };
     },
   });
   await h.runtime.start(); await h.runtime.extractNext();
@@ -5646,7 +6109,7 @@ test('同楼多段故事时间逐段生成稳定 chronology，完整区间不被
     initialChat: [user('继续'), assistant(stamped), assistant('确认上一楼稳定。')],
     utility: options => options.systemPrompt === EXTRACTOR_SYSTEM_PROMPT
       ? { jsonData: { summary: '两段剧情摘要。', time: [{ sourceText: '错误时间', description: '不应保留' }] } }
-      : { jsonData: { noMaterialChange: true } },
+      : { jsonData: reviewedCsePacket(options) },
   });
   await h.runtime.start();
   const floorId = h.runtime.getState().floors[0].floorId;
@@ -5669,7 +6132,7 @@ test('同楼多段故事时间逐段生成稳定 chronology，完整区间不被
 
 test('未知星期时间戳沿提取保存保留准确区间，模型时间不能替换可靠日期钟点', async () => {
   const h = harness({ initialChat: [user('继续'), assistant('<!-- QQJ-start | date=10月30日 | weekday=未知 | time=12:45 -->原楼正文。<!-- QQJ-end | date=10月30日 | weekday=未知 | time=13:10 -->'), assistant('确认稳定。')],
-    utility: () => ({ jsonData: { summary: '原楼摘要。', time: [{ sourceText: '错误时间', description: '不应保留' }] } }) });
+    utility: options => ({ jsonData: { summary: '原楼摘要。', time: [{ sourceText: '错误时间', description: '不应保留' }] } }) });
   await h.runtime.start();
   await h.runtime.extractFloor(h.runtime.getState().floors[0].floorId, { analyzeState: false });
   const payload = JSON.parse(h.calls.find(call => call.systemPrompt === EXTRACTOR_SYSTEM_PROMPT).taskMessages[0].content).payload;
@@ -5687,7 +6150,7 @@ test('未知星期时间戳沿提取保存保留准确区间，模型时间不�
 test('单一合法 end 作为篇末时间点保存，不造起点且压过模型时间', async () => {
   const end = '<!-- QQJ-end | date=2026年5月10日 | weekday=周日 | time=18:20 -->';
   const h = harness({ initialChat: [user('继续'), assistant(`${end}本楼正文。`), assistant('确认稳定。')],
-    utility: () => ({ jsonData: { summary: '本楼摘要。', time: [{ sourceText: '不可靠的回忆时间', description: '不得覆盖' }] } }) });
+    utility: options => ({ jsonData: { summary: '本楼摘要。', time: [{ sourceText: '不可靠的回忆时间', description: '不得覆盖' }] } }) });
   await h.runtime.start();
   const floorId = h.runtime.getState().floors[0].floorId;
   await h.runtime.extractFloor(floorId, { analyzeState: false });
@@ -5710,7 +6173,7 @@ test('CSE 分析期间 pending-only 刷新不推进正式 root，假模型结果
     utility: options => {
       if (options.systemPrompt === EXTRACTOR_SYSTEM_PROMPT) return { jsonData: { summary: '稳定目标楼摘要。' } };
       markCseStarted();
-      return new Promise(resolve => { releaseCse = () => resolve({ jsonData: { noMaterialChange: true } }); });
+      return new Promise(resolve => { releaseCse = () => resolve({ jsonData: reviewedCsePacket(options) }); });
     },
   });
   await h.runtime.start();
@@ -5740,7 +6203,7 @@ test('修复前稳定指纹首次刷新只对齐一次 head，保留楼、摘要
     initialChat: [assistant('稳定正文。'), assistant('待定尾楼。')],
     utility: options => options.systemPrompt === EXTRACTOR_SYSTEM_PROMPT
       ? { jsonData: { summary: '已保存的稳定摘要。' } }
-      : { jsonData: { noMaterialChange: true } },
+      : { jsonData: reviewedCsePacket(options) },
   });
   await h.runtime.start();
   await h.runtime.extractNext();
@@ -5813,7 +6276,7 @@ test('4 楼摘要在途时 6 楼空 swipe 异步窗口不换稳定 head、不取
     ],
     automation: { enabled: true, batchSize: 1 },
     utility: options => {
-      if (options.systemPrompt !== EXTRACTOR_SYSTEM_PROMPT) return { jsonData: { noMaterialChange: true } };
+      if (options.systemPrompt !== EXTRACTOR_SYSTEM_PROMPT) return { jsonData: reviewedCsePacket(options) };
       const content = JSON.parse(options.taskMessages[0].content).payload.canonicalContent;
       if (content !== targetText) return { jsonData: { summary: `${content}摘要` } };
       targetCalls += 1;
@@ -5886,7 +6349,7 @@ test('同一尾槽连续两次合法空 swipe reroll 都不取消在途旧楼摘
       assistant(targetText), user('五楼固定用户输入。'), assistant('六楼旧版本。'),
     ],
     utility: options => {
-      if (options.systemPrompt !== EXTRACTOR_SYSTEM_PROMPT) return { jsonData: { noMaterialChange: true } };
+      if (options.systemPrompt !== EXTRACTOR_SYSTEM_PROMPT) return { jsonData: reviewedCsePacket(options) };
       const content = JSON.parse(options.taskMessages[0].content).payload.canonicalContent;
       if (content !== targetText) return { jsonData: { summary: `${content}摘要` } };
       targetCalls += 1;
@@ -5941,7 +6404,7 @@ test('尾楼手动停止、选择已有 swipe 或删除 swipe 都不取消更早
         assistant(targetText), user('五楼固定用户输入。'), assistant('六楼旧版本。'),
       ],
       utility: options => {
-        if (options.systemPrompt !== EXTRACTOR_SYSTEM_PROMPT) return { jsonData: { noMaterialChange: true } };
+        if (options.systemPrompt !== EXTRACTOR_SYSTEM_PROMPT) return { jsonData: reviewedCsePacket(options) };
         const content = JSON.parse(options.taskMessages[0].content).payload.canonicalContent;
         if (content !== targetText) return { jsonData: { summary: `${content}摘要` } };
         targetSignal = options.signal;
@@ -5992,7 +6455,7 @@ test('未稳定尾楼 swipe、停止、接收与删除事件不取消更早稳�
         if (options.systemPrompt === EXTRACTOR_SYSTEM_PROMPT) return { jsonData: { summary: '稳定楼摘要。' } };
         cseSignal = options.signal;
         markCseStarted();
-        return new Promise(resolve => { releaseCse = () => resolve({ jsonData: { noMaterialChange: true } }); });
+        return new Promise(resolve => { releaseCse = () => resolve({ jsonData: reviewedCsePacket(options) }); });
       },
     });
     await h.runtime.start();
@@ -6049,7 +6512,7 @@ test('在途 CSE 使用已保存快照，宿主正文或无实质变化事件不
         if (options.systemPrompt === EXTRACTOR_SYSTEM_PROMPT) return { jsonData: { summary: '稳定楼摘要。' } };
         cseSignal = options.signal;
         markCseStarted();
-        return new Promise(resolve => { releaseCse = () => resolve({ jsonData: { noMaterialChange: true } }); });
+        return new Promise(resolve => { releaseCse = () => resolve({ jsonData: reviewedCsePacket(options) }); });
       },
     });
     await h.runtime.start();
@@ -6096,7 +6559,7 @@ test('历史楼顺序提取只把最近已保存前楼的末段时间与摘要�
       assistant('用于确认未来楼稳定。'),
     ],
     utility: options => {
-      if (options.systemPrompt !== EXTRACTOR_SYSTEM_PROMPT) return { jsonData: { noMaterialChange: true } };
+      if (options.systemPrompt !== EXTRACTOR_SYSTEM_PROMPT) return { jsonData: reviewedCsePacket(options) };
       const request = JSON.parse(options.taskMessages[0].content);
       extractorRequests.push(request);
       return request.payload.canonicalContent.includes('宴席结束')
@@ -6142,7 +6605,7 @@ test('残缺同楼时间戳进入同次提取但不合成主线时间，前序�
     ],
     utility: options => options.systemPrompt === EXTRACTOR_SYSTEM_PROMPT
       ? { jsonData: { summary: '目标楼摘要，模型未返回时间。' } }
-      : { jsonData: { noMaterialChange: true } },
+      : { jsonData: reviewedCsePacket(options) },
   });
   await h.runtime.start();
   const target = h.runtime.getState().floors[1];
@@ -6164,6 +6627,69 @@ test('残缺同楼时间戳进入同次提取但不合成主线时间，前序�
   assert.deepEqual(memory.chronology, [], '仅起点不被当成本篇当前时间，模型未给主线时间时保留空值');
 });
 
+test('长内部时间签名经真实提取保存及冷读完整保留，旧档与类型合同不变', async t => {
+  const cases = [
+    { name: '长时间参考', tags: 'clock', raw: `<clock>天历三百一十二年六月十五日。${'时间参考信息。'.repeat(80)}</clock>本楼正文。` },
+    { name: '多个合法时间戳', tags: '', raw: Array.from({ length: 6 }, (_, index) => `<!-- QQJ-start | date=10月30日 | weekday=周五 | time=${10 + index}:00 -->本楼正文。<!-- QQJ-end | date=10月30日 | weekday=周五 | time=${10 + index}:30 -->`).join('') },
+  ];
+  for (const { name, tags, raw } of cases) await t.test(name, async () => {
+    const signature = resolveStoryClock(raw, tags).signature;
+    assert.ok(signature.length > 500, '生产时间签名确实超过旧门槛');
+    const h = harness({ text: raw, storyClockReferenceTags: tags, utility: options => ({ jsonData: { summary: '正常本楼摘要。' } }) });
+    await h.runtime.start();
+    const floorId = h.runtime.getState().floors[0].floorId;
+    await h.runtime.extractFloor(floorId, { analyzeState: false });
+    const memory = h.runtime.getState().floors[0].memory;
+    assert.ok(memory, JSON.stringify(h.runtime.getState().floors[0]));
+    assert.equal(memory.summary.aiText, '正常本楼摘要。');
+    assert.equal(memory.sourceStoryClockSignature, signature);
+    const coldStore = createFoundationStore({ client: h.backend.client, contextProvider: () => ({ hostChatId: h.context.chatId, chatId: CHAT,
+      characterLocator: 'character.png', personaLocator: 'persona.png' }) });
+    const saved = await coldStore.readReachable({ mode: 'full' });
+    assert.equal(saved.status, 'ready');
+    assert.equal(saved.floorMemories.find(item => item.floorId === floorId).sourceStoryClockSignature, signature, '存储冷读不截断或改写签名');
+    assert.equal(h.calls.length, 1, '正常摘要仅调用既有一次合成提取响应');
+    const legacy = structuredClone(memory);
+    delete legacy.sourceStoryClockSignature;
+    assert.doesNotThrow(() => validateFloorMemory(legacy));
+    assert.doesNotThrow(() => validateFloorMemory({ ...legacy, sourceStoryClockSignature: '' }));
+    for (const invalid of [null, 1, {}, []]) assert.throws(() => validateFloorMemory({ ...legacy, sourceStoryClockSignature: invalid }),
+      error => error.code === 'V3_FLOORMEMORY_INVALID' && error.message.includes('sourceStoryClockSignature'));
+  });
+});
+
+test('长内部时间签名经真实高楼聚合保存为各来源快照且不截断', async () => {
+  const raw = index => `<clock>第${index}楼时间参考。${'时间参考信息。'.repeat(80)}</clock>第${index}楼正文。`;
+  const h = harness({ modernAnchors: true, storyClockReferenceTags: 'clock',
+    initialChat: Array.from({ length: 11 }, (_, index) => [assistant(raw(index)), user(`确认${index}`)]).flat(),
+    automation: { enabled: false, batchSize: 1 },
+    utility: options => ({ jsonData: JSON.parse(options.taskMessages[0].content).task === 'extractFloorSemantics'
+      ? { summary: '正常摘要。' } : reviewedCsePacket(options) }),
+  });
+  await h.foundationRuntime.reconcile('longStoryClockSignature');
+  await h.runtime.start();
+  await h.runtime.extractFloor(h.runtime.getState().floors[0].floorId, { analyzeState: false });
+  await h.runtime.startHistoricalRebuild({ aggregate: true });
+  await waitFor(() => !h.runtime.getState().activeAutoMemory, () => JSON.stringify(h.runtime.getState()));
+  const coldStore = createFoundationStore({ client: h.backend.client, contextProvider: () => ({ hostChatId: h.context.chatId, chatId: CHAT,
+    characterLocator: 'character.png', personaLocator: 'persona.png' }) });
+  const saved = await coldStore.readReachable({ mode: 'full' });
+  const aggregate = saved.floorMemories.find(item => item.sourceFloorIds?.length === 10);
+  assert.ok(aggregate, '真实历史重建生成十楼聚合记忆');
+  assert.equal(aggregate.sourceFloorSnapshots.length, 10);
+  for (const [index, snapshot] of aggregate.sourceFloorSnapshots.entries()) {
+    const signature = resolveStoryClock(raw(index + 1), 'clock').signature;
+    assert.ok(signature.length > 500);
+    assert.equal(snapshot.storyClockSignature, signature, '每个来源楼快照保留自身完整签名');
+  }
+  assert.equal(aggregate.sourceStoryClockSignature, resolveStoryClock(raw(10), 'clock').signature);
+  const withSnapshotSignature = value => ({ ...structuredClone(aggregate), sourceFloorSnapshots: aggregate.sourceFloorSnapshots.map((snapshot, index) => index ? snapshot : { ...snapshot, storyClockSignature: value }) });
+  assert.doesNotThrow(() => validateFloorMemory(withSnapshotSignature('')));
+  for (const invalid of [null, 1, {}, []]) assert.throws(() => validateFloorMemory(withSnapshotSignature(invalid)),
+    error => error.code === 'V3_FLOORMEMORY_INVALID' && error.message.includes('sourceFloorSnapshots[0].storyClockSignature'));
+  assert.equal(h.calls.filter(call => JSON.parse(call.taskMessages[0].content).task === 'extractFloorSemantics').length, 2, '首楼与十楼聚合各一次合成响应');
+});
+
 test('原文时间参考标签进入本楼与前楼语义输入，漏写时间时整段 unresolved 兜底且不读取未来楼', async () => {
   const h = harness({
     storyClockReferenceTags: 'Ti',
@@ -6176,7 +6702,7 @@ test('原文时间参考标签进入本楼与前楼语义输入，漏写时间�
     ],
     utility: options => options.systemPrompt === EXTRACTOR_SYSTEM_PROMPT
       ? { jsonData: { summary: '目标楼摘要，模型未返回时间。' } }
-      : { jsonData: { noMaterialChange: true } },
+      : { jsonData: reviewedCsePacket(options) },
   });
   await h.runtime.start();
   const target = h.runtime.getState().floors[1];
@@ -6204,7 +6730,7 @@ test('模型已返回的正常 chronology 不被原文时间参考标签覆盖',
     initialChat: [user('开始'), assistant('<Ti>时间不明</Ti><content>目标正文。</content>'), assistant('用于确认上一楼稳定。')],
     utility: options => options.systemPrompt === EXTRACTOR_SYSTEM_PROMPT
       ? { jsonData: { summary: '目标楼摘要。', time: [{ sourceText: '同日稍后', kind: 'relative', description: '同日稍后。' }] } }
-      : { jsonData: { noMaterialChange: true } },
+      : { jsonData: reviewedCsePacket(options) },
   });
   await h.runtime.start();
   const target = h.runtime.getState().floors[0];
@@ -6226,7 +6752,7 @@ test('时间参考标签配置在单次提取内冻结，设置中途变化从�
       assistant('用于确认上一楼稳定。'),
     ],
     utility: options => {
-      if (options.systemPrompt !== EXTRACTOR_SYSTEM_PROMPT) return { jsonData: { noMaterialChange: true } };
+      if (options.systemPrompt !== EXTRACTOR_SYSTEM_PROMPT) return { jsonData: reviewedCsePacket(options) };
       extractorCount += 1;
       if (extractorCount === 1) referenceTags = '时标';
       return { jsonData: { summary: `第 ${extractorCount} 楼摘要，模型未返回时间。` } };
@@ -6247,7 +6773,7 @@ test('时间、地点、人物与摘要一次保存，保留原有 ID/证据及�
   const backend = backendHarness();
   const h = harness({ sharedBackend: backend, utility: options => options.systemPrompt === EXTRACTOR_SYSTEM_PROMPT
     ? { jsonData: { summary: '原摘要', time: [{ sourceText: '当晚', description: '事情发生于当晚', evidence: '裴晚生提醒你带伞。' }], locations: [{ name: '钟楼', change: 'entered', people: ['裴晚生', '你'], evidence: '裴晚生提醒你带伞。' }], people: [{ name: '裴晚生', presence: 'present', evidence: '裴晚生提醒你带伞。' }, { name: '你', role: 'user', presence: 'present', evidence: '裴晚生提醒你带伞。' }] } }
-    : { jsonData: { noMaterialChange: true } } });
+    : { jsonData: reviewedCsePacket(options) } });
   await h.runtime.start(); await h.runtime.extractNext();
   let state = h.runtime.getState(), floor = state.floors[0], memory = floor.memory;
   const entity = state.memoryEntities.find(item => item.displayName === '裴晚生'), userEntity = state.memoryEntities.find(item => item.specialRole === 'user');
@@ -6274,7 +6800,7 @@ test('时间、地点、人物与摘要一次保存，保留原有 ID/证据及�
   assert.equal(floor.cse.deltaId, oldDeltaId);
   assert.equal(floor.cse.status, 'noChange');
 
-  const reloaded = harness({ sharedBackend: backend, sharedContext: h.context, utility: () => { throw new Error('回读不应调用 AI'); } });
+  const reloaded = harness({ sharedBackend: backend, sharedContext: h.context, utility: options => { throw new Error('回读不应调用 AI'); } });
   await reloaded.runtime.start();
   const restored = reloaded.runtime.getState().floors[0].memory;
   assert.equal(restored.id, memory.id); assert.equal(restored.summary.userText, '修订后摘要');
@@ -6287,7 +6813,7 @@ test('人工载体保存并由新runtime冷读兼容official与Luker宿主', asy
     const backend = backendHarness();
     const h = harness({ host, sharedBackend: backend, utility: options => options.systemPrompt === EXTRACTOR_SYSTEM_PROMPT
       ? { jsonData: { summary: '裴晚生把一张便笺交给你。', people: [{ name: '裴晚生' }] } }
-      : { jsonData: { noMaterialChange: true } } });
+      : { jsonData: reviewedCsePacket(options) } });
     await h.runtime.start(); await h.runtime.extractNext();
     const floor = h.runtime.getState().floors[0];
     const speakerId = floor.memory.participants[0].entityId;
@@ -6296,7 +6822,7 @@ test('人工载体保存并由新runtime冷读兼容official与Luker宿主', asy
     await h.runtime.editMemory(floor.floorId, { summary: floor.summary, timeText: '时间未明确', originalTimeText: '时间未明确', timeChanged: false,
       locations: [], participantNames: floor.memory.participants.map(item => h.runtime.getState().memoryEntities.find(entity => entity.entityId === item.entityId)?.displayName).filter(Boolean),
       exactAnchors: [{ anchorId: null, carrier: '裴晚生的便笺', exactText: '明早九点在西门见。', knownEntityIds: [userId] }] });
-    const cold = harness({ host, sharedBackend: backend, sharedContext: h.context, utility: () => { throw new Error('冷读不应调用模型'); } });
+    const cold = harness({ host, sharedBackend: backend, sharedContext: h.context, utility: options => { throw new Error('冷读不应调用模型'); } });
     await cold.runtime.start();
     const anchor = cold.runtime.getState().floors[0].memory.exactAnchors.find(item => item.manual);
     assert.equal(anchor.carrier, '裴晚生的便笺', `${host}: carrier冷读`);
@@ -6311,7 +6837,7 @@ test('人工载体保存并由新runtime冷读兼容official与Luker宿主', asy
     await cold.runtime.editMemory(floor.floorId, { summary: currentFloor.summary, timeText: '时间未明确', originalTimeText: '时间未明确', timeChanged: false,
       locations: [], participantNames: currentFloor.memory.participants.map(item => cold.runtime.getState().memoryEntities.find(entity => entity.entityId === item.entityId)?.displayName).filter(Boolean),
       exactAnchors: [{ anchorId: currentManual.anchorId, carrier: currentManual.carrier, exactText: currentManual.exactText, knownEntityIds: [] }] });
-    const cleared = harness({ host, sharedBackend: backend, sharedContext: h.context, utility: () => { throw new Error('知情范围冷读不应调用模型'); } });
+    const cleared = harness({ host, sharedBackend: backend, sharedContext: h.context, utility: options => { throw new Error('知情范围冷读不应调用模型'); } });
     await cleared.runtime.start();
     assert.deepEqual(cleared.runtime.getState().floors[0].memory.exactAnchors.find(item => item.manual).knownEntityIds, [], `${host}: 只清空知情人会保存且冷读为空集合`);
   }
@@ -6323,7 +6849,7 @@ test('人工关键原文覆盖关联事实旧文并在再提取后召回最新�
   let reextract = false;
   const h = harness({ sharedBackend: backend, initialChat: [assistant('裴晚生留下一张字条，写着“八点在东门”。'), user('确认楼层'), assistant('确认尾楼。')],
     utility: options => {
-      if (options.systemPrompt !== EXTRACTOR_SYSTEM_PROMPT) return { jsonData: { noMaterialChange: true } };
+      if (options.systemPrompt !== EXTRACTOR_SYSTEM_PROMPT) return { jsonData: reviewedCsePacket(options) };
       return { jsonData: { summary: reextract ? '裴晚生的字条仍在桌上。' : '裴晚生留下一张字条。',
         people: [{ name: '裴晚生' }],
         commitments: [{ issuer: '裴晚生', content: '答应替林岚保守秘密', exactQuote: originalQuote },
@@ -6378,7 +6904,7 @@ test('人工关键原文覆盖关联事实旧文并在再提取后召回最新�
   assert.match(selected.injectionText, /九点在西门/u);
   assert.doesNotMatch(selected.injectionText, /八点在东门/u, '召回不同时输出关联承诺的旧引文');
   assert.match(selected.injectionText, /原文载体「给我的字条」（知情：无；不知情：全部人物）/u);
-  const reloaded = harness({ sharedBackend: backend, sharedContext: h.context, utility: () => { throw new Error('冷读不应调用 AI'); } });
+  const reloaded = harness({ sharedBackend: backend, sharedContext: h.context, utility: options => { throw new Error('冷读不应调用 AI'); } });
   await reloaded.runtime.start();
   assert.equal(reloaded.runtime.getState().floors[0].memory.exactAnchors.find(anchor => anchor.manual).exactText, literal);
   const reloadedFloor = reloaded.runtime.getState().floors[0];
@@ -6396,7 +6922,7 @@ test('人工二次修订同步同一承诺但不改同文的其他说话人事�
     summary: '裴晚生和林岚分别说了相同的告别话。', people: [{ name: '裴晚生' }, { name: '林岚', role: 'user' }],
     commitments: [{ issuer: '裴晚生', content: originalQuote, exactQuote: originalQuote }, { issuer: '林岚', content: originalQuote, exactQuote: originalQuote }],
     exactQuotes: [{ exactText: originalQuote, speaker: '裴晚生' }, { exactText: originalQuote, speaker: '林岚' }],
-  } } : { jsonData: { noMaterialChange: true } } });
+  } } : { jsonData: reviewedCsePacket(options) } });
   await h.runtime.start(); await h.runtime.extractNext();
   const floor = h.runtime.getState().floors[0];
   const peopleById = new Map(h.runtime.getState().memoryEntities.map(person => [person.entityId, person.displayName]));
@@ -6604,7 +7130,7 @@ test('人物手填复用已有 alias，且同名歧义优先本楼原 participan
   const h = harness({
     initialChat: [user('开始'), assistant('建立人物目录。'), assistant('甲在目标楼出现。'), assistant('待确认尾楼。')],
     utility: options => {
-      if (options.systemPrompt !== EXTRACTOR_SYSTEM_PROMPT) return { jsonData: { noMaterialChange: true } };
+      if (options.systemPrompt !== EXTRACTOR_SYSTEM_PROMPT) return { jsonData: reviewedCsePacket(options) };
       const content = JSON.parse(options.taskMessages[0].content).payload.canonicalContent;
       return content.includes('建立人物目录')
         ? { jsonData: { summary: '建立目录。', people: [{ name: '甲', aliases: ['共同称呼'] }, { name: '乙', aliases: ['共同称呼'] }, { name: '裴晚生', aliases: ['裴生'] }] } }
@@ -6651,7 +7177,7 @@ test('排除连续 AI 楼后正常摘要与 CSE 继续；恢复只补本楼并�
     const request = JSON.parse(options.taskMessages[0].content);
     utilityTasks.push(request.task);
     if (request.task === 'extractFloorSemantics') return { jsonData: { summary: `合成摘要：${request.payload.canonicalContent}` } };
-    return { jsonData: { noMaterialChange: true } };
+    return { jsonData: reviewedCsePacket(options) };
   };
   const h = harness({ initialChat: [assistant('已有前缀楼。'), user('确认前缀楼稳定。')], modernAnchors: true,
     captureBusinessIdentity, readOnlyLifecycle: true, automation: { enabled: true, batchSize: 1 }, utility });
@@ -6746,7 +7272,7 @@ test('排除后恢复的最新 AI 楼继续等待正常稳定确认', async () =
         extractorTargets.push(request.payload.canonicalContent);
         return { jsonData: { summary: `摘要：${request.payload.canonicalContent}` } };
       }
-      return { jsonData: { noMaterialChange: true } };
+      return { jsonData: reviewedCsePacket(options) };
     },
   });
   h.context.saveChat = async () => true;
@@ -6822,7 +7348,7 @@ test('首个唯一 AI 楼排除后恢复仍等待用户确认', async () => {
         targets.push(request.payload.canonicalContent);
         return { jsonData: { summary: `摘要：${request.payload.canonicalContent}` } };
       }
-      return { jsonData: { noMaterialChange: true } };
+      return { jsonData: reviewedCsePacket(options) };
     },
   });
   await session.prepare();
@@ -6863,7 +7389,7 @@ test('已准备聊天身份但尚无记忆图时首个稳定 AI 楼可正常排�
   const session = createChatSession({ contextProvider: () => context });
   const h = harness({ sharedContext: context, initialChat: context.chat, modernAnchors: true, readOnlyLifecycle: true,
     storeIdentityProvider: () => session.identity(), captureBusinessIdentity: () => session.identity(), prepareSession: () => session.prepare(),
-    automation: { enabled: false, batchSize: 1 }, utility: async () => assert.fail('标记首楼不得调用模型') });
+    automation: { enabled: false, batchSize: 1 }, utility: async options => assert.fail('标记首楼不得调用模型') });
   await session.prepare();
   await h.runtime.start();
   assert.equal(session.getState().status, 'ready', '复用宿主既有 session prepare 为新聊天准备身份');
@@ -6902,7 +7428,7 @@ test('中间摘要断档只读检查按实际缺失楼计数，后方已有摘�
       utility: options => {
         assert.equal(options.systemPrompt, CSE_SYSTEM_PROMPT);
         if (failCse) throw new Error('模拟中间断档前的 CSE 失败');
-        return { jsonData: { noMaterialChange: true } };
+        return { jsonData: reviewedCsePacket(options) };
       },
     });
     await resumed.runtime.start();
@@ -6996,7 +7522,7 @@ test('已有记忆关闭并重新开启只复用已保存摘要与CSE，不重�
     automation: { enabled: true, batchSize: 1 },
     utility: options => options.systemPrompt === EXTRACTOR_SYSTEM_PROMPT
       ? { jsonData: { summary: '已保存的旧摘要。' } }
-      : { jsonData: { noMaterialChange: true } },
+      : { jsonData: reviewedCsePacket(options) },
   });
   await h.runtime.start();
   await h.runtime.startHistoricalRebuild();
@@ -7027,7 +7553,7 @@ test('runtime 的缺失或非法批次兜底为 1，首个稳定楼即可正常�
       automation: { enabled: true, batchSize },
       utility: options => options.systemPrompt === EXTRACTOR_SYSTEM_PROMPT
         ? { jsonData: { summary: '默认一楼摘要' } }
-        : { jsonData: { noMaterialChange: true } },
+        : { jsonData: reviewedCsePacket(options) },
     });
     await h.runtime.start();
     assert.equal(h.runtime.getState().autoMemoryBatchSize, 1);
@@ -7057,7 +7583,7 @@ test('CSE 失败不再拖停后续摘要，同一稳定快照只有限尝试且�
       }
       cseCalls += 1;
       if (failCse && cseCalls > 1) throw Object.assign(new Error('模拟人物状态服务失败'), { transportAttempts: 3 });
-      return { jsonData: { noMaterialChange: true } };
+      return { jsonData: reviewedCsePacket(options) };
     },
   });
   await primeRealtimeTail(h);
@@ -7082,9 +7608,9 @@ test('CSE 失败不再拖停后续摘要，同一稳定快照只有限尝试且�
   await waitFor(() => h.runtime.getState().lastAutoMemory?.status === 'partial' && h.runtime.getState().rememberedCount === 3 && !h.runtime.getState().memoryWorkBusy);
   state = h.runtime.getState();
   assert.equal(state.summaryCompletedCount, 3, '没有 realtimeOrigin 的正常已建前缀仍应继续补新摘要');
-  assert.equal(state.rebuildCompletedCount, 1, '旧 CSE 缺口失败时不得越过它写后楼 delta');
+  assert.equal(state.rebuildCompletedCount, 1, '两楼都实际失败时仍保持已保存前缀');
   assert.equal(h.calls.filter(call => call.systemPrompt === EXTRACTOR_SYSTEM_PROMPT).length, 2);
-  assert.equal(h.calls.filter(call => call.systemPrompt === CSE_SYSTEM_PROMPT).length, 2, '新稳定输入只重试最早 CSE 一次');
+  assert.equal(h.calls.filter(call => call.systemPrompt === CSE_SYSTEM_PROMPT).length, 3, '新稳定输入中失败旧楼与新楼各分析一次');
 
   const callsAtSettledSnapshot = h.calls.length;
   h.emit('MESSAGE_RECEIVED');
@@ -7095,7 +7621,7 @@ test('CSE 失败不再拖停后续摘要，同一稳定快照只有限尝试且�
   await h.runtime.startHistoricalRebuild();
   await waitFor(() => h.runtime.getState().lastAutoMemory?.status === 'failed' && !h.runtime.getState().memoryWorkBusy);
   assert.equal(notifications.filter(item => item.kind === 'warning').length, warningsBeforeManualRetry + 1, '同一快照下用户手动发起的新逻辑任务失败仍须提示一次');
-  assert.equal(h.calls.filter(call => call.systemPrompt === CSE_SYSTEM_PROMPT).length, 3, '一次逻辑任务即使内部记录 3 次 transport，也只形成一次最终失败提示');
+  assert.equal(h.calls.filter(call => call.systemPrompt === CSE_SYSTEM_PROMPT).length, 5, '本轮两处缺口各分析一次，各自保原transport预算');
 
   failCse = false;
   const extractorCallsBeforeContinue = h.calls.filter(call => call.systemPrompt === EXTRACTOR_SYSTEM_PROMPT).length;
@@ -7104,10 +7630,10 @@ test('CSE 失败不再拖停后续摘要，同一稳定快照只有限尝试且�
   state = h.runtime.getState();
   assert.equal(state.rebuildCompletedCount, 3);
   assert.equal(h.calls.filter(call => call.systemPrompt === EXTRACTOR_SYSTEM_PROMPT).length, extractorCallsBeforeContinue, '手动继续不得重提已保存摘要');
-  assert.equal(h.calls.filter(call => call.systemPrompt === CSE_SYSTEM_PROMPT).length, 5, '手动继续只按顺序补两处人物状态');
+  assert.equal(h.calls.filter(call => call.systemPrompt === CSE_SYSTEM_PROMPT).length, 7, '手动继续只按顺序补两处人物状态');
 });
 
-test('历史 CSE 连续失败时每份新摘要只唤醒一次，无新摘要不自旋且继续只补人物状态', async () => {
+test('历史 CSE 连续失败每楼本批各派一次，用户继续只补人物状态', async () => {
   let failCse = true;
   const notifications = [];
   const h = harness({
@@ -7120,7 +7646,7 @@ test('历史 CSE 连续失败时每份新摘要只唤醒一次，无新摘要不
         return { jsonData: { summary: `摘要-${content}` } };
       }
       if (failCse) throw new Error('模拟首个历史 CSE 失败');
-      return { jsonData: { noMaterialChange: true } };
+      return { jsonData: reviewedCsePacket(options) };
     },
   });
   await h.runtime.start();
@@ -7129,14 +7655,14 @@ test('历史 CSE 连续失败时每份新摘要只唤醒一次，无新摘要不
   let state = h.runtime.getState();
   assert.equal(h.calls.filter(call => call.systemPrompt === EXTRACTOR_SYSTEM_PROMPT).length, 3);
   assert.equal(h.calls.filter(call => call.systemPrompt === CSE_SYSTEM_PROMPT).length, 3,
-    '首份摘要失败后，后两份成功摘要应各提供一次同楼重试机会');
+    '三份独立来源各分析一次，不重复失败楼');
   assert.equal(state.rememberedCount, 3, JSON.stringify({ floors: state.floors.map(floor => ({ status: floor.status, summary: floor.summary })), warnings: h.warnings }));
   assert.equal(state.summaryCompletedCount, 3);
-  assert.deepEqual(state.floors.map(floor => floor.cse.status), ['failed', 'pending', 'pending']);
+  assert.deepEqual(state.floors.map(floor => floor.cse.status), ['failed', 'failed', 'failed']);
   assert.equal(state.lastAutoMemory.summarySaved, 3);
   assert.equal(state.lastAutoMemory.cseProcessed, 0);
   assert.equal(notifications.filter(item => item.kind === 'warning').length, 1, '同一次逻辑任务只提示一次最终失败');
-  assert.match(notifications.find(item => item.kind === 'warning').text, /新摘要保存时会从本楼再试.*点击继续/);
+  assert.match(notifications.find(item => item.kind === 'warning').text, /本批继续处理其他健康楼.*不重复本楼分析.*点击继续/);
   const memoryIds = state.floors.map(floor => floor.memoryId);
   const callsAtFailure = h.calls.length;
   await h.runtime.refreshStatus();
@@ -7155,7 +7681,7 @@ test('历史 CSE 连续失败时每份新摘要只唤醒一次，无新摘要不
   assert.deepEqual(state.floors.map(floor => floor.cse.status), ['noChange', 'noChange', 'noChange']);
 });
 
-test('CSE 前置读取或成功落盘后的同步失败只停本次 drain，新摘要提交后接续且不重算已保存楼', async t => {
+test('CSE 核心读取失败本批保partial且用户继续补齐，已落盘结果直接复用', async t => {
   for (const failurePoint of ['beforeCse', 'afterCseCommit']) await t.test(failurePoint, async () => {
     let historicalSummaryStarted = false;
     let failNextRootRead = false;
@@ -7172,7 +7698,7 @@ test('CSE 前置读取或成功落盘后的同步失败只停本次 drain，新�
           return { jsonData: { summary: request.payload.canonicalContent } };
         }
         cseContents.push(request.payload.canonicalContent);
-        return { jsonData: { noMaterialChange: true } };
+        return { jsonData: reviewedCsePacket(options) };
       } });
     h.backend.setBeforePut(({ key }) => {
       if (!historicalSummaryStarted || failureArmed) return;
@@ -7194,10 +7720,17 @@ test('CSE 前置读取或成功落盘后的同步失败只停本次 drain，新�
     });
     await h.runtime.start();
     await h.runtime.startHistoricalRebuild();
-    await waitFor(() => registeredGraphCaughtUp(h.runtime.getState()) && !h.runtime.getState().memoryWorkBusy,
-      () => `${failurePoint} 未恢复 ${JSON.stringify({ state: h.runtime.getState().lastAutoMemory,
-        floors: h.runtime.getState().floors.map(floor => ({ status: floor.status, cse: floor.cse.status })),
-        readFailures, cseContents, warnings: h.warnings })}`);
+    await waitFor(() => !h.runtime.getState().memoryWorkBusy);
+    assert.equal(h.runtime.getState().rememberedCount, 4, '健康摘要全部保留');
+    if (failurePoint === 'beforeCse') {
+      assert.equal(h.runtime.getState().lastAutoMemory.status, 'partial');
+      assert.equal(registeredGraphCaughtUp(h.runtime.getState()), false);
+      assert.equal(new Set(cseContents).size, cseContents.length, '本批不重派已保存人物楼');
+      const summaryCalls = h.calls.filter(call => call.systemPrompt === EXTRACTOR_SYSTEM_PROMPT).length;
+      await h.runtime.startHistoricalRebuild();
+      assert.equal(h.calls.filter(call => call.systemPrompt === EXTRACTOR_SYSTEM_PROMPT).length, summaryCalls, '用户继续复用全部已存摘要');
+    }
+    await waitFor(() => registeredGraphCaughtUp(h.runtime.getState()) && !h.runtime.getState().memoryWorkBusy);
     assert.equal(readFailures, failurePoint === 'beforeCse' ? 1 : 0,
       'CSE 已提交的验证图应直接复用，不再安排一次提交后整图读取');
     assert.deepEqual(cseContents, ['初始化前缀', '批楼甲', '批楼乙', '批楼丙'], '读取异常不能重发已保存楼的模型请求');
@@ -7213,7 +7746,7 @@ test('摘要人工修订不制造 CSE 欠账，重开与刷新均零模型调用
     automation: { enabled: false, batchSize: 1 },
     utility: options => options.systemPrompt === EXTRACTOR_SYSTEM_PROMPT
       ? { jsonData: { summary: `摘要-${JSON.parse(options.taskMessages[0].content).payload.canonicalContent}` } }
-      : { jsonData: { noMaterialChange: true } },
+      : { jsonData: reviewedCsePacket(options) },
   });
   await initial.runtime.start();
   await initial.runtime.startHistoricalRebuild();
@@ -7225,7 +7758,7 @@ test('摘要人工修订不制造 CSE 欠账，重开与刷新均零模型调用
 
   const resumed = harness({
     automation: { enabled: true, batchSize: 1 }, sharedBackend: initial.backend, sharedContext: initial.context,
-    utility: () => { throw new Error('已完成记录不应调用模型'); },
+    utility: options => { throw new Error('已完成记录不应调用模型'); },
   });
   await resumed.runtime.start();
   assert.equal(resumed.calls.length, 0);
@@ -7248,7 +7781,7 @@ test('启动与设置刷新只检查连续摘要尾账，手动继续才按楼�
       sharedContext: seed.context,
       utility: options => options.systemPrompt === EXTRACTOR_SYSTEM_PROMPT
         ? { jsonData: { summary: `补齐-${JSON.parse(options.taskMessages[0].content).payload.canonicalContent}` } }
-        : { jsonData: { noMaterialChange: true } },
+        : { jsonData: reviewedCsePacket(options) },
     });
     await resumed.runtime.start();
     if (mode === 'refresh') {
@@ -7289,8 +7822,8 @@ test('首个 CSE 失败前已捕获摘要全部保存；提取失败跳过本楼
   assert.equal(cseFailed.runtime.getState().summaryCompletedCount, 5);
   assert.equal(cseFailed.calls.filter(call => JSON.parse(call.taskMessages[0].content).task === 'extractFloorSemantics').length, 4,
     '首个 CSE 失败时摘要仍应按楼继续推进');
-  assert.equal(cseFailed.calls.filter(call => call.systemPrompt === CSE_SYSTEM_PROMPT).length, 1);
-  assert.match(cseNotifications.at(-1).text, /第 2 楼人物状态未完成，未完成摘要 0 楼.*后续有新稳定回复时会有限重试/);
+  assert.equal(cseFailed.calls.filter(call => call.systemPrompt === CSE_SYSTEM_PROMPT).length, 4, '四份独立欠账各分析一次');
+  assert.match(cseNotifications.at(-1).text, /人物状态未完成，未完成摘要 0 楼.*后续有新稳定回复时会有限重试/);
 
   const extractorSeed = await seedContinuousSummaryTail(3);
   let extractorCalls = 0;
@@ -7305,7 +7838,7 @@ test('首个 CSE 失败前已捕获摘要全部保存；提取失败跳过本楼
         if (failExtractor && extractorCalls === 2) throw new Error('模拟第二楼提取失败');
         return { jsonData: { summary: '成功保存的尾部摘要' } };
       }
-      return { jsonData: { noMaterialChange: true } };
+      return { jsonData: reviewedCsePacket(options) };
     },
   });
   await extractorFailed.runtime.start();
@@ -7336,7 +7869,7 @@ test('同楼提取失败按聊天持久累计，后楼成功不清且本楼成�
   const failureByContent = new Map([['失败楼 B', true]]);
   let bFailures = 0;
   const utility = options => {
-    if (options.systemPrompt !== EXTRACTOR_SYSTEM_PROMPT) return { jsonData: { noMaterialChange: true } };
+    if (options.systemPrompt !== EXTRACTOR_SYSTEM_PROMPT) return { jsonData: reviewedCsePacket(options) };
     const content = JSON.parse(options.taskMessages[0].content).payload.canonicalContent;
     if (failureByContent.get(content)) {
       if (content === '失败楼 B') bFailures += 1;
@@ -7418,7 +7951,7 @@ test('失败提示存储损坏或不可写不阻断摘要流程，内存提示�
     removeItem() { calls.push('remove'); throw new Error('storage denied'); },
   };
   const h = harness({ failureStorage, utility: options => {
-    if (options.systemPrompt !== EXTRACTOR_SYSTEM_PROMPT) return { jsonData: { noMaterialChange: true } };
+    if (options.systemPrompt !== EXTRACTOR_SYSTEM_PROMPT) return { jsonData: reviewedCsePacket(options) };
     if (fail) throw new Error('可选存储不可写时的提取失败');
     return { jsonData: { summary: '随后成功保存。' } };
   } });
@@ -7448,7 +7981,7 @@ test('原目标CSE在浏览器失败槽已切到另一聊天后仍落账或清�
       markTaskStarted();
       await taskGate;
       if (outcome === 'failure') throw Object.assign(new Error('原目标CSE失败'), { code: 'TEST_CSE_FAILURE' });
-      return { jsonData: { noMaterialChange: true } };
+      return { jsonData: reviewedCsePacket(options) };
     };
     h = harness({ initialChat: [user('开始'), assistant('原目标楼内容。'), user('确认')], automation: { enabled: false, batchSize: 1 }, utility,
       failureStorage: storage, captureBusinessIdentity: () => ({ hostChatId: h.context.chatId,
@@ -7466,7 +7999,7 @@ test('原目标CSE在浏览器失败槽已切到另一聊天后仍落账或清�
       characters: [{ avatar: 'character.png' }], userAvatar: 'persona.png', chatMetadata: { qianqianjie: { schemaVersion: 1, chatId: otherChat } },
       chat: [user('开始'), assistant('另一目标楼。'), user('确认')] };
     const other = harness({ sharedBackend: h.backend, sharedContext: otherContext, automation: { enabled: false, batchSize: 1 },
-      utility: options => options.systemPrompt === EXTRACTOR_SYSTEM_PROMPT ? { jsonData: { summary: '另一目标摘要。' } } : { jsonData: { noMaterialChange: true } },
+      utility: options => options.systemPrompt === EXTRACTOR_SYSTEM_PROMPT ? { jsonData: { summary: '另一目标摘要。' } } : { jsonData: reviewedCsePacket(options) },
       failureStorage: storage });
     await other.runtime.start();
     const otherFloorId = other.runtime.getState().floors[0].floorId;
@@ -7508,7 +8041,7 @@ test('切换单槽浏览器失败范围后原目标CSE成功清理与失败记�
       markTaskStarted();
       await taskGate;
       if (mode === 'pendingFailure') throw Object.assign(new Error('原目标CSE失败'), { code: 'TEST_CSE_FAILURE' });
-      return { jsonData: { noMaterialChange: true } };
+      return { jsonData: reviewedCsePacket(options) };
     };
     h = harness({ initialChat: [user('开始'), assistant('原目标楼内容。'), user('确认')], automation: { enabled: false, batchSize: 1 }, utility,
       failureStorage: storage, captureBusinessIdentity: () => ({ hostChatId: h.context.chatId,
@@ -7527,7 +8060,7 @@ test('切换单槽浏览器失败范围后原目标CSE成功清理与失败记�
       chatMetadata: { qianqianjie: { schemaVersion: 1, chatId: otherChat } },
       chat: [user('开始'), assistant('另一目标楼。'), user('确认')] };
     const other = harness({ sharedBackend: h.backend, sharedContext: otherContext, automation: { enabled: false, batchSize: 1 },
-      utility: options => options.systemPrompt === EXTRACTOR_SYSTEM_PROMPT ? { jsonData: { summary: '另一目标摘要。' } } : { jsonData: { noMaterialChange: true } },
+      utility: options => options.systemPrompt === EXTRACTOR_SYSTEM_PROMPT ? { jsonData: { summary: '另一目标摘要。' } } : { jsonData: reviewedCsePacket(options) },
       failureStorage: storage });
     await other.runtime.start();
     const otherFloorId = other.runtime.getState().floors[0].floorId;
@@ -7558,6 +8091,7 @@ test('切换单槽浏览器失败范围后原目标CSE成功清理与失败记�
 test('CSE 楼级失败跨刷新累计并按楼清除，旧有效 delta 重析失败仍保持可用', async () => {
   const storage = browserStorage();
   let failA = true;
+  let cseAFailures = 0;
   let failSummaryC = false;
   const utility = options => {
     const content = JSON.parse(options.taskMessages[0].content).payload.canonicalContent;
@@ -7565,8 +8099,8 @@ test('CSE 楼级失败跨刷新累计并按楼清除，旧有效 delta 重析失
       if (failSummaryC && content === '历史三') throw Object.assign(new Error('受控摘要 C 失败'), { code: 'TEST_SUMMARY_C_FAILED' });
       return { jsonData: { summary: `摘要-${content}` } };
     }
-    if (failA && content === '历史一') throw Object.assign(new Error('受控 CSE A 失败'), { code: 'TEST_CSE_A_FAILED' });
-    return { jsonData: { noMaterialChange: true } };
+    if (failA && content === '历史一') { cseAFailures += 1; throw Object.assign(new Error('受控 CSE A 失败'), { code: 'TEST_CSE_A_FAILED' }); }
+    return { jsonData: reviewedCsePacket(options) };
   };
   const first = harness({
     initialChat: [user('开始'), assistant('历史一'), assistant('历史二'), assistant('历史三'), assistant('待确认尾楼')],
@@ -7586,7 +8120,8 @@ test('CSE 楼级失败跨刷新累计并按楼清除，旧有效 delta 重析失
   await first.runtime.extractFloor(floorC.floorId, { analyzeState: false });
   const key = [...storage.values.keys()][0];
   let saved = JSON.parse(storage.values.get(key));
-  assert.equal(saved.cseFailures[floorA.floorId].count, 4);
+  assert.equal(cseAFailures, 2, '历史本批一次，加用户显式重试一次');
+  assert.equal(saved.cseFailures[floorA.floorId].count, cseAFailures);
   assert.equal(saved.failures[floorC.floorId].count, 1);
   assert.doesNotMatch(storage.values.get(key), /历史一|历史二|历史三|taskMessages|jsonData|api/u);
 
@@ -7633,7 +8168,7 @@ test('自动任务外层错误跨刷新保留，暂停不清且仅在后续批�
       return { jsonData: { summary: `摘要-${content}` } };
     }
     if (failCse && content === '历史一') throw Object.assign(new Error('保留到刷新后的 CSE 错误'), { code: 'TEST_CSE_REANALYZE_FAILED' });
-    return { jsonData: { noMaterialChange: true } };
+    return { jsonData: reviewedCsePacket(options) };
   };
   const h = harness({
     initialChat: [user('开始'), assistant('历史一'), assistant('待确认尾楼')],
@@ -7692,7 +8227,7 @@ test('合法跨楼重复千事关系只投影一次并让自动高楼继续到�
   let extractorCalls = 0; const aggregateRequests = [];
   const utility = options => {
     const request = JSON.parse(options.taskMessages[0].content);
-    if (request.task !== 'extractFloorSemantics') return { jsonData: { noMaterialChange: true } };
+    if (request.task !== 'extractFloorSemantics') return { jsonData: reviewedCsePacket(options) };
     extractorCalls += 1;
     if (request.payload.sourceFloors?.length > 1) aggregateRequests.push(request.payload);
     const title = ['事项甲', '事项乙', '旁支丙', '旁支丁'][extractorCalls - 1] ?? `后续 ${extractorCalls}`;
@@ -7746,16 +8281,16 @@ test('合法跨楼重复千事关系只投影一次并让自动高楼继续到�
 test('准备期受控重复边异常贯通持久、重载、累计与两种复制方式，成功后清除', async () => {
   const storage = browserStorage();
   let failPreparation = false;
-  const qianshiCandidatePreparer = (...args) => {
-    if (!failPreparation) return prepareQianshiCandidates(...args);
+  const extractorPromptGuidance = () => {
+    if (!failPreparation) return '';
     const error = new Error('Graph.addDirectedEdgeWithKey: PRIVATE_BODY entity=aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa https://api.example.test/v1?key=SECRET edge already exists in the graph.');
     error.name = 'UsageGraphError';
     throw error;
   };
   const utility = options => JSON.parse(options.taskMessages[0].content).task === 'extractFloorSemantics'
     ? { jsonData: { summary: '安全摘要' } }
-    : { jsonData: { noMaterialChange: true } };
-  const h = harness({ modernAnchors: true, initialChat: [assistant('种子楼'), user('确认种子'), assistant('种子尾楼')], automation: { enabled: false, batchSize: 1 }, utility, qianshiCandidatePreparer, failureStorage: storage });
+    : { jsonData: reviewedCsePacket(options) };
+  const h = harness({ modernAnchors: true, initialChat: [assistant('种子楼'), user('确认种子'), assistant('种子尾楼')], automation: { enabled: false, batchSize: 1 }, utility, extractorPromptGuidance, failureStorage: storage });
   await h.runtime.start(); await h.runtime.startHistoricalRebuild();
   await waitFor(() => registeredGraphCaughtUp(h.runtime.getState()) && !h.runtime.getState().memoryWorkBusy);
   h.context.chat.pop();
@@ -7768,7 +8303,7 @@ test('准备期受控重复边异常贯通持久、重载、累计与两种复�
   assert.equal(h.calls.length, callsBefore); assert.equal(h.backend.calls.filter(call => call[0] === 'put').length, 0);
   assert.equal(state.lastExtractorError, null);
   assert.deepEqual({ phase: state.lastAutomationError.phase, prepareStep: state.lastAutomationError.prepareStep, name: state.lastAutomationError.name, code: state.lastAutomationError.code, detail: state.lastAutomationError.detail, count: state.lastAutomationError.count }, {
-    phase: 'extracting', prepareStep: 'qianshiCandidates', name: 'UsageGraphError', code: 'V3_AUTO_MEMORY_FAILED', detail: 'Graphology 检测到重复图边。', count: 1,
+    phase: 'extracting', prepareStep: 'extractorEnvelope', name: 'UsageGraphError', code: 'V3_AUTO_MEMORY_FAILED', detail: 'Graphology 检测到重复图边。', count: 1,
   });
   assert.match(state.lastAutomationError.location, /^src\/v3\/memory-runtime\.js:\d+:\d+$/u);
   const key = [...storage.values.keys()][0], serializedFailure = storage.values.get(key);
@@ -7777,12 +8312,12 @@ test('准备期受控重复边异常贯通持久、重载、累计与两种复�
   const saved = JSON.parse(serializedFailure).automationFailure;
   const savedEnvelope = JSON.parse(serializedFailure);
   assert.deepEqual({ phase: saved.phase, prepareStep: saved.prepareStep, name: saved.name, code: saved.code, detail: saved.detail, location: saved.location, count: saved.count }, {
-    phase: 'extracting', prepareStep: 'qianshiCandidates', name: 'UsageGraphError', code: 'V3_AUTO_MEMORY_FAILED',
+    phase: 'extracting', prepareStep: 'extractorEnvelope', name: 'UsageGraphError', code: 'V3_AUTO_MEMORY_FAILED',
     detail: 'Graphology 检测到重复图边。', location: state.lastAutomationError.location, count: 1,
   });
 
   h.runtime.invalidate();
-  const resumed = harness({ sharedBackend: h.backend, sharedContext: h.context, automation: { enabled: false, batchSize: 1 }, utility, qianshiCandidatePreparer, failureStorage: storage });
+  const resumed = harness({ sharedBackend: h.backend, sharedContext: h.context, automation: { enabled: false, batchSize: 1 }, utility, extractorPromptGuidance, failureStorage: storage });
   await resumed.runtime.start();
   assert.deepEqual(resumed.runtime.getState().lastAutomationError, state.lastAutomationError, '重载必须恢复同一份受控诊断');
   await resumed.runtime.startHistoricalRebuild({ aggregate: true });
@@ -7796,7 +8331,7 @@ test('准备期受控重复边异常贯通持久、重载、累计与两种复�
   assert.equal(clipboardDiagnostic.formatVersion, 2); assert.equal(clipboardDiagnostic.pluginVersion, '0.4.2');
   assert.deepEqual(clipboardDiagnostic.memory.lastAutomationError, {
     present: true, name: 'UsageGraphError', code: 'V3_AUTO_MEMORY_FAILED', phase: 'extracting', count: 2,
-    prepareStep: 'qianshiCandidates', detail: 'Graphology 检测到重复图边。', location: state.lastAutomationError.location,
+    prepareStep: 'extractorEnvelope', detail: 'Graphology 检测到重复图边。', location: state.lastAutomationError.location,
     lastFailedAt: state.lastAutomationError.lastFailedAt,
   });
   const fallbackUi = viewHarness(resumed.runtime, { page: 'management', pluginVersion: '0.4.2', navigatorRef: { clipboard: { writeText: async () => { throw new Error('clipboard denied'); } } } });
@@ -7817,7 +8352,7 @@ test('准备期受控重复边异常贯通持久、重载、累计与两种复�
     count: 3, lastReason: '旧版通用错误', code: 'UsageGraphError', phase: 'extracting', lastFailedAt: NOW,
   } }));
   resumed.runtime.invalidate();
-  const legacy = harness({ sharedBackend: h.backend, sharedContext: h.context, automation: { enabled: false, batchSize: 1 }, utility, qianshiCandidatePreparer, failureStorage: storage });
+  const legacy = harness({ sharedBackend: h.backend, sharedContext: h.context, automation: { enabled: false, batchSize: 1 }, utility, extractorPromptGuidance, failureStorage: storage });
   await legacy.runtime.start();
   assert.deepEqual(legacy.runtime.getState().lastAutomationError, {
     code: null, name: 'UsageGraphError', message: '旧版通用错误', phase: 'extracting', prepareStep: null,
@@ -7866,7 +8401,7 @@ test('千事显式目标映射使用目标图及宏且不污染前台runtime投�
   for (const mode of ['history', 'rejudge']) await t.test(mode, async () => {
     const event = { key: 'old-book', title: '归还旧书', description: '林岚答应归还旧书。', status: 'planned', matter: true };
     const seed = harness({ initialChat: [user('开始'), assistant('林岚答应归还旧书。'), user('稳定')],
-      utility: () => ({ jsonData: { summary: '原A摘要', people: [{ name: '你', role: 'user' }],
+      utility: options => ({ jsonData: { summary: '原A摘要', people: [{ name: '你', role: 'user' }],
         ...(mode === 'rejudge' ? { qianshi: { events: [event], order: [] } } : {}) } }) });
     await seed.runtime.start();
     await seed.runtime.extractNext({ analyzeState: false });
@@ -7900,7 +8435,14 @@ test('千事显式目标映射使用目标图及宏且不污染前台runtime投�
     const result = mode === 'history' ? await current.runtime.startQianshiHistory(plan.planId)
       : await current.runtime.startQianshiRejudge(plan.planId);
     assert.equal(result.status, 'completed', JSON.stringify(result));
-    assert.equal(current.calls.length, callsBefore + 1);
+    assert.equal(current.calls.length - callsBefore, plan.apiCalls);
+    if (mode === 'rejudge') {
+      assert.equal(plan.historyApiCalls, 1); assert.equal(result.followup.calls, 0);
+      assert.equal(plan.apiCalls, 1);
+      assert.equal(result.followup.combined, true);
+      const requests = current.calls.slice(callsBefore).map(call => JSON.parse(call.taskMessages[0].content));
+      assert.deepEqual(requests.map(request => request.task), ['qianshi-history-and-followup']);
+    } else assert.equal(plan.apiCalls, 1);
     assert.ok(providerTargets.length > 0 && providerTargets.every(identity => identity === targetIdentity), '显式原目标完整坐标优先');
     assert.ok(projections.length > 0);
     assert.ok(projections.every(projection => projection.userEntityId === userId
@@ -7919,7 +8461,7 @@ test('准备期身份目录异常标记真实步骤，不会全部退化成交�
   };
   const utility = options => JSON.parse(options.taskMessages[0].content).task === 'extractFloorSemantics'
     ? { jsonData: { summary: '安全摘要' } }
-    : { jsonData: { noMaterialChange: true } };
+    : { jsonData: reviewedCsePacket(options) };
   const h = harness({ modernAnchors: true, initialChat: [assistant('种子楼'), user('确认种子'), assistant('种子尾楼')], automation: { enabled: false, batchSize: 1 }, utility, identityProjectionProvider });
   await h.runtime.start(); await h.runtime.startHistoricalRebuild();
   await waitFor(() => registeredGraphCaughtUp(h.runtime.getState()) && !h.runtime.getState().memoryWorkBusy);
@@ -7948,7 +8490,7 @@ test('准备期时间来源异常经持久、重载与复制仍精确归类 time
   };
   const utility = options => JSON.parse(options.taskMessages[0].content).task === 'extractFloorSemantics'
     ? { jsonData: { summary: '安全摘要' } }
-    : { jsonData: { noMaterialChange: true } };
+    : { jsonData: reviewedCsePacket(options) };
   const options = { automation: { enabled: false, batchSize: 1 }, utility, storyClockReferenceTags, failureStorage: storage };
   const h = harness({ ...options, modernAnchors: true, initialChat: [assistant('种子楼'), user('确认种子'), assistant('种子尾楼')] });
   await h.runtime.start(); await h.runtime.startHistoricalRebuild();
@@ -7995,7 +8537,7 @@ test('捕获 A/B/C 补 B 期间另一实例完成新 D，仍按捕获楼 ID 补�
         markBStarted();
         return new Promise(resolve => { releaseB = () => resolve({ jsonData: { summary: 'B 补齐摘要' } }); });
       }
-      return { jsonData: { noMaterialChange: true } };
+      return { jsonData: reviewedCsePacket(options) };
     },
   });
   await primary.runtime.start();
@@ -8007,7 +8549,7 @@ test('捕获 A/B/C 补 B 期间另一实例完成新 D，仍按捕获楼 ID 补�
     automation: { enabled: false, batchSize: 1 }, sharedBackend: seed.backend, sharedContext: seed.context,
     utility: options => options.systemPrompt === EXTRACTOR_SYSTEM_PROMPT
       ? { jsonData: { summary: '另一实例保存的新 D' } }
-      : { jsonData: { noMaterialChange: true } },
+      : { jsonData: reviewedCsePacket(options) },
   });
   await writer.runtime.start();
   const dFloor = writer.runtime.getState().floors.at(-1);
@@ -8043,7 +8585,7 @@ test('CSE 等待期间到达的新稳定楼不混入当前边界，当前失败�
         firstCseStartedResolve();
         return new Promise((resolve, reject) => { releaseFirstCse = () => reject(new Error('模拟边界内 CSE 失败')); });
       }
-      return { jsonData: { noMaterialChange: true } };
+      return { jsonData: reviewedCsePacket(options) };
     },
   });
   await resumed.runtime.start();
@@ -8078,7 +8620,7 @@ test('CSE 重构锁定已有摘要前缀并逐楼替换状态链，不调用摘�
         h.readReachableModes.splice(0);
         h.backend.calls.splice(0);
       }
-      return { jsonData: { noMaterialChange: true } };
+      return { jsonData: reviewedCsePacket(options) };
     },
   });
   await h.runtime.start();
@@ -8136,7 +8678,7 @@ test('CSE 重构首楼失败保留旧链，专用继续仍只重算 CSE', async 
         return { jsonData: { summary: `保留摘要-${request.payload.canonicalContent}` } };
       }
       if (mode === 'failFirst') throw new Error('模拟首楼 CSE 失败');
-      return { jsonData: { noMaterialChange: true } };
+      return { jsonData: reviewedCsePacket(options) };
     },
   });
   await h.runtime.start();
@@ -8182,7 +8724,7 @@ test('CSE 重构成功一楼后可暂停，并从持久进度恢复剩余 CSE', 
           await new Promise(resolve => { releaseSecond = resolve; });
         }
       }
-      return { jsonData: { noMaterialChange: true } };
+      return { jsonData: reviewedCsePacket(options) };
     },
   });
   await h.runtime.start();
@@ -8210,7 +8752,7 @@ test('CSE 重构成功一楼后可暂停，并从持久进度恢复剩余 CSE', 
     utility: options => {
       if (options.systemPrompt === EXTRACTOR_SYSTEM_PROMPT) resumedExtractorCalls += 1;
       else resumedCseCalls += 1;
-      return { jsonData: { noMaterialChange: true } };
+      return { jsonData: reviewedCsePacket(options) };
     },
   });
   await resumed.runtime.start();
@@ -8239,7 +8781,7 @@ test('CSE 重构 root 已耐久但暂停发生在 adopt 前，继续时按持久
         assert.equal(mode, 'seed');
         return { jsonData: { summary: `保留摘要-${request.payload.canonicalContent}` } };
       }
-      return { jsonData: { noMaterialChange: true } };
+      return { jsonData: reviewedCsePacket(options) };
     },
   });
   await h.runtime.start();
@@ -8311,7 +8853,7 @@ test('冷读把跨代实体视图投影到当前首见楼，不改后端实体�
     automation: { enabled: true, batchSize: 20 },
     utility: options => options.systemPrompt === EXTRACTOR_SYSTEM_PROMPT
       ? { jsonData: { summary: '裴晚生在门口等待。', people: [{ name: '裴晚生' }] } }
-      : { jsonData: { noMaterialChange: true } },
+      : { jsonData: reviewedCsePacket(options) },
   });
   await h.runtime.start();
   await h.runtime.startHistoricalRebuild();
@@ -8352,7 +8894,7 @@ test('完整实时生成状态为空闲时解除normal/quiet旧标记并保留�
       automation: { enabled: true, batchSize: 1 }, isMainGenerationActive: () => nativeBusy,
       readMainGenerationState: () => false, notifyUser: value => notices.push(value),
       utility: options => JSON.parse(options.taskMessages[0].content).task === 'extractFloorSemantics'
-        ? { jsonData: { summary: '已保存摘要' } } : { jsonData: { noMaterialChange: true } } });
+        ? { jsonData: { summary: '已保存摘要' } } : { jsonData: reviewedCsePacket(options) } });
     await h.runtime.start();
     h.emit('GENERATION_STARTED', type, {}, false); nativeBusy = true;
     await h.runtime.startHistoricalRebuild();
@@ -8370,7 +8912,7 @@ test('完整实时生成状态覆盖早START与STOP清理期，跨刷新时仍�
     readMainGenerationState: () => live,
     foundationRefresh: async base => { if (gate) { const wait = gate; gate = null; markStarted(); await wait; } return base.refreshStatus(); },
     utility: options => JSON.parse(options.taskMessages[0].content).task === 'extractFloorSemantics'
-      ? { jsonData: { summary: '已保存摘要' } } : { jsonData: { noMaterialChange: true } } });
+      ? { jsonData: { summary: '已保存摘要' } } : { jsonData: reviewedCsePacket(options) } });
   await h.runtime.start();
   live = true;
   await h.runtime.startHistoricalRebuild();
@@ -8409,7 +8951,7 @@ test('完整实时空闲清除旧formal位后，下次真实START仍捕获并授
   const h = harness({ initialChat: [assistant('已建楼'), assistant('上一楼正文')], automation: { enabled: true, batchSize: 1 },
     isMainGenerationActive: () => false, readMainGenerationState: () => live,
     utility: options => options.systemPrompt === EXTRACTOR_SYSTEM_PROMPT
-      ? { jsonData: { summary: '上一楼摘要' } } : { jsonData: { noMaterialChange: true } } });
+      ? { jsonData: { summary: '上一楼摘要' } } : { jsonData: reviewedCsePacket(options) } });
   await primeEarlyGenerationTail(h);
   h.emit('GENERATION_STARTED', 'quiet', {}, false);
   await h.runtime.startHistoricalRebuild();
@@ -8533,7 +9075,7 @@ test('首个流式正文提前固定上一楼，重复 token 与 ENDED→RECEIVE
     automation: { enabled: true, batchSize: 1 },
     utility: options => options.systemPrompt === EXTRACTOR_SYSTEM_PROMPT
       ? { jsonData: { summary: '上一楼摘要' } }
-      : { jsonData: { noMaterialChange: true } },
+      : { jsonData: reviewedCsePacket(options) },
   });
   await primeEarlyGenerationTail(h);
   const putsBeforeStart = h.backend.calls.filter(call => call[0] === 'put').length;
@@ -8567,7 +9109,7 @@ test('提前固定只接受真实新 AI 槽，空 is_system narrator 不触发�
     automation: { enabled: true, batchSize: 1 },
     utility: options => options.systemPrompt === EXTRACTOR_SYSTEM_PROMPT
       ? { jsonData: { summary: '上一楼摘要' } }
-      : { jsonData: { noMaterialChange: true } },
+      : { jsonData: reviewedCsePacket(options) },
   });
   await primeEarlyGenerationTail(h);
   h.context.chat.push(user('继续'));
@@ -8591,7 +9133,7 @@ test('不同槽或 first_message 的 MESSAGE_RECEIVED 不冒充已武装 normal 
     initialChat: [assistant('已建楼'), assistant('上一楼正文')],
     automation: { enabled: true, batchSize: 1 },
     utility: options => {
-      if (options.systemPrompt !== EXTRACTOR_SYSTEM_PROMPT) return { jsonData: { noMaterialChange: true } };
+      if (options.systemPrompt !== EXTRACTOR_SYSTEM_PROMPT) return { jsonData: reviewedCsePacket(options) };
       extractorCalls += 1;
       if (extractorCalls === 1) return { jsonData: { summary: '已建楼摘要' } };
       markStarted();
@@ -8688,7 +9230,7 @@ test('STOPPED 会中止已在 root 提交点等待的提前地基，释放后不
 test('MESSAGE_SENT 确认上一楼后，Luker 更新与非流式 final 不会重复提取', async () => {
   const utility = options => options.systemPrompt === EXTRACTOR_SYSTEM_PROMPT
     ? { jsonData: { summary: '上一楼摘要' } }
-    : { jsonData: { noMaterialChange: true } };
+    : { jsonData: reviewedCsePacket(options) };
   const takeover = harness({ modernAnchors: true, initialChat: [assistant('已建楼'), user('确认已建楼'), assistant('上一楼正文')], host: 'luker', automation: { enabled: true, batchSize: 1 }, utility });
   await primeEarlyGenerationTail(takeover);
   takeover.context.chat.push(user('继续'));
@@ -8784,7 +9326,7 @@ test('真实切聊天与目标正文编辑/删除/swipe 都会撤销旧历史维
           startedResolve();
           return new Promise(resolve => { release = () => resolve({ jsonData: { summary: '事件后迟到摘要' } }); });
         }
-        return options.systemPrompt === EXTRACTOR_SYSTEM_PROMPT ? { jsonData: { summary: '摘要' } } : { jsonData: { noMaterialChange: true } };
+        return options.systemPrompt === EXTRACTOR_SYSTEM_PROMPT ? { jsonData: { summary: '摘要' } } : { jsonData: reviewedCsePacket(options) };
       },
     });
     await h.runtime.start();
@@ -8838,7 +9380,7 @@ test('历史重建中关闭会使旧响应失效，重新开启后从 reachable 
         firstStartedResolve();
         return new Promise(resolve => { releaseFirst = () => resolve({ jsonData: { summary: '迟到旧摘要' } }); });
       }
-      return options.systemPrompt === EXTRACTOR_SYSTEM_PROMPT ? { jsonData: { summary: '恢复后摘要' } } : { jsonData: { noMaterialChange: true } };
+      return options.systemPrompt === EXTRACTOR_SYSTEM_PROMPT ? { jsonData: { summary: '恢复后摘要' } } : { jsonData: reviewedCsePacket(options) };
     },
   });
   await h.runtime.start();
@@ -8882,7 +9424,7 @@ test('按钮启动的历史会话暂停后，当前会话的设置刷新与新�
         }
         return { jsonData: { summary: `摘要-${content}` } };
       }
-      return { jsonData: { noMaterialChange: true } };
+      return { jsonData: reviewedCsePacket(options) };
     },
   });
   await first.runtime.start();
@@ -8923,12 +9465,10 @@ test('自动 reconciling、extracting、CSE 全程共用一个门闩，手动入
   const foundationStarted = new Promise(resolve => { foundationStartedResolve = resolve; });
   const extractorStarted = new Promise(resolve => { extractorStartedResolve = resolve; });
   const cseStarted = new Promise(resolve => { cseStartedResolve = resolve; });
-  const automaticSummaryReceipts = [];
   const h = harness({
     modernAnchors: true,
     initialChat: [user('开始'), assistant('已建楼'), user('确认已建楼'), assistant('待确认尾楼')],
     automation: { enabled: false, batchSize: 2 },
-    onAutomaticSummaryCommitted: receipt => { automaticSummaryReceipts.push(receipt); },
     foundationRefresh: async base => {
       if (holdFoundation) {
         holdFoundation = false;
@@ -8942,8 +9482,8 @@ test('自动 reconciling、extracting、CSE 全程共用一个门闩，手动入
         if (holdExtractor && !releaseExtractor) return new Promise(resolve => { releaseExtractor = () => resolve({ jsonData: { summary: '自动提取摘要' } }); extractorStartedResolve(); });
         return { jsonData: { summary: '自动提取摘要' } };
       }
-      if (holdCse && !releaseCse) return new Promise(resolve => { releaseCse = () => resolve({ jsonData: { noMaterialChange: true } }); cseStartedResolve(); });
-      return { jsonData: { noMaterialChange: true } };
+      if (holdCse && !releaseCse) return new Promise(resolve => { releaseCse = () => resolve({ jsonData: reviewedCsePacket(options) }); cseStartedResolve(); });
+      return { jsonData: reviewedCsePacket(options) };
     },
   });
   await primeRealtimeTail(h);
@@ -8969,9 +9509,6 @@ test('自动 reconciling、extracting、CSE 全程共用一个门闩，手动入
   releaseExtractor();
 
   await cseStarted;
-  assert.equal(automaticSummaryReceipts.length, 2, '自动摘要正式提交后按两楼各通知一次人物资料维护');
-  assert.ok(automaticSummaryReceipts.every(receipt => receipt.chatId === CHAT
-    && h.runtime.getState().floors.some(floor => floor.floorId === receipt.floorId && floor.memoryId === receipt.memoryId && floor.status === 'ready')));
   assert.equal(h.runtime.getState().activeAutoMemory.phase, 'analyzingCse');
   assert.equal(h.runtime.shouldBlockMainGeneration(), false, '日常自动 CSE 不得阻断主生成');
   const callsDuringCse = h.calls.length;
@@ -8983,9 +9520,7 @@ test('自动 reconciling、extracting、CSE 全程共用一个门闩，手动入
   const callsAfterBatch = h.calls.length;
   await h.runtime.extractFloor(firstFloorId);
   assert.equal(h.calls.length, callsAfterBatch + 1, '批次完成后摘要入口恢复，但不自动重算已存 CSE');
-  assert.equal(automaticSummaryReceipts.length, 2, '手动单楼提取不得冒充自动摘要通知');
   await h.runtime.editSummary(firstFloorId, '人工修订后的摘要');
-  assert.equal(automaticSummaryReceipts.length, 2, '人工摘要修订不得触发人物资料维护');
 });
 
 test('历史欠账期间开启自动维护只改设置，不在手动作业结束后偷跑历史', async () => {
@@ -9002,7 +9537,7 @@ test('历史欠账期间开启自动维护只改设置，不在手动作业结�
         manualStartedResolve();
         return new Promise(resolve => { releaseManual = () => resolve({ jsonData: { summary: '手动完成第一楼' } }); });
       }
-      return options.systemPrompt === EXTRACTOR_SYSTEM_PROMPT ? { jsonData: { summary: '自动完成后续楼' } } : { jsonData: { noMaterialChange: true } };
+      return options.systemPrompt === EXTRACTOR_SYSTEM_PROMPT ? { jsonData: { summary: '自动完成后续楼' } } : { jsonData: reviewedCsePacket(options) };
     },
   });
   await h.runtime.start();
@@ -9035,7 +9570,7 @@ test('手动 workRun 忙碌期间关闭自动记忆会清掉旧待触发，不�
         manualStartedResolve();
         return new Promise(resolve => { releaseManual = () => resolve({ jsonData: { summary: '仅完成手动作业' } }); });
       }
-      return options.systemPrompt === EXTRACTOR_SYSTEM_PROMPT ? { jsonData: { summary: '不应发生的自动提取' } } : { jsonData: { noMaterialChange: true } };
+      return options.systemPrompt === EXTRACTOR_SYSTEM_PROMPT ? { jsonData: { summary: '不应发生的自动提取' } } : { jsonData: reviewedCsePacket(options) };
     },
   });
   await h.runtime.start();
@@ -9060,7 +9595,7 @@ test('新档 0 楼在首条 user 锚后初始化，并在 2 楼到达时只摘�
     automation: { enabled: true, batchSize: 1 },
     utility: options => options.systemPrompt === EXTRACTOR_SYSTEM_PROMPT
       ? { jsonData: { summary: '0 楼开场摘要。' } }
-      : { jsonData: { noMaterialChange: true } },
+      : { jsonData: reviewedCsePacket(options) },
   });
   await h.runtime.start();
   assert.equal(h.runtime.allowsRealtimeTailFromEmpty(), true, '新空档启动后应留下实时来源证明');
@@ -9101,7 +9636,7 @@ test('真实 lifecycle 总开关启用后，唯一首个稳定楼可起步并沿
       automation: { enabled: true, batchSize: 1 },
       utility: options => options.systemPrompt === EXTRACTOR_SYSTEM_PROMPT
         ? { jsonData: { summary: '首楼自动摘要。' } }
-        : { jsonData: { noMaterialChange: true } } });
+        : { jsonData: reviewedCsePacket(options) } });
     let enabled = false, startPromise = null;
     const settings = { isEnabled: () => enabled, update: patch => { enabled = patch.pluginEnabled; } };
     h.setEnabled(false);
@@ -9152,7 +9687,7 @@ test('首次显式启用不把多楼历史或自动维护关闭转换成模型�
   ]) {
     const h = harness({ ...fixture, modernAnchors: true, readOnlyLifecycle: true,
       captureBusinessIdentity: () => ({ chatId: CHAT, hostChatId: 'host-chat', characterLocator: 'character.png', personaLocator: 'persona.png' }),
-      utility: async () => { throw new Error(`${fixture.label} 不应自动调用模型`); } });
+      utility: async options => { throw new Error(`${fixture.label} 不应自动调用模型`); } });
     await h.runtime.start({ explicitEnable: true });
     assert.equal(h.calls.length, 0, `${fixture.label} 启用时不自动回放模型`);
     assert.equal(h.runtime.allowsRealtimeTailFromEmpty(), false, `${fixture.label} 不得获得首楼实时起步证明`);
@@ -9247,7 +9782,7 @@ test('24 楼旧 nextAssistant 数据在真实 user 邻接下原代升级，保�
     automation: { enabled: true, batchSize: 24 },
     utility: options => options.systemPrompt === EXTRACTOR_SYSTEM_PROMPT
       ? { jsonData: { summary: '旧档已保存摘要。' } }
-      : { jsonData: { noMaterialChange: true } },
+      : { jsonData: reviewedCsePacket(options) },
   });
   await initial.runtime.start();
   await initial.runtime.startHistoricalRebuild();
@@ -9300,7 +9835,7 @@ test('旧楼摘要在途时追加后置 user 锚可推进稳定 head，提交只
     initialChat: [assistant('目标旧楼。'), user('目标稳定锚。'), assistant('等待新锚的后楼。')],
     modernAnchors: true,
     utility: options => {
-      if (options.systemPrompt !== EXTRACTOR_SYSTEM_PROMPT) return { jsonData: { noMaterialChange: true } };
+      if (options.systemPrompt !== EXTRACTOR_SYSTEM_PROMPT) return { jsonData: reviewedCsePacket(options) };
       extractorCalls += 1;
       startedResolve();
       return new Promise(resolve => { release = () => resolve({ jsonData: { summary: '旧楼唯一摘要。' } }); });
@@ -9332,7 +9867,7 @@ test('同目标人工摘要阻止旧模型覆盖；CAS 期间新后缀触发一�
     initialChat: contextChat,
     modernAnchors: true,
     utility: options => {
-      if (options.systemPrompt !== EXTRACTOR_SYSTEM_PROMPT) return { jsonData: { noMaterialChange: true } };
+      if (options.systemPrompt !== EXTRACTOR_SYSTEM_PROMPT) return { jsonData: reviewedCsePacket(options) };
       extractorCalls += 1;
       if (!blockSecond) return { jsonData: { summary: '初始摘要。' } };
       secondStartedResolve();
@@ -9365,7 +9900,7 @@ test('同目标人工摘要阻止旧模型覆盖；CAS 期间新后缀触发一�
     sharedContext: primary.context,
     modernAnchors: true,
     utility: options => {
-      if (options.systemPrompt !== EXTRACTOR_SYSTEM_PROMPT) return { jsonData: { noMaterialChange: true } };
+      if (options.systemPrompt !== EXTRACTOR_SYSTEM_PROMPT) return { jsonData: reviewedCsePacket(options) };
       extractorCalls += 1;
       thirdStartedResolve();
       return new Promise(resolve => { releaseThird = () => resolve({ jsonData: { summary: 'CAS 后摘要。' } }); });
@@ -9478,7 +10013,7 @@ test('已落盘 marker 在删除后置 user 后永久保留 floor/memory/CSE，�
     initialChat: [assistant('永久正文'), user('继续'), assistant('待确认尾楼')], modernAnchors: true, persistAnchors,
     utility: options => options.systemPrompt === EXTRACTOR_SYSTEM_PROMPT
       ? { jsonData: { summary: `摘要-${JSON.parse(options.taskMessages[0].content).payload.canonicalContent}` } }
-      : { jsonData: { noMaterialChange: true } },
+      : { jsonData: reviewedCsePacket(options) },
   });
   context = h.context;
   await h.runtime.start();
@@ -9501,7 +10036,7 @@ test('marker 保存失败后删后置 user 仍保留已提交记忆并只重试�
   const h = harness({
     initialChat: [assistant('唯一旧正文'), user('继续'), assistant('待确认尾楼')], modernAnchors: true,
     persistAnchors: async () => { const error = new Error('marker write failed'); error.code = 'V3_MESSAGE_ANCHOR_SAVE_FAILED'; throw error; },
-    utility: options => options.systemPrompt === EXTRACTOR_SYSTEM_PROMPT ? { jsonData: { summary: '已保存摘要' } } : { jsonData: { noMaterialChange: true } },
+    utility: options => options.systemPrompt === EXTRACTOR_SYSTEM_PROMPT ? { jsonData: { summary: '已保存摘要' } } : { jsonData: reviewedCsePacket(options) },
   });
   await h.runtime.start();
   await h.runtime.startHistoricalRebuild();
@@ -9526,7 +10061,7 @@ test('后置 foreign marker 不得让未挂标的已摘要前缀归零或被完�
   const h = harness({
     initialChat: [assistant('永久前缀 A'), user('继续'), assistant('待确认尾楼')], modernAnchors: true,
     persistAnchors: async () => { const error = new Error('marker write failed'); error.code = 'V3_MESSAGE_ANCHOR_SAVE_FAILED'; throw error; },
-    utility: options => options.systemPrompt === EXTRACTOR_SYSTEM_PROMPT ? { jsonData: { summary: '永久前缀摘要' } } : { jsonData: { noMaterialChange: true } },
+    utility: options => options.systemPrompt === EXTRACTOR_SYSTEM_PROMPT ? { jsonData: { summary: '永久前缀摘要' } } : { jsonData: reviewedCsePacket(options) },
   });
   h.context.chatMetadata.integrity = 'complete';
   await h.runtime.start();
@@ -9577,7 +10112,7 @@ test('260楼前缀保留有效marker下的旧指纹、记忆/CSE/人物人工资
     hasTimeFloorReference: (chatId, floorId) => { timeReferenceChecks.push([chatId, floorId]); return timeStoreHolder.current.hasFloorReference(chatId, floorId); },
     utility: options => options.systemPrompt === EXTRACTOR_SYSTEM_PROMPT
       ? { jsonData: { summary: '第1楼的正式摘要。', people: [{ name: '岚' }] } }
-      : { jsonData: { noMaterialChange: true } },
+      : { jsonData: reviewedCsePacket(options) },
   });
   h.context.name2 = '中性测试人物';
   h.context.chatMetadata.integrity = 'complete';
@@ -9684,7 +10219,7 @@ test('末个登记楼清理对缺失/失败/命中的时间依据及已保存记
       user('确认末楼'), assistant('下一待处理楼')], modernAnchors: true, hasTimeFloorReference,
       utility: options => options.systemPrompt === EXTRACTOR_SYSTEM_PROMPT
         ? { jsonData: { summary: '目标楼的正式摘要。', people: [{ name: '岚' }] } }
-        : { jsonData: { noMaterialChange: true } },
+        : { jsonData: reviewedCsePacket(options) },
       foundationFetch: async () => { hostWrites += 1; throw new Error('不应进入原聊天保存'); } });
     h.context.name2 = '中性测试人物';
     h.context.chatMetadata.integrity = 'complete';
@@ -9723,7 +10258,7 @@ test('正式十楼聚合摘要阻止末登记楼重登', async () => {
     initialChat: Array.from({ length: 10 }, (_, index) => [assistant(`聚合来源楼${index + 1}`), user(`确认聚合来源楼${index + 1}`)]).flat(),
     utility: options => JSON.parse(options.taskMessages[0].content).task === 'extractFloorSemantics'
       ? { jsonData: { summary: '由十个来源楼共同支撑的正式摘要。' } }
-      : { jsonData: { noMaterialChange: true } },
+      : { jsonData: reviewedCsePacket(options) },
     foundationFetch: async () => { hostWrites += 1; throw new Error('不应保存孤儿目标'); },
   });
   h.context.chatMetadata.integrity = 'complete';
@@ -9753,6 +10288,146 @@ test('正式十楼聚合摘要阻止末登记楼重登', async () => {
   assert.equal(hostWrites, 0);
 });
 
+async function manualReextractHarness({ utility = null } = {}) {
+  let h, saveFails = false;
+  h = harness({ modernAnchors: true,
+    initialChat: [assistant('A独有旧正文。'), user('稳定A'), assistant('B独有旧正文。'), user('稳定B')],
+    persistAnchors: options => persistMessageFloorAnchors({ ...options, fetchImpl: async () => ({ ok: true,
+      json: async () => [{ chat_metadata: h.context.chatMetadata }, ...structuredClone(h.context.chat)] }) }),
+    utility: options => utility?.(options) ?? (options.systemPrompt === EXTRACTOR_SYSTEM_PROMPT
+      ? { jsonData: { summary: `摘要：${JSON.parse(options.taskMessages[0].content).payload.canonicalContent}` } }
+      : { jsonData: reviewedCsePacket(options) }),
+  });
+  h.context.saveChat = async () => !saveFails;
+  await h.runtime.start();
+  for (const floor of h.runtime.getState().floors) await h.runtime.extractFloor(floor.floorId, { analyzeState: false });
+  h.calls.splice(0);
+  return { ...h, failSave(value) { saveFails = value; } };
+}
+
+test('主动重提当前AI先补标：缺标改文恢复原楼，人工稿保留且不增加模型轮次', async () => {
+  const h = await manualReextractHarness();
+  const old = h.runtime.getState().floors[0];
+  await h.runtime.editSummary(old.floorId, '人工稿权威');
+  const before = h.runtime.getState().floors[0];
+  h.context.chat[0].mes = 'A人工改后正文。'; h.context.chat[0].swipes = ['A人工改后正文。'];
+  delete h.context.chat[0].extra.qianqianjie_floor;
+  await h.runtime.refreshStatus();
+  assert.ok(['needsReview', 'error'].includes(h.foundationRuntime.getState().status));
+  const target = h.runtime.captureExtractionTarget(old.floorId, { messageIndex: 0 });
+  await h.runtime.extractFloor(old.floorId, { extractionTarget: target, analyzeState: false });
+  const after = h.runtime.getState().floors.find(floor => floor.floorId === old.floorId);
+  assert.equal(h.context.chat[0].extra.qianqianjie_floor.floorId, old.floorId);
+  assert.equal(h.foundationRuntime.getState().status, 'ready');
+  assert.equal(after.summary, '人工稿权威');
+  assert.notEqual(after.memoryId, before.memoryId);
+  assert.equal(h.calls.length, 1);
+  assert.equal(JSON.parse(h.calls[0].taskMessages[0].content).payload.canonicalContent, 'A人工改后正文。');
+});
+
+test('主动重提缺标当前新swipe按所选正文更新本楼', async () => {
+  const h = await manualReextractHarness(); const old = h.runtime.getState().floors[0];
+  h.context.chat[0].swipes.push('当前选中的第二回复'); h.context.chat[0].swipe_id = 1;
+  h.context.chat[0].mes = h.context.chat[0].swipes[1]; delete h.context.chat[0].extra.qianqianjie_floor;
+  await h.runtime.extractFloor(old.floorId, { analyzeState: false });
+  assert.equal(h.context.chat[0].extra.qianqianjie_floor.floorId, old.floorId);
+  assert.equal(h.calls.length, 1);
+  assert.equal(JSON.parse(h.calls[0].taskMessages[0].content).payload.canonicalContent, '当前选中的第二回复');
+  assert.notEqual(h.runtime.getState().floors[0].memoryId, old.memoryId);
+});
+
+test('主动重提目标见证在正文/swipe/删重插/切chat后拒绝，零模型与补标', async t => {
+  for (const mutation of ['body', 'swipe', 'replace', 'chat']) await t.test(mutation, async () => {
+    const h = await manualReextractHarness();
+    const floor = h.runtime.getState().floors[0];
+    const target = h.runtime.captureExtractionTarget(floor.floorId, { messageIndex: 0 });
+    if (mutation === 'body') h.context.chat[0].swipes[0] = '变更正文';
+    if (mutation === 'swipe') { h.context.chat[0].swipes.push('另一回复'); h.context.chat[0].swipe_id = 1; }
+    if (mutation === 'replace') h.context.chat[0] = structuredClone(h.context.chat[0]);
+    if (mutation === 'chat') h.context.chatId = 'changed-chat';
+    await assert.rejects(h.runtime.extractFloor(floor.floorId, { extractionTarget: target, analyzeState: false }),
+      error => error.code === 'V3_MEMORY_EXTRACTION_TARGET_CHANGED');
+    assert.equal(h.calls.length, 0);
+  });
+});
+
+test('重提当前B不借A旧位置覆盖：缺标B上移仍按唯一正文提B', async () => {
+  const h = await manualReextractHarness();
+  const [a, b] = h.runtime.getState().floors;
+  h.context.chat.splice(0, 2); delete h.context.chat[0].extra.qianqianjie_floor;
+  const target = h.runtime.captureExtractionTarget(a.floorId, { messageIndex: 0 });
+  await h.runtime.extractFloor(a.floorId, { extractionTarget: target, analyzeState: false });
+  assert.equal(h.context.chat[0].extra.qianqianjie_floor.floorId, b.floorId);
+  assert.equal(h.calls.length, 1);
+  assert.equal(JSON.parse(h.calls[0].taskMessages[0].content).payload.canonicalContent, 'B独有旧正文。');
+  assert.notEqual(h.runtime.getState().floors.find(f => f.floorId === b.floorId)?.memoryId, b.memoryId);
+});
+
+test('主动重提先补标失败无模型，原按钮重试一次提取；无关失配楼保留原稿', async () => {
+  const h = await manualReextractHarness();
+  const [a, b] = h.runtime.getState().floors;
+  for (const index of [0, 2]) { h.context.chat[index].mes += '改文'; h.context.chat[index].swipes = [h.context.chat[index].mes]; delete h.context.chat[index].extra.qianqianjie_floor; }
+  const target = h.runtime.captureExtractionTarget(b.floorId, { messageIndex: 2 });
+  h.failSave(true);
+  await assert.rejects(h.runtime.extractFloor(b.floorId, { extractionTarget: target, analyzeState: false }),
+    error => error.code === 'V3_MESSAGE_ANCHOR_SAVE_FAILED');
+  assert.equal(h.calls.length, 0);
+  assert.equal(h.runtime.getState().floors.find(f => f.floorId === b.floorId).memoryId, b.memoryId);
+  h.failSave(false);
+  await h.runtime.extractFloor(b.floorId, { extractionTarget: target, analyzeState: false });
+  assert.equal(h.calls.length, 1);
+  assert.equal(h.runtime.getState().floors.find(f => f.floorId === a.floorId).memoryId, a.memoryId);
+  assert.notEqual(h.runtime.getState().floors.find(f => f.floorId === b.floorId).memoryId, b.memoryId);
+});
+
+test('主动重提纠正当前消息foreign/错楼/重复标记，不覆盖别楼稿', async t => {
+  for (const kind of ['foreign', 'wrongFloor', 'duplicate']) await t.test(kind, async () => {
+    const h = await manualReextractHarness();
+    const [a, b] = h.runtime.getState().floors;
+    h.context.chat[2].extra.qianqianjie_floor = { schemaVersion: 1,
+      chatId: kind === 'foreign' ? 'ffffffff-ffff-4fff-8fff-ffffffffffff' : CHAT,
+      floorId: kind === 'duplicate' || kind === 'wrongFloor' ? a.floorId : b.floorId };
+    const target = h.runtime.captureExtractionTarget(b.floorId, { messageIndex: 2 });
+    await h.runtime.extractFloor(b.floorId, { extractionTarget: target, analyzeState: false });
+    assert.equal(h.context.chat[2].extra.qianqianjie_floor.floorId, b.floorId);
+    assert.equal(h.context.chat[2].extra.qianqianjie_floor.chatId, CHAT);
+    assert.equal(h.runtime.getState().floors.find(f => f.floorId === a.floorId).memoryId, a.memoryId);
+    assert.notEqual(h.runtime.getState().floors.find(f => f.floorId === b.floorId).memoryId, b.memoryId);
+    assert.equal(h.calls.length, 1);
+  });
+});
+
+test('补标成功而提取失败保旧摘要，原按钮重试沿原一次提取', async () => {
+  let failRequest = false;
+  const h = await manualReextractHarness({ utility: options => {
+    if (failRequest) throw Object.assign(new Error('模拟请求被拒绝'), { status: 400, code: 'HTTP_400' });
+    return null;
+  } });
+  const old = h.runtime.getState().floors[0];
+  h.context.chat[0].mes = '改后当前正文'; h.context.chat[0].swipes = ['改后当前正文'];
+  delete h.context.chat[0].extra.qianqianjie_floor;
+  failRequest = true;
+  await h.runtime.extractFloor(old.floorId, { analyzeState: false });
+  assert.equal(h.context.chat[0].extra.qianqianjie_floor.floorId, old.floorId);
+  assert.equal(h.runtime.getState().floors[0].memoryId, old.memoryId);
+  assert.match(h.runtime.getState().lastExtractorError.message, /标记已保存.*摘要未更新/);
+  assert.equal(h.calls.length, 1);
+  failRequest = false; h.calls.splice(0);
+  await h.runtime.extractFloor(old.floorId, { analyzeState: false });
+  assert.equal(h.calls.length, 1);
+  assert.notEqual(h.runtime.getState().floors[0].memoryId, old.memoryId);
+});
+
+test('主动重提root响应丢失沿既有冷读确认，不重复已保存摘要请求', async () => {
+  const h = await manualReextractHarness(); const old = h.runtime.getState().floors[0];
+  h.backend.abortAfterNextPut(key => key === 'v3-root');
+  const result = await h.runtime.extractFloor(old.floorId, { analyzeState: false });
+  assert.equal(result.extractionFloorId, old.floorId);
+  assert.notEqual(h.runtime.getState().floors[0].memoryId, old.memoryId);
+  assert.equal(h.runtime.getState().lastExtractorError, null);
+  assert.equal(h.calls.length, 1);
+});
+
 test('正文编辑后的明确摘要重提不碰 CSE，显式 CSE 重分析只换本楼', async () => {
   let context;
   const persistAnchors = async ({ chatId, bindings }) => {
@@ -9762,7 +10437,7 @@ test('正文编辑后的明确摘要重提不碰 CSE，显式 CSE 重分析只�
     initialChat: [assistant('旧正文'), user('继续'), assistant('待确认尾楼')], modernAnchors: true, persistAnchors,
     utility: options => options.systemPrompt === EXTRACTOR_SYSTEM_PROMPT
       ? { jsonData: { summary: `摘要-${JSON.parse(options.taskMessages[0].content).payload.canonicalContent}` } }
-      : { jsonData: { noMaterialChange: true } },
+      : { jsonData: reviewedCsePacket(options) },
   });
   context = h.context;
   await h.runtime.start();
@@ -9809,7 +10484,7 @@ test('删除中间 AI 后保留后楼 memory/delta 与历史来源，并支持�
       if (options.systemPrompt === EXTRACTOR_SYSTEM_PROMPT) return { jsonData: { summary: `摘要-${request.payload.canonicalContent}`, people: request.payload.canonicalContent === '第二楼' ? [{ name: '裴晚生' }, { name: '路人乙' }] : [{ name: '裴晚生' }] } };
       if (request.payload.canonicalContent === '第二楼') return { jsonData: { subjects: [{ subject: request.payload.trackedSubjects[0].name, adaptive: [{ text: '仍信任路人乙', toward: '路人乙', visibility: 'observable', reason: '第二楼建立关系' }], situational: [{ text: '第二楼留下的状态', reason: '第二楼事件', visibility: 'observable' }] }] } };
       if (request.payload.canonicalContent === '第三楼') return { jsonData: { subjects: [{ subject: request.payload.trackedSubjects[0].name, adaptive: [], situational: [{ text: '第三楼独立状态', reason: '第三楼事件', visibility: 'observable' }] }] } };
-      return { jsonData: { noMaterialChange: true } };
+      return { jsonData: reviewedCsePacket(options) };
     },
   });
   context = h.context;
@@ -9862,7 +10537,7 @@ test('不完整分页快照不会删除活动图，恢复完整证明后才允�
   };
   const fullChat = [assistant('第一楼'), user('一'), assistant('第二楼'), user('二'), assistant('待确认尾楼')];
   const h = harness({ initialChat: fullChat, modernAnchors: true, persistAnchors,
-    utility: options => options.systemPrompt === EXTRACTOR_SYSTEM_PROMPT ? { jsonData: { summary: '摘要', people: [{ name: '裴晚生' }] } } : { jsonData: { noMaterialChange: true } } });
+    utility: options => options.systemPrompt === EXTRACTOR_SYSTEM_PROMPT ? { jsonData: { summary: '摘要', people: [{ name: '裴晚生' }] } } : { jsonData: reviewedCsePacket(options) } });
   context = h.context;
   context.chatMetadata.integrity = 'complete';
   await h.runtime.start();
@@ -9890,7 +10565,7 @@ test('删除提交遇到 root CAS 冲突不会改写 winner 的全部活动记�
     for (const binding of bindings) context.chat[binding.messageIndex].extra = { ...(context.chat[binding.messageIndex].extra ?? {}), qianqianjie_floor: { schemaVersion: 1, chatId, floorId: binding.floorId } };
   };
   const h = harness({ initialChat: [assistant('第一楼'), user('一'), assistant('第二楼'), user('二'), assistant('待确认尾楼')], modernAnchors: true, persistAnchors,
-    utility: options => options.systemPrompt === EXTRACTOR_SYSTEM_PROMPT ? { jsonData: { summary: '摘要', people: [{ name: '裴晚生' }] } } : { jsonData: { noMaterialChange: true } } });
+    utility: options => options.systemPrompt === EXTRACTOR_SYSTEM_PROMPT ? { jsonData: { summary: '摘要', people: [{ name: '裴晚生' }] } } : { jsonData: reviewedCsePacket(options) } });
   context = h.context;
   context.chatMetadata.integrity = 'complete';
   await h.runtime.start();
@@ -9917,7 +10592,7 @@ test('冷读拒绝不属于持久提取快照的 exactAnchor 篡改', async () =
     initialChat: [assistant('他说：“关键原句”。'), user('继续'), assistant('待确认尾楼')],
     utility: options => options.systemPrompt === EXTRACTOR_SYSTEM_PROMPT
       ? { jsonData: { summary: '他说出关键原句。', exactQuotes: [{ exactText: '关键原句', whyPreserve: '关键措辞' }] } }
-      : { jsonData: { noMaterialChange: true } },
+      : { jsonData: reviewedCsePacket(options) },
   });
   await h.runtime.start();
   await h.runtime.startHistoricalRebuild();
@@ -9937,7 +10612,7 @@ test('摘要请求发出后目标楼或依赖前文变化会中止迟到结果�
     const h = harness({
       initialChat: [assistant('依赖前楼。'), user('前楼锚。'), assistant('提取目标楼。'), user('目标锚。'), assistant('未稳定尾楼。')],
       utility: options => {
-        if (options.systemPrompt !== EXTRACTOR_SYSTEM_PROMPT) return { jsonData: { noMaterialChange: true } };
+        if (options.systemPrompt !== EXTRACTOR_SYSTEM_PROMPT) return { jsonData: reviewedCsePacket(options) };
         signal = options.signal;
         startedResolve();
         return new Promise(resolve => { release = () => resolve({ jsonData: { summary: '不得迟到提交。' } }); });
@@ -9968,7 +10643,7 @@ test('第76楼摘要已由第77楼user一次确认后，删除user与第78楼纯
     modernAnchors: true,
     initialChat: [...prefix, assistant('第76楼目标正文。'), user('第77楼一次性确认。'), assistant('第78楼尚未提取正文。')],
     utility: options => {
-      if (options.systemPrompt !== EXTRACTOR_SYSTEM_PROMPT) return { jsonData: { noMaterialChange: true } };
+      if (options.systemPrompt !== EXTRACTOR_SYSTEM_PROMPT) return { jsonData: reviewedCsePacket(options) };
       extractorCalls += 1;
       signal = options.signal;
       startedResolve();
@@ -10003,7 +10678,7 @@ test('删除正在摘要的第76楼目标本身会中止请求且迟到结果零
     modernAnchors: true,
     initialChat: [...prefix, assistant('第76楼将被删除。'), user('第77楼确认。'), assistant('第78楼尾部。')],
     utility: options => {
-      if (options.systemPrompt !== EXTRACTOR_SYSTEM_PROMPT) return { jsonData: { noMaterialChange: true } };
+      if (options.systemPrompt !== EXTRACTOR_SYSTEM_PROMPT) return { jsonData: reviewedCsePacket(options) };
       signal = options.signal;
       startedResolve();
       return new Promise(resolve => { release = () => resolve({ jsonData: { summary: '不得保存的迟到摘要。' } }); });
@@ -10080,7 +10755,7 @@ test('摘要在途 USER 编辑、删除和后置确认删除都提交捕获快�
     const h = harness({
       modernAnchors: true,
       initialChat: [user('前置一'), user('前置二'), assistant('目标 AI 正文'), user('后置稳定确认')],
-      utility: () => new Promise(resolve => { release = () => resolve({ jsonData: { summary: '冻结快照摘要。' } }); startedResolve(); }),
+      utility: options => new Promise(resolve => { release = () => resolve({ jsonData: { summary: '冻结快照摘要。' } }); startedResolve(); }),
     });
     await h.runtime.start();
     const target = h.runtime.getState().floors[0];
@@ -10116,21 +10791,19 @@ test('摘要在途 USER 编辑、删除和后置确认删除都提交捕获快�
 });
 
 
-test('时间接线：历史多楼摘要与CSE完成后只通知一批，不逐楼请求', async () => {
-  const batches = [];
+test('历史多楼摘要及CSE各自保存，原工作门禁完成后释放', async () => {
   const h = harness({ initialChat: [
     { is_user: false, mes: '裴晚生第一天手腕受伤。' }, { is_user: true, mes: '继续' },
     { is_user: false, mes: '裴晚生第二天手腕仍痛。' }, { is_user: true, mes: '继续' },
     { is_user: false, mes: '裴晚生第三天创口已干。' }, { is_user: true, mes: '继续' },
   ], utility: options => options.systemPrompt === EXTRACTOR_SYSTEM_PROMPT
     ? { jsonData: { summary: '裴晚生的手腕伤势随时间变化。', people: [{ name: '裴晚生' }, { name: '林岚', role: 'user' }] } }
-    : { jsonData: { noMaterialChange: true } }, onMemoryBatchCommitted: receipt => { batches.push(receipt); } });
+    : { jsonData: reviewedCsePacket(options) } });
   await h.runtime.start();
-  assert.equal(batches.length, 0);
   await h.runtime.startHistoricalRebuild();
   assert.equal(h.runtime.getState().rememberedCount, 3);
-  assert.equal(batches.length, 1);
-  assert.equal(batches[0].historical, true);
+  assert.equal(h.runtime.getState().memoryWorkBusy, false);
+  assert.equal(h.runtime.getState().cseReady, true);
 });
 
 test('历史流水真实请求重叠，摘要先/CSE先提交都保全图且各链最多一请求', async t => {
@@ -10140,10 +10813,8 @@ test('历史流水真实请求重叠，摘要先/CSE先提交都保全图且各�
     const cseGate = new Promise(resolve => { releaseCse = resolve; });
     const summaryStart = new Promise(resolve => { summaryStarted = resolve; });
     const cseStart = new Promise(resolve => { cseStarted = resolve; });
-    const active = { summary: 0, cse: 0 }, max = { summary: 0, cse: 0 }, order = [], summaries = [], batches = [];
+    const active = { summary: 0, cse: 0 }, max = { summary: 0, cse: 0 }, order = [];
     const h = harness({ initialChat: [user('开始'), ...['流水一', '流水二', '流水三', '流水四', '流水五'].map(assistant), user('确认')],
-      onAutomaticSummaryCommitted: receipt => summaries.push(receipt),
-      onMemoryBatchCommitted: receipt => { assert.deepEqual(active, { summary: 0, cse: 0 }); batches.push(receipt); },
       utility: async options => {
         const request = JSON.parse(options.taskMessages[0].content);
         const kind = request.task === 'extractFloorSemantics' ? 'summary' : 'cse';
@@ -10162,7 +10833,6 @@ test('历史流水真实请求重叠，摘要先/CSE先提交都保全图且各�
     const running = h.runtime.startHistoricalRebuild();
     await Promise.all([summaryStart, cseStart]);
     assert.deepEqual(active, { summary: 1, cse: 1 }, 'S(n+1)与CSE(n)真实同时在途');
-    assert.equal(batches.length, 0);
     assert.ok(order.indexOf('cse:流水二') < order.indexOf('summary:流水三'), '首楼基线初始化后，下一楼摘要与前一楼 CSE 流水并行');
     if (winner === 'summary') {
       releaseSummary();
@@ -10170,7 +10840,6 @@ test('历史流水真实请求重叠，摘要先/CSE先提交都保全图且各�
       assert.equal(h.runtime.getState().activeMemoryWork.phase, 'analyzingCse');
       assert.equal(h.runtime.getState().activeAutoMemory.phase, 'analyzingCse');
       assert.equal(h.runtime.getState().memoryWorkBusy, true, 'summary is saved, but the CSE worker still owns the batch lock');
-      assert.equal(batches.length, 0, '摘要结束时CSE仍在途，不提前通知时间任务');
       releaseCse();
     } else {
       releaseCse();
@@ -10180,8 +10849,6 @@ test('历史流水真实请求重叠，摘要先/CSE先提交都保全图且各�
     }
     await running;
     assert.deepEqual(max, { summary: 1, cse: 1 });
-    assert.equal(summaries.length, 5);
-    assert.equal(batches.length, 1);
     assert.deepEqual(order.filter(value => value.startsWith('cse:')), ['cse:流水一', 'cse:流水二', 'cse:流水三', 'cse:流水四', 'cse:流水五']);
     const graph = await h.store.readReachable({ mode: 'runtime' });
     assert.equal(graph.status, 'ready'); assert.equal(graph.floorMemories.length, 5); assert.equal(graph.stateDeltas.length, 5);
@@ -10196,16 +10863,14 @@ test('历史流水双在途暂停或切聊，两路迟到结果均不提交', as
     const cseGate = new Promise(resolve => { releaseCse = resolve; });
     const summaryStart = new Promise(resolve => { summaryStarted = resolve; });
     const cseStart = new Promise(resolve => { cseStarted = resolve; });
-    const batches = [];
     const h = harness({ initialChat: [user('开始'), ...['取消一', '取消二', '取消三', '取消四', '取消五'].map(assistant), user('确认')],
-      onMemoryBatchCommitted: receipt => batches.push(receipt),
       utility: async options => {
         const request = JSON.parse(options.taskMessages[0].content);
         const summary = request.task === 'extractFloorSemantics';
         const content = request.payload.canonicalContent;
         if (summary && content === '取消三') { summaryStarted(); await summaryGate; }
         if (!summary && content === '取消二') { cseStarted(); await cseGate; }
-        return summary ? { jsonData: { summary: `摘要-${content}` } } : { jsonData: { noMaterialChange: true } };
+        return summary ? { jsonData: { summary: `摘要-${content}` } } : { jsonData: reviewedCsePacket(options) };
       } });
     await h.runtime.start();
     const running = h.runtime.startHistoricalRebuild();
@@ -10231,47 +10896,38 @@ test('历史流水双在途暂停或切聊，两路迟到结果均不提交', as
     releaseSummary(); releaseCse(); rootGate?.release();
     await running;
     assert.deepEqual(h.backend.records.get(rootEntry[0]), durableRoot, '暂停或切聊后，持锁及等待提交的两路结果均不改旧root');
-    assert.equal(batches.length, 0, '取消批次不触发时间任务');
     assert.equal(h.calls.length, 5, '停止后不启动额外请求');
   });
 });
 
-test('刷新中断后手动补最后CSE才通知时间并落盘，非最后、失败和已ready重析不通知', async () => {
+test('刷新中断后手动补人物缺口，已有摘要和健康CSE继续保留', async () => {
   const seed = harness({ initialChat: [user('开始'), ...['林岚伤后观察', '林岚时间推进', '林岚当前观察'].map((text, index) => assistant(`<!-- QQJ-start | date=2026-09-15 | weekday=周二 | time=${8 + index}:00 -->${text}<!-- QQJ-end | date=2026-09-15 | weekday=周二 | time=${9 + index}:00 -->`)), user('确认')],
-    utility: options => options.systemPrompt === EXTRACTOR_SYSTEM_PROMPT ? { jsonData: { summary: '林岚手腕擦伤仍可见', people: [{ name: '林岚', role: 'user' }], observations: [{ subject: '林岚', kind: 'injury', description: '手腕擦伤' }] } } : { jsonData: { noMaterialChange: true } } });
+    utility: options => options.systemPrompt === EXTRACTOR_SYSTEM_PROMPT ? { jsonData: { summary: '林岚手腕擦伤仍可见', people: [{ name: '林岚', role: 'user' }], observations: [{ subject: '林岚', kind: 'injury', description: '手腕擦伤' }] } } : { jsonData: reviewedCsePacket(options) } });
   await seed.runtime.start();
   for (const floor of seed.runtime.getState().floors) await seed.runtime.extractFloor(floor.floorId, { analyzeState: false });
   await seed.runtime.analyzeNextState();
-  let fail = true, timeCalls = 0, timePromise;
-  const receipts = [];
-  const timeStore = createTimeStore({ client: seed.backend.client });
-  let resumed;
-  const time = createTimeRuntime({ store: timeStore, foundationStore: seed.store, hostAdapter: seed.hostAdapter, session: { identity: () => ({ chatId: CHAT }) }, isEnabled: () => true, logger: { warn() {} },
-    getReachable: () => resumed.foundationRuntime.getReachable(), getMemoryState: () => resumed.runtime.getState(),
-    generateTimeTask: async options => { timeCalls += 1; const request = JSON.parse(options.taskMessages[0].content), source = request.observations[0]; assert.ok(source, '真实摘要身体观察进入时间任务'); return { changes: [{ itemId: null, sourceKeys: [source.sourceKey], subjectEntityId: request.people[0].entityId, type: 'body', label: '手腕擦伤', observation: '擦伤仍可见', occurrenceTime: '', dueTime: '', status: 'active', stateRefs: [] }] }; } });
-  resumed = harness({ sharedBackend: seed.backend, sharedContext: seed.context,
-    utility: () => { if (fail) throw new Error('受控CSE失败'); return { jsonData: { noMaterialChange: true } }; },
-    onMemoryBatchCommitted: receipt => { assert.equal(resumed.runtime.getState().memoryWorkBusy, false); receipts.push(receipt); timePromise = time.runBatch(receipt); } });
+  let fail = true;
+  const resumed = harness({ sharedBackend: seed.backend, sharedContext: seed.context,
+    utility: options => { if (fail) throw new Error('受控CSE失败'); return { jsonData: reviewedCsePacket(options) }; } });
   await resumed.runtime.start();
   await resumed.runtime.analyzeNextState();
-  assert.equal(receipts.length, 0, '失败不通知');
+  assert.equal(resumed.runtime.getState().cseReady, false);
   fail = false;
   await resumed.runtime.analyzeNextState();
-  assert.equal(receipts.length, 0, '仍有最后缺口不通知');
+  assert.equal(resumed.runtime.getState().cseReady, false);
   const last = resumed.runtime.getState().floors.at(-1);
   await resumed.runtime.retryStateAnalysis(last.floorId);
-  await timePromise;
-  assert.equal(receipts.length, 1); assert.equal(timeCalls, 1);
-  const stored = await timeStore.read(CHAT);
-  assert.ok(stored.head); assert.equal(stored.batches.length, 1);
+  assert.equal(resumed.runtime.getState().cseReady, true);
+  assert.equal(resumed.runtime.getState().rememberedCount, 3);
   await resumed.runtime.retryStateAnalysis(last.floorId);
   await resumed.runtime.refreshStatus();
-  assert.equal(receipts.length, 1, '已ready重析或刷新不自动时间任务');
+  assert.equal(resumed.runtime.getState().cseReady, true);
+  assert.ok(resumed.calls.every(call => call.systemPrompt === CSE_SYSTEM_PROMPT), '手动补人物仅调用人物分析');
 });
 
-test('手动最后CSE取消不通知，时间开关关闭仍不调用时间模型', async () => {
+test('手动人物补齐取消释放工作门禁，时间开关关闭仍零调用', async () => {
   let release;
-  const h = harness({ utility: options => options.systemPrompt === EXTRACTOR_SYSTEM_PROMPT ? { jsonData: { summary: '摘要' } } : new Promise(resolve => { release = () => resolve({ jsonData: { noMaterialChange: true } }); }), onMemoryBatchCommitted: () => assert.fail('取消不得通知时间') });
+  const h = harness({ utility: options => options.systemPrompt === EXTRACTOR_SYSTEM_PROMPT ? { jsonData: { summary: '摘要' } } : new Promise(resolve => { release = () => resolve({ jsonData: reviewedCsePacket(options) }); }) });
   await h.runtime.start(); await h.runtime.extractFloor(h.runtime.getState().floors[0].floorId, { analyzeState: false });
   const running = h.runtime.analyzeNextState();
   await waitFor(() => release); h.runtime.invalidate(); release(); await running;
@@ -10287,7 +10943,7 @@ test('千事历史计划只读，显式开始后每批一次请求并逐楼替�
     utility: options => {
       if (mode === 'summary') return options.systemPrompt === EXTRACTOR_SYSTEM_PROMPT
         ? { jsonData: { summary: '本楼已有摘要。' } }
-        : { jsonData: { noMaterialChange: true } };
+        : { jsonData: reviewedCsePacket(options) };
       const request = JSON.parse(options.taskMessages[0].content);
       return { jsonData: { floors: request.floors.map((value, index) => ({ floorKey: value.floorKey, qianshi: { events: [{
         key: `event-${index + 1}`, title: index ? '钟楼会面' : '归还旧书', description: index ? '约好后天去钟楼' : '答应明天归还旧书',
@@ -10333,11 +10989,12 @@ test('千事历史计划只读，显式开始后每批一次请求并逐楼替�
 
 test('千事历史补齐保存 partial 原因并保持逐楼完整与部分计数', async () => {
   let mode = 'summary', graphProjectionCalls = 0;
+  const graphProjectionInputs = [];
   const h = harness({ initialChat: [user('开始'), assistant('第一楼有两条记录。'), user('继续'), assistant('第二楼一条记录。'), user('稳定')],
-    qianshiGraphProjector: (...args) => { graphProjectionCalls += 1; return projectQianshiGraph(...args); },
+    qianshiGraphProjector: (...args) => { graphProjectionCalls += 1; graphProjectionInputs.push({ head: args[0].root.headCheckpointId, floors: args[0].floors.length, memories: args[0].floorMemories.length }); return projectQianshiGraph(...args); },
     utility: options => {
       if (mode === 'summary') return options.systemPrompt === EXTRACTOR_SYSTEM_PROMPT
-        ? { jsonData: { summary: '保留原摘要。' } } : { jsonData: { noMaterialChange: true } };
+        ? { jsonData: { summary: '保留原摘要。' } } : { jsonData: reviewedCsePacket(options) };
       const request = JSON.parse(options.taskMessages[0].content);
       return { jsonData: { floors: request.floors.map(value => ({ floorKey: value.floorKey, qianshi: { events:
         value.floorKey === 'floor-1' ? [
@@ -10351,9 +11008,11 @@ test('千事历史补齐保存 partial 原因并保持逐楼完整与部分计�
   const summaries = before.floorMemories.map(value => [value.floorId, value.summary]);
   const cse = structuredClone(before.stateDeltas);
   const historyPlan = await h.runtime.prepareQianshiHistory();
-  graphProjectionCalls = 0;
+  graphProjectionCalls = 0; graphProjectionInputs.length = 0;
   mode = 'history'; const result = await h.runtime.startQianshiHistory(historyPlan.planId);
-  assert.equal(graphProjectionCalls, 4, '两楼历史补齐共用批次图和首楼提交图，只为后楼新版本真实重投一次');
+  assert.equal(graphProjectionCalls, 3, '批次全图投影一次，两个不同历史前缀各投影一次');
+  assert.deepEqual(graphProjectionInputs.map(value => [value.floors, value.memories]), [[2, 2], [0, 0], [1, 1]]);
+  assert.ok(graphProjectionInputs.every(value => value.head === before.root.headCheckpointId), '同批不为每楼重复重载整图');
   assert.equal(result.status, 'partial');
   assert.equal(result.savedCompleteFloors, 1);
   assert.equal(result.savedPartialFloors, 1);
@@ -10373,7 +11032,7 @@ test('千事历史写入回执丢失后按回读结果保留 saved-partial 与�
   let mode = 'summary';
   const h = harness({ initialChat: [user('开始'), assistant('待补千事事实。'), user('确认楼')], utility: options => {
     if (mode === 'summary') return options.systemPrompt === EXTRACTOR_SYSTEM_PROMPT
-      ? { jsonData: { summary: '已保存摘要。' } } : { jsonData: { noMaterialChange: true } };
+      ? { jsonData: { summary: '已保存摘要。' } } : { jsonData: reviewedCsePacket(options) };
     assert.match(options.systemPrompt, /160 条事件、320 条不同有效关系.*40 位人物/u);
     return { jsonData: { floors: [{ floorKey: 'floor-1', qianshi: { events: [
       { key: 'valid', title: '保留事件', description: '有效事件内容。', status: 'occurred', matter: false },
@@ -10405,7 +11064,7 @@ test('已存千事重判按record-N保文字和ID、读取前楼暂存候选并�
     assistant('双方继续归还旧书计划，并约定在钟楼交接。'), user('稳定楼')],
     qianshiGraphProjector: (...args) => { graphProjectionCalls += 1; return projectQianshiGraph(...args); }, utility: options => {
     if (mode === 'summary') return options.systemPrompt === EXTRACTOR_SYSTEM_PROMPT
-      ? { jsonData: { summary: '本楼保留摘要。' } } : { jsonData: { noMaterialChange: true } };
+      ? { jsonData: { summary: '本楼保留摘要。' } } : { jsonData: reviewedCsePacket(options) };
     const request = JSON.parse(options.taskMessages[0].content);
     if (mode === 'history') {
       assert.match(options.systemPrompt, /160 条事件、320 条不同有效关系.*40 位人物/u);
@@ -10419,14 +11078,16 @@ test('已存千事重判按record-N保文字和ID、读取前楼暂存候选并�
     assert.match(options.systemPrompt, /160 条事件、320 条不同有效关系.*40 位人物/u);
     assert.match(options.systemPrompt, /一次性新事实或互动变化可记为 matter=false，计划与持续事项仍按 matter\/progress 合同记录/u);
     assert.match(options.systemPrompt, /planned.*inProgress.*completed.*cancelled.*occurred.*unknown/u);
-    assert.equal(request.records[0].key, 'record-1');
-    if (request.floor === 'floor-2') assert.ok(request.qianshiCandidates.some(item => item.title === '第一楼原题'), '后楼候选来自已暂存的前楼新图');
-    const event = request.floor === 'floor-1'
-      ? { key: 'record-1', lineStatus: 'ongoing', actionStatus: 'done', matter: true }
-      : { key: 'record-1', lineStatus: 'completed', actionStatus: 'completed',
-        // 与真实重判返回相同：type/target别名且省略matter，仍须串线并一次保存。
-        links: [{ target: 'candidate-1', type: 'progress' }, { target: 'candidate-background', type: 'context' }] };
-    return { jsonData: { qianshi: { events: [event], order: [] } } };
+    assert.equal(request.floors[0].records[0].key, 'record-1');
+    return rejudgeBatchResponse(request, request => {
+      if (request.floor === 'floor-2') assert.ok(request.qianshiCandidateKeys.includes('floor-1:record-1'), '后楼通过明确来源键读取前楼本次新判');
+      const event = request.floor === 'floor-1'
+        ? { key: 'record-1', lineStatus: 'ongoing', actionStatus: 'done', matter: true }
+        : { key: 'record-1', lineStatus: 'completed', actionStatus: 'completed',
+          // 与真实重判返回相同：type/target别名且省略matter，仍须串线并一次保存。
+          links: [{ target: 'floor-1:record-1', type: 'progress' }, { target: 'floor-1:record-1', type: 'context' }] };
+      return { events: [event], order: [] };
+    });
   }, qianshiExternalReferenceProvider: () => externalReferences });
   await h.runtime.start();
   for (const value of h.runtime.getState().floors) await h.runtime.extractFloor(value.floorId);
@@ -10444,7 +11105,7 @@ test('已存千事重判按record-N保文字和ID、读取前楼暂存候选并�
   const blank = await h.runtime.prepareQianshiRejudge({ fromMessageIndex: '0', toMessageIndex: '  ' });
   assert.equal(blank.totalFloors, 2, '空字符串终点不能被当成第0楼');
   const plan = await h.runtime.prepareQianshiRejudge({ fromMessageIndex: 0, toMessageIndex: null });
-  assert.equal(plan.status, 'ready'); assert.equal(plan.totalFloors, 2); assert.equal(plan.apiCalls, 2);
+  assert.equal(plan.status, 'ready'); assert.equal(plan.totalFloors, 2); assert.equal(plan.historyApiCalls, 1); assert.equal(plan.followup.apiCalls, 1);
   const oldMemoryKeys = new Set(before.floorMemories.map(memory => h.store.recordKey(memory)));
   const memoryReads = () => h.backend.calls.filter(call => call[0] === 'get' && oldMemoryKeys.has(call[2])).length;
   const memoryReadsBefore = memoryReads();
@@ -10461,8 +11122,8 @@ test('已存千事重判按record-N保文字和ID、读取前楼暂存候选并�
   rootGate.release();
   const result = await pending;
   rejudgePrompts.forEach(assertQianshiLifecycleGuidance);
-  assert.equal(graphProjectionCalls, 4, '两楼重判复用批次图和每楼候选图，不为每楼重新投影完整图');
-  assert.equal(result.status, 'completed', JSON.stringify(result)); assert.equal(result.calls, 2);
+  assert.equal(graphProjectionCalls, 6, '两楼重判图按原缓存复用，合并资格和末阶段各核一次全局投影');
+  assert.equal(result.status, 'completed', JSON.stringify(result)); assert.equal(result.calls, 1);
   assert.equal(h.runtime.getQianshiStatus().history.request.outcome, 'completed');
   assert.ok(memoryReads() - memoryReadsBefore <= before.floorMemories.length,
     '请求前后只核对root版本，旧楼档案最多完整读取一次，不能按楼反复拉取整档');
@@ -10491,14 +11152,14 @@ test('同版存档2/4楼重判按楼线性完整核raw正文与memory并保留�
       graphProjectionCalls += 1; return projectQianshiGraph(...args);
     }, utility: options => {
       if (mode === 'summary') return options.systemPrompt === EXTRACTOR_SYSTEM_PROMPT
-        ? { jsonData: { summary: '逐楼摘要保留。' } } : { jsonData: { noMaterialChange: true } };
+        ? { jsonData: { summary: '逐楼摘要保留。' } } : { jsonData: reviewedCsePacket(options) };
       const request = JSON.parse(options.taskMessages[0].content);
       if (mode === 'history') return { jsonData: { floors: request.floors.map(value => ({ floorKey: value.floorKey, qianshi: { events: [
         { key: `history-${value.floorKey}`, title: `${value.floorKey}原事项`, description: `${value.floorKey}原经过。`, status: 'occurred', matter: false },
       ], order: [] } })) } };
       rejudgeCalls += 1;
-      return { jsonData: { qianshi: { events: [{ key: 'record-1', title: '模型新标题会被忽略', description: '模型新经过会被忽略',
-        lineStatus: 'completed', actionStatus: 'occurred', matter: false }], order: [] } } };
+      return rejudgeBatchResponse(request, () => ({ events: [{ key: 'record-1', title: '模型新标题会被忽略', description: '模型新经过会被忽略',
+        lineStatus: 'completed', actionStatus: 'occurred', matter: false }], order: [] }));
     } });
     await h.runtime.start();
     for (const floor of h.runtime.getState().floors) await h.runtime.extractFloor(floor.floorId);
@@ -10539,36 +11200,38 @@ test('同版存档2/4楼重判按楼线性完整核raw正文与memory并保留�
       if (stringifyDescriptor) Object.defineProperty(JSON, 'stringify', stringifyDescriptor); else delete JSON.stringify;
     }
     assert.equal(result.status, 'completed', JSON.stringify({ result, warnings: h.warnings }));
-    assert.equal(result.calls, floorCount, '每楼保持一次模型请求');
-    assert.equal(rejudgeCalls, floorCount);
+    assert.equal(result.calls, plan.historyApiCalls + result.followup.calls, '历史批次外只发实际需要的全局收尾');
+    assert.equal(rejudgeCalls, plan.historyApiCalls);
     assert.deepEqual(rawHashCalls, { rejudgeSnapshot: floorCount * 2, floorValidation: floorCount * 2,
       coverageScan: floorCount * 2, other: 0 }, '重判自身只在初次和最终完整核hash正文；floor schema及提交覆盖扫描各自仍按真实保存合同线性hash');
-    assert.equal(fullMemorySerializations, floorCount * 2, '初次和最终完整核各序列化一次目标memory；楼间同版核只核root与来源字段');
-    assert.equal(graphProjectionCalls, floorCount + 2, '原图、每楼候选图和最终替换图各投一次；提交前复用原图快照');
+    assert.equal(fullMemorySerializations, 0, '重判只签实际千事输入，不序列化整份旧memory');
+    assert.equal(graphProjectionCalls, floorCount + 3, '原历史图按原合同复用，末阶段仅增加一次全局投影');
     const saved = await h.store.readReachable({ mode: 'runtime' });
     assert.equal(saved.floorMemories.filter(memory => memory.qianshiDelta?.events?.length).length, floorCount,
       '完整核复用不影响各楼结果保存');
   }
 });
 
-test('已存千事重判逐楼保留partial原因，整组partial且只计完整楼', async () => {
+test('已存千事重判保留partial质量原因，本轮完成且完整楼独立计数', async () => {
   let mode = 'summary';
   const h = harness({ initialChat: [user('旧计划'), assistant('第一楼记录一和二。'), user('继续'), assistant('第二楼另一件事。'), user('稳定楼')], utility: options => {
     if (mode === 'summary') return options.systemPrompt === EXTRACTOR_SYSTEM_PROMPT
-      ? { jsonData: { summary: '逐楼摘要。' } } : { jsonData: { noMaterialChange: true } };
+      ? { jsonData: { summary: '逐楼摘要。' } } : { jsonData: reviewedCsePacket(options) };
     const request = JSON.parse(options.taskMessages[0].content);
     if (mode === 'history') return { jsonData: { floors: request.floors.map(item => ({ floorKey: item.floorKey, qianshi: { events:
       item.floorKey === 'floor-1' ? [
         { key: 'old-one', title: '原事实一', description: '原经过一', status: 'occurred', matter: false },
         { key: 'old-two', title: '原事实二', description: '原经过二', status: 'occurred', matter: false },
       ] : [{ key: 'old-three', title: '原事实三', description: '原经过三', status: 'occurred', matter: false }], order: [] } })) } };
-    if (request.floor === 'floor-1') return { jsonData: { qianshi: { events: [
-      { key: 'record-1', lineStatus: 'not-a-status', actionStatus: 'occurred', matter: false },
-      { key: 'record-2', lineStatus: 'completed', actionStatus: 'completed', matter: false },
-    ], order: [] } } };
-    return { jsonData: { qianshi: { events: [
-      { key: 'record-1', lineStatus: 'completed', actionStatus: 'completed', matter: false },
-    ], order: [] } } };
+    return rejudgeBatchResponse(request, request => {
+      if (request.floor === 'floor-1') return { events: [
+        { key: 'record-1', lineStatus: 'not-a-status', actionStatus: 'occurred', matter: false },
+        { key: 'record-2', lineStatus: 'completed', actionStatus: 'completed', matter: false },
+      ], order: [] };
+      return { events: [
+        { key: 'record-1', lineStatus: 'completed', actionStatus: 'completed', matter: false },
+      ], order: [] };
+    });
   } });
   await h.runtime.start();
   for (const value of h.runtime.getState().floors) await h.runtime.extractFloor(value.floorId);
@@ -10580,14 +11243,14 @@ test('已存千事重判逐楼保留partial原因，整组partial且只计完整
   mode = 'rejudge';
   const plan = await h.runtime.prepareQianshiRejudge();
   const result = await h.runtime.startQianshiRejudge(plan.planId);
-  assert.equal(result.status, 'partial');
+  assert.equal(result.status, 'completed');
   assert.equal(result.savedCompleteFloors, 1, '只计第二楼完整保存');
   assert.deepEqual(result.outcomes.map(item => item.status), ['saved-partial', 'saved-complete']);
   assert.equal(result.outcomes[0].reasonCode, 'QIANSHI_REJUDGE_EVENT_PARTIAL');
   assert.match(result.outcomes[0].message, /整件事或本次动作状态无法识别/u, '逐楼结果展示编译器给出的无效状态原因');
   assert.match(result.outcomes[0].message, /1 条旧记录没有得到有效重判，已按原值保留/u, '逐楼结果说明未完成旧记录数量及保留行为');
   assert.doesNotMatch(result.outcomes[0].message, /record-1/u, '用户提示不暴露内部绑定键');
-  assert.match(result.message, /1 楼只有部分记录/u);
+  assert.match(result.message, /1 楼部分旧记录沿用原值/u);
   const after = await h.store.readReachable({ mode: 'runtime' });
   assert.deepEqual(after.floorMemories.flatMap(memory => memory.qianshiDelta.events.map(event => event.id)).sort(), oldIds,
     '无效状态记录按原值保留，其他明确结果照常提交');
@@ -10597,7 +11260,7 @@ test('已存千事重判root写入后冷读失败时回执待核对且不自动�
   let mode = 'summary';
   const h = harness({ initialChat: [user('旧计划'), assistant('原始事实。'), user('稳定楼')], utility: options => {
     if (mode === 'summary') return options.systemPrompt === EXTRACTOR_SYSTEM_PROMPT
-      ? { jsonData: { summary: '冷读失败摘要。' } } : { jsonData: { noMaterialChange: true } };
+      ? { jsonData: { summary: '冷读失败摘要。' } } : { jsonData: reviewedCsePacket(options) };
     const request = JSON.parse(options.taskMessages[0].content);
     if (mode === 'history') return { jsonData: { floors: [{ floorKey: request.floors[0].floorKey, qianshi: { events: [
       { key: 'old-event', title: '原事实', description: '原经过', status: 'occurred', matter: false },
@@ -10640,7 +11303,7 @@ test('重判第二楼读root超时明确计失败楼，原档保留且不重试'
   let mode = 'summary', rejudgeCalls = 0;
   const h = harness({ initialChat: [user('起点'), assistant('第一件事。'), user('继续'), assistant('第二件事。'), user('稳定')], utility: options => {
     if (mode === 'summary') return options.systemPrompt === EXTRACTOR_SYSTEM_PROMPT
-      ? { jsonData: { summary: '摘要不变。' } } : { jsonData: { noMaterialChange: true } };
+      ? { jsonData: { summary: '摘要不变。' } } : { jsonData: reviewedCsePacket(options) };
     const request = JSON.parse(options.taskMessages[0].content);
     if (mode === 'history') return { jsonData: { floors: request.floors.map(item => ({ floorKey: item.floorKey,
       qianshi: { events: [{ key: 'event-1', title: item.floorKey, description: '原事实。', status: 'occurred', matter: false }], order: [] } })) } };
@@ -10654,7 +11317,7 @@ test('重判第二楼读root超时明确计失败楼，原档保留且不重试'
   for (const floor of h.runtime.getState().floors) await h.runtime.extractFloor(floor.floorId);
   mode = 'history';
   const history = await h.runtime.prepareQianshiHistory(); await h.runtime.startQianshiHistory(history.planId);
-  const plan = await h.runtime.prepareQianshiRejudge();
+  const plan = await h.runtime.prepareQianshiRejudge({ maxOutputTokens: 1200 });
   const rootPuts = h.backend.calls.filter(call => call[0] === 'put' && call[2] === 'v3-root').length;
   mode = 'rejudge';
   const result = await h.runtime.startQianshiRejudge(plan.planId);
@@ -10667,7 +11330,7 @@ test('重判第二楼读root超时明确计失败楼，原档保留且不重试'
   assert.equal(h.backend.calls.filter(call => call[0] === 'put' && call[2] === 'v3-root').length, rootPuts);
 });
 
-test('重判复用存档时仍拒绝请求期间改正文或改root版本', async () => {
+test('重判拒绝真实正文变化，独立root元数据版本推进仍承接', async () => {
   for (const mutation of ['source', 'root']) {
     let mode = 'summary', h;
     h = harness({ initialChat: [user('起点'), assistant('原始正文。'), user('稳定')], captureBusinessIdentity: () => ({
@@ -10675,7 +11338,7 @@ test('重判复用存档时仍拒绝请求期间改正文或改root版本', asyn
       characterLocator: 'character.png', personaLocator: 'persona.png',
     }), utility: async options => {
       if (mode === 'summary') return options.systemPrompt === EXTRACTOR_SYSTEM_PROMPT
-        ? { jsonData: { summary: '原摘要。' } } : { jsonData: { noMaterialChange: true } };
+        ? { jsonData: { summary: '原摘要。' } } : { jsonData: reviewedCsePacket(options) };
       const request = JSON.parse(options.taskMessages[0].content);
       if (mode === 'history') return { jsonData: { floors: request.floors.map(item => ({ floorKey: item.floorKey,
         qianshi: { events: [{ key: 'event-1', title: '原事件', description: '原事实。', status: 'occurred', matter: false }], order: [] } })) } };
@@ -10688,11 +11351,18 @@ test('重判复用存档时仍拒绝请求期间改正文或改root版本', asyn
     } });
     await h.runtime.start(); await h.runtime.extractFloor(h.runtime.getState().floors[0].floorId);
     mode = 'history'; const history = await h.runtime.prepareQianshiHistory(); await h.runtime.startQianshiHistory(history.planId);
-    const plan = await h.runtime.prepareQianshiRejudge(), rootPuts = h.backend.calls.filter(call => call[0] === 'put' && call[2] === 'v3-root').length;
+    const original = await h.store.readReachable({ mode: 'runtime' });
+    const plan = await h.runtime.prepareQianshiRejudge();
     mode = 'rejudge'; const result = await h.runtime.startQianshiRejudge(plan.planId);
-    assert.equal(result.status, 'failed', mutation); assert.equal(result.calls, 1);
-    assert.equal(result.outcomes.at(-1).reasonCode, mutation === 'source' ? 'QIANSHI_REJUDGE_SOURCE_CHANGED' : 'QIANSHI_REJUDGE_PLAN_STALE');
-    assert.equal(h.backend.calls.filter(call => call[0] === 'put' && call[2] === 'v3-root').length, rootPuts);
+    assert.equal(result.calls, 1);
+    if (mutation === 'source') {
+      assert.equal(result.status, 'failed'); assert.equal(result.savedFloors, 0);
+      assert.ok(['QIANSHI_REJUDGE_SOURCE_CHANGED', 'QIANSHI_REJUDGE_PLAN_STALE'].includes(result.failure.code));
+      assert.deepEqual((await h.store.readReachable({ mode: 'runtime' })).floorMemories, original.floorMemories);
+    } else {
+      assert.equal(result.status, 'completed', JSON.stringify(result)); assert.equal(result.commitStatus, 'saved');
+      assert.equal(result.savedFloors, 1);
+    }
   }
 });
 
@@ -10700,7 +11370,7 @@ test('历史补齐使用归档正文与 USER 快照，不因当前正文、swipe
   let mode = 'summary';
   const h = harness({ initialChat: [user('归档时的 USER 输入'), assistant('归档时的 AI 正文。'), user('稳定楼')], utility: options => {
     if (mode === 'summary') return options.systemPrompt === EXTRACTOR_SYSTEM_PROMPT
-      ? { jsonData: { summary: '归档摘要。' } } : { jsonData: { noMaterialChange: true } };
+      ? { jsonData: { summary: '归档摘要。' } } : { jsonData: reviewedCsePacket(options) };
     const request = JSON.parse(options.taskMessages[0].content);
     assert.equal(request.floors[0].sourceCanonicalContent, archivedSource, '模型请求读取归档楼正文');
     assert.equal(request.floors[0].sourceUserInputSnapshot.messages[0].content, '归档时的 USER 输入', '模型请求读取归档 USER');
@@ -10723,7 +11393,7 @@ test('历史补齐使用归档正文与 USER 快照，不因当前正文、swipe
   const { sourceCanonicalContent: _omitted, ...legacyMemory } = stored.data;
   h.backend.records.set(recordKey, { ...stored, data: legacyMemory });
   const legacyRuntime = harness({ sharedBackend: h.backend, sharedContext: h.context, utility: options => {
-    if (mode === 'summary') return { jsonData: { noMaterialChange: true } };
+    if (mode === 'summary') return { jsonData: reviewedCsePacket(options) };
     const request = JSON.parse(options.taskMessages[0].content);
     assert.equal(request.floors[0].sourceCanonicalContent, archivedFloor.content.canonicalContent, '缺少专用快照时回退到归档楼正文');
     assert.equal(request.floors[0].sourceUserInputSnapshot.messages[0].content, '归档时的 USER 输入');
@@ -10751,7 +11421,7 @@ test('点击历史补齐前旧楼已编辑时，同一 ready 楼仍按已存档�
     initialChat: [user('归档时的前置输入'), assistant('归档时的旧楼正文。'), user('后续稳定楼')],
     utility: options => {
       if (mode === 'summary') return options.systemPrompt === EXTRACTOR_SYSTEM_PROMPT
-        ? { jsonData: { summary: '归档旧楼摘要。' } } : { jsonData: { noMaterialChange: true } };
+        ? { jsonData: { summary: '归档旧楼摘要。' } } : { jsonData: reviewedCsePacket(options) };
       const request = JSON.parse(options.taskMessages[0].content);
       assert.equal(request.floors[0].sourceCanonicalContent, archivedSource, '请求仍使用编辑前归档的正文');
       assert.equal(request.floors[0].sourceUserInputSnapshot.messages[0].content, '归档时的前置输入', '请求仍使用编辑前归档的 USER 输入');
@@ -10792,7 +11462,7 @@ test('千事历史请求在途删除目标楼或前置楼并通知宿主后不�
     const h = harness({ initialChat: [user('开始'), assistant('已归档的前置旧楼。'), user('稳定前置楼'),
       assistant('已归档的目标旧楼。'), user('稳定目标楼')], utility: async options => {
       if (mode === 'summary') return options.systemPrompt === EXTRACTOR_SYSTEM_PROMPT
-        ? { jsonData: { summary: '旧楼已归档摘要。' } } : { jsonData: { noMaterialChange: true } };
+        ? { jsonData: { summary: '旧楼已归档摘要。' } } : { jsonData: reviewedCsePacket(options) };
       historySignal = options.signal;
       markHistoryStarted(); await waitForHistory;
       const request = JSON.parse(options.taskMessages[0].content);
@@ -10832,7 +11502,7 @@ test('千事历史请求在途删除目标楼或前置楼并通知宿主后不�
 test('千事历史计划后、开始前删除楼并通知宿主会使旧计划失效', async () => {
   const h = harness({ initialChat: [user('开始'), assistant('已归档的待补齐旧楼。'), user('稳定楼')],
     utility: options => options.systemPrompt === EXTRACTOR_SYSTEM_PROMPT
-      ? { jsonData: { summary: '已归档摘要。' } } : { jsonData: { noMaterialChange: true } } });
+      ? { jsonData: { summary: '已归档摘要。' } } : { jsonData: reviewedCsePacket(options) } });
   await h.runtime.start();
   const [target] = h.runtime.getState().floors;
   await h.runtime.extractFloor(target.floorId, { analyzeState: false });
@@ -10857,7 +11527,7 @@ test('CHAT_CHANGED 不取消千事历史任务；计划和在途结果仍提交�
     const waitForHistory = new Promise(resolve => { releaseHistory = resolve; });
     const h = harness({ initialChat: [user('开始'), assistant('旧聊天待补齐事实。'), user('稳定')], utility: async options => {
       if (mode === 'summary') return options.systemPrompt === EXTRACTOR_SYSTEM_PROMPT
-        ? { jsonData: { summary: '旧聊已存摘要。' } } : { jsonData: { noMaterialChange: true } };
+        ? { jsonData: { summary: '旧聊已存摘要。' } } : { jsonData: reviewedCsePacket(options) };
       historySignal = options.signal;
       markHistoryStarted(); await waitForHistory;
       const request = JSON.parse(options.taskMessages[0].content);
@@ -11024,12 +11694,12 @@ test('重判下一楼请求前读档失败保留上一楼完成回执，未发�
     rejudgeCalls += 1;
     options.transportBudget.used = 1;
     const input = JSON.parse(options.taskMessages[0].content);
-    return { jsonData: { qianshi: { events: input.records.map(record => ({ key: record.key,
+    return { jsonData: { qianshi: { events: input.floors[0].records.map(record => ({ key: record.key,
       lineStatus: 'inProgress', actionStatus: 'occurred', matter: true })), order: [] } } };
   } });
   await h.runtime.start();
   for (const floor of h.runtime.getState().floors) await h.runtime.extractFloor(floor.floorId, { analyzeState: false });
-  const plan = await h.runtime.prepareQianshiRejudge();
+  const plan = await h.runtime.prepareQianshiRejudge({ maxOutputTokens: 1200 });
   const rootPuts = h.backend.calls.filter(call => call[0] === 'put' && call[2] === 'v3-root').length;
   rejudging = true;
   h.backend.setBeforeGet(({ key }) => {
@@ -11058,7 +11728,11 @@ test('千事历史 abort 不伪报 completed，新 job 不沿用旧取消回执'
   const h = harness({ initialChat: [user('开始'), assistant('旧摘要事实。'), user('稳定')], utility: options => router.generateUtilityTask(options) });
   await h.runtime.start(); const floor = h.runtime.getState().floors[0]; await h.runtime.extractFloor(floor.floorId, { analyzeState: false });
   const plan = await h.runtime.prepareQianshiHistory(); hold = true;
-  const started = new Promise(resolve => { historyStarted = resolve; }); const running = h.runtime.startQianshiHistory(plan.planId); await started;
+  const started = new Promise(resolve => { historyStarted = resolve; });
+  assert.deepEqual(h.runtime.getStudioRewriteWaits(), []);
+  const running = h.runtime.startQianshiHistory(plan.planId);
+  assert.equal(h.runtime.getStudioRewriteWaits(), null, '生成千事作业 ID 时拦截 Studio');
+  await started;
   await h.runtime.stopQianshiHistory(); const stopped = await running;
   assert.equal(stopped.status, 'stopped'); assert.equal(h.runtime.getQianshiStatus().history.request.outcome, 'cancelled');
   assert.equal(h.runtime.getQianshiStatus().history.request.attempts, 1, '取消沿一次实际HTTP请求结束');
@@ -11246,7 +11920,7 @@ test('用户显式重查千事空结果楼沿用历史补齐事务且只替换�
             ...(body.includes('第一楼') ? { time: [{ sourceText: '2047年10月25日 周五10:30→2047年10月25日 周五11:15', description: '本楼确认日期范围',
               kind: 'explicit', normalized: null, precision: 'exact' }] } : {}) } };
         }
-        return { jsonData: { noMaterialChange: true } };
+        return { jsonData: reviewedCsePacket(options) };
       }
       assert.equal(request.task, 'extractQianshiHistoryV1');
       assert.deepEqual(request.floors.map(value => value.assistantSeq), [1, 2], '仅两个空结果楼进入显式重查批次');
@@ -11314,9 +11988,9 @@ test('显式重查空结果仍跳过聚合来源楼', async () => {
     initialChat: Array.from({ length: 10 }, (_, index) => [assistant(`聚合来源楼 ${index + 1}`),
       { ...user(`确认聚合来源楼 ${index + 1}`), send_date: `empty-aggregate-${index + 1}` }]).flat(),
     automation: { enabled: false, batchSize: 1 },
-    utility: options => JSON.parse(options.taskMessages[0].content).task === 'extractFloorSemantics'
-      ? { jsonData: { summary: '十楼聚合摘要。', qianshi: { events: [], order: [] } } }
-      : { jsonData: { noMaterialChange: true } } });
+    utility: options => { const request = JSON.parse(options.taskMessages[0].content);
+      if (request.task === 'extractQianshiHistoryV1') return { jsonData: { floors: request.floors.map(floor => ({ floorKey: floor.floorKey, qianshi: { events: [], order: [] } })) } };
+      return request.task === 'extractFloorSemantics' ? { jsonData: { summary: '十楼聚合摘要。', qianshi: { events: [], order: [] } } } : { jsonData: reviewedCsePacket(options) }; } });
   await h.runtime.start();
   await h.runtime.startHistoricalRebuild({ aggregate: true });
   await waitFor(() => registeredGraphCaughtUp(h.runtime.getState()) && !h.runtime.getState().activeAutoMemory,
@@ -11332,6 +12006,15 @@ test('显式重查空结果仍跳过聚合来源楼', async () => {
   assert.equal(plan.apiCalls, 0);
   assert.equal(plan.aggregateSkippedFloors.length, 1, '锚点能识别到聚合空记录，但不会纳入重查');
   assert.equal(h.calls.length, callsBefore, '聚合保护只影响只读计划，不触发模型请求');
+  h.context.chat.push(assistant('独立新增楼'), { ...user('确认独立新增楼'), send_date: 'separate-history-floor' });
+  await h.runtime.refreshStatus();
+  const added = h.runtime.getState().floors.find(floor => floor.assistantSeq === 11);
+  assert.ok(added); await h.runtime.extractFloor(added.floorId, { analyzeState: false });
+  const mixedPlan = await h.runtime.prepareQianshiHistory({ includeEmptyFloors: true });
+  assert.equal(mixedPlan.aggregateSkippedFloors.length, 1); assert.equal(mixedPlan.modelFloors, 1);
+  const result = await h.runtime.startQianshiHistory(mixedPlan.planId);
+  assert.equal(result.savedCompleteFloors, 1); assert.equal(result.aggregateSkippedCount, 1);
+  assert.equal(result.outcomes.length, 1, '聚合楼没有被伪造成逐楼结果');
 });
 
 test('千事历史计划跳过已经 ready 的楼', async () => {
@@ -11367,7 +12050,7 @@ test('千事预览遇到待同步正文或孤儿锚只读拒绝，修复仍走�
       utility: options => options.systemPrompt === EXTRACTOR_SYSTEM_PROMPT
         ? { jsonData: { summary: '已有摘要。', qianshi: { events: [{ key: 'event-1', title: '归还旧书',
           description: '顾舟答应归还旧书', status: 'planned', matter: true }], order: [] } } }
-        : { jsonData: { noMaterialChange: true } } });
+        : { jsonData: reviewedCsePacket(options) } });
     await seed.runtime.start();
     await seed.runtime.extractFloor(seed.runtime.getState().floors[0].floorId, { analyzeState: false });
     if (fault === 'pendingSync') {
@@ -11403,7 +12086,7 @@ test('历史同批跨楼 context/order 保留，无效一次性 progress 只拒�
           order: index ? [{ before: 'floor-1:fact', after: 'followup' }] : [] } })) } };
         }
         const request = JSON.parse(options.taskMessages[0].content);
-        return request.task === 'extractFloorSemantics' ? { jsonData: { summary: '已存在的楼摘要。' } } : { jsonData: { noMaterialChange: true } };
+        return request.task === 'extractFloorSemantics' ? { jsonData: { summary: '已存在的楼摘要。' } } : { jsonData: reviewedCsePacket(options) };
       } });
     await h.runtime.start();
     for (const floor of h.runtime.getState().floors) await h.runtime.extractFloor(floor.floorId, { analyzeState: false });
@@ -11439,7 +12122,7 @@ test('历史同批跨楼 context/order 保留，无效一次性 progress 只拒�
 test('同批前楼新事件绑定可供后楼引用并成功保存', async () => {
   let mode = 'summary';
   const seed = harness({ initialChat: [user('开始'), assistant('第一楼新约定。'), assistant('第二楼继续这项约定。'), user('稳定')],
-    utility: options => mode === 'summary' ? { jsonData: { summary: '已有摘要。' } } : { jsonData: { noMaterialChange: true } } });
+    utility: options => mode === 'summary' ? { jsonData: { summary: '已有摘要。' } } : { jsonData: reviewedCsePacket(options) } });
   await seed.runtime.start();
   for (const floor of seed.runtime.getState().floors) await seed.runtime.extractFloor(floor.floorId, { analyzeState: false });
   const before = await seed.store.readReachable({ mode: 'runtime' });
@@ -11478,7 +12161,7 @@ test('CAS 重试会在最新图验证无旧千事的历史补齐候选，前楼�
     if (request.task === 'extractFloorSemantics') return request.payload.canonicalContent.includes('计划归还')
       ? { jsonData: { summary: '旧书归还计划。', qianshi: { events: [{ key: 'prior', title: '归还旧书', description: '顾舟计划归还旧书', status: 'planned', matter: true }], order: [] } } }
       : { jsonData: { summary: '车站旧摘要。' } };
-    return { jsonData: { noMaterialChange: true } };
+    return { jsonData: reviewedCsePacket(options) };
   } });
   await seed.runtime.start();
   const floors = seed.runtime.getState().floors;
@@ -11504,7 +12187,7 @@ test('CAS 重试会在最新图验证无旧千事的历史补齐候选，前楼�
   const removal = harness({ sharedBackend: seed.backend, sharedContext: seed.context,
     utility: options => options.systemPrompt === EXTRACTOR_SYSTEM_PROMPT
       ? { jsonData: { summary: '前楼更新为没有有效事件。', qianshi: { events: [], order: [] } } }
-      : { jsonData: { noMaterialChange: true } } });
+      : { jsonData: reviewedCsePacket(options) } });
   await history.runtime.start(); await removal.runtime.start();
   const plan = await history.runtime.prepareQianshiHistory();
   assert.equal(plan.totalFloors, 1);
@@ -11533,7 +12216,7 @@ test('历史候选 CAS 重试复核事项起点与最新事件语义，未变化
       assistant('另一件独立的钟楼约定。'), user('确认第四楼')];
     const seed = harness({ initialChat, utility: options => {
       const request = JSON.parse(options.taskMessages[0].content);
-      if (request.task !== 'extractFloorSemantics') return { jsonData: { noMaterialChange: true } };
+      if (request.task !== 'extractFloorSemantics') return { jsonData: reviewedCsePacket(options) };
       const content = request.payload.canonicalContent;
       if (content.includes('计划归还')) return { jsonData: { summary: '旧书归还计划。', qianshi: { events: [{
         key: 'origin', title: '归还旧书', description: '顾舟计划归还旧书', status: 'planned', matter: true,
@@ -11712,7 +12395,7 @@ test('手动刷新既成缺 integrity 尾删档经过完整读回恢复摘要与
       if (failAnchorWrites) throw Object.assign(new Error('模拟消息标识保存失败'), { code: 'V3_MESSAGE_ANCHOR_SAVE_FAILED' });
       for (const binding of bindings) h.context.chat[binding.messageIndex].extra = { ...(h.context.chat[binding.messageIndex].extra ?? {}), qianqianjie_floor: { schemaVersion: 1, chatId, floorId: binding.floorId } };
     },
-    utility: options => options.systemPrompt === EXTRACTOR_SYSTEM_PROMPT ? { jsonData: { summary: '摘要', people: [{ name: '裴晚生' }] } } : { jsonData: { noMaterialChange: true } } });
+    utility: options => options.systemPrompt === EXTRACTOR_SYSTEM_PROMPT ? { jsonData: { summary: '摘要', people: [{ name: '裴晚生' }] } } : { jsonData: reviewedCsePacket(options) } });
   h.context.chatMetadata.integrity = 'complete';
   await h.runtime.start(); await h.runtime.startHistoricalRebuild();
   await waitFor(() => registeredGraphCaughtUp(h.runtime.getState()));
@@ -11780,7 +12463,7 @@ test('手动刷新既成缺 integrity 尾删档经过完整读回恢复摘要与
 test('旧 partial 有事件按已存档冷读，正文普通编辑后不回算也不自动补齐', async () => {
   const utility = options => {
       const request = JSON.parse(options.taskMessages[0].content);
-      if (request.task !== 'extractFloorSemantics') return { jsonData: { noMaterialChange: true } };
+      if (request.task !== 'extractFloorSemantics') return { jsonData: reviewedCsePacket(options) };
       return { jsonData: { summary: '林岚在钟楼找到旧钥匙。', qianshi: { events: [
         { key: 'key-found', title: '找到旧钥匙', description: '林岚在钟楼找到旧钥匙。', status: 'occurred', matter: false },
         { key: 'key-used', title: '用旧钥匙打开钟楼侧门', description: '林岚用旧钥匙打开钟楼侧门。', status: 'occurred', matter: false },
@@ -11829,7 +12512,7 @@ test('旧 partial 有事件按已存档冷读，正文普通编辑后不回算�
 test('千事事件物品编辑只改 object，保留文字、楼档其他字段与关系并进入后续检索召回', async () => {
   const utility = options => {
     const request = JSON.parse(options.taskMessages[0].content);
-    if (request.task !== 'extractFloorSemantics') return { jsonData: { noMaterialChange: true } };
+    if (request.task !== 'extractFloorSemantics') return { jsonData: reviewedCsePacket(options) };
     return { jsonData: { summary: '两件事情的简短摘要。', qianshi: { events: [
       { key: 'start', title: '找到旧信', description: '林岚在桌上找到旧信。', status: 'occurred', matter: false, object: '旧信封' },
       { key: 'read', title: '读完旧信', description: '林岚读完旧信并收好。', status: 'occurred', matter: false },
@@ -11904,10 +12587,10 @@ test('千事事件物品编辑只改 object，保留文字、楼档其他字段�
   assert.equal(h.calls.filter(options => JSON.parse(options.taskMessages[0].content).task === 'extractFloorSemantics').length, 1, '编辑不调用模型');
 });
 
-test('千事文字编辑在目标档案发生并发 revision 后拒绝旧草稿', async () => {
+test('千事文字编辑合并无关摘要修订且保留人工字段', async () => {
   const utility = options => {
     const request = JSON.parse(options.taskMessages[0].content);
-    if (request.task !== 'extractFloorSemantics') return { jsonData: { noMaterialChange: true } };
+    if (request.task !== 'extractFloorSemantics') return { jsonData: reviewedCsePacket(options) };
     return { jsonData: { summary: '摘要。', qianshi: { events: [
       { key: 'fact', title: '旧事实', description: '原始经过。', status: 'occurred', matter: false },
     ], order: [] } } };
@@ -11925,17 +12608,17 @@ test('千事文字编辑在目标档案发生并发 revision 后拒绝旧草稿'
   await gate.started;
   await competitor.runtime.editSummary(floor.floorId, '并发摘要修订。');
   gate.release();
-  await assert.rejects(pendingEdit, { code: 'QIANSHI_TEXT_EDIT_TARGET_CHANGED' });
+  await pendingEdit;
   const after = await h.store.readReachable({ mode: 'runtime' });
   const saved = after.floorMemories.find(value => value.floorId === floor.floorId);
-  assert.equal(saved.qianshiDelta.events[0].title, '旧事实');
+  assert.equal(saved.qianshiDelta.events[0].title, '迟到草稿');
   assert.equal(saved.summary.userText, '并发摘要修订。');
 });
 
-test('聚合楼千事编辑保留成员来源，成员原文离开当前分支后拒绝保存', async () => {
+test('聚合楼千事编辑保留成员归属，原文变化不否决人工字段', async () => {
   const utility = options => {
     const request = JSON.parse(options.taskMessages[0].content);
-    if (request.task !== 'extractFloorSemantics') return { jsonData: { noMaterialChange: true } };
+    if (request.task !== 'extractFloorSemantics') return { jsonData: reviewedCsePacket(options) };
     return { jsonData: { summary: '聚合摘要。', qianshi: { events: [
       { key: 'member-event', title: '早楼找到徽章', description: '早楼原始经过。', status: 'occurred', matter: false },
     ], order: [] } } };
@@ -11980,19 +12663,19 @@ test('聚合楼千事编辑保留成员来源，成员原文离开当前分支�
     cold.backend.setBeforePut(null);
   });
   const revisionBeforeReject = saved.rootRevision;
-  await assert.rejects(cold.runtime.editQianshiEventText({ eventId: savedEvent.id,
-    expected: { memoryId: savedMemory.id, title: savedEvent.title, description: savedEvent.description, object: savedEvent.object }, title: '不应覆盖', description: '来源失效。', object: '不应覆盖' }),
-  { code: 'QIANSHI_TEXT_EDIT_SOURCE_CHANGED' });
+  await cold.runtime.editQianshiEventText({ eventId: savedEvent.id,
+    expected: { memoryId: savedMemory.id, title: savedEvent.title, description: savedEvent.description, object: savedEvent.object }, title: '不应覆盖', description: '来源失效。', object: '不应覆盖' });
+
   const afterRejected = await cold.store.readReachable({ mode: 'runtime' });
-  assert.equal(afterRejected.rootRevision, revisionBeforeReject);
-  assert.equal(afterRejected.floorMemories.find(value => value.floorId === targetFloor.floorId).qianshiDelta.events[0].title, '调整文字');
+  assert.ok(afterRejected.rootRevision > revisionBeforeReject);
+  assert.equal(afterRejected.floorMemories.find(value => value.floorId === targetFloor.floorId).qianshiDelta.events[0].title, '不应覆盖');
   assert.equal(typeof cold.runtime.deleteQianshiEvent, 'function', '聚合事件删除复用所属楼的人工事务');
 });
 
-test('正式事件仍与带关系的旧审核候选完全同签名时，文字编辑明确拒绝且不提交 revision', async () => {
+test('正式事件人工文字同步同基线旧候选并保留合法关系与待决', async () => {
   const utility = options => {
     const request = JSON.parse(options.taskMessages[0].content);
-    if (request.task !== 'extractFloorSemantics') return { jsonData: { noMaterialChange: true } };
+    if (request.task !== 'extractFloorSemantics') return { jsonData: reviewedCsePacket(options) };
     return { jsonData: { summary: '摘要。', qianshi: { events: [
       { key: 'first', title: '先找到地图', description: '原文：找到地图。', status: 'occurred', matter: false },
       { key: 'second', title: '再读地图', description: '后来读地图。', status: 'occurred', matter: false },
@@ -12017,19 +12700,23 @@ test('正式事件仍与带关系的旧审核候选完全同签名时，文字�
   await cold.runtime.start();
   const latestGraph = await cold.store.readReachable({ mode: 'runtime' });
   const latest = latestGraph.floorMemories.find(value => value.floorId === floor.floorId);
-  await assert.rejects(cold.runtime.editQianshiEventText({ eventId: event.id,
-    expected: { memoryId: latest.id, title: event.title, description: event.description, object: event.object }, title: '更改标题', description: '修改经过。', object: event.object }),
-  { code: 'QIANSHI_TEXT_EDIT_RELATION_CONFLICT' });
+  await cold.runtime.editQianshiEventText({ eventId: event.id,
+    expected: { memoryId: latest.id, title: event.title, description: event.description, object: event.object }, title: '更改标题', description: '修改经过。', object: event.object });
   const after = await cold.store.readReachable({ mode: 'runtime' });
-  assert.equal(after.rootRevision, latestGraph.rootRevision);
-  assert.deepEqual(after.floorMemories.find(value => value.floorId === floor.floorId), latest);
-  assert.notEqual(JSON.stringify(original), JSON.stringify(latest), 'fixture确实包含旧审核候选');
+  assert.ok(after.rootRevision > latestGraph.rootRevision);
+  const edited = after.floorMemories.find(value => value.floorId === floor.floorId);
+  assert.equal(edited.qianshiDelta.events[0].title, '更改标题');
+  assert.equal(edited.qianshiDelta.historyReview.candidates[0].decision, 'pending', '真正待决仍保留');
+  const finalCold = harness({ sharedBackend: h.backend, sharedContext: h.context }); await finalCold.runtime.start();
+  assert.equal(finalCold.runtime.getQianshiSnapshot().events[0].title, '更改标题');
+  assert.ok(projectQianshiGraph(await finalCold.store.readReachable({ mode: 'runtime' })).relations.some(relation => relation.id === '11111111-1111-4111-8111-111111111111'), '兼容候选原有效边冷读仍在');
+
 });
 
 test('旧 pending 草稿冷读进入千事覆盖与召回，并跳过历史补齐', async () => {
   const utility = options => {
     const request = JSON.parse(options.taskMessages[0].content);
-    if (request.task !== 'extractFloorSemantics') return { jsonData: { noMaterialChange: true } };
+    if (request.task !== 'extractFloorSemantics') return { jsonData: reviewedCsePacket(options) };
     return { jsonData: { summary: '林岚找到一张旧船票。', qianshi: { events: [
       { key: 'ticket', title: '找到旧船票', description: '林岚在阁楼找到旧船票。', status: 'occurred', matter: false },
     ], order: [] } } };
@@ -12100,7 +12787,7 @@ test('历史补齐会保存与既有事项相似的新事实，冷读保留旧 I
 test('手动改故事时间保留 ready/旧 partial 千事、引用和召回，冷读后仍已归档', async () => {
   const utility = options => {
     const request = JSON.parse(options.taskMessages[0].content);
-    if (request.task !== 'extractFloorSemantics') return { jsonData: { noMaterialChange: true } };
+    if (request.task !== 'extractFloorSemantics') return { jsonData: reviewedCsePacket(options) };
     return { jsonData: { summary: '林岚在钟楼找到旧钥匙。', qianshi: { events: [
       { key: 'key-found', title: '找到旧钥匙', description: '林岚在钟楼找到旧钥匙。', status: 'occurred', matter: false },
       { key: 'key-used', title: '用旧钥匙打开侧门', description: '林岚用旧钥匙打开钟楼侧门。', status: 'occurred', matter: false },
@@ -12145,7 +12832,7 @@ test('手动改故事时间保留 ready/旧 partial 千事、引用和召回，�
   assert.deepEqual(recallAfter.eventIds, recallBefore.eventIds, '召回仍投影同一组已归档事件');
   assert.match(recallAfter.text, /后来入夜时/u, '召回显示用户刚确认的新故事时间');
 
-  const cold = harness({ sharedBackend: seed.backend, sharedContext: seed.context, utility: () => { throw new Error('冷读不应调用模型'); } });
+  const cold = harness({ sharedBackend: seed.backend, sharedContext: seed.context, utility: options => { throw new Error('冷读不应调用模型'); } });
   await cold.runtime.start();
   assert.deepEqual(cold.runtime.getQianshiSnapshot().events.map(event => event.id), ids);
   assert.deepEqual(cold.runtime.getQianshiRecall({ selectedEventIds: ids }), recallAfter, '冷读保持已存事件与当前手工时间一致');
@@ -12177,7 +12864,7 @@ test('在途历史回执遇到目标摘要、时间或千事变化时保留当�
 
     const competitorUtility = options => {
       const request = JSON.parse(options.taskMessages[0].content);
-      if (request.task !== 'extractFloorSemantics') return { jsonData: { noMaterialChange: true } };
+      if (request.task !== 'extractFloorSemantics') return { jsonData: reviewedCsePacket(options) };
       return { jsonData: changedField === 'qianshi'
         ? { summary: '并发千事保存摘要。', qianshi: { events: [
           { key: 'competitor-event', title: '并发入档事实', description: '另一实例已经归档的事实。', status: 'occurred', matter: false },
@@ -12283,7 +12970,7 @@ test('历史补齐首次 CAS 冲突后重核同楼档案，不覆盖提交窗口
   await rootGate.started;
   assert.equal(rootPutsBefore(), initialRootPuts + 1, '历史结果已到首次 root CAS，尚未完成提交');
 
-  const editor = harness({ sharedBackend: h.backend, sharedContext: h.context, utility: () => ({ jsonData: {
+  const editor = harness({ sharedBackend: h.backend, sharedContext: h.context, utility: options => ({ jsonData: {
     summary: '并发保存的新摘要。', qianshi: { events: [
       { key: 'concurrent-event', title: '并发已存事实', description: '另一 runtime 在 CAS 窗口内保存的事实。', status: 'occurred', matter: false },
     ], order: [] },
@@ -12300,7 +12987,7 @@ test('历史补齐首次 CAS 冲突后重核同楼档案，不覆盖提交窗口
   const result = await running;
   assert.equal(result.outcomes.find(value => value.floorId === target.floorId)?.reasonCode, 'QIANSHI_HISTORY_TARGET_CHANGED');
   assert.equal(rootPutsBefore(), initialRootPuts + 2, '首次 CAS 冲突后，旧历史结果在第二次 root 写之前被拒绝');
-  const cold = harness({ sharedBackend: h.backend, sharedContext: h.context, utility: () => assert.fail('冷读不得调用模型') });
+  const cold = harness({ sharedBackend: h.backend, sharedContext: h.context, utility: options => assert.fail('冷读不得调用模型') });
   await cold.runtime.start();
   const preserved = (await cold.store.readReachable({ mode: 'runtime' })).floorMemories.find(value => value.floorId === target.floorId);
   assert.deepEqual(preserved, competing, '冷读保留竞争者整份 FloorMemory，包括摘要、时间与千事');
@@ -12311,7 +12998,7 @@ test('千事整线与事件状态人工修订经冷读保存并按稳定 ID 合�
   let identityMismatch = false;
   const utility = options => {
     const request = JSON.parse(options.taskMessages[0].content);
-    if (request.task !== 'extractFloorSemantics') return { jsonData: { noMaterialChange: true } };
+    if (request.task !== 'extractFloorSemantics') return { jsonData: reviewedCsePacket(options) };
     return { jsonData: { summary: identityMismatch ? '身份冲突后仍保存的摘要。' : reextract ? '重提摘要。' : '原摘要。', qianshi: { events: [
       { key: 'matter', title: identityMismatch ? '找回旧书' : '归还旧书', description: '林岚准备归还旧书。', status: 'inProgress', matter: true, object: '旧书', ...(reextract ? { scheduledTime: '周末再核对', storyTime: '2027年3月5日 07:45' } : {}) },
       { key: 'memory', title: '拿到借阅卡', description: '林岚拿到借阅卡。', status: 'occurred', matter: false },
@@ -12329,7 +13016,7 @@ test('千事整线与事件状态人工修订经冷读保存并按稳定 ID 合�
   }
   const rootBefore = (await h.store.readReachable({ mode: 'runtime' })).rootRevision;
   assert.equal((await h.runtime.setQianshiMatterFollowing({ matterId: matter.matterId, following: false, expectedFollowing: true })).status, 'saved');
-  const stoppedCold = harness({ sharedBackend: h.backend, sharedContext: h.context, utility: () => assert.fail('冷读不得调用模型') });
+  const stoppedCold = harness({ sharedBackend: h.backend, sharedContext: h.context, utility: options => assert.fail('冷读不得调用模型') });
   await stoppedCold.runtime.start();
   const callsBeforeManualEdits = stoppedCold.calls.length;
   const stopped = stoppedCold.runtime.getQianshiSnapshot();
@@ -12380,7 +13067,7 @@ test('千事整线与事件状态人工修订经冷读保存并按稳定 ID 合�
   assert.deepEqual(retained.qianshiDelta.manualEventOverrides.find(item => item.eventId === savedEvent.id), {
     eventId: savedEvent.id, title: '人工校正的事项标题', description: '人工核对后的事项经过。', object: null, status: 'completed', actionStatus: 'occurred', storyTime: '1年夏1日 10:15~10:25',
   }, '人工文字、物品和状态逐字段保存为稳定 ID 覆盖');
-  const finalCold = harness({ sharedBackend: h.backend, sharedContext: h.context, utility: () => assert.fail('最终冷读不得调用模型') });
+  const finalCold = harness({ sharedBackend: h.backend, sharedContext: h.context, utility: options => assert.fail('最终冷读不得调用模型') });
   await finalCold.runtime.start();
   const finalSavedEvent = finalCold.runtime.getQianshiSnapshot().events.find(item => item.id === savedEvent.id);
   assert.equal(finalSavedEvent.actionStatus, 'occurred');
@@ -12418,8 +13105,8 @@ test('人工人物与约定时间独立保存，旧名参与者可明确清空�
   const utility = options => {
     const request = JSON.parse(options.taskMessages[0].content);
     if (request.task !== 'extractFloorSemantics') {
-      assert.ok(request.records, '重判使用既有接口');
-      return { jsonData: { qianshi: { events: request.records.map(record => ({ key: record.key, status: 'inProgress', actionStatus: 'occurred', matter: true })), order: [] } } };
+      assert.ok(request.floors[0].records, '重判逐楼携带旧记录');
+      return { jsonData: { qianshi: { events: request.floors[0].records.map(record => ({ key: record.key, status: 'inProgress', actionStatus: 'occurred', matter: true })), order: [] } } };
     }
     return { jsonData: { summary: reextract ? '新的摘要。' : '旧摘要。', people: [
       { name: '林岚', role: 'user' }, { name: '旅店老板', role: 'npc' },
@@ -12487,7 +13174,7 @@ test('人工人物与约定时间独立保存，旧名参与者可明确清空�
   const afterRejudge = h.runtime.getQianshiSnapshot().events.find(event => event.id === first.id);
   assert.deepEqual(afterRejudge.people, []);
   assert.equal(afterRejudge.scheduledTime, null);
-  const cold = harness({ sharedBackend: h.backend, sharedContext: h.context, utility: () => assert.fail('冷读不调用模型') });
+  const cold = harness({ sharedBackend: h.backend, sharedContext: h.context, utility: options => assert.fail('冷读不调用模型') });
   await cold.runtime.start();
   const recalled = cold.runtime.getQianshiRecall({ queryContext: { latestUserText: '周末会面' } });
   assert.ok(recalled.text.includes('周末会面'), '现有召回读到人工字段修订后的同一事件');
@@ -12496,42 +13183,45 @@ test('人工人物与约定时间独立保存，旧名参与者可明确清空�
 });
 
 
-test('重判旧条目错引用按条保留并继续后楼，坏状态坏编号和不可解析返回仍整组零写', async () => {
+test('重判旧条目错引用保旧并继续后楼，坏状态编号及不可解析结果保存待续范围', async () => {
   let mode = 'summary';
   const h = harness({ initialChat: [user('旧书计划'), assistant('先约好归还旧书。'), assistant('后来已经交还旧书。'), user('稳定楼')], utility: options => {
     if (mode === 'summary') return options.systemPrompt === EXTRACTOR_SYSTEM_PROMPT
-      ? { jsonData: { summary: '原摘要。' } } : { jsonData: { noMaterialChange: true } };
+      ? { jsonData: { summary: '原摘要。' } } : { jsonData: reviewedCsePacket(options) };
     const request = JSON.parse(options.taskMessages[0].content);
     if (mode === 'history') return { jsonData: { floors: request.floors.map((item, i) => ({ floorKey: item.floorKey, qianshi: {
       events: Array.from({ length: i ? 1 : 2 }, (_, j) => ({ key: `event-${j + 1}`, title: `原题${i}-${j}`, description: `原经过${i}-${j}`, status: 'planned', matter: true })),
       order: i ? [] : [{ before: 'event-1', after: 'event-2', certainty: 'explicit' }],
     } })) } };
     if (mode === 'badShape') return { jsonData: { unrelated: [] } };
-    const events = request.records.map(record => {
-      const event = { key: mode === 'badKey' ? 'record-999' : record.key, status: mode === 'badStatus' ? 'invalid' : 'completed', actionStatus: 'completed', matter: false };
-      if (mode === 'badRef' && request.floor === 'floor-1') event.links = [{ target: 'candidate-does-not-exist', type: 'progress' }];
-      if (mode === 'badKind') event.links = [{ target: 'candidate-does-not-exist', type: 'invalid' }];
-      return event;
+    return rejudgeBatchResponse(request, request => {
+      const events = request.records.map(record => {
+        const event = { key: mode === 'badKey' ? 'record-999' : record.key, status: mode === 'badStatus' ? 'invalid' : 'completed', actionStatus: 'completed', matter: false };
+        if (mode === 'badRef' && request.floor === 'floor-1') event.links = [{ target: 'candidate-does-not-exist', type: 'progress' }];
+        if (mode === 'badKind') event.links = [{ target: 'candidate-does-not-exist', type: 'invalid' }];
+        return event;
     });
-    return { jsonData: { qianshi: { events, order: [] } } };
+    return { events, order: [] };
+    });
   } });
   await h.runtime.start();
   for (const value of h.runtime.getState().floors) await h.runtime.extractFloor(value.floorId);
   mode = 'history'; const history = await h.runtime.prepareQianshiHistory(); await h.runtime.startQianshiHistory(history.planId);
   const original = await h.store.readReachable({ mode: 'runtime' });
   mode = 'badRef'; const plan = await h.runtime.prepareQianshiRejudge(); const result = await h.runtime.startQianshiRejudge(plan.planId);
-  assert.equal(result.status, 'partial');assert.equal(result.calls, 2, '旧记录引用错误不能阻止后楼处理');
+  assert.equal(result.status, 'completed');assert.equal(result.calls, plan.historyApiCalls + result.followup.calls, '坏引用不阻止后楼和全局收尾');
   assert.equal(result.outcomes[0].status, 'saved-partial');assert.equal(result.outcomes[1].status, 'saved-complete');
   const saved = await h.store.readReachable({ mode: 'runtime' });
   assert.deepEqual(saved.floorMemories[0].qianshiDelta.events, original.floorMemories[0].qianshiDelta.events, '错引用条目完整保留原值，不伪造新线');
   assert.deepEqual(saved.floorMemories[0].qianshiDelta.relations, original.floorMemories[0].qianshiDelta.relations, '保留旧条目时也保留其楼内关系');
   assert.equal(saved.floorMemories[1].qianshiDelta.events[0].status, 'completed', '后楼有效判断一起保存');
   const rootPuts = () => h.backend.calls.filter(c => c[0] === 'put' && c[2] === 'v3-root').length;
-  const committed = rootPuts();
   for (mode of ['badStatus', 'badKey', 'badKind', 'badShape']) {
+    const committed = rootPuts();
     const invalidPlan = await h.runtime.prepareQianshiRejudge();const rejected = await h.runtime.startQianshiRejudge(invalidPlan.planId);
-    assert.equal(rejected.status, 'failed', mode);assert.equal(rejected.calls, 1, mode);
-    assert.equal(rootPuts(), committed, `${mode} 整组零写`);
+    assert.equal(rejected.status, 'partial', mode);assert.equal(rejected.calls, 1, mode);
+    assert.equal(rootPuts(), committed + 1, `${mode} 原事实及待续范围可靠保存`);
+    assert.equal(rejected.savedFloors, 0); assert.equal(rejected.failedFloors, 2);
   }
 });
 
@@ -12544,8 +13234,8 @@ test('人工清空原本缺省的千事时间会落盘，冷读、重提、重�
       { key: 'book', title: '归还旧书', description: '准备归还旧书。', status: 'planned', matter: true,
         ...(reextract ? { storyTime: '2027年3月5日 07:45' } : {}) },
     ], order: [] } } };
-    assert.ok(request.records, '重判使用既有接口');
-    return { jsonData: { qianshi: { events: request.records.map(record => ({ key: record.key, status: 'inProgress', actionStatus: 'occurred', matter: true })), order: [] } } };
+    assert.ok(request.floors[0].records, '重判逐楼携带旧记录');
+    return { jsonData: { qianshi: { events: request.floors[0].records.map(record => ({ key: record.key, status: 'inProgress', actionStatus: 'occurred', matter: true })), order: [] } } };
   };
   const h = harness({ modernAnchors: true, initialChat: [user('开始'), assistant('准备归还旧书。'), user('稳定')], utility });
   await h.runtime.start(); const floorId = h.runtime.getState().floors[0].floorId;
@@ -12559,7 +13249,7 @@ test('人工清空原本缺省的千事时间会落盘，冷读、重提、重�
   const calls = h.calls.length;
   assert.equal((await h.runtime.editQianshiEventText(request)).status, 'saved', '缺省 null 转为人工明确未知也必须持久化');
   assert.equal(h.calls.length, calls, '人工时间不调用模型');
-  await assert.rejects(() => h.runtime.editQianshiEventText(request), error => error.code === 'QIANSHI_TEXT_EDIT_TARGET_CHANGED');
+  assert.equal((await h.runtime.editQianshiEventText(request)).status, 'unchanged', '旧版本号不阻断同一稳定事件的幂等人工提交');
   request.expected.memoryId = h.runtime.getQianshiSnapshot().events[0].sourceFloorMemoryId;
   assert.equal((await h.runtime.editQianshiEventText(request)).status, 'unchanged');
   const after = await h.store.readReachable({ mode: 'runtime' });
@@ -12577,16 +13267,16 @@ test('人工清空原本缺省的千事时间会落盘，冷读、重提、重�
   assert.equal(result.events[0].storyTime, null);
   assert.equal(result.events[0].timeManuallyEdited, true);
   assert.ok(result.timeline.undatedEventIds.includes(event.id));
-  const finalCold = harness({ sharedBackend: h.backend, sharedContext: h.context, utility: () => assert.fail('冷读不调用模型') });
+  const finalCold = harness({ sharedBackend: h.backend, sharedContext: h.context, utility: options => assert.fail('冷读不调用模型') });
   await finalCold.runtime.start();
   assert.equal(finalCold.runtime.getQianshiSnapshot().events[0].storyTime, null);
   assert.equal(finalCold.runtime.getQianshiSnapshot().events[0].timeManuallyEdited, true);
 });
 
-test('正式事件删除仅落所属楼标记，取消旧版本/来源变化，冷读仍隐藏且删除不调用模型', async () => {
+test('正式事件删除按稳定目标落标记，原文变化不否决明确人工删除', async () => {
   const utility = options => {
     const request = JSON.parse(options.taskMessages[0].content);
-    if (request.task !== 'extractFloorSemantics') return { jsonData: { noMaterialChange: true } };
+    if (request.task !== 'extractFloorSemantics') return { jsonData: reviewedCsePacket(options) };
     return { jsonData: { summary: '原摘要。', qianshi: { events: [
       { key: 'one', title: '误收录记录', description: '第一条。', status: 'planned', matter: true },
       { key: 'two', title: '保留记录', description: '第二条。', status: 'occurred', matter: false },
@@ -12599,8 +13289,7 @@ test('正式事件删除仅落所属楼标记，取消旧版本/来源变化，�
   const first = h.runtime.getQianshiSnapshot().events[0];
   const expected = { memoryId: first.sourceFloorMemoryId, title: first.title, description: first.description, object: first.object,
     status: first.status, actionStatus: first.actionStatus ?? first.status, storyTime: first.storyTime };
-  await assert.rejects(h.runtime.deleteQianshiEvent({ eventId: first.id, expected: { ...expected, memoryId: 'changed-memory' } }), { code: 'QIANSHI_TEXT_EDIT_TARGET_CHANGED' });
-  assert.equal((await h.store.readReachable({ mode: 'runtime' })).rootRevision, before.rootRevision);
+  expected.memoryId = 'changed-memory';
   const calls = h.calls.length;
   assert.equal((await h.runtime.deleteQianshiEvent({ eventId: first.id, expected })).status, 'saved');
   const after = await h.store.readReachable({ mode: 'runtime' }), saved = after.floorMemories[0];
@@ -12619,14 +13308,15 @@ test('正式事件删除仅落所属楼标记，取消旧版本/来源变化，�
     cold.context.chat[floor.messageIndex].swipes[0] = cold.context.chat[floor.messageIndex].mes;
     cold.backend.setBeforePut(null);
   });
-  await assert.rejects(cold.runtime.deleteQianshiEvent({ eventId: kept.id }), { code: 'QIANSHI_TEXT_EDIT_SOURCE_CHANGED' });
-  assert.equal((await cold.store.readReachable({ mode: 'runtime' })).rootRevision, revision);
+  await cold.runtime.deleteQianshiEvent({ eventId: kept.id });
+  assert.ok((await cold.store.readReachable({ mode: 'runtime' })).rootRevision > revision);
+  assert.equal(cold.runtime.getQianshiSnapshot().events.length, 0);
 });
 
 test('已有断链楼照常展示且可人工删除异常记录，不因旧坏引用拒绝删除事务', async () => {
   const utility = options => {
     const request = JSON.parse(options.taskMessages[0].content);
-    if (request.task !== 'extractFloorSemantics') return { jsonData: { noMaterialChange: true } };
+    if (request.task !== 'extractFloorSemantics') return { jsonData: reviewedCsePacket(options) };
     return { jsonData: { summary: '原摘要。', qianshi: { events: [{ key: 'wrong', title: '误记事项', description: '误收录。', status: 'planned', matter: true }], order: [] } } };
   };
   const h = harness({ modernAnchors: true, initialChat: [user('开始'), assistant('一条记录。'), user('稳定')], utility });
@@ -12646,7 +13336,7 @@ test('已有断链楼照常展示且可人工删除异常记录，不因旧坏�
 });
 
 test('只读准备：真实memory与recall在后台inspect挂起时借用精确匹配foundation图', async t => {
-  for (const cacheMode of ['sameRoot', 'newFoundation', 'staleFoundation']) await t.test(cacheMode, async () => {
+  for (const cacheMode of ['sameRoot', 'ownMemory', 'newFoundation', 'staleFoundation']) await t.test(cacheMode, async () => {
     const seed = harness({ initialChat: [user('继续'), assistant('裴晚生提醒带伞。'), assistant('钟楼仍在等待。'), assistant('确认上一楼稳定。')] });
     await seed.runtime.start(); const floors = seed.runtime.getState().floors;
     await seed.runtime.extractFloor(floors[0].floorId, { analyzeState: false });
@@ -12672,20 +13362,24 @@ test('只读准备：真实memory与recall在后台inspect挂起时借用精确�
       sourceReader: options => { directReads += 1; return readRecallSource(options); },
       selector: async options => {
         selects += 1;
-        if (cacheMode === 'sameRoot') {
+        if (['sameRoot', 'ownMemory'].includes(cacheMode)) {
           await seed.runtime.extractFloor(floors[1].floorId, { analyzeState: false });
           await memory.refreshStatus({ preferCached: false }); await waitFor(() => memory.getState().memorySyncStatus === 'idle');
         }
         held = true; pendingRefresh = memory.refreshStatus({ preferCached: false }); await heldStarted;
-        if (cacheMode !== 'sameRoot') await seed.runtime.extractFloor(floors[1].floorId, { analyzeState: false });
-        if (cacheMode === 'staleFoundation') exposeStaleFoundation = true;
+        if (!['sameRoot', 'ownMemory'].includes(cacheMode)) await seed.runtime.extractFloor(floors[1].floorId, { analyzeState: false });
+        if (['ownMemory', 'staleFoundation'].includes(cacheMode)) exposeStaleFoundation = true;
         const rootResult = await seed.store.readRoot(); beforeInspects = inspectCalls; beforeReads = seed.readReachableModes.length;
         if (cacheMode === 'newFoundation') {
           assert.ok(memory.getState().stableCount < seed.foundationRuntime.getReachable().floors.length, 'memory自己的投影仍落后一楼');
         }
         const readonly = await memory.prepareCurrent({ rootResult, allowRefresh: false });
         assert.equal(readonly.status, cacheMode === 'staleFoundation' ? 'unavailable' : 'ready');
-        if (cacheMode !== 'staleFoundation') assert.equal(readonly.reachable, seed.foundationRuntime.getReachable(), '只借与fresh root匹配的foundation已验证图');
+        if (cacheMode === 'ownMemory') {
+          assert.notEqual(readonly.reachable, foundationRuntime.getReachable(), 'foundation落后时借自己的精确已校验图');
+          assert.equal(readonly.reachable.rootRevision, rootResult.revision);
+          assert.equal(readonly.reachable.checkpoint.id, rootResult.data.headCheckpointId);
+        } else if (cacheMode !== 'staleFoundation') assert.equal(readonly.reachable, seed.foundationRuntime.getReachable(), '只借与fresh root匹配的foundation已验证图');
         const mismatchedRoot = { ...rootResult, data: { ...rootResult.data, sourceSnapshotFingerprint: `sha256:${'f'.repeat(64)}` } };
         assert.equal((await memory.prepareCurrent({ rootResult: mismatchedRoot, allowRefresh: false })).status, 'unavailable', '来源指纹不匹配时不借旧图');
         assert.equal(inspectCalls, beforeInspects); assert.equal(seed.readReachableModes.length, beforeReads);
@@ -12756,7 +13450,7 @@ test('既有目标快照无法对应时只带已知AI楼序穿过stale catch', a
   const started = new Promise(resolve => { entered = resolve; });
   const h = harness({ modernAnchors: true, initialChat: [assistant('原始目标。'), user('确认'), assistant('尾楼')],
     utility: options => {
-      if (options.systemPrompt !== EXTRACTOR_SYSTEM_PROMPT) return { jsonData: { noMaterialChange: true } };
+      if (options.systemPrompt !== EXTRACTOR_SYSTEM_PROMPT) return { jsonData: reviewedCsePacket(options) };
       entered(); return new Promise(resolve => { release = () => resolve({ jsonData: { summary: '不应保存的摘要。' } }); });
     } });
   await h.runtime.start();
@@ -12779,7 +13473,7 @@ test('全局破限独立千事补齐与重判在最终transport单次注入且�
       if (mode === 'summary') return { jsonData: { summary: '顾舟答应归还旧书。' } };
       taskCalls.push(options);
       processing = '在途变化';
-      if (request.task === 'rejudgeStoredQianshiV1') return { jsonData: { qianshi: { events: request.records.map(record => ({ key: record.key, status: 'completed', actionStatus: 'completed', matter: false })), order: [] } } };
+      if (request.task === 'rejudgeStoredQianshiV1') return rejudgeBatchResponse(request, row => ({ events: row.records.map(record => ({ key: record.key, status: 'completed', actionStatus: 'completed', matter: false })), order: [] }));
       return { jsonData: { floors: request.floors.map(row => ({ floorKey: row.floorKey, qianshi: { events: [{ key: 'return-book', title: '归还旧书', description: '顾舟答应明日归还旧书。', status: 'planned', matter: true }], order: [] } })) } };
     }});
     const h=harness({processingPrompt:()=>processing,initialChat:[user('开始'),assistant('顾舟答应明日归还旧书。'),user('稳定')],utility:options=>transport.generate(options)});
@@ -12803,7 +13497,7 @@ test('全局破限独立千事补齐与重判在最终transport单次注入且�
 
 test('前文核对失败自动通知使用短提示并保留内部错误', async () => {
   const notices = [];
-  const h = harness({ notifyUser: value => notices.push(value), utility: () => { throw Object.assign(new Error('目标楼或其依赖前文已经变化，迟到摘要不会写入。'), { code: 'V3_MEMORY_PREFIX_CHANGED' }); } });
+  const h = harness({ notifyUser: value => notices.push(value), utility: options => { throw Object.assign(new Error('目标楼或其依赖前文已经变化，迟到摘要不会写入。'), { code: 'V3_MEMORY_PREFIX_CHANGED' }); } });
   await h.runtime.start(); await h.runtime.startHistoricalRebuild();
   await waitFor(() => !h.runtime.getState().activeAutoMemory);
   const failure = h.runtime.getState().lastExtractorError;
@@ -12811,7 +13505,7 @@ test('前文核对失败自动通知使用短提示并保留内部错误', async
   assert.match(failure.message, /目标楼或其依赖前文/);
   const notice = notices.find(value => value.text.includes('摘要提取失败'));
   assert.ok(notice, JSON.stringify(notices));
-  assert.match(notice.text, /摘要未保存，请重试该楼。/);
+  assert.match(notice.text, /资料依据已变化，本次操作未完成，请刷新状态后重试。/);
   assert.doesNotMatch(notice.text, /目标楼或其依赖前文|复制状态诊断/);
 });
 
@@ -12828,11 +13522,11 @@ test('前文核对准备阶段拒发请求的外层通知也给短提示且不�
   assert.equal(h.calls.length, 0, '准备阶段拒发，未调用模型');
   const state = h.runtime.getState();
   assert.equal(state.lastAutomationError.code, 'V3_MEMORY_PREFIX_CHANGED');
-  assert.equal(state.lastAutomationError.message, '摘要未保存，请重试该楼。');
-  assert.match(state.lastAutoMemory.message, /摘要未保存，请重试该楼。/);
+  assert.equal(state.lastAutomationError.message, '资料依据已变化，本次操作未完成，请刷新状态后重试。');
+  assert.match(state.lastAutoMemory.message, /资料依据已变化，本次操作未完成，请刷新状态后重试。/);
   const notice = notices.find(value => value.text.includes('千千结自动记忆未完成'));
   assert.ok(notice, JSON.stringify(notices));
-  assert.match(notice.text, /摘要未保存，请重试该楼。/);
+  assert.match(notice.text, /资料依据已变化，本次操作未完成，请刷新状态后重试。/);
   assert.doesNotMatch(notice.text, /复制状态诊断|目标楼或其依赖前文/);
   assert.doesNotMatch(notice.text, /点击继续/);
   const page = ui.flatten(ui.container).map(node => node.textContent).join('|');
@@ -12852,7 +13546,7 @@ test('外层准备错误的新公开文案仍沿既有过滤脱敏中文凭证',
   await new Promise(resolve => setImmediate(resolve));
   const state = h.runtime.getState();
   assert.equal(h.calls.length, 0);
-  assert.equal(state.lastAutoMemory.message, '处理失败，请稍后重试。');
+  assert.match(state.lastAutoMemory.message, /1 楼摘要未完成.*没有可保存的新结果/u);
   assert.doesNotMatch(state.lastAutoMemory.message, /PRIVATE_KEY_SENTINEL|PRIVATE_TOKEN_SENTINEL/);
   assert.doesNotMatch(JSON.stringify(notices), /PRIVATE_KEY_SENTINEL|PRIVATE_TOKEN_SENTINEL/);
   assert.doesNotMatch(ui.flatten(ui.container).map(node => node.textContent).join('|'), /PRIVATE_KEY_SENTINEL|PRIVATE_TOKEN_SENTINEL/);
@@ -12918,7 +13612,7 @@ test('人物姓名：摘要模型有旧正式名参照，历史称名归原ID并
 test('独立状态明确确认同值仍保存既有人工action覆盖，普通同值编辑保持不变', async () => {
   const utility = options => {
     const request = JSON.parse(options.taskMessages[0].content);
-    if (request.task !== 'extractFloorSemantics') return { jsonData: { noMaterialChange: true } };
+    if (request.task !== 'extractFloorSemantics') return { jsonData: reviewedCsePacket(options) };
     return { jsonData: { summary: '当时正在整理文件。', qianshi: { events: [
       { key: 'record', title: '整理文件', description: '当时正在整理文件。', status: 'inProgress', actionStatus: 'inProgress', matter: false },
     ], order: [] } } };
@@ -13008,7 +13702,7 @@ test('实际派发破限指纹让A准备B派发的待存结果在B重用、改�
 
 
 test('摘要准备复用已验证记录不全图深复制，固定模型材料和旧记录保持不变', async () => {
-  const h = harness({ utility: () => ({ jsonData: { summary: '轻量任务摘要' } }) });
+  const h = harness({ utility: options => ({ jsonData: { summary: '轻量任务摘要' } }) });
   await h.foundationRuntime.start(); await h.runtime.start();
   const prepared = await h.runtime.prepareCurrent();
   const previous = prepared.reachable, before = JSON.stringify(previous);
@@ -13072,7 +13766,7 @@ test('固定设施经真实连续提取累计，明确替换保其它设施、�
  const quotes=['东区公寓卧室内有独立卫生间。','东区公寓卧室内添置固定木书桌。','东区公寓卧室内的独立卫生间已拆除。'];
  const requests=[];
  const h=harness({modernAnchors:true,readOnlyLifecycle:true,initialChat:quotes.flatMap(quote=>[user(quote),assistant('林岚仍在东区公寓卧室。')]).concat([user('继续')]),utility:options=>{
-  if(options.systemPrompt!==EXTRACTOR_SYSTEM_PROMPT)return {jsonData:{noMaterialChange:true}};
+  if(options.systemPrompt!==EXTRACTOR_SYSTEM_PROMPT)return {jsonData:reviewedCsePacket(options)};
   const payload=JSON.parse(options.taskMessages[0].content).payload;requests.push(payload);const index=quotes.findIndex(quote=>payload.precedingUserInput.some(item=>item.content===quote));const known=payload.knownPlaces.find(item=>item.displayName==='东区公寓卧室');
   return {jsonData:{summary:'林岚仍在东区公寓卧室。',people:[{name:'林岚',role:'user',presence:'present'}],locations:[{name:'东区公寓卧室',change:'present',people:['林岚']}],spatialFacts:{places:[{key:'place-mention-1',name:'东区公寓卧室',identity:known?'existing':'new',...(known?{sameAsPlaceKey:known.entityKey}:{}),exactQuote:quotes[index],source:'precedingUserInput',sourceFloorKey:payload.sourceFloorKey}],containments:[],positions:[],features:[{key:'feature-1',placeKey:'place-mention-1',kind: 'stable',text:quotes[index],replacesKeys:index===2?[known.features.find(item=>item.text===quotes[0]).key]:[],exactQuote:quotes[index],source:'precedingUserInput',sourceFloorKey:payload.sourceFloorKey}]}}};
  }});
@@ -13168,12 +13862,12 @@ test('摘要等待期间人物资料独立完成，同名和无冲突新别名�
 });
 
 
-test('摘要只依赖实际绑定，相关身份改变仍拒存而无关手工变更可并行', async t => {
- for(const scenario of ['rename','merge','delete','revoke','reviewedEmpty','collision','newClaimed','unrelated']) await t.test(scenario,async()=>{
+test('摘要只依赖实际绑定，人工身份决定保字面摘要且歧义仅影响对应结构', async t => {
+ for(const scenario of ['rename','merge','delete','revokeUsed','bodyChanged','revoke','reviewedEmpty','collision','newClaimed','unrelated']) await t.test(scenario,async()=>{
   let projection={},release,entered,stage=0;const started=new Promise(resolve=>{entered=resolve;});
   const h=harness({modernAnchors:true,readOnlyLifecycle:true,initialChat:[user('开始'),assistant('顾砚与周宁在场。'),user('继续'),assistant('顾砚接过陌客的信。'),user('继续')],identityProjectionProvider:()=>projection,utility:()=>{
    if(stage++===0)return {jsonData:{summary:'顾砚与周宁在场。',people:[{name:'顾砚',presence:'present'},{name:'周宁',presence:'present'}]}};
-   entered();return new Promise(resolve=>{release=()=>resolve({jsonData:{summary:'顾砚接信。',people:[{name:'顾砚',presence:'present'},...(scenario==='newClaimed'?[{name:'陌客',presence:'present'}]:[])],actions:[{actor:'顾砚',action:'接信',completion:'completed'}]}});});
+   entered();return new Promise(resolve=>{release=()=>resolve({jsonData:{summary:'顾砚接信。',people:[{name:scenario==='revokeUsed'?'顾先生':'顾砚',presence:'present'},{name:'周宁',presence:'present'},...(scenario==='newClaimed'?[{name:'陌客',presence:'present'}]:[])],actions:[{actor:scenario==='revokeUsed'?'顾先生':'顾砚',action:'接信',completion:'completed'},{actor:'周宁',action:'还书',completion:'completed'},...(scenario==='newClaimed'?[{actor:'陌客',action:'递信',completion:'completed'}]:[])]}});});
   }});
   await h.foundationRuntime.reconcile('identity-guard');await h.runtime.start();const floors=h.runtime.getState().floors;await h.runtime.extractFloor(floors[0].floorId,{analyzeState:false});
   const entities=(await h.store.readReachable({mode:'runtime'})).entities,person=entities.find(item=>item.displayName==='顾砚'),other=entities.find(item=>item.displayName==='周宁');
@@ -13182,14 +13876,19 @@ test('摘要只依赖实际绑定，相关身份改变仍拒存而无关手工�
   if(scenario==='rename')projection={...projection,currentNamesByEntityId:{[person.id]:'顾远'}};
   if(scenario==='merge')projection={...projection,identityRedirectsByEntityId:{[person.id]:other.id}};
   if(scenario==='delete')projection={...projection,deletedEntityIds:[person.id]};
+  if(scenario==='revokeUsed')projection={manualAliasesByEntityId:{[person.id]:[]}};
+  if(scenario==='bodyChanged'){h.context.chat[3].mes='正文确已改变';h.context.chat[3].swipes[0]='正文确已改变';}
   if(scenario==='revoke')projection={manualAliasesByEntityId:{[person.id]:[]}};
   if(scenario==='reviewedEmpty')projection={reviewedAliasesByEntityId:{[person.id]:[]}};
   if(scenario==='collision')projection={...projection,reviewedAliasesByEntityId:{[person.id]:['顾先生'],[other.id]:['顾砚']}};
   if(scenario==='newClaimed')projection={reviewedAliasesByEntityId:{[person.id]:['顾先生','陌客']}};
   if(scenario==='unrelated')projection={...projection,manualAliasesByEntityId:{[other.id]:['周先生']},currentNamesByEntityId:{[other.id]:'周远'},identityRedirectsByEntityId:{'ffffffff-ffff-4fff-8fff-ffffffffffff':other.id},deletedEntityIds:['eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee']};
   release();const state=await pending,graph=await h.store.readReachable({mode:'full'}),saved=graph.floorMemories.find(item=>item.floorId===floors[1].floorId);
-  if(scenario==='unrelated'){assert.equal(state.lastExtractorError,null);assert.equal(saved?.summary.aiText,'顾砚接信。');}
-  else{assert.equal(state.lastExtractorError?.code,'V3_MEMORY_PREFIX_CHANGED',JSON.stringify(state.lastExtractorError));assert.equal(saved,undefined);}
+  if(scenario==='bodyChanged'){assert.ok(state.lastExtractorError);assert.equal(saved,undefined);assert.equal(stage,2);return;}
+  assert.equal(state.lastExtractorError,null);assert.equal(saved?.summary.aiText,'顾砚接信。');
+  assert.ok(saved.actions.some(item=>item.action==='还书'),'健康人物动作继续保存');
+  assert.equal(saved.actions.some(item=>item.action==='接信'),!['collision','revokeUsed'].includes(scenario));
+  if(scenario==='newClaimed')assert.equal(saved.actions.some(item=>item.action==='递信'),false);
   assert.equal(stage,2,'一次请求，不新增模型重试');
  });
 });
@@ -13224,7 +13923,7 @@ test('真实CSE失败轻诊断和持久回落不扫全历史，保run/count/time
 test('真实CSE人工保存失败重抛保本次run和楼身份且不借旧请求耗时', async () => {
   const h = harness({ utility: options => options.systemPrompt === EXTRACTOR_SYSTEM_PROMPT
     ? { jsonData: { summary: '本楼摘要', people: [{ name: '裴晚生' }] } }
-    : { jsonData: { noMaterialChange: true } } });
+    : { jsonData: reviewedCsePacket(options) } });
   await h.runtime.start(); await h.runtime.extractFloor(h.runtime.getState().floors[0].floorId); await h.runtime.analyzeNextState();
   const state = h.runtime.getState(), subject = state.cseSubjects[0];
   assert.ok(subject && state.currentStateId);
@@ -13272,23 +13971,30 @@ test('194同次正文显式父子后缀桥接无placeKey路径，地点身份与
  const places=result.newEntities.filter(item=>item.entityType==='place');assert.equal(places.length,4);
  for(const name of ['城区','电视台大楼','电视台大楼3号待机室','电视台大楼演播大厅舞台'])assert.equal(places.filter(place=>place.displayName===name).length,1);
  const ids=new Map(places.map(place=>[place.displayName,place.id])),spatial=result.memory.spatialFacts;
- assert.equal(spatial.containments.length,3);assert.ok(spatial.containments.some(edge=>edge.placeEntityId===ids.get('电视台大楼')&&edge.parentEntityId===ids.get('城区')));
+ assert.equal(new Set(spatial.containments.map(edge=>`${edge.placeEntityId}:${edge.parentEntityId}`)).size,3,'同一父边的独立证据保留，按实体边去重后仍是三条正确归属');assert.ok(spatial.containments.some(edge=>edge.placeEntityId===ids.get('电视台大楼')&&edge.parentEntityId===ids.get('城区')));
  for(const name of ['电视台大楼3号待机室','电视台大楼演播大厅舞台'])assert.ok(spatial.containments.some(edge=>edge.placeEntityId===ids.get(name)&&edge.parentEntityId===ids.get('电视台大楼')));
  assert.equal(spatial.positions[0].placeEntityId,ids.get('电视台大楼演播大厅舞台'));assert.equal(spatial.features[0].placeEntityId,ids.get('电视台大楼3号待机室'));
  assert.ok(spatial.containments.every(edge=>edge.evidenceRefs.every(ref=>content.includes(ref.quotedText)&&ref.quotedText.length<100)));
  assert.equal(result.memory.summary.aiText,packet.summary);
 });
 
-test('194无显式父子、同名多候选、不同来源的正文路径不靠名字桥接',async()=>{
+test('省略重复父边可共用唯一地点，同名多候选错来源与坏显式key仍隔离',async()=>{
  for(const variant of ['no-parent','two-leaves','wrong-parent','wrong-source','uncertain-leaf','bad-key']){
   const {content,packet}=place194Fixture();packet.placePaths=packet.placePaths.slice(0,1);
   if(variant==='no-parent')packet.spatialFacts.containments=[];
   if(variant==='two-leaves')packet.spatialFacts.places.push({...packet.spatialFacts.places[1],key:'place-mention-4'});
-  if(variant==='wrong-parent')packet.placePaths[0].path[1].name='其他大楼';
-  if(variant==='wrong-source')packet.spatialFacts.containments[0].sourceFloorKey='floor-2';
+  if(variant==='wrong-parent')packet.placePaths[0].path[1].sameAsPlaceKey='missing-parent-key';
+  if(variant==='wrong-source')packet.placePaths[0].evidence[0].sourceFloorKey='floor-2';
   if(variant==='uncertain-leaf')packet.spatialFacts.places[1].identity='uncertain';
-  if(variant==='bad-key'){packet.spatialFacts.places[1].key='bad-key';packet.spatialFacts.containments[0].placeKey='bad-key';}
-  const result=await direct(packet,{content});assert.ok(result.isolated.some(item=>item.field==='placePaths'),'不能用裸同名补链接：'+variant);
+  if(variant==='bad-key'){packet.spatialFacts.places[1].key='bad-key';packet.spatialFacts.containments[0].placeKey='bad-key';packet.placePaths[0].placeKey='bad-key';}
+  const result=await direct(packet,{content});
+  if(variant==='no-parent'){
+   assert.deepEqual(result.isolated.filter(item=>item.field==='placePaths'),[],'path自己的明确父链不要求重复空间父边');
+   const ids=new Map(result.newEntities.map(place=>[place.displayName,place.id]));
+   assert.ok(result.memory.spatialFacts.containments.some(edge=>edge.placeEntityId===ids.get('电视台大楼3号待机室')&&edge.parentEntityId===ids.get('电视台大楼')));
+   continue;
+  }
+  assert.ok(result.isolated.some(item=>item.field==='placePaths'),'真正错引用隔离：'+variant);
   assert.equal(result.newEntities.filter(place=>place.displayName==='城区').length,0);
  }
 });
@@ -13301,12 +14007,16 @@ test('194省略引用只接空间，普通事件仍不修拼接引文且跨用�
  assert.ok(split.isolated.some(item=>item.code==='V3_EXTRACTOR_SPATIAL_EVIDENCE_INVALID'));assert.equal(split.newEntities.length,0);
 });
 
-test('194同楼跨建筑的宽路径引文不能把另一建筑的局部父子接过来',async()=>{
+test('同来源完整路径可独立受理，跨建筑局部边的原证据同时保留',async()=>{
  const a='甲楼一楼设有客房。',b='乙楼一楼也设有客房。',content=a+b,ev=exactQuote=>({source:'canonicalContent',sourceFloorKey:'floor-1',exactQuote});
  for(const edgeQuote of [b,content]){
   const response={summary:content,spatialFacts:{places:[{key:'place-mention-1',name:'一楼',identity:'new',...ev(b)},{key:'place-mention-2',name:'客房',identity:'new',...ev(b)}],containments:[{placeKey:'place-mention-2',parentPlaceKey:'place-mention-1',...ev(edgeQuote)}],positions:[]},placePaths:[{path:[{name:'甲楼'},{name:'一楼'},{name:'客房'}],...ev(content)}]};
-  const result=await direct(response,{content});assert.ok(result.isolated.some(item=>item.field==='placePaths'));assert.equal(result.newEntities.filter(place=>place.displayName==='甲楼').length,0);
-  assert.equal(result.memory.spatialFacts.containments.length,1,'保留原局部父子');
+  const result=await direct(response,{content});assert.deepEqual(result.isolated.filter(item=>item.field==='placePaths'),[]);
+  const ids=new Map(result.newEntities.map(place=>[place.displayName,place.id]));assert.ok(ids.get('甲楼'));
+  const edges=result.memory.spatialFacts.containments;
+  assert.ok(edges.some(edge=>edge.placeEntityId===ids.get('一楼')&&edge.parentEntityId===ids.get('甲楼')),'模型完整path的明确父链单独受理');
+  assert.ok(edges.some(edge=>edge.placeEntityId===ids.get('客房')&&edge.parentEntityId===ids.get('一楼')&&edge.evidenceRefs.some(ref=>ref.quotedText===edgeQuote)),'原空间局部父边与其原证据保留');
+  assert.equal(result.memory.summary.aiText,content);
  }
 });
 
@@ -13605,7 +14315,24 @@ test('千窗已有缓存仍显示foundation错误或待核对，不伪装健康�
 test('千窗真实savePlace同HEAD刷新名称描述，召回与下一次knownPlaces同用人工版本',async()=>{
  const h=harness({withPlaces:true,modernAnchors:true,readOnlyLifecycle:true,initialChat:[user('继续'),assistant('旧房间内配有床。'),user('继续'),assistant('旧房间新增书桌。'),user('稳定')],utility:options=>{const payload=JSON.parse(options.taskMessages[0].content).payload,known=payload.knownPlaces[0],ev={exactQuote:payload.canonicalContent,source:'canonicalContent',sourceFloorKey:payload.sourceFloorKey};return {jsonData:{summary:payload.canonicalContent,locations:[{name:known?.displayName??'旧房间',change:'present',people:[]}],spatialFacts:{places:[{key:'place-mention-1',name:known?.displayName??'旧房间',identity:known?'existing':'new',...(known?{sameAsPlaceKey:known.entityKey}:{}),...ev}],containments:[],positions:[],features:[{key:'feature-1',placeKey:'place-mention-1',kind:'stable',text:known?'新增书桌':'配有床',replacesKeys:[],...ev}]}}};}});
  await h.foundationRuntime.reconcile('place-edit');await h.runtime.start();const floors=h.runtime.getState().floors;await h.runtime.extractFloor(floors[0].floorId,{analyzeState:false});
- const before=h.runtime.getQianchuangSnapshot(),id=before.places[0].entityId,head=before.rootRevision;await h.runtime.savePlace(id,{name:'人工房间',description:'独立卫浴',relations:'一楼走廊末端',parentEntityId:null},h.runtime.getPlaceEditContext(id));
+ const before=h.runtime.getQianchuangSnapshot(),id=before.places[0].entityId,head=before.rootRevision;
+ const savingStarted = Promise.withResolvers(), releaseSave = Promise.withResolvers();
+ h.backend.setBeforePut(({ key }) => {
+   if (key === 'v3-place-workspace') { savingStarted.resolve(); return releaseSave.promise; }
+ });
+ assert.deepEqual(h.runtime.getStudioRewriteWaits(), []);
+ const saving = h.runtime.savePlace(id,{name:'人工房间',description:'独立卫浴',relations:'一楼走廊末端',parentEntityId:null},h.runtime.getPlaceEditContext(id));
+ try {
+   await savingStarted.promise;
+   assert.equal(h.runtime.hasForegroundStorageActivity(), true);
+   assert.equal(h.runtime.getStudioRewriteWaits(), null, '千窗正在保存地点时拦截 Studio');
+ } finally {
+   releaseSave.resolve();
+   await saving;
+   h.backend.setBeforePut(null);
+ }
+ assert.equal(h.runtime.hasForegroundStorageActivity(), false);
+ assert.deepEqual(h.runtime.getStudioRewriteWaits(), []);
  const after=h.runtime.getQianchuangSnapshot();assert.equal(after.rootRevision,head);assert.equal(after.places[0].displayName,'人工房间');assert.deepEqual(after.places[0].features.map(item=>item.text),['独立卫浴']);assert.deepEqual(after.mapRootIds,[id]);
  const value=await h.placeWorkspaceStore.read({chatId:CHAT}),source=await readRecallSource({store:h.store,now:()=>new Date(NOW),identityProjection:{placeWorkspace:value.data,placeWorkspaceRevision:value.revision}});assert.equal(source.entities.find(entity=>entity.entityId===id).displayName,'人工房间');assert.equal(source.floorMemories[0].spatialFacts.features.length,0);
  await h.runtime.extractFloor(floors[1].floorId,{analyzeState:false});const request=JSON.parse(h.calls.at(-1).taskMessages[0].content).payload;assert.equal(request.knownPlaces[0].displayName,'人工房间');assert.equal(request.knownPlaces[0].manualCurrentFacts.description,'独立卫浴');assert.deepEqual(h.runtime.getQianchuangSnapshot().places[0].features.map(item=>item.text),['独立卫浴','新增书桌']);
@@ -13638,6 +14365,363 @@ test('忘记的父地点在新来源重收后可再次被选为所属地点',asy
  const child=await h.runtime.createPlace({name:'内部地点',description:'',relations:'',parentEntityId:id},h.runtime.getPlaceEditContext(null));assert.equal(h.runtime.getQianchuangSnapshot().places.find(place=>place.entityId===child.entityId).parentEntityId,id);
 });
 
+
+async function intermediateParentFixture({ levels = ['二楼'], anchorIndex = 0, manualNull = false } = {}) {
+  const entities = [precisionPlace(601, '甲楼'), precisionPlace(602, '客房'), precisionPlace(603, '乙楼'),
+    precisionPlace(604, '城区'), precisionPlace(605, '甲楼东翼'), precisionPlace(606, '客房')];
+  const content = '甲楼的客房经由新走廊和二楼，位于甲楼东翼内部。甲楼和乙楼都在城区。林岚在客房，房内有书桌。相同引文。相同引文。';
+  const floor = { id: '11111111-1111-4111-8111-111111111111', chatId: CHAT, narrativeGeneration: GENERATION, assistantSeq: 8, content: { canonicalContent: content } };
+  const parents = new Map([[entities[1].id, new Set(manualNull ? [] : [entities[0].id])],
+    [entities[0].id, new Set([entities[3].id])], [entities[2].id, new Set([entities[3].id])],
+    [entities[4].id, new Set([entities[0].id])], [entities[5].id, new Set([entities[2].id])]]);
+  const envelope = await createExtractorEnvelope({ batchId: '33333333-3333-4333-8333-333333333333', chatId: CHAT,
+    narrativeGeneration: GENERATION, floor, entities, userIdentity: { displayName: '林岚', aliases: ['林岚'] },
+    previousFloorContext: { parentEntityIdsByPlaceId: parents } });
+  const catalogKey = index => envelope.scope.placeCatalogBindings.find(item => item.entityId === entities[index].id).entityKey;
+  const evidence = { source: 'canonicalContent', sourceFloorKey: 'floor-1', exactQuote: content };
+  const places = [{ key: 'place-mention-1', name: entities[anchorIndex].displayName, identity: 'existing', sameAsPlaceKey: catalogKey(anchorIndex), ...evidence },
+    ...levels.map((name, index) => ({ key: `place-mention-${index + 2}`, name, identity: 'new', ...evidence }))];
+  const roomKey = `place-mention-${places.length + 1}`;
+  places.push({ key: roomKey, name: '客房', identity: 'existing', sameAsPlaceKey: catalogKey(1), ...evidence });
+  const containments = places.slice(1).map((place, index) => ({ placeKey: place.key, parentPlaceKey: places[index].key, ...evidence }));
+  const response = { summary: '林岚走进甲楼客房。', people: [{ name: '林岚', entityKind: 'individual', role: 'user', presence: 'present' }],
+    locations: [{ name: '客房', change: 'present', ...evidence }], spatialFacts: { places, containments,
+      positions: [{ subject: '林岚', placeKey: roomKey, status: 'confirmed', ...evidence }],
+      features: [{ key: 'feature-1', placeKey: roomKey, kind: 'stable', text: '房内有书桌', replacesKeys: [], ...evidence }] } };
+  return { entities, floor, envelope, response, roomKey, catalogKey, evidence,
+    normalize: () => normalizeExtractorResponse({ response, envelope, floor, existingEntities: entities, now: NOW, expectedScope: envelope.scope }) };
+}
+
+test('新中间父链：旧房间经一层或多层新节点仍属于原建筑，位置设施和同名异楼身份保持', async () => {
+  for (const levels of [['二楼'], ['二楼', '新走廊']]) {
+    const fixture = await intermediateParentFixture({ levels });
+    const result = await fixture.normalize(), roomId = fixture.entities[1].id;
+    assert.deepEqual(result.isolated, []);
+    assert.equal(result.memory.locations[0].entityId, roomId);
+    assert.equal(result.memory.spatialFacts.containments.length, levels.length + 1);
+    assert.equal(result.memory.spatialFacts.positions[0].placeEntityId, roomId);
+    assert.equal(result.memory.spatialFacts.features[0].placeEntityId, roomId);
+    assert.equal(result.newEntities.filter(entity => entity.entityType === 'place').length, levels.length);
+    assert.ok(result.memory.spatialFacts.containments.every(edge => edge.placeEntityId !== fixture.entities[5].id));
+  }
+});
+
+test('新中间父链：可接原建筑内部已知节点，直接已知父仍容许原有粗述', async () => {
+  const inside = await intermediateParentFixture({ anchorIndex: 4 });
+  const result = await inside.normalize();
+  assert.deepEqual(result.isolated, []);
+  assert.equal(result.memory.locations[0].entityId, inside.entities[1].id);
+  for (const anchorIndex of [0, 3]) {
+    const direct = await intermediateParentFixture({ levels: [], anchorIndex });
+    const normalized = await direct.normalize();
+    assert.deepEqual(normalized.isolated, []);
+    assert.equal(normalized.memory.spatialFacts.containments[0].parentEntityId, direct.entities[anchorIndex].id);
+  }
+});
+
+test('新中间父链：共同城区、异楼、人工空父、环与多父仍不证明旧房间所属', async () => {
+  for (const variant of ['common-city', 'other-building', 'manual-null', 'cycle', 'multiple-parents']) {
+    const fixture = await intermediateParentFixture({ anchorIndex: variant === 'common-city' ? 3 : variant === 'other-building' ? 2 : 0, manualNull: variant === 'manual-null' });
+    if (variant === 'cycle') fixture.response.spatialFacts.containments[0].parentPlaceKey = fixture.roomKey;
+    if (variant === 'multiple-parents') fixture.response.spatialFacts.containments.push({ placeKey: 'place-mention-2', parentPlaceKey: fixture.roomKey, ...fixture.evidence });
+    const result = await fixture.normalize();
+    assert.ok(result.isolated.some(issue => issue.code === 'V3_EXTRACTOR_SPATIAL_PLACE_SCOPE_CONFLICT'), variant);
+    assert.equal(result.memory.locations[0].entityId, null, variant);
+    assert.equal(result.memory.spatialFacts?.containments?.some(edge => edge.placeEntityId === fixture.entities[1].id) ?? false, false, variant);
+  }
+});
+
+test('新中间父链：非法来源或非唯一引文不能证明新层所属，locatedIn使用相同已核链', async () => {
+  for (const variant of ['wrong-floor', 'missing-quote', 'ambiguous-quote', 'locatedIn']) {
+    const fixture = await intermediateParentFixture();
+    const parentEdge = fixture.response.spatialFacts.containments[0];
+    if (variant === 'wrong-floor') parentEdge.sourceFloorKey = 'floor-999';
+    if (variant === 'missing-quote') parentEdge.exactQuote = '原文没有这个引文。';
+    if (variant === 'ambiguous-quote') parentEdge.exactQuote = '相同引文。';
+    if (variant === 'locatedIn') {
+      fixture.response.spatialFacts.containments.shift();
+      fixture.response.spatialFacts.relations = [{ kind: 'locatedIn', placeKey: parentEdge.placeKey, referencePlaceKeys: [parentEdge.parentPlaceKey], text: '二楼位于甲楼内部', ...fixture.evidence }];
+    }
+    const result = await fixture.normalize();
+    if (variant === 'locatedIn') {
+      assert.deepEqual(result.isolated, []);
+      assert.equal(result.memory.locations[0].entityId, fixture.entities[1].id);
+      assert.equal(result.memory.spatialFacts.relations.length, 1);
+    } else {
+      assert.equal(result.memory.locations[0].entityId, null, variant);
+      assert.equal(result.memory.spatialFacts?.containments?.some(edge => edge.placeEntityId === fixture.entities[1].id) ?? false, false, variant);
+    }
+  }
+});
+
+test('新中间父链：普通空间关系与等价placePaths均保存同一旧房间和新层', async () => {
+  const fixture = await intermediateParentFixture();
+  const spatial = await fixture.normalize();
+  const path = await direct({ summary: '林岚走进甲楼客房。', placePaths: [{ path: [
+    { name: '甲楼', sameAsPlaceKey: fixture.catalogKey(0) }, { name: '二楼' }, { name: '客房', sameAsPlaceKey: fixture.catalogKey(1) }], ...fixture.evidence }] },
+    { entities: fixture.entities, content: fixture.floor.content.canonicalContent,
+      previousFloorContext: { parentEntityIdsByPlaceId: fixture.envelope.scope.parentEntityIdsByPlaceId } });
+  for (const result of [spatial, path]) {
+    assert.deepEqual(result.isolated, []);
+    assert.equal(result.memory.spatialFacts.containments.length, 2);
+    assert.equal(result.newEntities.filter(entity => entity.entityType === 'place').length, 1);
+    assert.ok(result.memory.spatialFacts.containments.some(edge => edge.placeEntityId === fixture.entities[1].id));
+  }
+});
+
+test('新中间父链：正常runtime提取把新楼层和旧房间父边保存且冷读保留，只调用原两次摘要', async () => {
+  const first = '林岚走进甲楼客房，客房在甲楼内部。';
+  const second = '林岚走进甲楼二楼的客房，二楼位于甲楼内部。';
+  const h = harness({ withPlaces: true, modernAnchors: true, readOnlyLifecycle: true,
+    initialChat: [user('继续'), assistant(first), user('继续'), assistant(second), user('稳定')],
+    utility: options => {
+      const payload = JSON.parse(options.taskMessages[0].content).payload;
+      const refining = payload.canonicalContent === second;
+      const evidence = { source: 'canonicalContent', sourceFloorKey: payload.sourceFloorKey, exactQuote: payload.canonicalContent };
+      const place = (name, key) => {
+        const known = payload.knownPlaces.find(item => item.displayName === name);
+        return { key, name, identity: known ? 'existing' : 'new', ...(known ? { sameAsPlaceKey: known.entityKey } : {}), ...evidence };
+      };
+      const roomKey = refining ? 'place-mention-3' : 'place-mention-2';
+      return { jsonData: { summary: '林岚走进甲楼客房。', people: [{ name: '林岚', entityKind: 'individual', role: 'user', presence: 'present' }],
+        locations: [{ name: '客房', change: 'present', ...evidence }], spatialFacts: {
+          places: [place('甲楼', 'place-mention-1'), ...(refining ? [place('二楼', 'place-mention-2')] : []), place('客房', roomKey)],
+          containments: refining
+            ? [{ placeKey: 'place-mention-2', parentPlaceKey: 'place-mention-1', ...evidence }, { placeKey: roomKey, parentPlaceKey: 'place-mention-2', ...evidence }]
+            : [{ placeKey: roomKey, parentPlaceKey: 'place-mention-1', ...evidence }],
+          positions: [{ subject: '林岚', placeKey: roomKey, status: 'confirmed', ...evidence }],
+          features: [{ key: 'feature-1', placeKey: roomKey, kind: 'stable', text: '房内有书桌', replacesKeys: [], ...evidence }],
+        } } };
+    } });
+  await h.foundationRuntime.reconcile('intermediate-parent');
+  await h.runtime.start();
+  const floors = h.runtime.getState().floors;
+  await h.runtime.extractFloor(floors[0].floorId, { analyzeState: false });
+  const roomId = h.runtime.getQianchuangSnapshot().places.find(place => place.displayName === '客房').entityId;
+  await h.runtime.extractFloor(floors[1].floorId, { analyzeState: false });
+  assert.equal(h.calls.length, 2);
+  await h.runtime.refreshStatus({ preferCached: false });
+  const snapshot = h.runtime.getQianchuangSnapshot();
+  const level = snapshot.places.find(place => place.displayName === '二楼');
+  assert.ok(level);
+  assert.equal(snapshot.places.find(place => place.entityId === roomId).parentEntityId, level.entityId);
+  const saved = await h.store.readReachable();
+  const memory = saved.floorMemories.find(item => item.floorId === floors[1].floorId);
+  assert.equal(memory.spatialFacts.containments.length, 2);
+  assert.equal(memory.spatialFacts.positions[0].placeEntityId, roomId);
+  assert.equal(memory.spatialFacts.features[0].placeEntityId, roomId);
+  assert.ok(memory.spatialFacts.containments.some(edge => edge.placeEntityId === roomId && edge.parentEntityId === level.entityId));
+});
+
+async function explicitLeafPathFixture({ variant = 'full' } = {}) {
+  const content = '山麓的林间宅院内有客房。林岚进入林间宅院深处的客房，屋内有书桌。另一栋别院也有客房。';
+  const evidence = { source: 'canonicalContent', sourceFloorKey: 'floor-1', exactQuote: content };
+  const response = { summary: '林岚进入客房。', people: [{ name: '林岚', entityKind: 'individual', role: 'user', presence: 'present' }],
+    locations: [{ name: '客房', change: 'present', ...evidence }], spatialFacts: {
+      places: [{ key: 'place-mention-1', name: '山麓林间宅院', identity: 'new', ...evidence },
+        { key: 'place-mention-2', name: '客房', identity: 'new', ...evidence }],
+      containments: [{ placeKey: 'place-mention-2', parentPlaceKey: 'place-mention-1', ...evidence }],
+      positions: [{ subject: '林岚', placeKey: 'place-mention-2', status: 'confirmed', ...evidence }],
+      features: [{ key: 'feature-1', placeKey: 'place-mention-2', kind: 'stable', text: '屋内有书桌', replacesKeys: [], ...evidence }],
+    }, placePaths: [{ placeKey: 'place-mention-2', path: [{ name: '山麓' }, { name: '林间宅院' }, { name: '客房' }], ...evidence }] };
+  if (variant === 'single-description') response.placePaths[0].path = [{ name: '客房', description: '屋内有书桌。' }];
+  if (variant === 'invalid-source') response.placePaths[0].sourceFloorKey = 'floor-999';
+  if (variant === 'two-full-paths') response.placePaths.push({ placeKey: 'place-mention-2', path: [{ name: '别院' }, { name: '客房' }], ...evidence });
+  return { response, content, result: await direct(response, { content }) };
+}
+
+test('显式叶完整路径：父名长短不同仍按已验证path挂接，原父身份不靠名字合并，位置设施保留', async () => {
+  const { result } = await explicitLeafPathFixture();
+  assert.deepEqual(result.isolated, []);
+  const places = new Map(result.newEntities.filter(entity => entity.entityType === 'place').map(entity => [entity.displayName, entity.id]));
+  assert.notEqual(places.get('山麓林间宅院'), places.get('林间宅院'));
+  assert.equal(result.memory.locations[0].entityId, places.get('客房'));
+  assert.equal(result.memory.spatialFacts.positions[0].placeEntityId, places.get('客房'));
+  assert.equal(result.memory.spatialFacts.features[0].placeEntityId, places.get('客房'));
+  assert.ok(result.memory.spatialFacts.containments.some(edge => edge.placeEntityId === places.get('客房') && edge.parentEntityId === places.get('林间宅院')));
+  assert.equal(result.memory.spatialFacts.containments.some(edge => edge.placeEntityId === places.get('客房') && edge.parentEntityId === places.get('山麓林间宅院')), false);
+});
+
+test('显式叶完整路径：单节点描述或无效路径不撤原父，多条完整路径真冲突仍隔离', async () => {
+  for (const variant of ['single-description', 'invalid-source']) {
+    const { result } = await explicitLeafPathFixture({ variant });
+    const places = new Map(result.newEntities.filter(entity => entity.entityType === 'place').map(entity => [entity.displayName, entity.id]));
+    assert.equal(result.memory.locations[0].entityId, places.get('客房'), variant);
+    assert.ok(result.memory.spatialFacts.containments.some(edge => edge.placeEntityId === places.get('客房') && edge.parentEntityId === places.get('山麓林间宅院')), variant);
+    assert.equal(result.memory.spatialFacts.positions[0].placeEntityId, places.get('客房'), variant);
+  }
+  const conflicting = await explicitLeafPathFixture({ variant: 'two-full-paths' });
+  assert.ok(conflicting.result.isolated.some(issue => issue.code === 'V3_EXTRACTOR_SPATIAL_PLACE_SCOPE_CONFLICT'));
+  assert.equal(conflicting.result.memory.locations[0].entityId, null);
+});
+
+test('显式路径和locatedIn分别保物理关系，明确同父的粗path保raw细链', async () => {
+  const fixture = await explicitLeafPathFixture();
+  const response = structuredClone(fixture.response);
+  response.spatialFacts.relations = [{ kind: 'locatedIn', placeKey: 'place-mention-2', referencePlaceKeys: ['place-mention-1'], text: '客房位于宅院', ...response.spatialFacts.containments[0] }];
+  response.spatialFacts.containments = [];
+  const located = await direct(response, { content: fixture.content });
+  assert.deepEqual(located.isolated, []);
+  assert.equal(located.memory.spatialFacts.relations?.length ?? 0, 0);
+  assert.equal(located.memory.spatialFacts.containments.length, 2);
+  const finer = structuredClone(fixture.response);
+  finer.spatialFacts.places[0].name = '林间宅院';
+  finer.spatialFacts.places.push({ ...finer.spatialFacts.places[0], key: 'place-mention-3', name: '二楼' });
+  finer.spatialFacts.containments[0].parentPlaceKey = 'place-mention-3';
+  finer.spatialFacts.containments.push({ ...finer.spatialFacts.containments[0], placeKey: 'place-mention-3', parentPlaceKey: 'place-mention-1' });
+  finer.placePaths[0].path = [{ name: '林间宅院', placeKey: 'place-mention-1' }, { name: '客房' }];
+  const result = await direct(finer, { content: fixture.content });
+  assert.deepEqual(result.isolated, []);
+  const ids = new Map(result.newEntities.filter(entity => entity.entityType === 'place').map(entity => [entity.displayName, entity.id]));
+  assert.ok(result.memory.spatialFacts.containments.some(edge => edge.placeEntityId === ids.get('客房') && edge.parentEntityId === ids.get('二楼')));
+  const { projectPlaceParentLinks } = await import('../src/v3/place-foundation.js');
+  const projectedParents = projectPlaceParentLinks([result.memory], null, new Map([[result.memory.floorId, 1]]));
+  assert.deepEqual([...projectedParents.get(ids.get('客房')).parents.keys()], [ids.get('二楼')]);
+});
+
+async function nodeBoundPathFixture(variant = 'valid') {
+  const fixture = await explicitLeafPathFixture();
+  const response = structuredClone(fixture.response);
+  delete response.placePaths[0].placeKey;
+  response.placePaths[0].path[1].placeKey = 'place-mention-1';
+  response.placePaths[0].path[2].placeKey = 'place-mention-2';
+  const extra = () => ({ path: [{ name: '山麓' }, { name: '林间宅院', placeKey: 'place-mention-1' }, { name: '客房', placeKey: 'place-mention-2' }], evidence: [{ source: 'canonicalContent', sourceFloorKey: 'floor-1', exactQuote: fixture.content }] });
+  if (variant === 'unknown-key') response.placePaths[0].path[1].placeKey = 'place-mention-99';
+  if (variant === 'repeated-key') response.placePaths[0].path[0].placeKey = 'place-mention-1';
+  if (variant === 'entry-leaf-conflict') response.placePaths[0].placeKey = 'place-mention-1';
+  if (variant === 'entry-fallback-repeat') {
+    response.placePaths[0].placeKey = 'place-mention-1';
+    delete response.placePaths[0].path[2].placeKey;
+  }
+  if (variant === 'same-key-two-paths') response.placePaths.push(extra());
+  if (variant === 'two-parents') {
+    const path = extra();
+    path.path[0].name = '另一山麓';
+    response.placePaths.push(path);
+  }
+  let entities = [];
+  if (variant === 'stable-identity-conflict') {
+    entities = [precisionPlace(611, '原宅院'), precisionPlace(612, '另一宅院')];
+    response.spatialFacts.places[0].identity = 'existing';
+    response.spatialFacts.places[0].sameAsPlaceKey = 'place-1';
+    response.placePaths[0].path[1].sameAsPlaceKey = 'place-2';
+  }
+  return { response, result: await direct(response, { content: fixture.content, entities }) };
+}
+
+test('路径节点显式key：长短父名由模型关联共用身份，node叶key兼容且同key多path一致复用', async () => {
+  for (const variant of ['valid', 'same-key-two-paths']) {
+    const { result } = await nodeBoundPathFixture(variant);
+    assert.deepEqual(result.isolated, []);
+    const places = result.newEntities.filter(entity => entity.entityType === 'place' && !entity.mergedIntoEntityId);
+    assert.equal(places.length, 3);
+    const ids = new Map(places.map(entity => [entity.displayName, entity.id]));
+    assert.equal(result.memory.locations[0].entityId, ids.get('客房'));
+    assert.equal(new Set(result.memory.spatialFacts.containments.map(edge => `${edge.placeEntityId}:${edge.parentEntityId}`)).size, 2);
+    assert.equal(result.memory.spatialFacts.positions[0].placeEntityId, ids.get('客房'));
+  }
+});
+
+test('路径节点显式key：未知key重复环叶引用冲突与既有身份冲突不接受路径，真多父仍隔离', async () => {
+  for (const variant of ['unknown-key', 'repeated-key', 'entry-leaf-conflict', 'entry-fallback-repeat', 'stable-identity-conflict']) {
+    const { result } = await nodeBoundPathFixture(variant);
+    assert.ok(result.isolated.some(issue => issue.field === 'placePaths'), variant);
+  }
+  const conflicting = await nodeBoundPathFixture('two-parents');
+  assert.ok(conflicting.result.isolated.some(issue => issue.code === 'V3_EXTRACTOR_SPATIAL_PLACE_SCOPE_CONFLICT'));
+});
+
+test('路径显式key保原surface：中间节点长名location和旧entry叶长名均绑定已确认身份', async () => {
+  const fixture = await explicitLeafPathFixture();
+  for (const middle of [true, false]) {
+    const response = structuredClone(fixture.response);
+    const originalName = middle ? '山麓林间宅院' : '林间宅院客房';
+    if (middle) {
+      response.placePaths[0].path[1].placeKey = 'place-mention-1';
+      response.locations.push({ ...response.locations[0], name: originalName });
+    } else {
+      response.spatialFacts.places[1].name = originalName;
+      response.locations[0].name = originalName;
+    }
+    const result = await direct(response, { content: fixture.content });
+    assert.deepEqual(result.isolated, []);
+    const entity = result.newEntities.find(entity => entity.displayName === (middle ? '林间宅院' : '客房'));
+    assert.equal(result.memory.locations.find(location => location.name === originalName).entityId, entity.id);
+  }
+});
+
+test('路径显式key二十别名：原长名路径短名首末alias均可绑定，不裁合法别名', async () => {
+  const fixture = await explicitLeafPathFixture(), response = structuredClone(fixture.response);
+  const aliases = Array.from({ length: 20 }, (_, index) => `明确别称${index}`);
+  response.spatialFacts.places[0].aliases = aliases;
+  response.placePaths[0].path[1].placeKey = 'place-mention-1';
+  const names = ['山麓林间宅院', '林间宅院', aliases[0], aliases.at(-1)];
+  response.locations.push(...names.map(name => ({ ...response.locations[0], name })));
+  const result = await direct(response, { content: fixture.content });
+  assert.deepEqual(result.isolated, []);
+  const parent = result.newEntities.find(entity => entity.displayName === '林间宅院' && !entity.mergedIntoEntityId);
+  for (const name of names) assert.equal(result.memory.locations.find(location => location.name === name).entityId, parent.id, name);
+  const alias = result.newEntities.find(entity => entity.mergedIntoEntityId === parent.id);
+  assert.ok(alias);
+  assert.ok([alias.displayName, ...alias.aliases.map(item => item.name)].includes(aliases.at(-1)));
+});
+
+test('路径显式key旧兼容：uncertain单节点由有效路径定身份，未定或new可沿path明确known解析', async () => {
+  const fixture = await explicitLeafPathFixture();
+  const uncertain = structuredClone(fixture.response);
+  uncertain.spatialFacts.places[1].identity = 'uncertain';
+  uncertain.placePaths[0].path = [{ name: '客房', description: '屋内有书桌。' }];
+  const resolved = await direct(uncertain, { content: fixture.content });
+  assert.ok(resolved.memory.locations[0].entityId);
+  assert.equal(resolved.isolated.some(issue => issue.field === 'placePaths'), false);
+  const room = precisionPlace(621, '旧客房');
+  for (const identity of ['uncertain', 'new']) {
+    const response = structuredClone(uncertain);
+    response.spatialFacts.places[1].identity = identity;
+    response.placePaths[0].path = [{ name: '客房', sameAsPlaceKey: 'place-1', placeKey: 'place-mention-2' }];
+    const result = await direct(response, { content: fixture.content, entities: [room] });
+    assert.equal(result.memory.locations[0].entityId, room.id, identity);
+    assert.equal(result.isolated.some(issue => issue.field === 'placePaths'), false, identity);
+  }
+});
+
+test('显式路径正常runtime：原长短父包与node中间key均保存父链两人位置设施并冷读', async () => {
+  for (const nodeKeys of [false, true]) {
+    const fixture = await explicitLeafPathFixture();
+    const response = structuredClone(fixture.response);
+    response.people.push({ name: '周慎', entityKind: 'individual', presence: 'present' });
+    response.spatialFacts.positions.push({ ...response.spatialFacts.positions[0], subject: '周慎' });
+    if (nodeKeys) {
+      delete response.placePaths[0].placeKey;
+      response.placePaths[0].path[1].placeKey = 'place-mention-1';
+      response.placePaths[0].path[2].placeKey = 'place-mention-2';
+      response.spatialFacts.places[0].aliases = Array.from({ length: 20 }, (_, index) => `明确别称${index}`);
+      response.locations.push(...['山麓林间宅院', '林间宅院', '明确别称0', '明确别称19'].map(name => ({ ...response.locations[0], name })));
+    }
+    const h = harness({ withPlaces: true, modernAnchors: true, readOnlyLifecycle: true,
+      initialChat: [user('继续'), assistant(fixture.content), user('稳定')], utility: options => ({ jsonData: response }) });
+    await h.foundationRuntime.reconcile('explicit-path-runtime');
+    await h.runtime.start();
+    const floorId = h.runtime.getState().floors[0].floorId;
+    await h.runtime.extractFloor(floorId, { analyzeState: false });
+    assert.equal(h.calls.length, 1);
+    await h.runtime.refreshStatus({ preferCached: false });
+    const saved = await h.store.readReachable(), memory = saved.floorMemories.find(item => item.floorId === floorId);
+    const snapshot = h.runtime.getQianchuangSnapshot();
+    const room = snapshot.places.find(place => place.displayName === '客房');
+    const parent = snapshot.places.find(place => place.displayName === '林间宅院');
+    assert.ok(room && parent);
+    assert.equal(room.parentEntityId, parent.entityId);
+    assert.equal(memory.spatialFacts.positions.length, 2);
+    assert.ok(memory.spatialFacts.positions.every(position => position.placeEntityId === room.entityId));
+    assert.equal(memory.spatialFacts.features.length, 1);
+    assert.equal(memory.spatialFacts.features[0].placeEntityId, room.entityId);
+    assert.ok(memory.spatialFacts.containments.some(edge => edge.placeEntityId === room.entityId && edge.parentEntityId === parent.entityId));
+    assert.equal(snapshot.places.filter(place => place.displayName === '山麓林间宅院').length, nodeKeys ? 0 : 1);
+    assert.equal(snapshot.places.length, nodeKeys ? 3 : 4);
+    if (nodeKeys) for (const name of ['山麓林间宅院', '林间宅院', '明确别称0', '明确别称19']) assert.equal(memory.locations.find(location => location.name === name).entityId, parent.entityId, name);
+  }
+});
 
 test('完整正文路径细化旧包含：旧宿舍→新一楼→旧客房保UUID，无描述中间层真实入Core facts', async()=>{
  const entities=[precisionPlace(1,'宿舍'),precisionPlace(2,'客房')], content='走进宿舍一楼的客房。';
@@ -13692,41 +14776,82 @@ test('182整理必须复核已有未分类大场景，同次单节点增量经�
  const cold=harness({withPlaces:true,sharedBackend:h.backend,sharedContext:h.context,modernAnchors:true,readOnlyLifecycle:true,utility:()=>{throw Error('冷读不发模型');}});await cold.runtime.start();const snapshot=cold.runtime.getQianchuangSnapshot();assert.equal(projectQianchuangSheets(snapshot).sheets.filter(sheet=>sheet.rootPlaceId).length,2);assert.deepEqual(snapshot.places.filter(node=>[ship.entityId,planet.entityId].includes(node.entityId)).map(node=>node.mapAssetId),selected);assert.equal(cold.calls.length,0);
 });
 
-test('179无摘要和零root可同次整理角色地点并保存style，后续实楼保generation',async()=>{
- const card={sourceKey:'card-description',kind:'characterCard',field:'description',locator:'character:test:description',fingerprint:'sha256:card',content:'牵星号设有休息舱，舱内有软榻。'};let payload;
- const h=harness({withPlaces:true,initialChat:[],readOnlyLifecycle:true,placeWorldInfoProvider:async()=>({chatId:CHAT,candidates:[],macros:{},characterCardSources:[card]}),utility:options=>{payload=JSON.parse(options.taskMessages[0].content).payload;return{jsonData:{mapStyle:'sci-fi',placePaths:[null,{path:[{name:'牵星号',mapRole:'site'},{name:'休息舱',mapRole:'interior',facilities:[{icon:'Sofa',label:'软榻'}]}],evidence:[{source:'characterCard',sourceKey:card.sourceKey,exactQuote:card.content}]}]}};}});
- await h.runtime.start();assert.equal(h.foundationRuntime.getReachable()?.root??null,null);const result=await h.runtime.organizePlaces();assert.equal(result.status,'saved');assert.equal(result.isolatedCount,1);assert.equal(h.calls.length,1);assert.equal(payload.facilityIcons.names.length,1958);assert.equal(payload.mapStyles.length,7);assert.equal(Object.hasOwn(payload,'canonicalContent'),false);
- const source=h.foundationRuntime.getReachable(),generation=source.root.narrativeGeneration;assert.equal(source.floors.length,0);assert.equal(h.runtime.getQianchuangSnapshot().mapStyle,'sci-fi');assert.deepEqual(h.runtime.getQianchuangSnapshot().places.find(node=>node.displayName==='休息舱').facilities,[{icon:'Sofa',label:'软榻'}]);
- h.context.chat.push(user('继续'),assistant('进入舱室。'),user('然后呢'));await h.foundationRuntime.reconcile('laterFloor');assert.equal(h.foundationRuntime.getReachable().root.narrativeGeneration,generation);assert.equal(h.calls.length,1);
+test('初始化无允许世界书时不改读整段角色卡，也不建立零root或调用模型',async()=>{
+ const card={sourceKey:'card-description',kind:'characterCard',field:'description',locator:'character:test:description',fingerprint:'sha256:card',content:'牵星号设有休息舱，舱内有软榻。'};
+ const h=harness({withPlaces:true,initialChat:[],readOnlyLifecycle:true,placeWorldInfoProvider:async options=>{assert.equal(options.organize,false);return{chatId:CHAT,candidates:[],macros:{},characterCardSources:[card]};},utility:()=>{throw Error('无世界书不调模型');}});
+ await h.runtime.start();assert.equal((await h.runtime.organizePlaces({mode:'initialize'})).reason,'no-worldbook');assert.equal(h.calls.length,0);assert.equal(h.foundationRuntime.getReachable()?.root??null,null);assert.equal(h.runtime.getQianchuangSnapshot().places.length,0);
 });
 
-test('179整理style-only遇workspace并发修改返回skipped而不称saved',async()=>{
- let release;const h=harness({withPlaces:true,utility:()=>new Promise(resolve=>{release=()=>resolve({jsonData:{placePaths:[],mapStyle:'sci-fi'}});})});await h.runtime.start();
+test('整理已有地点style-only遇workspace并发修改返回skipped而不称saved',async()=>{
+ let release;const h=harness({withPlaces:true,utility:options=>JSON.parse(options.taskMessages[0].content).task==='organizePlaces'?new Promise(resolve=>{release=()=>resolve({jsonData:{placePaths:[],mapStyle:'sci-fi'}});}):{jsonData:{summary:'你查看房间。'}}});await h.runtime.start();await h.runtime.extractFloor(h.runtime.getState().floors[0].floorId,{analyzeState:false});await h.runtime.createPlace({name:'房间'},h.runtime.getPlaceEditContext(null));h.backend.calls.length=0;
  const pending=h.runtime.organizePlaces();await waitFor(()=>release);
  const current=await h.placeWorkspaceStore.read({chatId:CHAT});await h.placeWorkspaceStore.put({chatId:CHAT},{schemaVersion:1,kind:'qqj-v3-place-workspace',chatId:CHAT,placesByEntityId:{},deletionsByEntityId:{},mapStyle:'modern-town'},current.revision);
- release();assert.equal((await pending).status,'skipped');assert.equal((await h.placeWorkspaceStore.read({chatId:CHAT})).data.mapStyle,'modern-town');assert.equal(h.calls.length,1);assert.equal(h.backend.calls.filter(row=>row[0]==='put'&&row[2]==='v3-place-workspace').length,1);
+ release();assert.equal((await pending).status,'skipped');assert.equal((await h.placeWorkspaceStore.read({chatId:CHAT})).data.mapStyle,'modern-town');assert.equal(h.calls.length,2);assert.equal(h.backend.calls.filter(row=>row[0]==='put'&&row[2]==='v3-place-workspace').length,1);
 });
 
-test('179未摘要世界书不需constant或已知名字，style-only单CAS，设施手改后再整理可重建',async()=>{
- let mode='style',payload;const book={...foundationBookCandidate,constant:false,primaryKeys:['无人提过的港区']};
- const h=harness({withPlaces:true,placeWorldInfoProvider:async()=>({chatId:CHAT,candidates:[book],macros:{}}),utility:options=>{const request=JSON.parse(options.taskMessages[0].content);payload=request.payload;if(request.task!=='organizePlaces')return{jsonData:{summary:'你走进房间。'}};if(mode==='style')return{jsonData:{mapStyle:'old-town',placePaths:[]}};const known=payload.knownPlaces.find(node=>node.displayName==='客房');return{jsonData:{placePaths:[{path:[{name:'宿舍'},{name:'客房',...(known?{sameAsPlaceKey:known.entityKey}:{}),description:'配有沙发。',facilities:[{icon:'Sofa',label:mode==='again'?'新软榻':'沙发'}]}],source:'worldbook',sourceKey:payload.placeWorldbookSources[0].sourceKey,exactQuote:book.content}]}};}});
- await h.runtime.start();assert.equal(h.runtime.getQianchuangSnapshot().summarizedThroughAssistantSeq,0);const before=h.backend.calls.filter(row=>row[0]==='put'&&row[2]==='v3-place-workspace').length;assert.equal((await h.runtime.organizePlaces()).status,'saved');assert.equal(payload.placeWorldbookSources.length,1);assert.equal(h.backend.calls.filter(row=>row[0]==='put'&&row[2]==='v3-place-workspace').length,before+1);
- mode='initial';await h.runtime.organizePlaces();let room=h.runtime.getQianchuangSnapshot().places.find(node=>node.displayName==='客房');assert.equal(room.facilities[0].label,'沙发');
+test('初始化世界书不需constant或已知名字，新增设施后手改再整理按当前资料重建',async()=>{
+ let mode='initial',payload;const book={...foundationBookCandidate,constant:false,primaryKeys:['无人提过的港区']};
+ const h=harness({withPlaces:true,placeWorldInfoProvider:async()=>({chatId:CHAT,candidates:[book],macros:{}}),utility:options=>{const request=JSON.parse(options.taskMessages[0].content);payload=request.payload;if(request.task!=='organizePlaces')return{jsonData:{summary:'你走进房间。'}};if(mode==='style')return{jsonData:{mapStyle:'old-town',placePaths:[]}};const known=payload.knownPlaces.find(node=>node.displayName==='客房');return{jsonData:{placePaths:[{path:[{name:'宿舍',mapLevel:'scope',mapStyle:'old-town'},{name:'客房',...(known?{sameAsPlaceKey:known.entityKey}:{}),description:'配有沙发。',facilities:[{icon:'Sofa',label:mode==='again'?'新软榻':'沙发'}]}],source:'worldbook',sourceKey:payload.placeWorldbookSources[0].sourceKey,exactQuote:book.content}]}};}});
+ await h.runtime.start();assert.equal(h.runtime.getQianchuangSnapshot().summarizedThroughAssistantSeq,0);const before=h.backend.calls.filter(row=>row[0]==='put'&&row[2]==='v3-place-workspace').length;assert.equal((await h.runtime.organizePlaces({mode:'initialize'})).status,'saved');assert.equal(payload.placeWorldbookSources.length,1);assert.equal(h.backend.calls.filter(row=>row[0]==='put'&&row[2]==='v3-place-workspace').length,before+1);
+ let room=h.runtime.getQianchuangSnapshot().places.find(node=>node.displayName==='客房');assert.equal(room.facilities[0].label,'沙发');
  // Artificially supply a real summarized boundary only for the existing manual-edit contract.
- await h.runtime.extractFloor(h.runtime.getState().floors[0].floorId,{analyzeState:false});const context=h.runtime.getPlaceEditContext(room.entityId);await h.runtime.savePlace(room.entityId,{description:'新手工描述'},context);room=h.runtime.getQianchuangSnapshot().places.find(node=>node.entityId===room.entityId);assert.equal(Object.hasOwn(room,'facilities'),false);
- mode='again';await h.runtime.organizePlaces();assert.equal(h.runtime.getQianchuangSnapshot().places.find(node=>node.entityId===room.entityId).facilities[0].label,'新软榻');assert.equal(h.runtime.getQianchuangSnapshot().mapStyle,'old-town');
+ await h.runtime.extractFloor(h.runtime.getState().floors[0].floorId,{analyzeState:false});const context=h.runtime.getPlaceEditContext(room.entityId);await h.runtime.savePlace(room.entityId,{description:'新手工描述有软榻'},context);room=h.runtime.getQianchuangSnapshot().places.find(node=>node.entityId===room.entityId);assert.equal(Object.hasOwn(room,'facilities'),false);
+ mode='again';await h.runtime.organizePlaces();assert.equal(h.runtime.getQianchuangSnapshot().places.find(node=>node.entityId===room.entityId).facilities[0].label,'新软榻');assert.equal(h.runtime.getQianchuangSnapshot().places.find(node=>node.displayName==='宿舍').mapStyle,'old-town');
 });
 const foundationUtility=options=>{
  const payload=JSON.parse(options.taskMessages[0].content).payload, source=payload.placeWorldbookSources?.[0], ev={source:'canonicalContent',sourceFloorKey:payload.sourceFloorKey,exactQuote:payload.canonicalContent};
  return {jsonData:{summary:'你进入客房。',locations:[{name:'客房',change:'entered',...ev}],spatialFacts:{places:[{key:'place-mention-1',name:'客房',identity:'new',...ev}],containments:[],positions:[]},...(source?{placePaths:[{placeKey:'place-mention-1',path:[{name:'宿舍'},{name:'一楼'},{name:'客房'}],source:'worldbook',sourceKey:source.sourceKey,exactQuote:source.content,description:'内有独立浴室。'}]}:{})}};
 };
 
+test('整理目录人工字段只读一份且保空值，后续独立设施仍完整提供', async t => {
+ for (const manual of [{description:'人工保留的简介。',relations:'门朝东。'},{description:'',relations:''}]) await t.test(JSON.stringify(manual), async () => {
+  let payload;
+  const h=harness({withPlaces:true,modernAnchors:true,readOnlyLifecycle:true,initialChat:[user('继续'),assistant('你进入客房。'),user('继续'),assistant('客房新增投影仪。'),user('稳定')],placeWorldInfoProvider:async()=>({chatId:CHAT,candidates:[foundationBookCandidate],macros:{}}),utility:options=>{
+   const request=JSON.parse(options.taskMessages[0].content),p=request.payload;
+   if(request.task==='organizePlaces'){payload=p;return{jsonData:{placePaths:[]}};}
+   if(p.canonicalContent==='客房新增投影仪。'){
+    const known=p.knownPlaces.find(place=>place.displayName==='客房'),ev={source:'canonicalContent',sourceFloorKey:p.sourceFloorKey,exactQuote:p.canonicalContent};
+    return{jsonData:{summary:p.canonicalContent,spatialFacts:{places:[{key:'place-mention-1',name:'客房',identity:'existing',sameAsPlaceKey:known.entityKey,...ev}],features:[{key:'feature-1',placeKey:'place-mention-1',kind:'stable',text:'新增投影仪。',replacesKeys:[],...ev}],containments:[],positions:[],relations:[]}}};
+   }
+   return foundationUtility(options);
+  }});
+  await h.foundationRuntime.reconcile('place-input-manual');await h.runtime.start();const floors=h.runtime.getState().floors;await h.runtime.extractFloor(floors[0].floorId,{analyzeState:false});
+  const room=h.runtime.getQianchuangSnapshot().places.find(place=>place.displayName==='客房');
+  await h.runtime.savePlace(room.entityId,{...manual,parentEntityId:null,mapLevel:null},h.runtime.getPlaceEditContext(room.entityId));
+  await h.runtime.extractFloor(floors[1].floorId,{analyzeState:false});await h.runtime.organizePlaces();
+  const known=payload.knownPlaces.find(place=>place.displayName==='客房');
+  assert.equal(Object.hasOwn(known,'pathLabel'),false);assert.equal(Object.hasOwn(known,'description'),false);
+  assert.deepEqual(known.manualCurrentFacts,{...manual,parentKey:null,mapLevel:null});assert.equal(known.parentKey,null);
+  assert.deepEqual(known.features,['新增投影仪。']);assert.deepEqual(known.relations,[]);assert.equal(h.calls.length,3);
+ });
+});
+
+test('整理当前合并简介沿source.references保旧有效证据的相邻上级与楼层', async () => {
+ const nameQuote='客房入口。',oldQuote='书桌固定在墙边。',newQuote='客房天花板有投影仪。';
+ const text=[nameQuote,'入口邻段。','过渡一。','新增教学楼的二层设有资料室。',oldQuote,'书桌邻段。','过渡二。','过渡三。',newQuote,'投影仪邻段。'].join('\n\n');
+ let organizations=0;
+ const h=harness({withPlaces:true,modernAnchors:true,readOnlyLifecycle:true,initialChat:[user('继续'),assistant(text),user('稳定')],placeWorldInfoProvider:async()=>({candidates:[],macros:{}}),utility:options=>{
+  const request=JSON.parse(options.taskMessages[0].content),p=request.payload;
+  if(request.task==='organizePlaces'){
+   organizations++;const rows=storedEvidenceRows(p),room=p.knownPlaces.find(place=>place.displayName==='客房');
+   assert.ok(rows.some(row=>row.requiresExactQuote&&row.content.includes('新增教学楼的二层')));
+   if(organizations===2)return{jsonData:{placePaths:[]}};
+   return{jsonData:{placePaths:[{path:[{sameAsPlaceKey:room.entityKey,description:oldQuote+newQuote}],evidence:[newQuote,oldQuote].map(quote=>({source:'storedPlaceEvidence',sourceKey:rows.find(row=>row.content.includes(quote)).sourceKey,exactQuote:quote}))}]}};
+  }
+  const ev=quote=>({source:'canonicalContent',sourceFloorKey:p.sourceFloorKey,exactQuote:quote});
+  return{jsonData:{summary:'你查看客房。',locations:[{name:'客房',change:'present',...ev(nameQuote)}],spatialFacts:{places:[{key:'place-mention-1',name:'客房',identity:'new',...ev(nameQuote)}],features:[{key:'feature-1',placeKey:'place-mention-1',kind:'stable',text:oldQuote,replacesKeys:[],...ev(oldQuote)}],containments:[],positions:[],relations:[]}}};
+ }});
+ await h.foundationRuntime.reconcile('place-input-merged-source');await h.runtime.start();await h.runtime.extractFloor(h.runtime.getState().floors[0].floorId,{analyzeState:false});await h.runtime.organizePlaces();
+ const workspace=await h.placeWorkspaceStore.read({chatId:CHAT});assert.ok(workspace.data.foundation.facts.find(fact=>fact.kind==='feature').source.references.some(ref=>ref.quote===oldQuote));
+ await h.runtime.organizePlaces();assert.equal(organizations,2);assert.equal(h.calls.length,3);
+});
+
 test('179普通摘要同次保存style设施但不发整库，人工清空后自动旧hint不复活',async()=>{
  const h=harness({withPlaces:true,text:'你进入客房。',placeWorldInfoProvider:async()=>({chatId:CHAT,candidates:[foundationBookCandidate],macros:{}}),utility:options=>{
   const result=foundationUtility(options);result.jsonData.mapStyle='sci-fi';result.jsonData.placePaths[0].path[2].facilities=[{icon:'Sofa',label:'沙发'}];return result;
  }});
  await h.runtime.start();const floor=h.runtime.getState().floors[0].floorId;await h.runtime.extractFloor(floor,{analyzeState:false});let snapshot=h.runtime.getQianchuangSnapshot(),room=snapshot.places.find(node=>node.displayName==='客房');assert.equal(snapshot.mapStyle,'sci-fi');assert.deepEqual(room.facilities,[{icon:'Sofa',label:'沙发'}]);
- const payload=JSON.parse(h.calls[0].taskMessages[0].content).payload;assert.equal(payload.mapStyles.length,7);assert.equal(Object.hasOwn(payload,'facilityIcons'),false);assert.equal(Object.hasOwn(payload,'characterCardSources'),false);
+ const payload=JSON.parse(h.calls[0].taskMessages[0].content).payload;assert.equal(payload.mapStyles.length,8);assert.equal(Object.hasOwn(payload,'facilityIcons'),false);assert.equal(Object.hasOwn(payload,'characterCardSources'),false);
  await h.runtime.savePlace(room.entityId,{description:''},h.runtime.getPlaceEditContext(room.entityId));await h.runtime.extractFloor(floor,{analyzeState:false});snapshot=h.runtime.getQianchuangSnapshot();room=snapshot.places.find(node=>node.entityId===room.entityId);assert.equal(Object.hasOwn(room,'facilities'),false);assert.equal(room.manualDescription,true);assert.equal(snapshot.mapStyle,'sci-fi');assert.equal(h.calls.length,2);
 });
 
@@ -13762,12 +14887,12 @@ test('整理地点一轮复用旧正文sourceKey及最近父短path，保旧UUID
   if(request.task==='organizePlaces'){
    organizedPayload=p;const known=name=>p.knownPlaces.find(x=>x.displayName===name);
    const chain=known('一楼')?[{name:'一楼',sameAsPlaceKey:known('一楼').entityKey}]:[{name:'宿舍',sameAsPlaceKey:known('宿舍').entityKey},{name:'一楼'}];
-   return{textData:'<think>示例 {"placePaths":[]}，仅返回变化。</think>'+JSON.stringify({placePaths:[{path:[...chain,{name:'客房',sameAsPlaceKey:known('客房').entityKey}],evidence:[{source:'storedPlaceEvidence',sourceKey:storedEvidenceRows(p)[0].sourceKey}]}]}),taskMetadata:{finishReason:'stop'}};
+   return{textData:'<think>示例 {"placePaths":[]}，仅返回变化。</think>'+JSON.stringify({placePaths:[{path:[...chain,{name:'客房',sameAsPlaceKey:known('客房').entityKey}],evidence:[{source:'storedPlaceEvidence',sourceKey:storedEvidenceRows(p)[0].sourceKey,exactQuote:storedEvidenceRows(p)[0].content}]}]}),taskMetadata:{finishReason:'stop'}};
   }
   const ev={exactQuote:p.canonicalContent,source:'canonicalContent',sourceFloorKey:p.sourceFloorKey};return{jsonData:{summary:'进入客房。',locations:[{name:'客房',change:'entered',...ev}],spatialFacts:{places:['宿舍','客房'].map((name,i)=>({key:`place-mention-${i+1}`,name,identity:'new',...ev})),containments:[{placeKey:'place-mention-2',parentPlaceKey:'place-mention-1',...ev}],positions:[],features:[]}}};
  }});
  await h.runtime.start();await h.runtime.extractFloor(h.runtime.getState().floors[0].floorId,{analyzeState:false});const before=h.runtime.getQianchuangSnapshot(),head=(await h.store.readReachable({mode:'runtime'})).root.headCheckpointId, room=before.places.find(x=>x.displayName==='客房');
- assert.equal(typeof h.runtime.organizePlaces,'function');await h.runtime.organizePlaces();assert.equal(h.calls.length,2);assert.ok(storedEvidenceRows(organizedPayload)[0].content.includes('一楼'));assert.ok(storedEvidenceRows(organizedPayload).every(fragment=>Array.isArray(fragment.placeKeys)));assert.equal(organizedPayload.knownPlaces.find(place=>place.displayName==='客房').pathLabel,'宿舍 / 客房');
+ assert.equal(typeof h.runtime.organizePlaces,'function');await h.runtime.organizePlaces();assert.equal(h.calls.length,2);assert.ok(storedEvidenceRows(organizedPayload)[0].content.includes('一楼'));assert.ok(storedEvidenceRows(organizedPayload).every(fragment=>Array.isArray(fragment.placeKeys)));const organizedRoom=organizedPayload.knownPlaces.find(place=>place.displayName==='客房');assert.equal(Object.hasOwn(organizedRoom,'pathLabel'),false);assert.equal(organizedPayload.knownPlaces.find(place=>place.entityKey===organizedRoom.parentKey).displayName,'宿舍');
  const after=h.runtime.getQianchuangSnapshot(),level=after.places.find(x=>x.displayName==='一楼');assert.equal(after.places.find(x=>x.entityId===room.entityId).parentEntityId,level.entityId);
  assert.equal((await h.store.readReachable({mode:'runtime'})).root.headCheckpointId,head,'整理不重摘或改旧摘要');
  const context=h.runtime.getPlaceEditContext(null),workspace=await h.placeWorkspaceStore.read({chatId:CHAT});
@@ -13832,7 +14957,7 @@ test('摘要自动基础补充不走人工清召回槽通知，人工修订仍�
  const room=h.runtime.getQianchuangSnapshot().places.find(place=>place.displayName==='客房');await h.runtime.savePlace(room.entityId,{description:'人工确认有书桌'},h.runtime.getPlaceEditContext(room.entityId));assert.equal(changes.length,2);assert.equal(changes[1].change?.automatic===true,false);assert.equal(h.calls.length,1);
 });
 
-test('当前快照只更新本次涉及甲房，乙房记录和UUID经冷读继续保留',async()=>{
+test('反复初始化保留未返回地点和UUID，冷读继续保留',async()=>{
  const {filterPlaceFoundationSources}=await import('../src/v3/place-foundation.js');let version=1;
  const candidate=()=>({...foundationBookCandidate,constant:true,comment:'地图',fingerprint:`sha256:v${version}`,content:'宿舍内有甲客房和乙客房，分别配有书桌。'});
  const options={withPlaces:true,text:'你喝茶。',placeWorldInfoProvider:async()=>({chatId:CHAT,candidates:[candidate()],macros:{}}),utility:options=>{
@@ -13840,10 +14965,10 @@ test('当前快照只更新本次涉及甲房，乙房记录和UUID经冷读继�
   const names=version===1?['甲客房','乙客房']:version===2?['甲客房']:['乙客房'],source=p.placeWorldbookSources[0];
   return{jsonData:{placePaths:names.map(room=>({path:['宿舍',room].map(name=>({name,...(p.knownPlaces.find(x=>x.displayName===name)?{sameAsPlaceKey:p.knownPlaces.find(x=>x.displayName===name).entityKey}:{})})),source:'worldbook',sourceKey:source.sourceKey,exactQuote:source.content,description:`${room}有书桌。`}))}};
  }};
- const h=harness(options);await h.runtime.start();await h.runtime.extractFloor(h.runtime.getState().floors[0].floorId,{analyzeState:false});await h.runtime.organizePlaces();const oldB=h.runtime.getQianchuangSnapshot().places.find(x=>x.displayName==='乙客房').entityId;
- version=2;await h.runtime.prepareCurrent();await h.runtime.organizePlaces();assert.equal(h.runtime.getQianchuangSnapshot().places.find(x=>x.displayName==='乙客房').entityId,oldB);
+ const h=harness(options);await h.runtime.start();await h.runtime.extractFloor(h.runtime.getState().floors[0].floorId,{analyzeState:false});await h.runtime.organizePlaces({mode:'initialize'});const oldB=h.runtime.getQianchuangSnapshot().places.find(x=>x.displayName==='乙客房').entityId;
+ version=2;await h.runtime.prepareCurrent();await h.runtime.organizePlaces({mode:'initialize'});assert.equal(h.runtime.getQianchuangSnapshot().places.find(x=>x.displayName==='乙客房').entityId,oldB);
  const record=await h.placeWorkspaceStore.read({chatId:CHAT});assert.ok(JSON.parse(JSON.stringify(record.data)).foundation.entities.some(seed=>seed.id===oldB));
- const cold=harness({...options,sharedBackend:h.backend,sharedContext:h.context,readOnlyLifecycle:true});version=3;await cold.runtime.start();await cold.runtime.prepareCurrent();assert.equal(cold.runtime.getQianchuangSnapshot().places.length,3);await cold.runtime.organizePlaces();assert.equal(cold.runtime.getQianchuangSnapshot().places.find(x=>x.displayName==='乙客房').entityId,oldB);
+ const cold=harness({...options,sharedBackend:h.backend,sharedContext:h.context,readOnlyLifecycle:true});version=3;await cold.runtime.start();await cold.runtime.prepareCurrent();assert.equal(cold.runtime.getQianchuangSnapshot().places.length,3);await cold.runtime.organizePlaces({mode:'initialize'});assert.equal(cold.runtime.getQianchuangSnapshot().places.find(x=>x.displayName==='乙客房').entityId,oldB);
 });
 
 test('摘要等待模型时地点手改独立保存，回包仍保正文与捕获seed且自动旧rev不顶掉人工',async()=>{
@@ -13996,6 +15121,40 @@ test('196显式整理统一复核自动值且同次补firstSeen原文，短引�
  const cold=harness({withPlaces:true,sharedBackend:h.backend,sharedContext:h.context,modernAnchors:true,readOnlyLifecycle:true});await cold.runtime.start();assert.equal(cold.runtime.getQianchuangSnapshot().places.find(p=>p.entityId===ids.get('甲楼')).mapLevel,null);assert.equal(cold.calls.length,0);
 });
 
+test('整理修订同一父合同保存改回祖先及撤销，后楼补新父、人工顶层与冷读有限历史保真', async () => {
+  const first='主楼三楼设有客房，院内另有别馆。核对后客房实际直接属于主楼，旧三楼归属为误记。另一次校对暂无法确认客房所属。',second='客房现在位于别馆。';let mode='ancestor';
+  const book={...foundationBookCandidate,content:'客房实际直接属于主楼，旧三楼归属为误记。另一次校对暂无法确认客房所属。',constant:true};
+  const h=harness({withPlaces:true,modernAnchors:true,readOnlyLifecycle:true,initialChat:[user('开始'),assistant(first),user('继续'),assistant(second),user('稳定')],
+    placeWorldInfoProvider:async()=>({chatId:CHAT,candidates:[book],macros:{}}),utility:options=>{
+      const r=JSON.parse(options.taskMessages[0].content),p=r.payload;
+      const known=name=>p.knownPlaces.find(place=>place.displayName===name).entityKey;
+      if(r.task==='organizePlaces'){
+        const quote=mode==='clear'?'另一次校对暂无法确认客房所属。':'客房实际直接属于主楼，旧三楼归属为误记。';const row=storedEvidenceRows(p).find(row=>row.content.includes(quote));assert.ok(row);const ev={source:'storedPlaceEvidence',sourceKey:row.sourceKey,exactQuote:quote};
+        return{jsonData:{placePaths:[mode==='clear'?{path:[{sameAsPlaceKey:known('客房')}],identityChange:'ownershipChanged',parentPlaceKey:null,...ev}:{path:[{sameAsPlaceKey:known('主楼')},{sameAsPlaceKey:known('客房')}],...ev}]}};
+      }
+      const ev={source:'canonicalContent',sourceFloorKey:p.sourceFloorKey,exactQuote:p.canonicalContent};
+      if(p.canonicalContent===first)return{jsonData:{summary:first,spatialFacts:{places:['主楼','三楼','客房','别馆'].map((name,i)=>({key:`place-mention-${i+1}`,name,identity:'new',...ev})),containments:[[3,2],[2,1]].map(([child,parent])=>({placeKey:`place-mention-${child}`,parentPlaceKey:`place-mention-${parent}`,...ev})),positions:[]}}};
+      return{jsonData:{summary:second,spatialFacts:{places:['客房','别馆'].map((name,i)=>({key:`place-mention-${i+1}`,name,identity:'existing',sameAsPlaceKey:known(name),...ev})),containments:[{placeKey:'place-mention-1',parentPlaceKey:'place-mention-2',...ev}],positions:[]}}};
+    }});
+  await h.foundationRuntime.reconcile('parent-revisions');await h.runtime.start();const floors=h.runtime.getState().floors;
+  await h.runtime.extractFloor(floors[0].floorId,{analyzeState:false});
+  const original=(await h.store.readReachable({mode:'runtime'})).floorMemories[0],originalBytes=JSON.stringify(original);
+  const nodes=new Map(h.runtime.getQianchuangSnapshot().places.map(place=>[place.displayName,place.entityId])),room=nodes.get('客房');
+  const current=()=>h.runtime.getQianchuangSnapshot().places.find(place=>place.entityId===room);
+  assert.equal(current().parentEntityId,nodes.get('三楼'));
+  await h.runtime.organizePlaces();assert.equal(current().parentEntityId,nodes.get('主楼'));
+  mode='clear';await h.runtime.organizePlaces();assert.equal(current().parentEntityId,null);
+  let stored=await h.placeWorkspaceStore.read({chatId:CHAT},{fresh:true});const clear=stored.data.foundation.facts.find(f=>f.kind==='containment'&&f.placeEntityId===room);
+  assert.equal(clear.parentEntityId,null);assert.equal(clear.identityChange,'ownershipChanged');assert.ok(clear.replacesItemIds.includes(original.spatialFacts.containments[0].itemId));
+  await h.runtime.extractFloor(floors[1].floorId,{analyzeState:false});assert.equal(current().parentEntityId,nodes.get('别馆'),'自动撤销不会把下一楼新父当多父歧义');
+  await h.runtime.savePlace(room,{parentEntityId:null},h.runtime.getPlaceEditContext(room));mode='ancestor';await h.runtime.organizePlaces();assert.equal(current().parentEntityId,null);
+  const graph=await h.store.readReachable({mode:'runtime'});assert.equal(JSON.stringify(graph.floorMemories.find(m=>m.id===original.id)),originalBytes);
+  stored=await h.placeWorkspaceStore.read({chatId:CHAT},{fresh:true});const finite=projectQianchuangSnapshot(graph,{throughAssistantSeq:1,identityProjection:{placeWorkspace:stored.data}});
+  assert.equal(finite.places.find(place=>place.entityId===room).parentEntityId,nodes.get('三楼'));
+  const cold=harness({withPlaces:true,sharedBackend:h.backend,sharedContext:h.context,modernAnchors:true,readOnlyLifecycle:true});await cold.runtime.start();assert.equal(cold.runtime.getQianchuangSnapshot().places.find(p=>p.entityId===room).parentEntityId,null);assert.equal(cold.calls.length,0);
+  assert.equal(h.calls.length,5,'两次摘要和三次整理仍各用一次请求');
+});
+
 test('189地点双输出复用明确同实体父引用，新旧父都不产生假多父',async()=>{
  const content='乙楼内部的客房内有钢琴。',ev={source:'canonicalContent',sourceFloorKey:'floor-1',exactQuote:content};
  for(const knownParent of [true,false]){
@@ -14050,7 +15209,7 @@ test('190空待办清单人工新建独立事项，同楼重提保人工并接�
 
 test('190人工待办不把原待补千事冒记已自动检查',async()=>{
  const h=harness({modernAnchors:true,readOnlyLifecycle:true,initialChat:[user('开始'),assistant('你在大厅。'),user('稳定')],utility:()=>({jsonData:{summary:'你在大厅。'}})});await h.foundationRuntime.reconcile('manual-pending');await h.runtime.start();await h.runtime.extractFloor(h.runtime.getState().floors[0].floorId,{analyzeState:false});
- await h.runtime.createQianshiTodo({title:'人工计划',description:'人工登记新计划',people:[]});const source=await h.store.readReachable({mode:'runtime'});assert.equal(source.floorMemories[0].qianshiDelta.status,'partial');assert.equal(source.floorMemories[0].qianshiDelta.manualEventIds.length,1);
+ await h.runtime.createQianshiTodo({title:'人工计划',description:'人工登记新计划',people:[]});const source=await h.store.readReachable({mode:'runtime'});assert.equal(source.floorMemories[0].qianshiDelta.status,'pending');assert.equal(source.floorMemories[0].qianshiDelta.manualEventIds.length,1);
 });
 
 test('201人工地点资料按同UUID保留Core地点身份，目录不依赖后续删楼而当前位置不伪造',async()=>{
@@ -14088,7 +15247,7 @@ test('当前地点简介在整理和普通同次摘要中合并更新，冷读�
  const oldText='客房原有床、独立卫浴、衣帽间和净化器，位于走廊尽头。',newText='客房新增窗帘和双层玻璃窗。',brief1='客房有床、独立卫浴、衣帽间和净化器。',brief2='客房有床、独立卫浴、衣帽间、净化器、窗帘和双层玻璃窗。';
  let organizations=0;const h=harness({withPlaces:true,modernAnchors:true,readOnlyLifecycle:true,initialChat:[user('继续'),assistant(oldText),user('继续'),assistant(newText),user('继续'),assistant('你仍在客房。'),user('稳定')],placeWorldInfoProvider:async()=>({chatId:CHAT,candidates:[],macros:{}}),utility:options=>{
   const r=JSON.parse(options.taskMessages[0].content),p=r.payload;
-  if(r.task==='organizePlaces'){organizations++;const room=p.knownPlaces.find(x=>x.displayName==='客房');return{jsonData:{placePaths:[{path:[{name:'客房',sameAsPlaceKey:room.entityKey,description:organizations===1?brief1:brief2,relations:['位于走廊尽头。']}],source:'storedPlaceEvidence',sourceKey:storedEvidenceRows(p)[0].sourceKey}]}};}
+  if(r.task==='organizePlaces'){organizations++;const room=p.knownPlaces.find(x=>x.displayName==='客房');return{jsonData:{placePaths:[{path:[{name:'客房',sameAsPlaceKey:room.entityKey,description:organizations===1?brief1:brief2,relations:['位于走廊尽头。']}],source:'storedPlaceEvidence',sourceKey:storedEvidenceRows(p)[0].sourceKey,exactQuote:storedEvidenceRows(p)[0].content}]}};}
   const known=p.knownPlaces.find(x=>x.displayName==='客房'),ev={source:'canonicalContent',sourceFloorKey:p.sourceFloorKey,exactQuote:p.canonicalContent},place={key:'place-mention-1',name:'客房',identity:known?'existing':'new',...(known?{sameAsPlaceKey:known.entityKey}:{}),...ev};
   const fresh=p.canonicalContent===newText;if(fresh){assert.equal(known.description,brief1);assert.ok((known.features??[]).every(f=>f.text!==brief1),'多事实简介不作为单项可替换设施key');}
   return{jsonData:{summary:p.canonicalContent,locations:[{name:'客房',change:'present',...ev}],spatialFacts:{places:[place],containments:[],positions:[],features:p.canonicalContent.startsWith('你仍')?[]:[{key:'feature-1',placeKey:place.key,kind:'stable',text:fresh?'新窗帘和双层玻璃窗':'床、独立卫浴、衣帽间和净化器',replacesKeys:[],...ev}],relations:fresh||p.canonicalContent.startsWith('你仍')?[]:[{placeKey:place.key,kind:'relative',referencePlaceKeys:[],text:'位于走廊尽头。',...ev}]},...(fresh?{placePaths:[{placeKey:place.key,path:[{name:'客房',sameAsPlaceKey:known.entityKey,description:brief2}],evidence:[ev]}]}:{})}};
@@ -14122,7 +15281,7 @@ test('仅path简介的新设施保Core当时来源，后楼更新后旧楼历史
 
 test('模型同文复述当前简介方位不推进内容版本，整理仍保存本次统计',async()=>{
  const brief='客房有床和卫浴。',relations=['走廊尽头。','邻近客厅。'];
- const h=harness({withPlaces:true,modernAnchors:true,readOnlyLifecycle:true,initialChat:[user('继续'),assistant(brief+'客房位于走廊尽头，邻近客厅。'),user('继续'),assistant('你仍查看客房原有的床和卫浴。'),user('稳定')],placeWorldInfoProvider:async()=>({chatId:CHAT,candidates:[],macros:{}}),utility:options=>{const r=JSON.parse(options.taskMessages[0].content),p=r.payload,known=p.knownPlaces.find(x=>x.displayName==='客房');if(r.task==='organizePlaces')return{jsonData:{placePaths:[{path:[{name:'客房',sameAsPlaceKey:known.entityKey,description:brief,relations,mapRole:'interior'}],source:'storedPlaceEvidence',sourceKey:storedEvidenceRows(p)[0].sourceKey}]}};return{jsonData:{summary:p.canonicalContent,locations:[{name:'客房',change:'present'}],placePaths:[{path:[{name:'客房',...(known?{sameAsPlaceKey:known.entityKey}:{}),description:brief,relations,mapRole:'interior'}],source:'canonicalContent',sourceFloorKey:p.sourceFloorKey,exactQuote:p.canonicalContent}]}};}});
+ const h=harness({withPlaces:true,modernAnchors:true,readOnlyLifecycle:true,initialChat:[user('继续'),assistant(brief+'客房位于走廊尽头，邻近客厅。'),user('继续'),assistant('你仍查看客房原有的床和卫浴。'),user('稳定')],placeWorldInfoProvider:async()=>({chatId:CHAT,candidates:[],macros:{}}),utility:options=>{const r=JSON.parse(options.taskMessages[0].content),p=r.payload,known=p.knownPlaces.find(x=>x.displayName==='客房');if(r.task==='organizePlaces')return{jsonData:{placePaths:[{path:[{name:'客房',sameAsPlaceKey:known.entityKey,description:brief,relations,mapRole:'interior'}],source:'storedPlaceEvidence',sourceKey:storedEvidenceRows(p)[0].sourceKey,exactQuote:storedEvidenceRows(p)[0].content}]}};return{jsonData:{summary:p.canonicalContent,locations:[{name:'客房',change:'present'}],placePaths:[{path:[{name:'客房',...(known?{sameAsPlaceKey:known.entityKey}:{}),description:brief,relations,mapRole:'interior'}],source:'canonicalContent',sourceFloorKey:p.sourceFloorKey,exactQuote:p.canonicalContent}]}};}});
  await h.foundationRuntime.reconcile('current-place-noop');await h.runtime.start();const floors=h.runtime.getState().floors;await h.runtime.extractFloor(floors[0].floorId,{analyzeState:false});const revision=h.runtime.getQianchuangSnapshot().placeWorkspaceRevision,writes=()=>h.backend.calls.filter(c=>c[0]==='put'&&c[2]==='v3-place-workspace').length,before=writes();await h.runtime.extractFloor(floors[1].floorId,{analyzeState:false});assert.equal(h.runtime.getQianchuangSnapshot().placeWorkspaceRevision,revision);const beforeData=(await h.placeWorkspaceStore.read({chatId:CHAT})).data;await h.runtime.organizePlaces();const afterData=(await h.placeWorkspaceStore.read({chatId:CHAT})).data;assert.deepEqual(afterData.foundation,beforeData.foundation);assert.equal(afterData.lastOrganization.returnedPaths,1);assert.equal(afterData.lastOrganization.acceptedPaths,1);assert.equal(writes(),before+1);
 });
 
@@ -14145,9 +15304,9 @@ test('整理同文材料只读一份且覆盖保全旧IDs，引文表逐列无�
   const r=JSON.parse(options.taskMessages[0].content),p=r.payload;
   if(r.task==='organizePlaces'){
    assert.match(options.systemPrompt,/已有描述或方位重复时，返回完整归并字段以覆盖旧段落/u); const room=p.knownPlaces.find(x=>x.displayName==='客房');assert.deepEqual(room.features,requests.length?[]:[brief]);
-   assert.deepEqual(p.storedPlaceEvidence.columns,['sourceKey','sourceType','content','placeKeys','requiresExactQuote']);const rows=storedEvidenceRows(p);assert.equal(rows.length,1);assert.equal(rows[0].content,text);assert.equal(rows[0].sourceType,'assistant');assert.deepEqual(rows[0].placeKeys,[room.entityKey]);assert.equal(rows[0].requiresExactQuote,false);
+   assert.deepEqual(p.storedPlaceEvidence.columns,['sourceKey','sourceType','content','placeKeys','requiresExactQuote']);const rows=storedEvidenceRows(p);assert.equal(rows.length,1);assert.equal(rows[0].content,text);assert.equal(rows[0].sourceType,'assistant');assert.deepEqual(rows[0].placeKeys,[room.entityKey]);assert.equal(rows[0].requiresExactQuote,true);
    assert.deepEqual(room.features,requests.length?[]:[brief]);if(requests.length)assert.equal(room.description,brief);requests.push(options.taskMessages[0].content);
-   return{jsonData:{placePaths:[{path:[{sameAsPlaceKey:room.entityKey,description:brief}],source:'storedPlaceEvidence',sourceKey:rows[0].sourceKey}]}};
+   return{jsonData:{placePaths:[{path:[{sameAsPlaceKey:room.entityKey,description:brief}],source:'storedPlaceEvidence',sourceKey:rows[0].sourceKey,exactQuote:rows[0].content}]}};
   }
   const ev={source:'canonicalContent',sourceFloorKey:p.sourceFloorKey,exactQuote:p.canonicalContent};return{jsonData:{summary:'查看客房。',locations:[{name:'客房',change:'present',...ev}],spatialFacts:{places:[{key:'place-mention-1',name:'客房',identity:'new',...ev}],features:[{key:'feature-1',placeKey:'place-mention-1',kind:'stable',text:brief,replacesKeys:[],...ev}],positions:[],containments:[]}}};
  }});
@@ -14173,4 +15332,4301 @@ test('Extractor业务格式重做沿连接零次及四次重试，共享真实HT
     await assert.rejects(runExtractorRequest({ generateUtilityTask: failure.generateUtilityTask, envelope, floor, expectedScope: envelope.scope, now: NOW }));
     assert.equal(calls, retryCount + 1);
   }
+});
+
+test('明确建筑楼层的同批房间同时保物理所属与onFloor，共用一个父地点身份', async () => {
+  const text = '示例学校内的东楼二层设甲教室与乙教室。';
+  const h = harness({ withPlaces: true, initialChat: [user('继续'), assistant(text), user('稳定')], modernAnchors: true, readOnlyLifecycle: true,
+    utility: options => {
+      assert.match(options.systemPrompt, /onFloor另记楼层，不代替包含父链/u);
+      assert.match(options.systemPrompt, /同一父级在本次places中只用一个key/u);
+      assert.match(options.systemPrompt, /建筑外\/上方\/附近不造包含/u);
+      const p = JSON.parse(options.taskMessages[0].content).payload;
+      const ev = { source: 'canonicalContent', sourceFloorKey: p.sourceFloorKey, exactQuote: text };
+      return { jsonData: { summary: text, spatialFacts: {
+        places: ['示例学校', '东楼', '二层', '甲教室', '乙教室'].map((name, index) => ({ key: `place-mention-${index + 1}`, name, identity: 'new', ...ev })),
+        containments: [[2, 1], [3, 2], [4, 3], [5, 3]].map(([child, parent]) => ({ placeKey: `place-mention-${child}`, parentPlaceKey: `place-mention-${parent}`, ...ev })),
+        positions: [], relations: [4, 5].map(key => ({ kind: 'onFloor', placeKey: `place-mention-${key}`, referencePlaceKeys: ['place-mention-2'], text: '东楼二层', ...ev })),
+      } } };
+    } });
+  await h.foundationRuntime.reconcile('common-parent'); await h.runtime.start();
+  await h.runtime.extractFloor(h.runtime.getState().floors[0].floorId, { analyzeState: false });
+  const snapshot = h.runtime.getQianchuangSnapshot(), building = snapshot.places.find(p => p.displayName === '东楼'), floor = snapshot.places.find(p => p.displayName === '二层');
+  assert.equal(snapshot.places.filter(p => p.displayName === '东楼').length, 1);
+  assert.equal(snapshot.places.filter(p => p.displayName === '二层').length, 1);
+  assert.equal(floor.parentEntityId, building.entityId);
+  for (const name of ['甲教室', '乙教室']) assert.equal(snapshot.places.find(p => p.displayName === name).parentEntityId, floor.entityId);
+  const graph = await h.store.readReachable({ mode: 'full' });
+  assert.deepEqual(graph.floorMemories[0].spatialFacts.relations.map(r => r.kind), ['onFloor', 'onFloor']);
+  assert.equal(h.calls.length, 1);
+  const cold = harness({ withPlaces: true, sharedBackend: h.backend, sharedContext: h.context, readOnlyLifecycle: true, utility() { throw Error('冷读不调模型'); } });
+  await cold.runtime.start(); assert.deepEqual(cold.runtime.getQianchuangSnapshot().places, snapshot.places);
+});
+
+for (const manualNull of [false, true]) test(`整理把有据但缺父的旧房间归共同楼层，保UUID原证据和人工null：${manualNull}`, async () => {
+  const text = '示例学校内的东楼二层设甲教室与乙教室。';
+  const book = { kind: 'worldbook', world: '合成校园地图', locator: 'synthetic:common-parent', fingerprint: 'sha256:synthetic-common-parent', hostEnabled: true, content: text };
+  const h = harness({ withPlaces: true, initialChat: [user('继续'), assistant(text), user('稳定')], modernAnchors: true, readOnlyLifecycle: true,
+    placeWorldInfoProvider: async () => ({ chatId: CHAT, candidates: [book], macros: {} }),
+    utility: options => {
+      const request = JSON.parse(options.taskMessages[0].content), p = request.payload;
+      if (request.task === 'organizePlaces') {
+        assert.match(options.systemPrompt, /已有地点缺父、仅有楼层或方位而未登记有据所属，也属于本次需纠正的变化/u);
+        const known = new Map(p.knownPlaces.map(place => [place.displayName, place]));
+        assert.equal(known.get('乙教室').parentKey, null);
+        assert.equal(p.placeWorldbookSources.length,0,'整理只读已存原文，不再读取完整世界书');
+        const evidence=storedEvidenceRows(p).find(row=>row.content.includes(text));assert.ok(evidence);
+        return { jsonData: { placePaths: ['甲教室', '乙教室'].map(name => ({
+          path: [{ name: '东楼', sameAsPlaceKey: known.get('东楼').entityKey }, { name: '二层', mapRole: 'interior' }, { name, sameAsPlaceKey: known.get(name).entityKey }],
+          evidence: [{ source: 'storedPlaceEvidence', sourceKey: evidence.sourceKey, exactQuote: text }],
+        })) } };
+      }
+      const ev = { source: 'canonicalContent', sourceFloorKey: p.sourceFloorKey, exactQuote: text };
+      return { jsonData: { summary: text, spatialFacts: {
+        places: ['示例学校', '东楼', '甲教室', '乙教室'].map((name, index) => ({ key: `place-mention-${index + 1}`, name, identity: 'new', ...ev })),
+        containments: [{ placeKey: 'place-mention-2', parentPlaceKey: 'place-mention-1', ...ev }], positions: [],
+        relations: [3, 4].map((key, index) => ({ kind: 'onFloor', placeKey: `place-mention-${key}`, referencePlaceKeys: ['place-mention-2'], text: '东楼二层', ...ev })),
+      } } };
+    } });
+  await h.foundationRuntime.reconcile('missing-parent'); await h.runtime.start();
+  await h.runtime.extractFloor(h.runtime.getState().floors[0].floorId, { analyzeState: false });
+  const before = h.runtime.getQianchuangSnapshot(), ids = new Map(before.places.map(p => [p.displayName, p.entityId]));
+  if (manualNull) await h.runtime.savePlace(ids.get('甲教室'), { parentEntityId: null }, h.runtime.getPlaceEditContext(ids.get('甲教室')));
+  const coreBefore = JSON.stringify((await h.store.readReachable({ mode: 'full' })).floorMemories);
+  const writesBefore = h.backend.calls.filter(c => c[0] === 'put' && c[2] === 'v3-place-workspace').length;
+  assert.equal((await h.runtime.organizePlaces()).status, 'saved');
+  const after = h.runtime.getQianchuangSnapshot();
+  for (const [name, id] of ids) assert.equal(after.places.find(p => p.displayName === name).entityId, id);
+  assert.equal(after.places.filter(p => p.displayName === '二层').length, 1);
+  const floor = after.places.find(p => p.displayName === '二层');
+  assert.equal(floor.parentEntityId, ids.get('东楼'));
+  assert.equal(after.places.find(p => p.displayName === '乙教室').parentEntityId, floor.entityId);
+  assert.equal(after.places.find(p => p.displayName === '甲教室').parentEntityId, manualNull ? null : floor.entityId);
+  assert.equal(JSON.stringify((await h.store.readReachable({ mode: 'full' })).floorMemories), coreBefore);
+  assert.equal(h.backend.calls.filter(c => c[0] === 'put' && c[2] === 'v3-place-workspace').length, writesBefore + 1);
+  assert.equal(h.calls.length, 2, '一次摘要与一次整理，没有附加请求');
+  const cold = harness({ withPlaces: true, sharedBackend: h.backend, sharedContext: h.context, readOnlyLifecycle: true, utility() { throw Error('冷读不调模型'); } });
+  await cold.runtime.start(); assert.deepEqual(cold.runtime.getQianchuangSnapshot().places, after.places);
+});
+
+
+test('同次摘要用USER独有结果完成原事项，AI未复述也保来源并冷读同一事项', async () => {
+  const requests = [];
+  const h = harness({ initialChat: [user('两人约好一起唱歌。'), assistant('他们走进活动室。'),
+    user('他们唱完歌之后去吃饭了。'), assistant('餐厅里灯光明亮。'), user('继续。')], utility: options => {
+    const request = JSON.parse(options.taskMessages[0].content); requests.push(request);
+    const candidate = request.payload.qianshiCandidates[0];
+    return { jsonData: { summary: candidate ? '两人已经唱完歌，转去吃饭。' : '两人约好唱歌。', qianshi: { events: [
+      { key: 'event-1', title: '一起唱歌', description: candidate ? 'USER已叙明唱完并转去吃饭。' : '约好一起唱歌。',
+        status: candidate ? 'completed' : 'planned', matter: true, following: !candidate,
+        ...(candidate ? { links: [{ candidateKey: candidate.key, kind: 'progress' }] } : {}) },
+    ], order: [] } } };
+  } });
+  await h.runtime.start();
+  for (const floor of h.runtime.getState().floors) await h.runtime.extractFloor(floor.floorId, { analyzeState: false });
+  assert.equal(requests.length, 2);
+  assert.deepEqual(requests[1].payload.precedingUserInput.map(item => item.content), ['他们唱完歌之后去吃饭了。']);
+  const stored = await h.store.readReachable({ mode: 'runtime' });
+  const matter = projectQianshiGraph(stored).matters[0];
+  assert.equal(projectQianshiGraph(stored).matters.length, 1);
+  assert.equal(matter.status, 'completed'); assert.equal(matter.following, false);
+  assert.equal(stored.floorMemories.at(-1).sourceUserInputSnapshot.messages[0].content, '他们唱完歌之后去吃饭了。');
+  const cold = await h.store.readReachable({ mode: 'runtime' });
+  assert.deepEqual(projectQianshiGraph(cold).matters, projectQianshiGraph(stored).matters);
+});
+
+test('校园正式摘要及整理同次目录接收三布局，已有compact改布局重选且楼层树原样',async()=>{
+ for(const layout of ['compact','garden','university']){
+  const content='示例市的示例校园由教学楼、运动场、庭园、宿舍及院系组成，教学楼二楼有教室。',book={...foundationBookCandidate,content,primaryKeys:['示例校园'],constant:true},requests=[];
+  const h=harness({withPlaces:true,text:'你走进示例校园的教室。',placeWorldInfoProvider:async()=>({chatId:CHAT,candidates:[book],macros:{}}),utility:options=>{
+   const request=JSON.parse(options.taskMessages[0].content),p=request.payload;requests.push(request);
+   const campus=p.mapStyles.find(row=>row.id==='campus');assert.deepEqual(campus.layouts,['compact','garden','university']);assert.match(campus.layoutLabels.garden,/私立不等于/u);
+   assert.doesNotMatch(JSON.stringify(p.mapStyles),/\.svg|mapAssetId|<path/u);assert.match(options.systemPrompt,/普通学校缺布局信息用compact/u);assert.match(options.systemPrompt,/结合叙事重心和空间组织，判断地点是否需要独立浏览；普通地点随父级地图展示/u);assert.doesNotMatch(options.systemPrompt,/校园是否scope|不因学校名称拆页/u);
+   const ev={source:'worldbook',sourceKey:p.placeWorldbookSources[0].sourceKey,exactQuote:content};
+   if(request.task==='organizePlaces'){
+    const school=p.knownPlaces.find(row=>row.displayName==='示例校园');assert.equal(school.mapLayout,'compact');
+    return{jsonData:{placePaths:[{path:[{name:'示例校园',sameAsPlaceKey:school.entityKey,mapStyle:'校园',mapLayout:{compact:'紧凑校园',garden:'园林校园',university:'综合大学'}[layout]}],...ev}]}};
+   }
+   return{jsonData:{summary:'你走进示例校园的教室。',placePaths:[{path:[{name:'示例市',mapLevel:'city'},{name:'示例校园',mapLevel:'scope',mapStyle:'campus',mapLayout:'compact'},{name:'教学楼',mapRole:'site'},{name:'二楼',mapRole:'interior'},{name:'教室',mapRole:'interior'}],...ev}]}};
+  }});
+  await h.runtime.start();await h.runtime.extractFloor(h.runtime.getState().floors[0].floorId,{analyzeState:false});
+  const before=h.runtime.getQianchuangSnapshot(),school=before.places.find(row=>row.displayName==='示例校园');assert.equal(school.mapAssetId,'campus-compact');
+  const parentIds=new Map(before.places.map(row=>[row.entityId,row.parentEntityId]));
+  assert.equal((await h.runtime.organizePlaces()).status,'saved');
+  const after=h.runtime.getQianchuangSnapshot();assert.equal(after.places.find(row=>row.entityId===school.entityId).mapAssetId,'campus-'+layout);
+  assert.deepEqual(new Map(after.places.map(row=>[row.entityId,row.parentEntityId])),parentIds);assert.equal(h.calls.length,2);assert.deepEqual(requests.map(r=>r.task),['extractFloorSemantics','organizePlaces']);
+ }
+});
+
+test('整理显示元数据回执记录原提出与编译结果，学校同义词/省略/未知/隔离不改来源合同', async () => {
+  const content = '示例学校有教学楼及读书庭院。', book = { ...foundationBookCandidate, content, primaryKeys: ['示例学校'], constant: true };
+  for (const mode of ['campus', '学校', ' SCHOOL ', 'omitted', 'unknown', 'invalid', 'multi']) {
+    let packet, payload;
+    const h = harness({ withPlaces: true, text: '你进入示例学校。', placeWorldInfoProvider: async () => ({ chatId: CHAT, candidates: [book], macros: {} }), utility: options => {
+      const request = JSON.parse(options.taskMessages[0].content), p = request.payload;
+      const evidence = { source: 'worldbook', sourceKey: p.placeWorldbookSources[0].sourceKey, exactQuote: content };
+      if (request.task !== 'organizePlaces') return { jsonData: { summary: '你进入示例学校。', placePaths: [{ path: [{ name: '示例学校', mapLevel: 'scope', mapStyle: 'modern' }, { name: '教学楼' }], ...evidence }] } };
+      payload = p;
+      const school = p.knownPlaces.find(row => row.displayName === '示例学校'), building = p.knownPlaces.find(row => row.displayName === '教学楼');
+      const metadata = mode === 'omitted' ? {} : { mapStyle: mode === 'unknown' ? 'unlisted-style' : mode === 'multi' || mode === 'invalid' ? '学校' : mode, ...(mode === 'unknown' ? {} : { mapLayout: 'compact' }) };
+      packet = { placePaths: [{ path: [{ sameAsPlaceKey: school.entityKey, ...metadata }], ...evidence, ...(mode === 'invalid' ? { exactQuote: '不在来源内的句子' } : {}) }] };
+      if (mode === 'multi') packet.placePaths.push(
+        { path: [{ sameAsPlaceKey: building.entityKey }, { name: '读书庭院', mapLevel: null }], ...evidence },
+        { path: [{ sameAsPlaceKey: school.entityKey, mapStyle: 'campus', mapLayout: 'university' }], ...evidence, exactQuote: '不在来源内的句子' }
+      );
+      return { jsonData: packet };
+    } });
+    await h.runtime.start();
+    await h.runtime.extractFloor(h.runtime.getState().floors[0].floorId, { analyzeState: false });
+    const before = await h.placeWorkspaceStore.read({ chatId: CHAT }), head = (await h.store.readReachable({ mode: 'runtime' })).root.headCheckpointId;
+    const writes = h.backend.calls.filter(call => call[0] === 'put' && call[2] === 'v3-place-workspace').length;
+    if (mode === 'invalid') await assert.rejects(h.runtime.organizePlaces(), { code: 'QQJ_PLACE_PATH_INVALID' });
+    else await h.runtime.organizePlaces();
+    const after = await h.placeWorkspaceStore.read({ chatId: CHAT }), receipt = after.data.lastOrganization.displayMetadata;
+    assert.equal(receipt.promptVersion, EXTRACTOR_PROMPT_VERSION); assert.equal(receipt.compilerVersion, EXTRACTOR_VERSION);
+    assert.deepEqual(receipt.offeredStyleIds, payload.mapStyles.map(row => row.id)); assert.ok(receipt.offeredStyleIds.includes('campus'));
+    assert.equal(h.backend.calls.filter(call => call[0] === 'put' && call[2] === 'v3-place-workspace').length - writes, 1);
+    assert.equal(h.calls.length, 2); assert.equal((await h.store.readReachable({ mode: 'runtime' })).root.headCheckpointId, head);
+    assert.equal(JSON.stringify(receipt).includes(content), false); assert.equal(JSON.stringify(receipt).includes('不在来源内的句子'), false);
+    if (mode === 'omitted') { assert.deepEqual(receipt.proposed, []); assert.deepEqual(receipt.compiled, []); }
+    else {
+      assert.equal(receipt.proposed[0].pathIndex, 0); assert.equal(receipt.proposed[0].nodeIndex, 0);
+      assert.equal(receipt.proposed[0].knownKey, payload.knownPlaces.find(row => row.displayName === '示例学校').entityKey);
+      assert.equal(receipt.proposed[0].mapStyle, packet.placePaths[0].path[0].mapStyle);
+      assert.equal(Object.hasOwn(receipt.proposed[0], 'name'), false);
+    }
+    if (mode === 'invalid') {
+      assert.deepEqual(receipt.compiled, []); assert.deepEqual(receipt.isolated, [{ pathIndex: 0, code: 'QQJ_PLACE_PATH_SOURCE_INVALID' }]);
+      assert.deepEqual(after.data.foundation, before.data.foundation);
+    } else if (mode !== 'omitted') {
+      const compiled = receipt.compiled[0], fact = after.data.foundation.facts.find(row => row.kind === 'place' && row.placeEntityId === compiled.entityId);
+      assert.equal(compiled.pathIndex, 0); assert.equal(compiled.nodeIndex, 0);
+      assert.equal(compiled.mapStyle, mode === 'unknown' ? 'modern' : 'campus');
+      for (const key of ['mapLevel', 'mapStyle', 'mapLayout', 'mapAssetId']) assert.equal(compiled[key], fact[key]);
+      if (mode === 'multi') {
+        assert.deepEqual(receipt.proposed.map(row => [row.pathIndex, row.nodeIndex]), [[0, 0], [1, 1], [2, 0]]);
+        assert.deepEqual(receipt.compiled.map(row => [row.pathIndex, row.nodeIndex]), [[0, 0]]);
+        assert.equal(receipt.proposed[1].name, '读书庭院'); assert.equal(receipt.proposed[1].mapLevel, null);
+        assert.equal(after.data.foundation.entities.some(row => row.displayName === '读书庭院'),false,'整理不顺手新建库外下级');
+        assert.deepEqual(receipt.isolated, [{ pathIndex: 1, code: 'QQJ_PLACE_PATH_SCOPE_CONFLICT' }, { pathIndex: 2, code: 'QQJ_PLACE_PATH_SOURCE_INVALID' }]);
+      } else assert.deepEqual(receipt.isolated, []);
+    }
+  }
+});
+
+test('正常摘要与整理同次路径混合引用只存合法来源，坏引用不连坐且不额外请求', async () => {
+  const content = '示例城的示例校区内有教学楼。', book = { ...foundationBookCandidate, content, primaryKeys:['教学楼'], constant: true };
+  const h = harness({ withPlaces:true, text:'你进入教学楼。', placeWorldInfoProvider:async()=>({chatId:CHAT,candidates:[book],macros:{}}), utility:options=>{
+    const request = JSON.parse(options.taskMessages[0].content), p=request.payload;
+    const evidence = [{source:'worldbook',sourceKey:'not-provided',exactQuote:content},{source:'worldbook',sourceKey:p.placeWorldbookSources[0].sourceKey,exactQuote:content}];
+    if(request.task === 'organizePlaces') {
+      const known = p.knownPlaces.find(row=>row.displayName==='示例校区');
+      return {jsonData:{placePaths:[{path:[{sameAsPlaceKey:known.entityKey,mapStyle:'campus',mapLayout:'garden'}],evidence}]}};
+    }
+    return {jsonData:{summary:'你进入教学楼。',placePaths:[{path:[{name:'示例城',mapLevel:'city'},{name:'示例校区',mapLevel:'scope',mapStyle:'campus',mapLayout:'compact'},{name:'教学楼'}],evidence}]}};
+  }});
+  await h.runtime.start(); await h.runtime.extractFloor(h.runtime.getState().floors[0].floorId,{analyzeState:false});
+  let saved = await h.placeWorkspaceStore.read({chatId:CHAT}), school=h.runtime.getQianchuangSnapshot().places.find(row=>row.displayName==='示例校区');
+  assert.equal(school.mapAssetId,'campus-compact'); const parent=school.parentEntityId;
+  assert.equal((await h.runtime.organizePlaces()).status,'saved'); saved=await h.placeWorkspaceStore.read({chatId:CHAT});
+  assert.equal(saved.data.lastOrganization.acceptedPaths,1); assert.deepEqual(saved.data.lastOrganization.isolatedCodes,{});
+  assert.equal(saved.data.lastOrganization.displayMetadata.compiled[0].mapAssetId,'campus-garden');
+  assert.equal(h.runtime.getQianchuangSnapshot().places.find(row=>row.entityId===school.entityId).parentEntityId,parent);
+  for(const fact of saved.data.foundation.facts)for(const ref of [fact.source,...(fact.source.references??[])])assert.equal(ref.quote,content);
+  assert.equal(h.calls.length,2); assert.deepEqual(h.calls.map(call=>JSON.parse(call.taskMessages[0].content).task),['extractFloorSemantics','organizePlaces']);
+});
+
+
+test('地点整理显式合并：原一次模型选择将两已有ID归一，子级位置旧名双资料同CAS冷读', async () => {
+  const content = '松风公寓与松风之家指这处住所。卧室属于松风公寓，林岚站在住所里，室内有书桌和木床。';
+  let mergeKeys;
+  const h = harness({ withPlaces: true, modernAnchors: true, readOnlyLifecycle: true,
+    initialChat: [user('继续'), assistant(content), user('稳定')],
+    utility: options => {
+      const request = JSON.parse(options.taskMessages[0].content), payload = request.payload;
+      if (request.task === 'organizePlaces') {
+        assert.match(options.systemPrompt, /placeMerges.*sourceKey.*targetKey/u);
+        assert.match(options.systemPrompt, /target已有人工字段含空值优先/u);
+        const source = payload.knownPlaces.find(place => place.displayName === '松风公寓');
+        const target = payload.knownPlaces.find(place => place.displayName === '松风之家');
+        mergeKeys = { sourceKey: source.entityKey, targetKey: target.entityKey };
+        return { jsonData: { placePaths: [], placeMerges: [mergeKeys] } };
+      }
+      const evidence = { source: 'canonicalContent', sourceFloorKey: payload.sourceFloorKey, exactQuote: content };
+      return { jsonData: { summary: '林岚在住所里。', people: [{ name: '林岚', entityKind: 'individual', role: 'user', presence: 'present' }],
+        locations: [{ name: '松风公寓', change: 'present', ...evidence }], spatialFacts: {
+          places: ['松风公寓', '松风之家', '卧室'].map((name, index) => ({ key: `place-mention-${index + 1}`, name, identity: 'new', ...evidence })),
+          containments: [{ placeKey: 'place-mention-3', parentPlaceKey: 'place-mention-1', ...evidence }],
+          positions: [{ subject: '林岚', placeKey: 'place-mention-1', status: 'confirmed', ...evidence }],
+          features: [{ key: 'feature-1', placeKey: 'place-mention-1', kind: 'stable', text: '有书桌', replacesKeys: [], ...evidence },
+            { key: 'feature-2', placeKey: 'place-mention-2', kind: 'stable', text: '有木床', replacesKeys: [], ...evidence }],
+        } } };
+    } });
+  await h.foundationRuntime.reconcile('place-merges'); await h.runtime.start();
+  await h.runtime.extractFloor(h.runtime.getState().floors[0].floorId, { analyzeState: false });
+  const before = h.runtime.getQianchuangSnapshot();
+  const source = before.places.find(place => place.displayName === '松风公寓'), target = before.places.find(place => place.displayName === '松风之家');
+  const graphBefore = await h.store.readReachable();
+  const result = await h.runtime.organizePlaces();
+  assert.equal(result.status, 'saved');
+  assert.ok(mergeKeys);
+  assert.equal(h.calls.length, 2, '一次原摘要加一次原整理，不增加模型轮次');
+  h.placeWorkspaceStore.invalidate(CHAT); await h.runtime.refreshStatus({ preferCached: false });
+  const snapshot = h.runtime.getQianchuangSnapshot(), current = snapshot.places.find(place => place.entityId === target.entityId);
+  assert.equal(snapshot.places.length, 2);
+  assert.equal(snapshot.places.some(place => place.entityId === source.entityId), false);
+  assert.ok(current.aliases.includes('松风公寓'));
+  assert.equal(snapshot.places.find(place => place.displayName === '卧室').parentEntityId, target.entityId);
+  assert.equal(snapshot.userPosition.placeEntityId, target.entityId);
+  assert.deepEqual(new Set(current.features.map(feature => feature.text)), new Set(['有书桌', '有木床']));
+  const saved = await h.placeWorkspaceStore.read({ chatId: CHAT }, { fresh: true });
+  assert.equal(saved.data.identityRedirectsByEntityId[source.entityId], target.entityId);
+  const recall = await readRecallSource({ store: h.store, identityProjection: { placeWorkspace: saved.data, placeWorkspaceRevision: saved.revision }, now: () => new Date(NOW) });
+  assert.equal(recall.entities.some(entity => entity.entityId === source.entityId), false);
+  assert.ok(recall.entities.find(entity => entity.entityId === target.entityId).aliases.includes('松风公寓'));
+  assert.equal(recall.floorMemories[0].spatialFacts.positions[0].placeEntityId, target.entityId);
+  const graphAfter = await h.store.readReachable();
+  assert.equal(graphAfter.root.headCheckpointId, graphBefore.root.headCheckpointId, '地点合并沿workspace单CAS，旧Core原记录保留');
+});
+
+async function placeMergeRuntimeFixture() {
+  const sourceQuote='松风公寓有书桌。',targetQuote='松风之家有木床。';
+  const content=`${sourceQuote}${targetQuote}松风公寓属于父乙，松风之家属于父甲，卧室属于松风公寓。林岚站在松风公寓。`;
+  let organization=()=>({placePaths:[]}),extraction=null;
+  const h=harness({withPlaces:true,modernAnchors:true,readOnlyLifecycle:true,initialChat:[user('继续'),assistant(content),user('稳定')],utility:async options=>{
+    const request=JSON.parse(options.taskMessages[0].content),payload=request.payload;
+    if(request.task==='organizePlaces')return {jsonData:await organization(payload)};
+    if(extraction)return {jsonData:await extraction(payload)};
+    const evidence=exactQuote=>({source:'canonicalContent',sourceFloorKey:payload.sourceFloorKey,exactQuote});
+    return {jsonData:{summary:'林岚在住所里。',people:[{name:'林岚',entityKind:'individual',role:'user',presence:'present'}],
+      locations:[{name:'松风公寓',change:'present',...evidence('林岚站在松风公寓。')}],spatialFacts:{
+        places:['松风公寓','松风之家','卧室','父甲','父乙'].map((name,index)=>({key:`place-mention-${index+1}`,name,identity:'new',...evidence(content)})),
+        containments:[['place-mention-1','place-mention-5'],['place-mention-2','place-mention-4'],['place-mention-3','place-mention-1']].map(([placeKey,parentPlaceKey])=>({placeKey,parentPlaceKey,...evidence(content)})),
+        positions:[{subject:'林岚',placeKey:'place-mention-1',status:'confirmed',...evidence('林岚站在松风公寓。')}],
+        features:[{key:'feature-1',placeKey:'place-mention-1',kind:'stable',text:'有书桌',replacesKeys:[],...evidence(sourceQuote)},
+          {key:'feature-2',placeKey:'place-mention-2',kind:'stable',text:'有木床',replacesKeys:[],...evidence(targetQuote)}],
+      }}};
+  }});
+  await h.foundationRuntime.reconcile('place-merge-fixture');await h.runtime.start();await h.runtime.extractFloor(h.runtime.getState().floors[0].floorId,{analyzeState:false});
+  const nodes=new Map(h.runtime.getQianchuangSnapshot().places.map(place=>[place.displayName,place]));
+  const keys=payload=>({sourceKey:payload.knownPlaces.find(place=>place.displayName==='松风公寓').entityKey,targetKey:payload.knownPlaces.find(place=>place.displayName==='松风之家').entityKey});
+  const evidence=payload=>{const {columns,rows}=payload.storedPlaceEvidence,index=columns.indexOf('sourceKey'),contentIndex=columns.indexOf('content'),row=rows.find(row=>row[contentIndex].includes(sourceQuote));return {source:'storedPlaceEvidence',sourceKey:row[index],exactQuote:sourceQuote};};
+  return {h,nodes,content,sourceQuote,targetQuote,keys,evidence,setOrganization(value){organization=value;},setExtraction(value){extraction=value;}};
+}
+
+test('地点合并runtime父归属：target旧有效外父优先，同包source键路径可明确修正自动父',async()=>{
+ for(const newPath of [false,true]){
+  const f=await placeMergeRuntimeFixture(),{h}=f;
+  f.setOrganization(payload=>({placeMerges:[f.keys(payload)],...(newPath?{placePaths:[{path:[{name:'父乙',sameAsPlaceKey:payload.knownPlaces.find(place=>place.displayName==='父乙').entityKey},{name:'松风公寓',sameAsPlaceKey:f.keys(payload).sourceKey}],evidence:[f.evidence(payload)]}]}:{})}));
+  await h.runtime.organizePlaces();h.placeWorkspaceStore.invalidate(CHAT);await h.runtime.refreshStatus({preferCached:false});
+  const current=h.runtime.getQianchuangSnapshot(),target=current.places.find(place=>place.entityId===f.nodes.get('松风之家').entityId);
+  assert.equal(target.parentEntityId,f.nodes.get(newPath?'父乙':'父甲').entityId);
+  assert.equal(current.places.find(place=>place.displayName==='卧室').parentEntityId,target.entityId);
+  const saved=await h.placeWorkspaceStore.read({chatId:CHAT});assert.equal(Object.hasOwn(saved.data.placesByEntityId[target.entityId]??{},'parentEntityId'),false,'自动父归属不能伪装成人工字段');
+ }
+});
+
+test('地点合并和简介同包：新简介承接双方原引文与替换ID，旧source键正常归canonical',async()=>{
+ const f=await placeMergeRuntimeFixture(),{h}=f;
+ const original=await h.store.readReachable(),oldItems=original.floorMemories[0].spatialFacts.features.map(item=>item.itemId);
+ f.setOrganization(payload=>({placeMerges:[f.keys(payload)],placePaths:[{path:[{name:'松风公寓',sameAsPlaceKey:f.keys(payload).sourceKey,description:'有书桌和木床'}],evidence:[f.evidence(payload)]}]}));
+ await h.runtime.organizePlaces();await h.runtime.refreshStatus({preferCached:false});
+ const saved=await h.placeWorkspaceStore.read({chatId:CHAT}),targetId=f.nodes.get('松风之家').entityId;
+ const fact=saved.data.foundation.facts.find(fact=>fact.kind==='feature'&&fact.placeEntityId===targetId&&fact.text==='有书桌和木床');
+ assert.ok(fact);assert.ok(oldItems.every(id=>fact.replacesItemIds.includes(id)));
+ const quotes=new Set((fact.source.references??[fact.source]).map(ref=>ref.quote));assert.ok(quotes.has(f.sourceQuote));assert.ok(quotes.has(f.targetQuote));
+ const texts=h.runtime.getQianchuangSnapshot().places.find(place=>place.entityId===targetId).features.map(item=>item.text);assert.deepEqual(texts,['有书桌和木床']);
+});
+
+test('地点合并人工优先：target空描述空父级保留，source独有方位补入且旧人工稿仍在',async()=>{
+ const f=await placeMergeRuntimeFixture(),{h}=f,sourceId=f.nodes.get('松风公寓').entityId,targetId=f.nodes.get('松风之家').entityId;
+ await h.runtime.savePlace(sourceId,{description:'源人工书桌',relations:'人工方位',mapLevel:'scope'},h.runtime.getPlaceEditContext(sourceId));
+ await h.runtime.savePlace(targetId,{description:'',parentEntityId:null,mapLevel:null},h.runtime.getPlaceEditContext(targetId));
+ f.setOrganization(payload=>({placeMerges:[f.keys(payload)],placePaths:[{path:[{name:'松风之家',sameAsPlaceKey:f.keys(payload).targetKey,description:'模型旧描述',relations:['模型旧方位']}],evidence:[f.evidence(payload)]}]}));
+ await h.runtime.organizePlaces();await h.runtime.refreshStatus({preferCached:false});
+ const snapshot=h.runtime.getQianchuangSnapshot(),target=snapshot.places.find(place=>place.entityId===targetId);
+ assert.equal(target.parentEntityId,null);assert.equal(target.mapLevel,null);assert.deepEqual(target.features,[]);assert.deepEqual(target.relations.map(item=>item.text),['人工方位']);
+ const saved=await h.placeWorkspaceStore.read({chatId:CHAT});assert.equal(saved.data.placesByEntityId[sourceId].description,'源人工书桌');assert.equal(saved.data.placesByEntityId[targetId].description,'');assert.equal(saved.data.placesByEntityId[targetId].relations,'人工方位');
+});
+
+test('地点合并后二次整理和新摘要：source独有原句仍绑定canonical，旧名复用同ID',async()=>{
+ const f=await placeMergeRuntimeFixture(),{h}=f,targetId=f.nodes.get('松风之家').entityId;
+ f.setOrganization(payload=>({placeMerges:[f.keys(payload)]}));await h.runtime.organizePlaces();
+ f.setOrganization(payload=>{
+  const target=payload.knownPlaces.find(place=>place.displayName==='松风之家');assert.ok(target.aliases.includes('松风公寓'));assert.equal(payload.knownPlaces.some(place=>place.displayName==='松风公寓'),false);
+  const {columns,rows}=payload.storedPlaceEvidence,contentIndex=columns.indexOf('content'),keysIndex=columns.indexOf('placeKeys');assert.ok(rows.some(row=>row[contentIndex].includes(f.sourceQuote)&&row[keysIndex].includes(target.entityKey)));
+  return {placePaths:[]};
+ });await h.runtime.organizePlaces();
+ f.setExtraction(payload=>{const known=payload.knownPlaces.find(place=>place.aliases.includes('松风公寓'));assert.ok(known);const evidence={source:'canonicalContent',sourceFloorKey:payload.sourceFloorKey,exactQuote:payload.canonicalContent};return {summary:'旧称地点正常承接。',locations:[{name:'松风公寓',change:'present',...evidence}],spatialFacts:{places:[{key:'place-mention-1',name:'松风公寓',identity:'existing',sameAsPlaceKey:known.entityKey,...evidence}],containments:[],positions:[]}};});
+ h.context.chat.push(assistant('松风公寓里添了一把椅子。'),user('新楼稳定'));await h.foundationRuntime.reconcile('after-place-merge');await h.runtime.refreshStatus({preferCached:false});const floor=h.runtime.getState().floors.at(-1);await h.runtime.extractFloor(floor.floorId,{analyzeState:false});
+ const saved=await h.store.readReachable();assert.equal(saved.floorMemories.find(memory=>memory.floorId===floor.floorId).locations[0].entityId,targetId);assert.equal(h.calls.length,4);
+});
+
+test('地点合并坏指令局部隔离并同存合法路径，旧无merge包保持独立身份',async()=>{
+ const old=await placeMergeRuntimeFixture();old.setOrganization(()=>({placePaths:[]}));await old.h.runtime.organizePlaces();assert.equal(old.h.runtime.getQianchuangSnapshot().places.length,5);
+ const f=await placeMergeRuntimeFixture();f.setOrganization(payload=>({placeMerges:[f.keys(payload),{sourceKey:'missing',targetKey:f.keys(payload).targetKey},{sourceKey:f.keys(payload).targetKey,targetKey:f.keys(payload).targetKey}],placePaths:[{path:[{name:'松风之家',sameAsPlaceKey:f.keys(payload).targetKey,description:'有书桌和木床'}],evidence:[f.evidence(payload)]}]}));
+ const result=await f.h.runtime.organizePlaces();assert.equal(result.status,'saved');assert.equal(result.isolatedCount,2);assert.equal(f.h.runtime.getQianchuangSnapshot().places.length,4);assert.equal(f.h.calls.length,2);
+});
+
+test('地点合并保存失败与在途删除切聊：无半份redirect，不覆盖新人工删除，不增加模型调用',async()=>{
+ const conflict=await placeMergeRuntimeFixture();conflict.setOrganization(payload=>({placeMerges:[conflict.keys(payload)]}));const before=JSON.stringify((await conflict.h.placeWorkspaceStore.read({chatId:CHAT})).data);
+ conflict.h.backend.setBeforePut(({key})=>{if(key==='v3-place-workspace')throw Object.assign(Error('CAS conflict'),{status:409});});await assert.rejects(conflict.h.runtime.organizePlaces());conflict.h.placeWorkspaceStore.invalidate(CHAT);assert.equal(JSON.stringify((await conflict.h.placeWorkspaceStore.read({chatId:CHAT},{fresh:true})).data),before);assert.equal(conflict.h.calls.length,2);
+ for(const action of ['delete','chat']){
+  const f=await placeMergeRuntimeFixture();let release,started;const gate=new Promise(resolve=>{started=resolve;});f.setOrganization(payload=>new Promise(resolve=>{release=()=>resolve({placeMerges:[f.keys(payload)]});started();}));
+  const pending=f.h.runtime.organizePlaces();const outcome=pending.then(value=>({value}),error=>({error}));await gate;
+  if(action==='delete'){const id=f.nodes.get('松风之家').entityId;await f.h.runtime.deletePlace(id,f.h.runtime.getPlaceEditContext(id));}else f.h.context.chatMetadata.qianqianjie.chatId='bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+  release();const result=await outcome;assert.ok(result.error||result.value.status==='skipped');const saved=await f.h.placeWorkspaceStore.read({chatId:CHAT},{fresh:true});assert.equal(Object.keys(saved.data?.identityRedirectsByEntityId??{}).length,0);assert.equal(f.h.calls.length,2);
+ }
+});
+
+test('地点独立库不可读时首轮摘要与CSE继续，地点更新暂停且人物读取仍严格', async () => {
+  let h;
+  const provider = async (identity, { includePlaces = true, allowUnavailablePlaces = false } = {}) => {
+    if (!includePlaces) return {};
+    try {
+      const value = await h.placeWorkspaceStore.read(identity ?? { chatId: CHAT });
+      return { placeWorkspace: value.data, placeWorkspaceRevision: value.revision };
+    } catch (error) {
+      if (allowUnavailablePlaces) return { unavailableSources: ['places'] };
+      throw error;
+    }
+  };
+  h = harness({ withPlaces: true, identityProjectionProvider: provider, utility: options => ({ jsonData: options.systemPrompt === CSE_SYSTEM_PROMPT
+    ? reviewedCsePacket(options)
+    : { summary: '裴晚生提醒用户带伞。', people: [{ name: '裴晚生' }, { name: '你', role: 'user' }],
+      placePaths: [{ path: [{ name: '未知旧人工地点' }], source: 'canonicalContent', sourceFloorKey: 'floor-1', exactQuote: '裴晚生提醒你带伞。' }] } }) });
+  await h.runtime.start();
+  const floorId = h.runtime.getState().floors[0].floorId;
+  h.backend.setBeforeGet(({ key }) => { if (key === 'v3-place-workspace') throw Object.assign(new Error('place read unavailable'), { code: 'QQJ_PLACE_READ_FAILURE' }); });
+  h.placeWorkspaceStore.invalidate(CHAT);
+  const prepared = await h.runtime.prepareCurrent();
+  assert.equal(prepared.status, 'ready');
+  assert.equal(h.runtime.getQianchuangSnapshot().status, 'error');
+  const beforePuts = h.backend.calls.filter(call => call[0] === 'put' && call[2] === 'v3-place-workspace').length;
+  await h.runtime.extractFloor(floorId, { analyzeState: false });
+  assert.equal(h.calls.length, 1);
+  const saved = await h.store.readReachable({ mode: 'runtime' });
+  assert.equal(saved.floorMemories.length, 1);
+  assert.equal(saved.entities.some(entity => entity.entityType === 'place'), false);
+  assert.equal(h.backend.calls.filter(call => call[0] === 'put' && call[2] === 'v3-place-workspace').length, beforePuts);
+  await h.runtime.retryStateAnalysis(floorId);
+  assert.equal(h.calls.length, 2);
+  assert.equal((await h.store.readReachable({ mode: 'runtime' })).stateDeltas.length, 1);
+  assert.equal(h.runtime.shouldBlockMainGeneration(), false);
+});
+
+test('整个地点编译抛错保同份摘要人物及千事，只消耗一次原请求', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const sourceUrl = new URL('../src/v3/extractor.js', import.meta.url);
+  let source = await readFile(sourceUrl, 'utf8');
+  source = source.replace('import { expandPlacePaths,', 'import { expandPlacePaths as originalExpandPlacePaths,');
+  source = source.replace(/from '([^']+)'/gu, (all, name) => name.startsWith('.') ? `from '${new URL(name, sourceUrl).href}'` : all);
+  source += '\nasync function expandPlacePaths(){throw Object.assign(new Error("place compile unavailable"),{code:"QQJ_PLACE_ALGORITHM_FAILURE"});}\n//# sourceURL=qqj-place-fault-test.mjs\n';
+  const injected = await import(`data:text/javascript;base64,${Buffer.from(source).toString('base64')}`);
+  const floor = { id: '11111111-1111-4111-8111-111111111111', chatId: CHAT, narrativeGeneration: GENERATION, assistantSeq: 1, content: { canonicalContent: '裴晚生提醒你带伞。' } };
+  const envelope = await createExtractorEnvelope({ batchId: '33333333-3333-4333-8333-333333333333', chatId: CHAT, narrativeGeneration: GENERATION, floor, entities: [] });
+  let requests = 0;
+  const result = await injected.runExtractorRequest({ generateUtilityTask: async ({ transportBudget }) => {
+    requests += 1; transportBudget.used += 1; transportBudget.remaining -= 1;
+    return { jsonData: { summary: '合法摘要。', people: [{ name: '裴晚生' }], events: [{ title: '提醒', description: '裴晚生提醒你带伞。' }] } };
+  }, envelope, floor, now: NOW, expectedScope: envelope.scope });
+  assert.equal(requests, 1);
+  assert.equal(result.memory.summary.aiText, '合法摘要。');
+  assert.ok(result.newEntities.some(entity => entity.displayName === '裴晚生'));
+  assert.ok(result.memory.eventFragments.length > 0);
+  assert.ok(result.isolated.some(issue => issue.field === 'places'));
+});
+
+test('locatedIn最近所属只参与身份判断，不能删掉有据物理包含边', async () => {
+  const content = '甲馆内有客房和二楼，客房归二楼管理。';
+  const evidence = { source: 'canonicalContent', sourceFloorKey: 'floor-1', exactQuote: content };
+  const result = await direct({ summary: content, spatialFacts: {
+    places: ['甲馆', '客房', '二楼'].map((name, index) => ({ key: `place-mention-${index + 1}`, name, identity: 'new', ...evidence })),
+    containments: [{ placeKey: 'place-mention-2', parentPlaceKey: 'place-mention-1', ...evidence }, { placeKey: 'place-mention-3', parentPlaceKey: 'place-mention-1', ...evidence }],
+    positions: [], relations: [{ kind: 'locatedIn', placeKey: 'place-mention-2', referencePlaceKeys: ['place-mention-3'], text: '客房归二楼管理', ...evidence }],
+  } }, { content });
+  assert.deepEqual(result.isolated, []);
+  const ids = new Map(result.newEntities.map(entity => [entity.displayName, entity.id]));
+  assert.ok(result.memory.spatialFacts.containments.some(edge => edge.placeEntityId === ids.get('客房') && edge.parentEntityId === ids.get('甲馆')));
+  assert.equal(result.memory.spatialFacts.relations[0].referencePlaceEntityIds[0], ids.get('二楼'));
+});
+
+test('重复引文的无效父边不作为粗细归约证明，旧合法父继续保留', async () => {
+  const entities = [precisionPlace(701, '甲馆'), precisionPlace(702, '客房'), precisionPlace(703, '二楼')];
+  const content = '甲馆内有客房。客房在二楼内部。二楼属于甲馆。二楼属于甲馆。';
+  const evidence = exactQuote => ({ source: 'canonicalContent', sourceFloorKey: 'floor-1', exactQuote });
+  const previous = new Map([[entities[1].id, new Set([entities[0].id])]]);
+  const result = await direct({ summary: content, spatialFacts: {
+    places: entities.map((entity, index) => ({ key: `place-mention-${index + 1}`, name: entity.displayName, identity: 'existing', sameAsPlaceKey: `place-${index + 1}`, ...evidence(content) })),
+    containments: [{ placeKey: 'place-mention-2', parentPlaceKey: 'place-mention-1', ...evidence('甲馆内有客房。') },
+      { placeKey: 'place-mention-2', parentPlaceKey: 'place-mention-3', ...evidence('客房在二楼内部。') },
+      { placeKey: 'place-mention-3', parentPlaceKey: 'place-mention-1', ...evidence('二楼属于甲馆。') }], positions: [],
+  } }, { entities, content, previousFloorContext: { parentEntityIdsByPlaceId: previous } });
+  assert.ok(result.isolated.some(issue => issue.code === 'V3_EXTRACTOR_SPATIAL_PLACE_SCOPE_CONFLICT'));
+  assert.equal(result.memory.spatialFacts?.containments?.some(edge => edge.placeEntityId === entities[1].id) ?? false, false);
+});
+
+test('未解析身份的父端点不能消掉同包合法包含，保已有房间位置', async () => {
+  const content = '甲馆二楼内设有客房。林岚仍在客房。';
+  const evidence = { source: 'canonicalContent', sourceFloorKey: 'floor-1', exactQuote: content };
+  const result = await direct({ summary: content, people: [{ name: '林岚', role: 'user' }], spatialFacts: {
+    places: [{ key: 'place-mention-1', name: '甲馆', identity: 'existing', sameAsPlaceKey: 'place-1', ...evidence },
+      { key: 'place-mention-2', name: '客房', identity: 'existing', sameAsPlaceKey: 'place-2', ...evidence },
+      { key: 'place-mention-3', name: '二楼', identity: 'uncertain', ...evidence }],
+    containments: [{ placeKey: 'place-mention-2', parentPlaceKey: 'place-mention-1', ...evidence },
+      { placeKey: 'place-mention-2', parentPlaceKey: 'place-mention-3', ...evidence }, { placeKey: 'place-mention-3', parentPlaceKey: 'place-mention-1', ...evidence }],
+    positions: [{ subject: '林岚', placeKey: 'place-mention-2', status: 'confirmed', ...evidence }],
+  } }, { entities: [precisionPlace(711, '甲馆'), precisionPlace(712, '客房')], content,
+    previousFloorContext: { parentEntityIdsByPlaceId: new Map([[precisionPlace(712, '客房').id, new Set([precisionPlace(711, '甲馆').id])]]) } });
+  assert.ok(result.isolated.some(issue => issue.code === 'V3_EXTRACTOR_SPATIAL_PLACE_IDENTITY_UNRESOLVED'));
+  assert.equal(result.memory.spatialFacts.containments.length, 1);
+  assert.equal(result.memory.spatialFacts.containments[0].parentEntityId, precisionPlace(711, '甲馆').id);
+  assert.equal(result.memory.spatialFacts.positions.length, 1);
+});
+
+test('请求前地点树或父投影整体异常仍保摘要及CSE正常入口，不派地点写入', async () => {
+  const { readFile } = await import('node:fs/promises');
+  for (const projector of ['projectQianchuangSnapshot', 'projectPlaceOwnership']) {
+    const sourceUrl = new URL('../src/v3/memory-runtime.js', import.meta.url);
+    let source = await readFile(sourceUrl, 'utf8');
+    source = source.replace(new RegExp(`\\b${projector}([, }])`, 'u'), `${projector} as originalPlaceProjection$1`);
+    source = source.replace(/from '([^']+)'/gu, (all, name) => name.startsWith('.') ? `from '${new URL(name, sourceUrl).href}'` : all);
+    source += `\nlet armed = false; export const armPlaceFault = () => { armed = true; };\nfunction ${projector}(...args) { if (armed) throw Object.assign(new Error('place projection unavailable'), { code: 'QQJ_PLACE_ALGORITHM_FAILURE' }); return originalPlaceProjection(...args); }\n//# sourceURL=qqj-place-preparation-fault-${projector}.mjs\n`;
+    const injected = await import(`data:text/javascript;base64,${Buffer.from(source).toString('base64')}`);
+    const h = harness({ withPlaces: true, memoryRuntimeFactory: injected.createV3MemoryRuntime,
+      utility: options => ({ jsonData: options.systemPrompt === CSE_SYSTEM_PROMPT ? reviewedCsePacket(options) : { summary: '裴晚生提醒用户带伞。' } }) });
+    await h.runtime.start();
+    const floorId = h.runtime.getState().floors[0].floorId;
+    // Ensure previous-place context has a saved floor to inspect on the second run.
+    await h.runtime.extractFloor(floorId, { analyzeState: false });
+    const beforeRequests = h.calls.length;
+    const beforePlaceWrites = h.backend.calls.filter(call => call[0] === 'put' && call[2] === 'v3-place-workspace').length;
+    injected.armPlaceFault();
+    await h.runtime.prepareCurrent();
+    await h.runtime.extractFloor(floorId, { analyzeState: false });
+    assert.equal(h.calls.length - beforeRequests, 1, projector);
+    assert.equal((await h.store.readReachable({ mode: 'runtime' })).floorMemories.length, 1);
+    assert.equal(h.backend.calls.filter(call => call[0] === 'put' && call[2] === 'v3-place-workspace').length, beforePlaceWrites);
+    await h.runtime.retryStateAnalysis(floorId);
+    assert.equal(h.calls.length - beforeRequests, 2, projector);
+  }
+});
+
+test('地点库故障普通召回在首轮正常准备继续，只隔离地点来源', async () => {
+  let h;
+  const provider = async (identity, { includePlaces = true, allowUnavailablePlaces = false, allowUnavailable = false } = {}) => {
+    if (!includePlaces) return {};
+    try {
+      const value = await h.placeWorkspaceStore.read(identity ?? { chatId: CHAT });
+      return { placeWorkspace: value.data, placeWorkspaceRevision: value.revision };
+    } catch (error) {
+      if (allowUnavailablePlaces || allowUnavailable) return { unavailableSources: ['places'] };
+      throw error;
+    }
+  };
+  h = harness({ withPlaces: true, identityProjectionProvider: provider,
+    initialChat: [user('继续'), ...Array.from({ length: 5 }, (_, index) => [assistant(index === 0 ? '裴晚生提醒你带伞。' : `后来第${index + 1}楼继续走路。`), user(index === 4 ? '他当时说过什么？' : '继续')]).flat()] });
+  await h.runtime.start();
+  await h.runtime.extractFloor(h.runtime.getState().floors[0].floorId, { analyzeState: false });
+  h.backend.setBeforeGet(({ key }) => { if (key === 'v3-place-workspace') throw new Error('place unavailable'); });
+  h.placeWorkspaceStore.invalidate(CHAT);
+  h.context.constants = { promptTypes: { IN_CHAT: 1 }, promptRoles: { SYSTEM: 1 } };
+  h.context.setExtensionPrompt = () => {}; h.context.saveChat = async () => {};
+  const preparations = []; let selections = 0, aborts = 0;
+  const recall = createV3RecallRuntime({ store: h.store, hostAdapter: h.hostAdapter, identityProjectionProvider: provider,
+    prepareMemory: options => { preparations.push(options.allowRefresh); return h.runtime.prepareCurrent(options); },
+    selector: input => { selections += 1; return selectRecall(input); }, now: () => new Date(NOW), pluginVersion: 'place-isolation-test', logger: { warn() {} } });
+  const result = await recall.intercept(h.context.chat, 12000, () => { aborts += 1; }, 'normal');
+  assert.equal(preparations[0], true);
+  assert.equal(result.lastRecall.attemptDiagnostics.length, 1);
+  assert.ok(result.lastRecall.timings.preparationAttempts.every(attempt => attempt.status === 'ready'));
+  assert.equal(selections, 1); assert.equal(aborts, 0);
+  assert.equal(result.lastRecall.status, 'ready');
+  assert.ok(result.lastRecall.injectionText.length > 0);
+});
+
+test('地点候选算法异常局限地点，正常召回首轮保摘要且筛选一次', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const sourceUrl = new URL('../src/v3/recall-selector.js', import.meta.url);
+  let source = await readFile(sourceUrl, 'utf8');
+  const placeFeatureDeclaration = /^function placeFeatureCandidates\([^\n]*\) \{/mu;
+  assert.match(source, placeFeatureDeclaration, '故障注入须命中地点候选函数');
+  source = source.replace(placeFeatureDeclaration, "$& throw Object.assign(new Error('place candidate unavailable'), { code: 'QQJ_PLACE_ALGORITHM_FAILURE' });");
+  source = source.replace(/from '([^']+)'/gu, (all, name) => name.startsWith('.') ? `from '${new URL(name, sourceUrl).href}'` : all);
+  source += '\n//# sourceURL=qqj-place-selection-fault.mjs\n';
+  const injected = await import(`data:text/javascript;base64,${Buffer.from(source).toString('base64')}`);
+  const h = harness({ initialChat: [user('继续'), ...Array.from({ length: 5 }, (_, index) => [assistant(index === 0 ? '裴晚生提醒你带伞。' : `后来第${index + 1}楼继续走路。`), user(index === 4 ? '他当时说过什么？' : '继续')]).flat()] });
+  await h.runtime.start();
+  await h.runtime.extractFloor(h.runtime.getState().floors[0].floorId, { analyzeState: false });
+  h.context.constants = { promptTypes: { IN_CHAT: 1 }, promptRoles: { SYSTEM: 1 } };
+  h.context.setExtensionPrompt = () => {}; h.context.saveChat = async () => {};
+  let selections = 0, aborts = 0;
+  const recall = createV3RecallRuntime({ store: h.store, hostAdapter: h.hostAdapter,
+    prepareMemory: options => h.runtime.prepareCurrent(options), selector: input => { selections += 1; return injected.selectRecall(input); },
+    now: () => new Date(NOW), pluginVersion: 'place-selection-fault-test', logger: { warn() {} } });
+  const result = await recall.intercept(h.context.chat, 12000, () => { aborts += 1; }, 'normal');
+  assert.equal(aborts, 0); assert.equal(selections, 1);
+  assert.equal(result.lastRecall.status, 'ready');
+  assert.ok(result.lastRecall.injectionText.length > 0);
+  assert.ok(result.lastRecall.skipReasons.includes('placeSourceUnavailable'));
+});
+
+test('共享父级算法整体故障时正常摘要分析及非地点召回继续，必需域仍走原验证', async t => {
+  const { cp, mkdtemp, writeFile, rm } = await import('node:fs/promises');
+  const { pathToFileURL } = await import('node:url');
+  const temporary = await mkdtemp(new URL('./.tmp-place-parent-fault-', import.meta.url));
+  t.after(() => rm(temporary, { recursive: true, force: true }));
+  await cp(new URL('../src', import.meta.url), `${temporary}/src`, { recursive: true });
+  const parentUrl = new URL('../src/v3/place-parent.js', import.meta.url).href;
+  await writeFile(`${temporary}/src/v3/place-parent.js`, `import { resolvePlaceParentBatch as original } from '${parentUrl}';
+let armed = false;
+export const armPlaceFault = () => { armed = true; };
+export function resolvePlaceParentBatch(...args) { if (armed) throw Object.assign(new Error('shared place parent unavailable'), { code: 'QQJ_PLACE_ALGORITHM_FAILURE' }); return original(...args); }
+`);
+  const injectedMemory = await import(pathToFileURL(`${temporary}/src/v3/memory-runtime.js`).href);
+  const injectedRecall = await import(pathToFileURL(`${temporary}/src/v3/recall-runtime.js`).href);
+  const injectedParent = await import(pathToFileURL(`${temporary}/src/v3/place-parent.js`).href);
+  const h = harness({ withPlaces: true, memoryRuntimeFactory: injectedMemory.createV3MemoryRuntime,
+    initialChat: [user('继续'), ...Array.from({ length: 5 }, (_, index) => [assistant(index === 0 ? '裴晚生在甲馆客房，甲馆内有客房。' : `后来第${index + 1}楼继续走路。`), user(index === 4 ? '他当时说过什么？' : '继续')]).flat()],
+    utility: options => {
+      if (options.systemPrompt === CSE_SYSTEM_PROMPT) return { jsonData: reviewedCsePacket(options) };
+      const payload = JSON.parse(options.taskMessages[0].content).payload;
+      return { jsonData: { summary: '裴晚生提醒用户带伞。', people: [{ name: '裴晚生' }, { name: '你', role: 'user' }],
+        placePaths: [{ path: [{ name: '甲馆' }, { name: '客房' }], source: 'canonicalContent', sourceFloorKey: payload.sourceFloorKey, exactQuote: payload.canonicalContent }] } };
+    } });
+  await h.runtime.start();
+  const floorId = h.runtime.getState().floors[0].floorId;
+  await h.runtime.extractFloor(floorId, { analyzeState: false });
+  const before = h.calls.length;
+  const oldPlaces = structuredClone((await h.store.readReachable({ mode: 'runtime' })).floorMemories[0].spatialFacts);
+  injectedParent.armPlaceFault();
+  await h.runtime.prepareCurrent();
+  await h.runtime.extractFloor(floorId, { analyzeState: false });
+  assert.equal(h.calls.length - before, 1);
+  assert.deepEqual((await h.store.readReachable({ mode: 'runtime' })).floorMemories[0].spatialFacts, oldPlaces);
+  assert.equal(h.runtime.getQianchuangSnapshot().status, 'error');
+  await h.runtime.retryStateAnalysis(floorId);
+  assert.equal(h.calls.length - before, 2);
+  h.context.constants = { promptTypes: { IN_CHAT: 1 }, promptRoles: { SYSTEM: 1 } };
+  h.context.setExtensionPrompt = () => {}; h.context.saveChat = async () => {};
+  let aborts = 0;
+  const recall = injectedRecall.createV3RecallRuntime({ store: h.store, hostAdapter: h.hostAdapter,
+    prepareMemory: options => h.runtime.prepareCurrent(options), selector: input => selectRecall(input),
+    now: () => new Date(NOW), pluginVersion: 'shared-place-parent-fault', logger: { warn() {} } });
+  const result = await recall.intercept(h.context.chat, 12000, () => { aborts += 1; }, 'normal');
+  assert.equal(aborts, 0); assert.equal(result.lastRecall.status, 'ready');
+  assert.equal(result.lastRecall.attemptDiagnostics.length, 1);
+});
+
+test('地点暂停时USER输入已改的同AI楼不继承旧空间事实', async () => {
+  let h;
+  const provider = async (identity, { includePlaces = true, allowUnavailablePlaces = false } = {}) => {
+    if (!includePlaces) return {};
+    try { const value = await h.placeWorkspaceStore.read(identity ?? { chatId: CHAT }); return { placeWorkspace: value.data, placeWorkspaceRevision: value.revision }; }
+    catch (error) { if (allowUnavailablePlaces) return { unavailableSources: ['places'] }; throw error; }
+  };
+  h = harness({ withPlaces: true, identityProjectionProvider: provider, initialChat: [user('甲馆内有客房。'), assistant('裴晚生提醒你带伞。'), user('稳定')],
+    utility: options => {
+      const payload = JSON.parse(options.taskMessages[0].content).payload;
+      return { jsonData: { summary: '裴晚生提醒用户带伞。', placePaths: [{ path: [{ name: '甲馆' }, { name: '客房' }],
+        source: 'precedingUserInput', sourceFloorKey: payload.sourceFloorKey, sourceSnapshotIndex: 0, exactQuote: payload.precedingUserInput[0].content }] } };
+    } });
+  await h.runtime.start();
+  const floorId = h.runtime.getState().floors[0].floorId;
+  await h.runtime.extractFloor(floorId, { analyzeState: false });
+  const old = (await h.store.readReachable({ mode: 'runtime' })).floorMemories[0];
+  assert.ok(old.spatialFacts.containments.length > 0);
+  h.context.chat[0].mes = '乙馆内有客房。';
+  h.backend.setBeforeGet(({ key }) => { if (key === 'v3-place-workspace') throw new Error('place unavailable'); });
+  h.placeWorkspaceStore.invalidate(CHAT);
+  await h.runtime.extractFloor(floorId, { analyzeState: false });
+  const current = (await h.store.readReachable({ mode: 'runtime' })).floorMemories[0];
+  assert.equal(current.sourceRawFingerprint, old.sourceRawFingerprint);
+  assert.equal(current.sourceUserInputSnapshot.messages[0].content, '乙馆内有客房。');
+  assert.equal(current.spatialFacts, undefined);
+  assert.equal(h.calls.length, 2);
+});
+
+
+test('资料依赖解耦：上一楼CSE自动简介完成时下一楼摘要继续保存并保新简介', async () => {
+  for (const commitPhase of ['模型在途', 'root CAS']) {
+    const firstText = '阿青是北城图书馆管理员。';
+    const secondText = '阿青是药铺学徒，也继续帮林岚找书。';
+    const evidence = quote => [{ quoteSegments: [quote], supports: '稳定身份依据', evidenceMode: 'explicit', sourceMentionKey: null }];
+    let summaryCount = 0;
+    let markSummaryStarted;
+    let releaseSummary;
+    const summaryStarted = new Promise(resolve => { markSummaryStarted = resolve; });
+    const h = harness({
+      initialChat: [assistant(firstText), user('确认一'), assistant(secondText), user('确认二')],
+      utility: options => {
+        const request = JSON.parse(options.taskMessages[0].content);
+        if (request.task !== 'extractFloorSemantics') return { jsonData: reviewedCsePacket(options) };
+        summaryCount += 1;
+        if (summaryCount === 1) return { jsonData: { summary: firstText, people: [{ name: '阿青', presence: 'present',
+          identityBrief: '图书馆工作人员。', identityBriefEvidence: evidence(firstText) }] } };
+        const person = request.payload.knownPeople.find(item => item.displayName === '阿青');
+        assert.ok(person);
+        markSummaryStarted();
+        return new Promise(resolve => { releaseSummary = () => resolve({ jsonData: { summary: secondText,
+          people: [{ name: '阿青', sameAsEntityKey: person.entityKey, aliases: ['青哥'], presence: 'present',
+            identityBrief: '药铺学徒。', identityBriefEvidence: evidence(secondText) }] } }); });
+      },
+    });
+    await h.runtime.start();
+    await h.runtime.extractNext();
+    const [first, second] = h.runtime.getState().floors;
+    const before = await h.store.readReachable({ mode: 'runtime' });
+    const person = buildEntityIdentityDirectory({ entities: before.entities }).find(item => item.displayName === '阿青');
+    assert.equal(person.identityBrief, '图书馆工作人员。');
+    const running = h.runtime.extractFloor(second.floorId, { analyzeState: false });
+    await summaryStarted;
+    const writer = harness({ sharedBackend: h.backend, sharedContext: h.context, now: () => new Date(Date.parse(NOW) + 1000), utility: options => {
+      const request = JSON.parse(options.taskMessages[0].content);
+      assert.notEqual(request.task, 'extractFloorSemantics', '并发修订沿原CSE请求，不追加摘要');
+      const target = request.payload.identityBriefTargets.find(item => item.name === '阿青');
+      return { jsonData: { ...reviewedCsePacket(options), identityBriefUpdates: [{ targetKey: target.key,
+        identityBrief: '北城图书馆管理员。', evidence: [{ source: 'canonicalContent', quote: firstText }] }] } };
+    } });
+    let savedCarrier;
+    let preparedProfile = null;
+    const writeProfile = async () => {
+      await writer.runtime.start();
+      await writer.runtime.retryStateAnalysis(first.floorId);
+      const updated = await writer.store.readReachable({ mode: 'runtime' });
+      const update = buildEntityIdentityDirectory({ entities: updated.entities }).find(item => item.entityId === person.entityId);
+      assert.equal(update.identityBrief, '北城图书馆管理员。', '真实CSE提交一条自动简介carrier');
+      savedCarrier = updated.entities.find(item => item.id === update.identityBriefSource.entityRecordId);
+    };
+    if (commitPhase === 'root CAS') {
+      h.backend.setBeforePut(async ({ key }) => {
+        if (key !== 'v3-root') return;
+        h.backend.setBeforePut(null);
+        preparedProfile = structuredClone([...h.backend.records.values()].map(item => item.data)
+          .find(item => item.recordType === 'entity' && item.firstSeenFloorId === second.floorId && item.identityBrief === '药铺学徒。'));
+        assert.ok(preparedProfile, '先确认带旧简介的不可变candidate已在Phase A耐久');
+        await writeProfile();
+      });
+    } else await writeProfile();
+    releaseSummary();
+    await running;
+    const after = await h.store.readReachable({ mode: 'runtime' });
+    assert.equal(h.runtime.getState().lastExtractorError, null);
+    assert.equal(after.floorMemories.filter(item => item.recordStatus === 'active').length, 2, '并发资料增补不能丢弃下一楼摘要');
+    const directory = buildEntityIdentityDirectory({ entities: after.entities, floorOrder: new Map(after.floors.map((floor, index) => [floor.id, index])) });
+    const current = directory.find(item => item.entityId === person.entityId);
+    assert.equal(current.identityBrief, '北城图书馆管理员。', '迟到旧请求的简介不能替换请求期间已更新的资料');
+    assert.ok(current.aliases.includes('青哥'), '同一返回中合法的新别名仍可累计');
+    assert.deepEqual(after.entities.find(item => item.id === savedCarrier.id), savedCarrier, '当前carrier字节保留');
+    assert.equal(summaryCount, 2, '只用原两次摘要请求');
+    assert.equal(writer.calls.length, 1, '并发资料更新只用原CSE请求');
+    if (preparedProfile) {
+      assert.deepEqual(h.backend.records.get(`chat-${CHAT}/${h.store.recordKey(preparedProfile)}`).data, preparedProfile, '原Phase A孤儿不可被同ID改写');
+      assert.ok(!after.entities.some(entity => entity.id === preparedProfile.id), '重放采用独立别名载体而非旧简介孤儿');
+    }
+  }
+});
+
+
+test('隐藏USER取材：旧手动隐藏与foreign无type隐藏进入新摘要和CSE，旧null档不补写', async () => {
+  for (const kind of ['手动隐藏', 'foreign隐藏']) {
+    const text = '我把备用钥匙放在桌上。';
+    const hidden = { ...user(text), is_system: true, bbs_hidden: true,
+      ...(kind === 'foreign隐藏' ? { extra: { qianqianjieAutoHide: { schemaVersion: 1, chatId: 'ffffffff-ffff-4fff-8fff-ffffffffffff' } } } : {}) };
+    const h = harness({ initialChat: [hidden, assistant('阿青看见桌上的钥匙。'), user('确认这一楼')],
+      utility: options => JSON.parse(options.taskMessages[0].content).task === 'extractFloorSemantics'
+        ? { jsonData: { summary: '阿青看见桌上的钥匙。', people: [{ name: '阿青', presence: 'present' }] } }
+        : { jsonData: reviewedCsePacket(options) } });
+    await h.runtime.start();
+    await h.runtime.extractNext();
+    const graph = await h.store.readReachable({ mode: 'runtime' });
+    const saved = graph.floorMemories[0];
+    assert.deepEqual(saved.sourceUserInputSnapshot?.messages.map(message => message.content), [text], kind);
+    const requests = h.calls.map(call => JSON.parse(call.taskMessages[0].content));
+    assert.deepEqual(requests.find(request => request.task === 'extractFloorSemantics').payload.precedingUserInput.map(message => message.content), [text]);
+    assert.deepEqual(requests.find(request => request.task === 'understandCharacterStateAfterFloor').payload.currentUserInput.messages.map(message => message.content), [text]);
+    const stored = h.backend.records.get(`chat-${CHAT}/${h.store.recordKey(saved)}`);
+    assert.ok(stored);
+    stored.data.sourceUserInputSnapshot = null; // A valid legacy record captured before USER snapshots were available.
+    const cold = harness({ sharedBackend: h.backend, sharedContext: h.context,
+      utility: options => { throw new Error('旧null档冷读不得自动重摘'); } });
+    await cold.runtime.start();
+    await cold.runtime.refreshStatus();
+    const legacy = await cold.store.readReachable({ mode: 'runtime' });
+    assert.equal(legacy.floorMemories[0].id, saved.id);
+    assert.equal(legacy.floorMemories[0].sourceUserInputSnapshot, null);
+    assert.equal(cold.calls.length, 0);
+  }
+});
+
+
+test('资料依赖解耦：legacy简介按原楼层选最新版，无并发修改时接受新简介', async () => {
+  const firstText = '阿青曾登记为图书馆工作人员。';
+  const secondText = '阿青是药铺学徒，也以独立记者身份记录采访。';
+  const evidence = quote => [{ quoteSegments: [quote], supports: '当前稳定身份依据', evidenceMode: 'explicit', sourceMentionKey: null }];
+  const h = harness({ initialChat: [assistant(firstText), user('确认一'), assistant(secondText), user('确认二')],
+    utility: options => {
+      const request = JSON.parse(options.taskMessages[0].content);
+      if (request.task !== 'extractFloorSemantics') return { jsonData: reviewedCsePacket(options) };
+      const isFirst = request.payload.canonicalContent === firstText;
+      return { jsonData: { summary: request.payload.canonicalContent, people: [{ name: '阿青', presence: 'present',
+        identityBrief: isFirst ? '图书馆工作人员。' : '药铺学徒。', identityBriefEvidence: evidence(request.payload.canonicalContent) }] } };
+    } });
+  await h.runtime.start();
+  await h.runtime.extractNext();
+  const second = h.runtime.getState().floors[1];
+  await h.runtime.extractFloor(second.floorId, { analyzeState: false });
+  const graph = await h.store.readReachable({ mode: 'runtime' });
+  const npc = graph.entities.find(entity => entity.displayName === '阿青' && entity.status !== 'merged');
+  for (const entity of graph.entities.filter(entity => entity.id === npc.id || entity.mergedIntoEntityId === npc.id)) {
+    const stored = h.backend.records.get(`chat-${CHAT}/${h.store.recordKey(entity)}`);
+    delete stored.data.identityBriefSource;
+    stored.data.updatedAt = entity.id === npc.id ? '2026-09-02T00:00:20.000Z' : NOW;
+  }
+  let sentBrief;
+  const cold = harness({ sharedBackend: h.backend, sharedContext: h.context, now: () => new Date('2026-09-02T01:00:00.000Z'),
+    utility: options => {
+      const request = JSON.parse(options.taskMessages[0].content);
+      sentBrief = request.payload.knownPeople.find(person => person.displayName === '阿青').identityBrief;
+      return { jsonData: { summary: secondText, people: [{ name: '阿青', presence: 'present', identityBrief: '独立记者。',
+        identityBriefEvidence: evidence(secondText) }] } };
+    } });
+  await cold.runtime.start();
+  await cold.runtime.extractFloor(second.floorId, { analyzeState: false });
+  assert.equal(sentBrief, '药铺学徒。', 'legacy输入依原firstSeen楼序选择，较早记录晚updatedAt也不能倒流');
+  const saved = await cold.store.readReachable({ mode: 'runtime' });
+  const current = buildEntityIdentityDirectory({ entities: saved.entities, floorOrder: new Map(saved.floors.map((floor, index) => [floor.id, index])) });
+  assert.equal(current.find(person => person.entityId === npc.id).identityBrief, '独立记者。', '没有并发资料修改时不误跳过正常简介');
+  assert.equal(cold.runtime.getState().lastExtractorError, null);
+});
+
+
+test('普通临时事项同次摘要停追保事实与原时间，冷读和后续候选留住重要目标及人工选择', async () => {
+  assertQianshiLifecycleGuidance(EXTRACTOR_SYSTEM_PROMPT);
+  const requests = [];
+  const definitions = [
+    { key: 'routine-planned', title: '午后庭院散步', status: 'planned', storyTime: '2026年9月1日 12:00', scheduledTime: '2026年9月1日 午后' },
+    { key: 'routine-running', title: '整理会客茶具', status: 'inProgress', storyTime: '2026年9月1日 12:00' },
+    { key: 'debt', title: '归还借款', status: 'planned', scheduledTime: '2026年10月1日' },
+    { key: 'delivery', title: '交付修订稿', status: 'inProgress' },
+    { key: 'future', title: '月底钟楼会面', status: 'planned', scheduledTime: '2026年9月30日' },
+    { key: 'manual-following', title: '整理花架', status: 'inProgress' },
+    { key: 'important-arrival', title: '队伍抵达研究站', status: 'inProgress' },
+  ];
+  const h = harness({ initialChat: [user('开始。'), assistant('队伍正前往研究站。其余午后安排已经记下，茶具还在整理。'),
+    user('次日来到图书馆。'), assistant('现在是第二天，队伍已在研究站开展例行观测，其他人在图书馆借阅。'),
+    user('继续。'), assistant('管理员说明了馆内借阅规则。'),
+    user('曾经提过午后庭院散步。'), assistant('他们回忆先前的午后庭院散步安排。'),
+    user('今晚重新约定午后庭院散步。'), assistant('他们重新约好午后庭院散步，准备出发。'), user('稳定。')], utility: options => {
+    const request = JSON.parse(options.taskMessages[0].content);
+    assert.equal(request.task, 'extractFloorSemantics'); requests.push(request);
+    assertQianshiLifecycleGuidance(options.systemPrompt);
+    const candidates = new Map(request.payload.qianshiCandidates.map(item => [item.title, item]));
+    const number = requests.length;
+    let events = [];
+    if (number === 1) events = definitions.map(item => ({ ...item, description: item.title, matter: true, following: true }));
+    if (number === 2) events = definitions.slice(0, 2).map(item => ({ ...item,
+      description: '原临时场景已离开，这件日常安排已经没有后续跟进价值。', following: false,
+      links: [{ candidateKey: candidates.get(item.title).key, kind: 'progress' }] }));
+    if (number === 2) events.push({ ...definitions[6], status: 'completed', following: false, description: '队伍已在目的地开展观测，抵达目标已实现。',
+      links: [{ candidateKey: candidates.get(definitions[6].title).key, kind: 'progress' }] });
+    if (number === 4 || number === 5) events = [{ ...definitions[0],
+      description: number === 4 ? '回忆先前的安排。' : '重新作出具体约定。', following: number === 5,
+      links: [{ candidateKey: candidates.get(definitions[0].title).key, kind: number === 4 ? 'context' : 'progress' }] }];
+    return { jsonData: { summary: request.payload.canonicalContent, qianshi: { events, order: [] } } };
+  } });
+  await h.runtime.start();
+  const floors = h.runtime.getState().floors;
+  await h.runtime.extractFloor(floors[0].floorId, { analyzeState: false });
+  const initial = h.runtime.getQianshiSnapshot();
+  const manual = initial.matters.find(item => item.title === '整理花架');
+  await h.runtime.setQianshiMatterFollowing({ matterId: manual.matterId, following: false, expectedFollowing: true });
+  await h.runtime.setQianshiMatterFollowing({ matterId: manual.matterId, following: true, expectedFollowing: false });
+  const delivery = initial.matters.find(item => item.title === '交付修订稿');
+  await h.runtime.setQianshiMatterStatus({ matterId: delivery.matterId, status: 'inProgress', expectedStatus: delivery.status, expectedManualStatus: null });
+  await h.runtime.extractFloor(floors[1].floorId, { analyzeState: false });
+  const stopped = h.runtime.getQianshiSnapshot();
+  for (const definition of definitions.slice(0, 2)) {
+    const matter = stopped.matters.find(item => item.title === definition.title);
+    assert.equal(matter.status, definition.status); assert.equal(matter.following, false);
+    assert.equal(matter.storyTime, definition.storyTime); assert.equal(matter.scheduledTime, definition.scheduledTime ?? null);
+    assert.ok(!stopped.currentProgress.matterIds.includes(matter.matterId));
+    assert.deepEqual(h.runtime.getQianshiRecall({ selectedMatterIds: [matter.matterId], selectedEventIds: [] }).matterIds, []);
+    const original = initial.events.find(item => item.title === definition.title);
+    assert.ok(h.runtime.getQianshiRecall({ selectedEventIds: [original.id], selectedMatterIds: [] }).eventIds.includes(original.id), '原记录可作为历史检索结果读取');
+    assert.equal(original.sourceFloorId, floors[0].floorId);
+    assert.equal(stopped.events.find(item => item.id === matter.currentEventId).sourceFloorId, floors[1].floorId);
+  }
+  assert.equal(stopped.events.length, initial.events.length + 3);
+  assert.equal(stopped.matters.find(item => item.title === '队伍抵达研究站').status, 'completed');
+  assert.equal(stopped.matters.find(item => item.title === '队伍抵达研究站').following, false);
+  assert.equal(stopped.matters.length, initial.matters.length);
+  assert.equal(requests[1].payload.qianshiCandidates.find(item => item.title === '整理花架').tracking, 'following');
+  assert.equal(requests[1].payload.qianshiCandidates.find(item => item.title === '交付修订稿').manualStatus, true);
+  const cold = harness({ sharedBackend: h.backend, sharedContext: h.context, readOnlyLifecycle: true, utility: options => assert.fail('冷读不调模型') });
+  await cold.runtime.start();
+  assert.deepEqual(cold.runtime.getQianshiSnapshot().matters, stopped.matters);
+  assert.deepEqual(cold.runtime.getQianshiSnapshot().currentProgress, stopped.currentProgress);
+  await h.runtime.extractFloor(floors[2].floorId, { analyzeState: false });
+  assert.deepEqual(requests[2].payload.qianshiCandidates.map(item => item.title).sort(), definitions.slice(2, 6).map(item => item.title).sort());
+  for (const title of ['归还借款', '交付修订稿', '月底钟楼会面', '整理花架']) assert.equal(h.runtime.getQianshiSnapshot().matters.find(item => item.title === title).following, true);
+  await h.runtime.extractFloor(floors[3].floorId, { analyzeState: false });
+  assert.equal(h.runtime.getQianshiSnapshot().matters.find(item => item.title === definitions[0].title).following, false, '仅历史提及保持停止跟进');
+  await h.runtime.extractFloor(floors[4].floorId, { analyzeState: false });
+  assert.equal(h.runtime.getQianshiSnapshot().matters.find(item => item.title === definitions[0].title).following, true, '具体新约定允许重开');
+  assert.equal(requests.length, 5, '五楼各走原一次摘要调用');
+});
+
+
+test('千事整理101楼293记录按真实材料批处理，预览次数等于实际且逐楼保真', async t => {
+  let rejudging = false;
+  const requests = [], actualTokenCounts = [], initialChat = [user('开始中性记录')];
+  let extractedFloors = 0;
+  for (let index = 0; index < 101; index += 1) {
+    initialChat.push(assistant(`第${index + 1}次观察。${'中性场景中记录物品位置与工作经过。'.repeat(120)}`), user(`确认${index}`));
+  }
+  const h = harness({ modernAnchors: true, initialChat, utility: options => {
+    const request = JSON.parse(options.taskMessages[0].content);
+    if (!rejudging) {
+      if (request.task !== 'extractFloorSemantics') return { jsonData: reviewedCsePacket(options) };
+      const index = ++extractedFloors;
+      return { jsonData: { summary: '中性观察摘要。'.repeat(30), qianshi: { events: Array.from({ length: index <= 91 ? 3 : 2 }, (_, offset) => ({
+        key: `event-${offset + 1}`, title: `观察${offset + 1}`, description: '原有事实与物品记录。', status: 'occurred', matter: false,
+        storyTime: '2026年8月1日', scheduledTime: null,
+      })), order: [] } } };
+    }
+    requests.push(request);
+    actualTokenCounts.push(estimateRecallTokens(`${BASE_PROCESSING_PROMPT}\n\n${options.systemPrompt}\n${JSON.stringify(request)}`));
+    assert.ok(actualTokenCounts.at(-1) <= 70000);
+    assert.equal(options.maxTokens, 30000);
+    assert.ok(request.floors.length > 0);
+    assert.equal(new Set(request.qianshiCandidates.map(candidate => candidate.key)).size, request.qianshiCandidates.length);
+    assert.equal(new Set(request.qianshiCandidates.map(({ key, ...candidate }) => JSON.stringify(candidate))).size, request.qianshiCandidates.length, '共享候选正文不会按楼重复发送');
+    return { jsonData: { floors: request.floors.map(floor => ({ floorKey: floor.floorKey, qianshi: { events: floor.records.map(record => ({
+      key: record.key, status: 'completed', actionStatus: 'occurred', matter: false,
+    })), order: [] } })) } };
+  } });
+  await h.runtime.start();
+  // 每楼明确建立2/3条记录，总量293，与真实整理规模相同。
+  for (const floor of h.runtime.getState().floors) {
+    await h.runtime.extractFloor(floor.floorId, { analyzeState: false });
+    h.backend.calls.length = 0; h.calls.length = 0;
+  }
+  const before = await h.store.readReachable({ mode: 'runtime' });
+  const oldEvents = before.floorMemories.flatMap(memory => memory.qianshiDelta.events);
+  assert.equal(oldEvents.length, 293);
+  const plan = await h.runtime.prepareQianshiRejudge();
+  assert.equal(plan.totalFloors, 101);
+  assert.ok(plan.apiCalls < 101, JSON.stringify(plan));
+  assert.ok(plan.apiCalls > 1, '中性长材料覆盖跨批流程');
+  assert.ok(plan.batches.every(batch => batch.estimatedInputTokens + batch.reservedInputTokens <= plan.maxInputTokens
+    && batch.estimatedOutputTokens <= plan.maxOutputTokens));
+  rejudging = true;
+  const result = await h.runtime.startQianshiRejudge(plan.planId);
+  assert.equal(result.status, 'completed', JSON.stringify(result));
+  assert.equal(requests.length, plan.historyApiCalls);
+  assert.equal(result.calls, plan.historyApiCalls + result.followup.calls);
+  assert.equal(result.attemptedFloors, 101);
+  assert.equal(requests.flatMap(request => request.floors).length, 101);
+  assert.equal(result.savedCompleteFloors, 101);
+  t.diagnostic(JSON.stringify({ floors: 101, records: 293, batches: plan.apiCalls, batchFloors: plan.batches.map(batch => batch.floorCount),
+    estimatedInputTokens: plan.estimatedInputTokens, actualInputTokens: actualTokenCounts, outputEstimates: plan.batches.map(batch => batch.estimatedOutputTokens) }));
+  const saved = await h.store.readReachable({ mode: 'runtime' });
+  const facts = event => [event.id, event.sourceFloorId, event.title, event.description, event.storyTime, event.scheduledTime];
+  assert.deepEqual(saved.floorMemories.flatMap(memory => memory.qianshiDelta.events).map(facts), oldEvents.map(facts));
+  assert.deepEqual(saved.stateDeltas, before.stateDeltas);
+  assert.deepEqual(saved.floorMemories.map(memory => memory.summary), before.floorMemories.map(memory => memory.summary));
+});
+
+test('千事整理同批三楼按明确事件键接续，跨批读取暂存的新漏记事件及状态', async () => {
+  for (const crossBatch of [false, true]) {
+    let rejudging = false;
+    const requests = [];
+    const h = harness({ initialChat: [user('开始'), assistant('约定归还旧书并寻找遗失钥匙。'), user('继续'),
+      assistant('继续寻找遗失钥匙。'), user('继续'), assistant('已经找到遗失钥匙。'), user('稳定')], utility: options => {
+      const request = JSON.parse(options.taskMessages[0].content);
+      if (!rejudging) return { jsonData: { summary: '各楼独立摘要。', qianshi: { events: [
+        { key: 'old', title: '原记录', description: '原始经过。', status: 'planned', matter: true, storyTime: '2026年8月1日' },
+      ], order: [] } } };
+      requests.push(request);
+      return rejudgeBatchResponse(request, row => {
+        const sequence = Number(row.floorKey.slice(6));
+        const priorKey = crossBatch
+          ? row.qianshiCandidates.find(candidate => candidate.origin?.title === '寻找遗失钥匙')?.key
+          : `floor-${sequence - 1}:record-1`;
+        if (sequence > 1) assert.ok(priorKey, '跨批新漏记事件作为真实候选进入下一批');
+        if (crossBatch && sequence === 3) assert.equal(row.qianshiCandidates.find(candidate => candidate.key === priorKey)?.status, 'inProgress');
+        return { events: [{ key: 'record-1', status: sequence === 3 ? 'completed' : 'inProgress', actionStatus: 'occurred',
+          matter: crossBatch && sequence === 1 ? false : true,
+          ...(sequence > 1 ? { links: [{ candidateKey: priorKey, kind: 'progress' }] } : {}) },
+          ...(crossBatch && sequence === 1 ? [{ key: 'event-1', title: '寻找遗失钥匙', description: '开始寻找遗失钥匙。',
+            status: 'planned', actionStatus: 'planned', matter: true }] : [])], order: [] };
+      });
+    } });
+    await h.runtime.start();
+    for (const floor of h.runtime.getState().floors) await h.runtime.extractFloor(floor.floorId, { analyzeState: false });
+    const plan = await h.runtime.prepareQianshiRejudge(crossBatch ? { maxOutputTokens: 1200 } : {});
+    assert.equal(plan.historyApiCalls, crossBatch ? 3 : 1);
+    rejudging = true;
+    const result = await h.runtime.startQianshiRejudge(plan.planId);
+    assert.equal(result.status, 'completed', JSON.stringify(result));
+    assert.equal(result.calls, plan.historyApiCalls + result.followup.calls);
+    const memories = (await h.store.readReachable({ mode: 'runtime' })).floorMemories;
+    const origin = memories[0].qianshiDelta.events[crossBatch ? 1 : 0];
+    const second = memories[1].qianshiDelta.events[0], third = memories[2].qianshiDelta.events[0];
+    assert.equal(second.matterId, origin.matterId);
+    assert.equal(third.matterId, origin.matterId);
+    assert.deepEqual(second.continuesFromEventIds, [origin.id]);
+    assert.deepEqual(third.continuesFromEventIds, [second.id]);
+    assert.equal(third.status, 'completed');
+    assert.deepEqual(memories.map(memory => memory.qianshiDelta.events[0].sourceFloorId), memories.map(memory => memory.floorId));
+  }
+});
+
+test('千事整理批响应按已知楼局部保存，无法解析保旧待续，取消仍零提交', async () => {
+  let mode = 'summary';
+  const h = harness({ initialChat: [user('开始'), assistant('第一份稳定事实。'), user('继续'), assistant('第二份稳定事实。'), user('稳定')], utility: async options => {
+    const request = JSON.parse(options.taskMessages[0].content);
+    if (mode === 'summary') return { jsonData: { summary: '已有摘要。', qianshi: { events: [
+      { key: 'old', title: '原事实', description: '原始经过。', status: 'occurred', matter: false },
+    ], order: [] } } };
+    const reply = rejudgeBatchResponse(request, row => ({ events: row.records.map(record => ({ key: record.key,
+      status: 'completed', actionStatus: 'occurred', matter: false })), order: [] }));
+    if (mode === 'missing') reply.jsonData.floors.pop();
+    if (mode === 'duplicate') reply.jsonData.floors[1].floorKey = reply.jsonData.floors[0].floorKey;
+    if (mode === 'unknown') reply.jsonData.floors[1].floorKey = 'floor-999';
+    if (mode === 'flat') return { jsonData: { qianshi: reply.jsonData.floors[0].qianshi } };
+    if (mode === 'failure') throw new Error('模拟批请求失败');
+    if (mode === 'cancel') {
+      setTimeout(() => h.runtime.stopQianshiHistory(), 0);
+      await new Promise(resolve => options.signal.addEventListener('abort', resolve, { once: true }));
+    }
+    return reply;
+  } });
+  await h.runtime.start();
+  for (const floor of h.runtime.getState().floors) await h.runtime.extractFloor(floor.floorId, { analyzeState: false });
+  const rootPuts = () => h.backend.calls.filter(call => call[0] === 'put' && call[2] === 'v3-root').length;
+  for (mode of ['missing', 'duplicate', 'unknown', 'flat', 'failure', 'cancel']) {
+    const before = await h.store.readReachable({ mode: 'runtime' }), initialPuts = rootPuts();
+    const plan = await h.runtime.prepareQianshiRejudge();
+    assert.equal(plan.historyApiCalls, 1);
+    const result = await h.runtime.startQianshiRejudge(plan.planId);
+    assert.equal(result.status, mode === 'cancel' ? 'stopped' : 'partial', mode);
+    assert.equal(result.calls, 1);
+    const after = await h.store.readReachable({ mode: 'runtime' });
+    assert.equal(rootPuts(), initialPuts + (mode === 'cancel' ? 0 : 1), mode);
+    if (mode === 'cancel') assert.deepEqual(after.floorMemories, before.floorMemories);
+    else {
+      const healthy = ['missing', 'unknown'].includes(mode) ? 1 : 0;
+      assert.equal(result.savedFloors, healthy, mode); assert.equal(result.failedFloors, 2 - healthy, mode);
+      assert.deepEqual(after.floorMemories.flatMap(memory => memory.qianshiDelta.events.map(event => [event.id, event.title])), before.floorMemories.flatMap(memory => memory.qianshiDelta.events.map(event => [event.id, event.title])));
+    }
+  }
+});
+
+test('千事整理容量边界不漏楼，人工状态跟进和已删事件在批次新图与冷读保留', async () => {
+  let rejudging = false;
+  const h = harness({ initialChat: [user('开始'), assistant('归还旧书与原始杂项。'), user('继续'), assistant('继续归还旧书。'), user('稳定')], utility: options => {
+    const request = JSON.parse(options.taskMessages[0].content);
+    if (!rejudging) return { jsonData: { summary: '人工保护摘要。', qianshi: { events: [
+      { key: 'old', title: '归还旧书', description: '原约定内容。', status: 'planned', matter: true },
+      { key: 'deleted', title: '删除杂项', description: '已删除内容。', status: 'occurred', matter: false },
+    ], order: [] } } };
+    return rejudgeBatchResponse(request, row => {
+      if (row.floorKey === 'floor-1') {
+        assert.equal(row.records[0].manualStatus, true);
+        assert.equal(row.records[0].status, 'completed');
+        assert.equal(row.records[0].tracking, 'unfollowed');
+        assert.equal(row.records[0].following, false);
+        assert.equal(row.records.length, 1, '删除记录不发送给模型');
+      }
+      return { events: row.records.map(record => ({ key: record.key, status: 'inProgress', actionStatus: 'occurred', matter: true,
+        following: true })), order: [] };
+    });
+  } });
+  await h.runtime.start();
+  for (const floor of h.runtime.getState().floors) await h.runtime.extractFloor(floor.floorId, { analyzeState: false });
+  const first = h.runtime.getQianshiSnapshot().events.find(event => event.sourceAssistantSeq === 1 && event.title === '归还旧书');
+  await h.runtime.setQianshiMatterFollowing({ matterId: first.matterId, following: false, expectedFollowing: true });
+  await h.runtime.setQianshiMatterStatus({ matterId: first.matterId, status: 'completed', expectedStatus: 'planned', expectedManualStatus: null });
+  const deleted = h.runtime.getQianshiSnapshot().events.find(event => event.sourceAssistantSeq === 1 && event.title === '删除杂项');
+  await h.runtime.deleteQianshiEvent({ eventId: deleted.id });
+  const before = await h.store.readReachable({ mode: 'runtime' });
+  assert.equal((await h.runtime.prepareQianshiRejudge({ maxInputTokens: 8000 })).status, 'ready', '预留不阻止实际可容纳的小请求');
+  const plan = await h.runtime.prepareQianshiRejudge({ maxOutputTokens: 1500 });
+  assert.equal(plan.totalFloors, 2);
+  assert.equal(plan.batches.reduce((sum, batch) => sum + batch.floorCount, 0), 2);
+  rejudging = true;
+  const result = await h.runtime.startQianshiRejudge(plan.planId);
+  assert.equal(result.status, 'completed', JSON.stringify({ result, request: JSON.parse(h.calls.at(-1).taskMessages[0].content) }));
+  const after = await h.store.readReachable({ mode: 'runtime' });
+  for (const field of ['manualMatterStatusOverrides', 'trackingOverrides', 'deletedEventIds']) assert.deepEqual(after.floorMemories[0].qianshiDelta[field], before.floorMemories[0].qianshiDelta[field]);
+  assert.deepEqual(after.floorMemories[0].qianshiDelta.events.find(event => event.id === deleted.id), before.floorMemories[0].qianshiDelta.events.find(event => event.id === deleted.id));
+  const cold = harness({ sharedBackend: h.backend, sharedContext: h.context, utility: options => assert.fail('冷读不调用模型') });
+  await cold.runtime.start();
+  const matter = cold.runtime.getQianshiSnapshot().matters.find(value => value.matterId === first.matterId);
+  assert.equal(matter.status, 'completed');
+  assert.equal(matter.following, false);
+  assert.equal(cold.runtime.getQianshiSnapshot().events.some(event => event.id === deleted.id), false);
+});
+
+test('千事整理预留服从真实容量，小预算及临界单楼可发送且首批按完整材料装箱', async t => {
+  for (const scenario of [
+    { name: '小材料4k预算', lengths: [20], maxInputTokens: 4000, calls: 1 },
+    { name: '60k单楼接近70k容量', lengths: [60000], maxInputTokens: 70000, calls: 1 },
+    { name: '首批两24k楼合包且后批60k楼按余量预留', lengths: [24000, 24000, 60000], maxInputTokens: 70000, calls: 2 },
+  ]) await t.test(scenario.name, async () => {
+    let rejudging = false;
+    const requests = [], initialChat = [user('开始')];
+    for (const length of scenario.lengths) initialChat.push(assistant('中'.repeat(length)), user('稳定'));
+    const h = harness({ initialChat, utility: options => {
+      if (!rejudging) return { jsonData: { summary: '独立摘要。', qianshi: { events: [
+        { key: 'old', title: '原记录', description: '原事实。', status: 'occurred', matter: false },
+      ], order: [] } } };
+      const request = JSON.parse(options.taskMessages[0].content);
+      requests.push(request);
+      assert.ok(estimateRecallTokens(`${BASE_PROCESSING_PROMPT}\n\n${options.systemPrompt}\n${JSON.stringify(request)}`) <= scenario.maxInputTokens);
+      return rejudgeBatchResponse(request, row => ({ events: row.records.map(record => ({ key: record.key,
+        status: 'occurred', actionStatus: 'occurred', matter: false })), order: [] }));
+    } });
+    await h.runtime.start();
+    for (const floor of h.runtime.getState().floors) await h.runtime.extractFloor(floor.floorId, { analyzeState: false });
+    if (scenario.lengths[0] === 60000) await assert.rejects(h.runtime.prepareQianshiRejudge({ maxInputTokens: 50000 }), error => error.code === 'QIANSHI_REJUDGE_INPUT_BUDGET');
+    const plan = await h.runtime.prepareQianshiRejudge({ maxInputTokens: scenario.maxInputTokens });
+    assert.equal(plan.apiCalls, scenario.calls);
+    assert.equal(plan.batches[0].reservedInputTokens, 0, '首批候选确定，无此前新判结果需要预留');
+    if (scenario.lengths.length === 3) {
+      assert.deepEqual(plan.batches.map(batch => batch.floorCount), [2, 1]);
+      assert.ok(plan.batches[1].reservedInputTokens > 0 && plan.batches[1].reservedInputTokens < 24000);
+      assert.equal(plan.batches[1].estimatedInputTokens + plan.batches[1].reservedInputTokens, scenario.maxInputTokens,
+        '后批临界单楼仍可发送，预留仅使用实际余量');
+    }
+    rejudging = true;
+    const result = await h.runtime.startQianshiRejudge(plan.planId);
+    assert.equal(result.status, 'completed', JSON.stringify(result));
+    assert.equal(result.calls, plan.historyApiCalls + result.followup.calls);
+    assert.equal(requests.length, plan.historyApiCalls);
+    assert.equal(result.savedCompleteFloors, scenario.lengths.length);
+  });
+});
+
+test('千事整理manual DTO沿权威楼序投影，floorMemories重排不改变人工状态或跟进', async () => {
+  const observed = [];
+  for (const reversed of [false, true]) {
+    let rejudging = false;
+    const h = harness({ initialChat: [user('开始'), assistant('约好归还旧书。'), user('继续'), assistant('继续归还旧书。'), user('稳定')],
+      memoryRuntimeFactory: options => createV3MemoryRuntime({ ...options, store: { ...options.store, readRoot: undefined,
+        async readReachable(...args) {
+          const source = await options.store.readReachable(...args);
+          if (!rejudging || source.status !== 'ready') return source;
+          const floorOrder = new Map(source.floors.map((floor, index) => [floor.id, index]));
+          const memories = source.floorMemories.map(memory => {
+            const latest = floorOrder.get(memory.floorId) === 1, matterId = memory.qianshiDelta.events[0].matterId;
+            return { ...memory, qianshiDelta: { ...memory.qianshiDelta,
+              manualMatterStatusOverrides: [{ matterId, status: latest ? 'completed' : 'planned' }],
+              trackingOverrides: [{ matterId, following: !latest }] } };
+          });
+          return { ...source, floorMemories: reversed ? memories.reverse() : memories };
+        },
+      } }), utility: options => {
+        const request = JSON.parse(options.taskMessages[0].content);
+        if (!rejudging) {
+          const candidate = request.payload.qianshiCandidates[0];
+          return { jsonData: { summary: '原摘要。', qianshi: { events: [{ key: 'old', title: '归还旧书', description: '原约定。',
+            status: 'planned', matter: true, ...(candidate ? { links: [{ candidateKey: candidate.key, kind: 'progress' }] } : {}) }], order: [] } } };
+        }
+        observed.push(request.floors.map(floor => floor.records.map(record => ({ manualStatus: record.manualStatus,
+          status: record.status, tracking: record.tracking, following: record.following }))));
+        return rejudgeBatchResponse(request, row => ({ events: row.records.map(record => ({ key: record.key,
+          status: 'planned', actionStatus: 'planned', matter: true,
+          ...(row.floorKey === 'floor-2' ? { links: [{ candidateKey: 'floor-1:record-1', kind: 'progress' }] } : {}) })), order: [] }));
+      } });
+    await h.runtime.start();
+    for (const floor of h.runtime.getState().floors) await h.runtime.extractFloor(floor.floorId, { analyzeState: false });
+    const before = await h.store.readReachable({ mode: 'runtime' });
+    assert.equal(before.floorMemories[0].qianshiDelta.events[0].matterId, before.floorMemories[1].qianshiDelta.events[0].matterId);
+    rejudging = true;
+    const plan = await h.runtime.prepareQianshiRejudge();
+    const result = await h.runtime.startQianshiRejudge(plan.planId);
+    assert.equal(result.status, 'completed', JSON.stringify(result));
+  }
+  assert.deepEqual(observed[1], observed[0]);
+  assert.deepEqual(observed[0], [[{ manualStatus: true, status: 'completed', tracking: 'unfollowed', following: false }],
+    [{ manualStatus: true, status: 'completed', tracking: 'unfollowed', following: false }]]);
+});
+
+test('整理继续模式冷读只重判pending楼，固定原目标，补完后空计划且0与范围仍可完整重判', async () => {
+  let rejudging = false;
+  const requests = [], identity = { chatId: CHAT, hostChatId: 'host-chat', characterLocator: 'character.png', personaLocator: 'persona.png' };
+  const utility = options => {
+    const request = JSON.parse(options.taskMessages[0].content);
+    if (!rejudging) {
+    const candidate = request.payload.qianshiCandidates[0];
+    return { jsonData: { summary: '各楼原摘要。', qianshi: { events: [
+      { key: 'old', title: '原记录', description: '原事实。', status: 'planned', actionStatus: 'planned', matter: true, storyTime: '2026年8月1日',
+        ...(candidate ? { links: [{ candidateKey: candidate.key, kind: 'progress' }] } : {}) },
+      ...(request.payload.canonicalContent.includes('待续') ? [{ key: 'bad', title: '无效旧返回', description: '无效状态。', status: 'invalid' }] : []),
+    ], order: [] } } };
+    }
+    requests.push(request);
+    assert.deepEqual(request.floors.map(floor => floor.floorKey), ['floor-1', 'floor-3']);
+    return rejudgeBatchResponse(request, row => {
+      const candidate = row.qianshiCandidates.find(value => value.latestProgress?.sourceAssistantSeq === 2);
+      if (row.floorKey === 'floor-3') assert.ok(candidate, 'partial后楼可引用未重判完整楼的既有进展');
+      return { events: row.records.map(record => ({ key: record.key, status: 'planned', actionStatus: 'planned', matter: true,
+        ...(candidate ? { links: [{ candidateKey: candidate.key, kind: 'progress' }] } : {}) })), order: [] };
+    });
+  };
+  const seed = harness({ initialChat: [user('开始'), assistant('待续第一楼。'), user('继续'), assistant('完整第二楼。'), user('继续'),
+    assistant('待续第三楼。'), user('稳定')], utility, storeIdentityProvider: () => identity });
+  await seed.runtime.start();
+  for (const floor of seed.runtime.getState().floors) await seed.runtime.extractFloor(floor.floorId, { analyzeState: false });
+  const archived = await seed.store.readReachable({ mode: 'runtime' });
+  const before = { ...archived, floorMemories: archived.floorMemories.map((memory, index) => index === 1 ? memory : { ...memory, qianshiDelta: { ...memory.qianshiDelta, status: 'pending', reason: '请求未完成，原事件保留。' } }) };
+  for (const memory of before.floorMemories) { const key = `chat-${CHAT}/v3-floor-memory-${memory.id}`; seed.backend.records.set(key, { ...seed.backend.records.get(key), data: memory }); }
+  assert.deepEqual(before.floorMemories.map(memory => memory.qianshiDelta.status), ['pending', 'ready', 'pending']);
+  const cold = harness({ sharedBackend: seed.backend, sharedContext: seed.context, utility, storeIdentityProvider: () => identity });
+  await cold.runtime.start();
+  assert.equal(cold.calls.length, 0, '冷读不重跑模型');
+  const only = await cold.runtime.prepareQianshiRejudge({ onlyIncomplete: true });
+  assert.equal(only.totalFloors, 2);
+  assert.equal(only.onlyIncomplete, true);
+  assert.deepEqual(only.floors.map(floor => floor.messageIndex), [1, 5]);
+  const all = await cold.runtime.prepareQianshiRejudge({ fromMessageIndex: 0, toMessageIndex: null });
+  assert.equal(all.totalFloors, 3);
+  assert.notEqual(all.planId, only.planId);
+  const range = await cold.runtime.prepareQianshiRejudge({ fromMessageIndex: 3, toMessageIndex: 3 });
+  assert.equal(range.totalFloors, 1);
+  assert.equal(range.floors[0].messageIndex, 3, '显式范围仍可选已完整楼');
+  const plan = await cold.runtime.prepareQianshiRejudge({ onlyIncomplete: true });
+  const original = { chat: cold.context.chat, chatMetadata: cold.context.chatMetadata, chatId: cold.context.chatId };
+  cold.context.chatId = 'other-host'; cold.context.chatMetadata = { qianqianjie: { schemaVersion: 1, chatId: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb' } };
+  cold.context.chat = [user('前台另一聊'), assistant('其他内容。'), user('稳定')];
+  rejudging = true;
+  const result = await cold.runtime.startQianshiRejudge(plan.planId);
+  assert.equal(result.status, 'completed', JSON.stringify(result));
+  assert.equal(result.calls, plan.historyApiCalls + result.followup.calls);
+  assert.equal(requests.length, plan.historyApiCalls);
+  assert.equal(result.savedCompleteFloors, 2);
+  const after = await seed.store.readReachable({ mode: 'runtime' });
+  const completeFloor = before.floorMemories[1];
+  assert.deepEqual(after.floorMemories.find(memory => memory.floorId === completeFloor.floorId), completeFloor, '完整楼不发给模型且存档不重写');
+  const facts = memory => memory.qianshiDelta.events.map(event => [event.id, event.sourceFloorId, event.title, event.description, event.storyTime]);
+  assert.deepEqual(after.floorMemories.map(facts), before.floorMemories.map(facts));
+  const events = after.floorMemories.map(memory => memory.qianshiDelta.events[0]);
+  assert.deepEqual(events[1].continuesFromEventIds, [events[0].id], '未选完整楼仍引用同一前楼事件ID');
+  assert.deepEqual(events[2].continuesFromEventIds, [events[1].id], '续判后楼保持跨完整楼接续');
+  assert.equal(new Set(events.map(event => event.matterId)).size, 1);
+  assert.equal([...cold.backend.records.keys()].some(key => key.startsWith('chat-bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb/')), false,
+    '前台切聊不会把原目标的整理写到另一聊');
+  Object.assign(cold.context, original);
+  const completed = await cold.runtime.prepareQianshiRejudge({ onlyIncomplete: true });
+  assert.equal(completed.status, completed.followup.apiCalls ? 'ready' : 'empty');
+  assert.equal(completed.totalFloors, 0);
+  assert.equal(completed.historyApiCalls, 0);
+  assert.equal(completed.apiCalls, completed.followup.apiCalls);
+  assert.equal(requests.length, plan.historyApiCalls, '无剩余楼时不自动发历史重判请求');
+});
+
+test('重判范围外提醒origin或完整楼进展冲突仅保旧归线，独立判断与有效状态跟进照常保存', async t => {
+  for (const kind of ['reminder', 'externalProgress', 'sharedWitness']) await t.test(kind, async () => {
+    let rejudging = false, reminderChangedDuringRequest = false, externalReferences = [];
+    const fixtureOptions = { initialChat: kind === 'reminder'
+      ? [user('开始'), assistant('甲事项。'), user('继续'), assistant('乙事项待续。'), user('稳定')]
+      : [user('开始'), assistant('甲事项待续。'), user('继续'), assistant('甲事项完整进展。'), user('继续'), assistant('甲事项待续后续。'), user('稳定')],
+      qianshiExternalReferenceProvider: () => externalReferences, utility: options => {
+        const request = JSON.parse(options.taskMessages[0].content);
+        if (!rejudging) {
+          const text = request.payload.canonicalContent, isTarget = kind === 'reminder' ? text.includes('乙') : text.includes('待续');
+          const candidate = kind !== 'reminder' ? request.payload.qianshiCandidates.find(value => value.title === '甲事项') : null;
+          return { jsonData: { summary: '原摘要。', qianshi: { events: [
+            { key: 'old', title: text.includes('乙') ? '乙事项' : '甲事项', description: '原事项事实。', status: 'inProgress', actionStatus: 'occurred', matter: true, following: true,
+              ...(candidate ? { links: [{ candidateKey: candidate.key, kind: 'progress' }] } : {}) },
+            ...(isTarget ? [{ key: 'independent', title: '独立记录', description: '独立事实。', status: 'occurred', actionStatus: 'occurred', matter: false },
+              { key: 'bad', title: '无效返回', description: '旧未通过项。', status: 'invalid' }] : []),
+          ], order: [] } } };
+        }
+        if (reminderChangedDuringRequest) externalReferences = externalReferences.map(reference => ({ ...reference, id: 'changed-outside-reminder' }));
+        return rejudgeBatchResponse(request, row => {
+          const candidate = kind === 'reminder' ? row.qianshiCandidates.find(value => value.title === '甲事项')
+            : kind === 'sharedWitness' ? row.qianshiCandidates.find(value => value.latestProgress?.sourceAssistantSeq === 2) : null;
+          return { events: row.records.map(record => ({ key: record.key, status: 'completed', actionStatus: 'completed', following: false,
+            matter: record.key === 'record-1' && kind === 'reminder' || kind === 'sharedWitness' && row.floorKey === 'floor-3' && record.key === 'record-1',
+            ...(record.key === 'record-1' && candidate ? { links: [{ candidateKey: candidate.key, kind: 'progress' }] } : {}) })), order: [] };
+        });
+      } };
+    let h = harness(fixtureOptions);
+    await h.runtime.start();
+    for (const floor of h.runtime.getState().floors) await h.runtime.extractFloor(floor.floorId, { analyzeState: false });
+    const before = await h.store.readReachable({ mode: 'runtime' });
+    for (const memory of before.floorMemories.filter(memory => memory.qianshiDelta.status === 'partial')) {
+      const key = `chat-${CHAT}/v3-floor-memory-${memory.id}`;
+      h.backend.records.set(key, { ...h.backend.records.get(key), data: { ...memory, qianshiDelta: { ...memory.qianshiDelta, status: 'pending', reason: '本次请求未完成，原值保留。' } } });
+    }
+    const seed = h;
+    h = harness({ ...fixtureOptions, sharedBackend: seed.backend, sharedContext: seed.context }); await h.runtime.start();
+    const targetIndex = kind === 'reminder' ? 1 : 0, old = before.floorMemories[targetIndex].qianshiDelta.events[0];
+    if (kind === 'reminder') externalReferences = [{ id: 'outside-reminder', qianshiRef: { matterId: old.matterId, originEventId: old.id } }];
+    const plan = await h.runtime.prepareQianshiRejudge({ onlyIncomplete: true });
+    rejudging = true;
+    assert.equal(plan.totalFloors, kind === 'reminder' ? 1 : 2);
+    const result = await h.runtime.startQianshiRejudge(plan.planId);
+    assert.equal(result.status, 'completed', JSON.stringify(result));
+    assert.equal(result.commitStatus, 'saved');
+    assert.equal(result.calls, plan.historyApiCalls + result.followup.calls);
+    const after = await h.store.readReachable({ mode: 'runtime' });
+    const retained = after.floorMemories.find(memory => memory.floorId === before.floorMemories[targetIndex].floorId).qianshiDelta.events[0];
+    assert.deepEqual([retained.matterId, retained.updatesMatter, retained.continuesFromEventIds], [old.matterId, old.updatesMatter, old.continuesFromEventIds]);
+    assert.equal(retained.status, 'completed'); assert.equal(retained.following, false, '结构保留不吞有效状态和跟进判断');
+    assert.match(result.outcomes.find(row => row.floorId === retained.sourceFloorId).message, /归线.*沿用原值/u);
+    const fullIndex = kind === 'reminder' ? 0 : 1;
+    assert.deepEqual(after.floorMemories.find(memory => memory.floorId === before.floorMemories[fullIndex].floorId), before.floorMemories[fullIndex]);
+    assert.ok(after.floorMemories.flatMap(memory => memory.qianshiDelta.events).filter(event => event.title === '独立记录').every(event => event.status === 'completed'));
+    const graph = projectQianshiGraph(after);
+    assert.deepEqual(graph.diagnostics.danglingRelationIds, []);
+    if (kind === 'reminder') assert.ok(graph.matters.some(matter => matter.matterId === old.matterId && matter.origin.eventId === old.id));
+    else assert.ok(before.floorMemories[1].qianshiDelta.relations.filter(relation => relation.type === 'progress')
+      .every(relation => graph.relations.some(value => value.id === relation.id)), '未选完整楼有效进展关系保持');
+    if (kind === 'reminder') {
+      const pending = await h.runtime.prepareQianshiRejudge({ fromMessageIndex: before.floors[targetIndex].hostLocator.messageIndex, toMessageIndex: before.floors[targetIndex].hostLocator.messageIndex });
+      reminderChangedDuringRequest = true;
+      const retained = await h.runtime.startQianshiRejudge(pending.planId);
+      assert.equal(retained.status, 'completed', JSON.stringify(retained));
+      const current = await h.store.readReachable({ mode: 'runtime' });
+      assert.equal(current.rootRevision, after.rootRevision + 1, '提醒身份变化局部保原归线，健康判断仍一次提交');
+      assert.ok(projectQianshiGraph(current).matters.some(matter => matter.matterId === old.matterId && matter.origin.eventId === old.id));
+    }
+  });
+});
+
+test('重判24楼63旧记录空events保旧结束，显式再审旧判断表完整回填且预算同派发', async () => {
+  let mode = 'seed', extracted = 0, currentPlan;
+  const requests = [], initialChat = [user('开始')];
+  for (let index = 0; index < 24; index += 1) initialChat.push(assistant(`中性原始记录${index + 1}。`), user(`稳定${index}`));
+  const h = harness({ initialChat, utility: options => {
+    const request = JSON.parse(options.taskMessages[0].content);
+    if (mode === 'seed') {
+      extracted += 1;
+      return { jsonData: { summary: '中性摘要。', qianshi: { events: Array.from({ length: extracted <= 15 ? 3 : 2 }, (_, index) => ({ key: `old-${index + 1}`,
+        title: `记录${index + 1}`, description: '原事实。', status: 'occurred', actionStatus: 'occurred', matter: false })), order: [] } } };
+    }
+    requests.push(request);
+    assert.equal(options.jsonSchema, undefined, '不强制供应商原生schema');
+    if (mode === 'empty') return { jsonData: { floors: request.floors.map(floor => ({ floorKey: floor.floorKey, qianshi: { events: [], order: [{ before: 'record-1', after: 'record-2', certainty: 'explicit' }] } })) } };
+    assert.match(options.systemPrompt, /recordDecisions.*record-1.*status.*actionStatus.*matter/u);
+    for (const floor of request.floors) assert.deepEqual(floor.requiredRecordKeys, floor.records.map(record => record.key));
+    const actual = estimateRecallTokens(`${BASE_PROCESSING_PROMPT}\n\n${options.systemPrompt}\n${JSON.stringify(request)}`);
+    assert.equal(actual, currentPlan.batches[0].estimatedInputTokens, '判断表材料由预览和派发同一构建器计算');
+    return { jsonData: { floors: request.floors.map((floor, index) => ({ floorKey: floor.floorKey, qianshi: {
+      recordDecisions: floor.requiredRecordKeys.map(key => ({ key, status: 'occurred', actionStatus: 'occurred', matter: false, links: [] })),
+      ...(index === 0 ? { newEvents: [{ key: 'event-1', title: '漏记事实', description: '同楼原文支持的新事实。', status: 'occurred', actionStatus: 'occurred', matter: false }] } : {}), order: [],
+    } })) } };
+  } });
+  await h.runtime.start();
+  for (const floor of h.runtime.getState().floors) await h.runtime.extractFloor(floor.floorId, { analyzeState: false });
+  const before = await h.store.readReachable({ mode: 'runtime' });
+  assert.equal(before.floorMemories.flatMap(memory => memory.qianshiDelta.events).length, 63);
+  mode = 'empty'; currentPlan = await h.runtime.prepareQianshiRejudge();
+  const empty = await h.runtime.startQianshiRejudge(currentPlan.planId);
+  assert.equal(empty.status, 'completed'); assert.equal(empty.savedCompleteFloors, 0); assert.equal(empty.savedFloors, 24); assert.equal(empty.savedPartialFloors, 24, '质量partial仍记录，但可用保旧结果结束处理');
+  const retained = await h.store.readReachable({ mode: 'runtime' });
+  assert.deepEqual(retained.floorMemories.map(memory => memory.qianshiDelta.events), before.floorMemories.map(memory => memory.qianshiDelta.events));
+  const noAutomaticRepeat = await h.runtime.prepareQianshiRejudge({ onlyIncomplete: true });
+  assert.equal(noAutomaticRepeat.totalFloors, 0); assert.equal(noAutomaticRepeat.apiCalls, 0, '可用保旧结果不强制再付费');
+  mode = 'decisions'; currentPlan = await h.runtime.prepareQianshiRejudge();
+  assert.equal(currentPlan.apiCalls, 1);
+  const complete = await h.runtime.startQianshiRejudge(currentPlan.planId);
+  assert.equal(complete.status, 'completed', JSON.stringify(complete));
+  assert.equal(complete.outcomes.length, 24); assert.equal(complete.savedPartialFloors, 0); assert.equal(complete.calls, 1);
+  const after = await h.store.readReachable({ mode: 'runtime' });
+  const oldMemoryIds = new Map(retained.floorMemories.map(memory => [memory.floorId, memory.id]));
+  const changedFloors = after.floorMemories.filter(memory => oldMemoryIds.get(memory.floorId) !== memory.id).length;
+  assert.equal(complete.savedCompleteFloors, changedFloors, '保存数只统计实际变更的楼，未变旧楼不重复写');
+  assert.ok(changedFloors > 0, '合法漏记事实确实发布新记录');
+  const oldIds = new Set(before.floorMemories.flatMap(memory => memory.qianshiDelta.events.map(event => event.id)));
+  const facts = event => [event.id, event.sourceFloorId, event.title, event.description, event.people, event.object, event.storyTime, event.scheduledTime];
+  assert.deepEqual(after.floorMemories.flatMap(memory => memory.qianshiDelta.events).filter(event => oldIds.has(event.id)).map(facts), before.floorMemories.flatMap(memory => memory.qianshiDelta.events).map(facts));
+  assert.equal(after.floorMemories.flatMap(memory => memory.qianshiDelta.events).length, 64);
+});
+
+test('重判分表的未知重复旧键及newEvents冒充旧record不能伪报完整，合法漏记仍保留', async () => {
+  let mode = 'seed';
+  const h = harness({ initialChat: [user('开始'), assistant('两条中性原事实。'), user('稳定')], utility: options => {
+    const request = JSON.parse(options.taskMessages[0].content);
+    if (mode === 'seed') return { jsonData: { summary: '原摘要。', qianshi: { events: [1, 2].map(index => ({ key: `old-${index}`, title: `原记录${index}`,
+      description: '原事实。', status: 'occurred', actionStatus: 'occurred', matter: false })), order: [] } } };
+    const first = { key: 'record-1', status: 'completed', actionStatus: 'completed', matter: false, links: [] };
+    const decisions = mode === 'duplicate' ? [first, { ...first }] : mode === 'unknown' ? [first, { ...first, key: 'record-999' }] : [first];
+    return { jsonData: { floors: request.floors.map(floor => ({ floorKey: floor.floorKey, qianshi: { recordDecisions: decisions,
+      ...(mode === 'impersonation' || mode === 'missing' ? { newEvents: [{ key: mode === 'impersonation' ? 'record-2' : 'event-1',
+        title: '新事实', description: '原文支持的补充。', status: 'occurred', actionStatus: 'occurred', matter: false }] } : {}), order: [] } })) } };
+  } });
+  await h.runtime.start(); await h.runtime.extractFloor(h.runtime.getState().floors[0].floorId, { analyzeState: false });
+  const original = (await h.store.readReachable({ mode: 'runtime' })).floorMemories[0].qianshiDelta.events;
+  for (mode of ['duplicate', 'unknown', 'impersonation', 'missing']) {
+    const plan = await h.runtime.prepareQianshiRejudge();
+    const result = await h.runtime.startQianshiRejudge(plan.planId);
+    assert.equal(result.status, 'completed', JSON.stringify({ mode, result }));
+    const events = (await h.store.readReachable({ mode: 'runtime' })).floorMemories[0].qianshiDelta.events;
+    assert.equal(events.length, mode === 'missing' ? 3 : 2, mode);
+    assert.deepEqual(events.find(event => event.id === original[1].id), original[1], '旧record-2缺审阅时按原值保留');
+    assert.equal(events.find(event => event.id === original[0].id).status, 'completed', '有效独立旧判断照常保存');
+  }
+});
+
+test('重判只对允许且已绑定的更早前缀做等价归一化，未知和未来context仍保旧partial', async () => {
+  let rejudging = false;
+  const h = harness({ initialChat: [user('开始'), assistant('先约好归还旧书。'), user('继续'), assistant('再处理旧书。'), user('继续'), assistant('中性旁观记录。'), user('稳定')], utility: options => {
+    const request = JSON.parse(options.taskMessages[0].content);
+    if (!rejudging) return { jsonData: { summary: '原摘要。', qianshi: { events: [{ key: 'old', title: '原记录', description: '原事实。',
+      status: 'planned', actionStatus: 'planned', matter: true }], order: [] } } };
+    return { jsonData: { floors: request.floors.map((floor, index) => ({ floorKey: floor.floorKey, qianshi: { recordDecisions: [{ key: 'record-1',
+      status: 'planned', actionStatus: 'planned', matter: true,
+      links: index === 1 ? [{ candidateKey: '更早floor-1:record-1', kind: 'progress' }]
+        : index === 2 ? [{ candidateKey: '更早floor-3:record-1', kind: 'context' }] : [] }],
+      ...(index === 1 ? { newEvents: [{ key: 'event-1', title: '独立事实', description: '有据的新事实。', status: 'occurred', actionStatus: 'occurred', matter: false,
+        links: [{ candidateKey: '更早floor-1:record-1', kind: 'context' }] }],
+        order: [{ before: '更早floor-1:record-1', after: 'event-1', certainty: 'explicit' }] } : { order: [] }) } })) } };
+  } });
+  await h.runtime.start(); for (const floor of h.runtime.getState().floors) await h.runtime.extractFloor(floor.floorId, { analyzeState: false });
+  const before = await h.store.readReachable({ mode: 'runtime' });
+  const plan = await h.runtime.prepareQianshiRejudge(); rejudging = true;
+  const result = await h.runtime.startQianshiRejudge(plan.planId);
+  assert.equal(result.status, 'completed', JSON.stringify(result));
+  assert.deepEqual(result.outcomes.map(outcome => outcome.status), ['saved-complete', 'saved-complete', 'saved-partial']);
+  const after = await h.store.readReachable({ mode: 'runtime' });
+  assert.equal(after.floorMemories[1].qianshiDelta.events[0].matterId, after.floorMemories[0].qianshiDelta.events[0].matterId);
+  assert.ok(after.floorMemories[1].qianshiDelta.relations.some(relation => relation.type === 'before'));
+  assert.deepEqual(after.floorMemories[2].qianshiDelta.events, before.floorMemories[2].qianshiDelta.events, '当前/未来楼引用即使带context也按原条保留');
+});
+
+test('重判旧events共享池已知早期context不受相关度子表限制，事实保留且状态接收', async () => {
+  let rejudging = false;
+  const h = harness({ initialChat: [user('开始'), assistant('灯塔。'), user('继续'), assistant('苹果。'), user('继续'), assistant('灯塔。'), user('稳定')], utility: options => {
+    const request = JSON.parse(options.taskMessages[0].content);
+    if (!rejudging) return { jsonData: { summary: '原摘要。', qianshi: { events: [{ key: 'old', title: request.payload.canonicalContent.includes('灯塔') ? '灯塔事实' : '普通事实',
+      description: request.payload.canonicalContent, status: 'occurred', actionStatus: 'occurred', matter: false }], order: [] } } };
+    const restricted = request.qianshiCandidates.find(candidate => !request.floors[0].qianshiCandidateKeys.includes(candidate.key));
+    assert.ok(restricted, '共享池有后楼可用但本楼不允许的候选');
+    return rejudgeBatchResponse(request, row => ({ events: row.records.map(record => ({ key: record.key,
+      status: 'completed', actionStatus: 'completed', matter: false,
+      ...(row.floorKey === 'floor-2' ? { links: [{ candidateKey: restricted.key, kind: 'context' }] } : {}) })), order: [] }));
+  } });
+  await h.runtime.start(); for (const floor of h.runtime.getState().floors) await h.runtime.extractFloor(floor.floorId, { analyzeState: false });
+  const before = await h.store.readReachable({ mode: 'runtime' });
+  const plan = await h.runtime.prepareQianshiRejudge({ fromMessageIndex: 3, toMessageIndex: 5 }); rejudging = true;
+  const result = await h.runtime.startQianshiRejudge(plan.planId);
+  assert.equal(result.status, 'completed', JSON.stringify(result));
+  assert.deepEqual(result.outcomes.map(outcome => outcome.status), ['saved-complete', 'saved-complete']);
+  const after = await h.store.readReachable({ mode: 'runtime' });
+  assert.equal(after.floorMemories[1].qianshiDelta.events[0].description, before.floorMemories[1].qianshiDelta.events[0].description);
+  assert.equal(after.floorMemories[1].qianshiDelta.events[0].status, 'completed');
+  assert.equal(after.floorMemories[2].qianshiDelta.events[0].status, 'completed');
+});
+
+test('受范围外完整楼引用的非origin进展明确keepLine可完成，状态跟进更新且再次继续0API', async () => {
+  let rejudging = false;
+  const fixtureOptions = { initialChat: [user('开始'), assistant('甲事项起点。'), user('继续'), assistant('甲事项待续进展。'), user('继续'), assistant('甲事项完整后续。'), user('稳定')], utility: options => {
+    const request = JSON.parse(options.taskMessages[0].content);
+    if (!rejudging) {
+      const candidate = request.payload.qianshiCandidates[0];
+      return { jsonData: { summary: '原摘要。', qianshi: { events: [{ key: 'old', title: '甲事项', description: '原进展事实。', status: 'inProgress', actionStatus: 'occurred', matter: true, following: true,
+        ...(candidate ? { links: [{ candidateKey: candidate.key, kind: 'progress' }] } : {}) },
+        ...(request.payload.canonicalContent.includes('待续') ? [{ key: 'bad', title: '旧未通过项', description: '旧无效返回。', status: 'invalid' }] : [])], order: [] } } };
+    }
+    assert.equal(request.floors.length, 1);
+    const floor = request.floors[0];
+    assert.equal(floor.floorKey, 'floor-2'); assert.equal(floor.records[0].preserveLine, true);
+    return { jsonData: { floors: [{ floorKey: floor.floorKey, qianshi: { recordDecisions: [{ key: 'record-1', keepLine: true,
+      status: 'completed', actionStatus: 'completed', following: false }] } }] } };
+  } };
+  let h = harness(fixtureOptions);
+  await h.runtime.start(); for (const floor of h.runtime.getState().floors) await h.runtime.extractFloor(floor.floorId, { analyzeState: false });
+  const before = await h.store.readReachable({ mode: 'runtime' }), old = before.floorMemories[1].qianshiDelta.events[0];
+  assert.notEqual(projectQianshiGraph(before).matters[0].origin.eventId, old.id);
+  const pending = h.backend.records.get(`chat-${CHAT}/v3-floor-memory-${before.floorMemories[1].id}`);
+  pending.data.qianshiDelta.status = 'pending'; pending.data.qianshiDelta.reason = '原请求尚未完成，旧记录保留。';
+  const seed = h; h = harness({ ...fixtureOptions, sharedBackend: seed.backend, sharedContext: seed.context }); await h.runtime.start();
+  const plan = await h.runtime.prepareQianshiRejudge({ onlyIncomplete: true }); rejudging = true;
+  const result = await h.runtime.startQianshiRejudge(plan.planId);
+  assert.equal(result.status, 'completed', JSON.stringify(result)); assert.equal(result.savedCompleteFloors, 1);
+  const after = await h.store.readReachable({ mode: 'runtime' }), saved = after.floorMemories[1].qianshiDelta.events[0];
+  assert.deepEqual([saved.id, saved.matterId, saved.updatesMatter, saved.continuesFromEventIds], [old.id, old.matterId, old.updatesMatter, old.continuesFromEventIds]);
+  assert.equal(saved.status, 'completed'); assert.equal(saved.following, false);
+  assert.equal(Object.hasOwn(saved, 'keepLine'), false, 'keepLine不进入存档schema');
+  assert.deepEqual(after.floorMemories[0], before.floorMemories[0]); assert.deepEqual(after.floorMemories[2], before.floorMemories[2]);
+  assert.deepEqual(projectQianshiGraph(after).diagnostics.danglingRelationIds, []);
+  const again = await h.runtime.prepareQianshiRejudge({ onlyIncomplete: true });
+  assert.equal(again.totalFloors, 0); assert.equal(again.historyApiCalls, 0); assert.equal(again.followup.apiCalls, 1);
+});
+
+test('重判未来楼前缀不能归一成可用候选，旧条目坏context仍partial保原值', async () => {
+  let rejudging = false;
+  const h = harness({ initialChat: [user('开始'), assistant('中性旧记录。'), user('稳定')], utility: options => {
+    if (!rejudging) return { jsonData: { summary: '原摘要。', qianshi: { events: [{ key: 'old', title: '原记录', description: '原事实。', status: 'planned', actionStatus: 'planned', matter: true }], order: [] } } };
+    const request = JSON.parse(options.taskMessages[0].content);
+    return { jsonData: { floors: request.floors.map(floor => ({ floorKey: floor.floorKey, qianshi: { recordDecisions: [{ key: 'record-1', status: 'completed', actionStatus: 'completed', matter: false,
+      links: [{ candidateKey: '更早floor-99:record-1', kind: 'context' }] }] } })) } };
+  } });
+  await h.runtime.start(); await h.runtime.extractFloor(h.runtime.getState().floors[0].floorId, { analyzeState: false });
+  const before = (await h.store.readReachable({ mode: 'runtime' })).floorMemories[0].qianshiDelta.events;
+  const plan = await h.runtime.prepareQianshiRejudge(); rejudging = true;
+  const result = await h.runtime.startQianshiRejudge(plan.planId);
+  assert.equal(result.status, 'completed', JSON.stringify(result));
+  assert.deepEqual((await h.store.readReachable({ mode: 'runtime' })).floorMemories[0].qianshiDelta.events, before);
+});
+
+test('重判完整旧判断中的未知order候选仍标partial，已通过的旧状态照常保存', async () => {
+  let rejudging = false;
+  const h = harness({ initialChat: [user('开始'), assistant('中性旧记录。'), user('稳定')], utility: options => {
+    if (!rejudging) return { jsonData: { summary: '原摘要。', qianshi: { events: [{ key: 'old', title: '原记录', description: '原事实。', status: 'occurred', actionStatus: 'occurred', matter: false }], order: [] } } };
+    const request = JSON.parse(options.taskMessages[0].content);
+    return { jsonData: { floors: request.floors.map(floor => ({ floorKey: floor.floorKey, qianshi: { recordDecisions: [{ key: 'record-1', status: 'completed', actionStatus: 'completed', matter: false }],
+      order: [{ before: '更早floor-99:record-1', after: 'record-1', certainty: 'explicit' }] } })) } };
+  } });
+  await h.runtime.start(); await h.runtime.extractFloor(h.runtime.getState().floors[0].floorId, { analyzeState: false });
+  const plan = await h.runtime.prepareQianshiRejudge(); rejudging = true;
+  const result = await h.runtime.startQianshiRejudge(plan.planId);
+  assert.equal(result.status, 'completed', JSON.stringify(result));
+  const delta = (await h.store.readReachable({ mode: 'runtime' })).floorMemories[0].qianshiDelta;
+  assert.equal(delta.events[0].status, 'completed'); assert.deepEqual(delta.relations, []);
+});
+
+test('整理n加收尾一次确认计划，零历史仍全局复核并在截止楼追加progress保早期回放', async () => {
+  const reviews = [];
+  const h = harness({ initialChat: [user('先约好归还'), assistant('约好归还旧书。'), user('后来已结束该场景'), assistant('当前转入新场景，借款下周偿还。'), user('稳定')],
+    todoReview: request => {
+      reviews.push(request);
+      assert.equal(request.timeline.length, 2, '全部摘要都进入全局材料');
+      assert.ok(request.users.some(row => row.content.includes('后来已结束')));
+      assert.equal(Object.hasOwn(request, 'source'), false);
+      return { jsonData: { decisions: request.matters.map(matter => ({ key: matter.key, status: matter.status,
+        following: matter.records.some(row => row.title === '归还旧书') ? false : true,
+        reason: matter.records.some(row => row.title === '归还旧书') ? '截至本楼，临时场景已结束，无独立未决后果。' : '下周约定仍待履行。', evidenceFloorKeys: ['floor-2'] })) } };
+    }, utility: options => {
+      const request = JSON.parse(options.taskMessages[0].content);
+      return { jsonData: { summary: request.payload.canonicalContent, qianshi: { events: [{ key: 'old',
+        title: request.payload.canonicalContent.includes('旧书') ? '归还旧书' : '偿还借款', description: '原约定事实。',
+        status: 'planned', actionStatus: 'planned', following: true, matter: true, storyTime: '2026年8月1日', scheduledTime: '2026年8月8日' }], order: [] } } };
+    } });
+  await h.runtime.start();
+  for (const floor of h.runtime.getState().floors) await h.runtime.extractFloor(floor.floorId, { analyzeState: false });
+  const before = await h.store.readReachable({ mode: 'runtime' });
+  const plan = await h.runtime.prepareQianshiRejudge({ onlyIncomplete: true });
+  assert.equal(plan.status, 'ready', '历史空时尾审可启动');
+  assert.equal(plan.totalFloors, 0);
+  assert.equal(plan.historyApiCalls, 0);
+  assert.equal(plan.followup.apiCalls, 1);
+  assert.equal(plan.apiCalls, 1);
+  const result = await h.runtime.startQianshiRejudge(plan.planId);
+  assert.equal(result.status, 'completed', JSON.stringify(result));
+  assert.equal(result.commitStatus, 'saved');
+  assert.equal(result.calls, plan.historyApiCalls + result.followup.calls);
+  assert.deepEqual([result.followup.evaluated, result.followup.stopped, result.followup.continued, result.followup.missing], [2, 1, 1, 0]);
+  const after = await h.store.readReachable({ mode: 'runtime' });
+  assert.deepEqual(after.floorMemories[0], before.floorMemories[0], '不回写早期楼');
+  const last = after.floorMemories.at(-1), oldLast = before.floorMemories.at(-1);
+  assert.deepEqual(last.qianshiDelta.events.slice(0, oldLast.qianshiDelta.events.length), oldLast.qianshiDelta.events);
+  const progress = last.qianshiDelta.events.at(-1), origin = before.floorMemories[0].qianshiDelta.events[0];
+  assert.equal(progress.matterId, origin.matterId);
+  assert.equal(progress.sourceFloorId, before.floors.at(-1).id);
+  assert.deepEqual(progress.continuesFromEventIds, [origin.id]);
+  assert.equal(progress.status, 'planned', '停追不伪造完成');
+  assert.match(progress.description, /跟进复核/u);
+  assert.equal(progress.storyTime, origin.storyTime);
+  assert.equal(progress.scheduledTime, origin.scheduledTime);
+  const graph = projectQianshiGraph(after);
+  assert.equal(graph.matters.find(matter => matter.matterId === origin.matterId).following, false);
+  const prefix = projectQianshiGraph({ ...after, floors: after.floors.slice(0, 1), floorMemories: after.floorMemories.slice(0, 1) });
+  assert.equal(prefix.matters[0].following, true, '回放截止楼以前自然移除晚期判断');
+  const again = await h.runtime.prepareQianshiRejudge({ onlyIncomplete: true });
+  const againResult = await h.runtime.startQianshiRejudge(again.planId);
+  assert.equal(againResult.status, 'completed');
+  assert.equal(againResult.followup.appended, 0);
+  assert.equal((await h.store.readReachable({ mode: 'runtime' })).rootRevision, after.rootRevision, '无变化不空写');
+  assert.equal(reviews.length, 2);
+});
+
+async function prepareFollowingFixture({ review, historyResult, count = 2, summaryLength = 0, userLength = 0, external = () => [] } = {}) {
+  let rejudging = false;
+  const chat = [];
+  for (let index = 0; index < count; index += 1) chat.push(user(`USER材料${index}${'用'.repeat(userLength)}`), assistant(`中性事项${index}。`));
+  chat.push(user('稳定'));
+  const h = harness({ initialChat: chat, qianshiExternalReferenceProvider: external,
+    todoReview: review,
+    utility: options => {
+      const request = JSON.parse(options.taskMessages[0].content);
+      if (rejudging) return rejudgeBatchResponse(request, row => historyResult?.(row) ?? ({ recordDecisions: row.records.map(record => ({
+        key: record.key, status: 'planned', actionStatus: 'planned', following: true, matter: true, links: [] })) }));
+      return { jsonData: { summary: `摘要${request.payload.canonicalContent}${'材料。'.repeat(summaryLength)}`, qianshi: { events: [
+        { key: 'original', title: request.payload.canonicalContent, description: '保留原事实。', status: 'planned', matter: true, following: true },
+        { key: 'bad', title: '无效项', description: '触发历史partial。', status: 'invalid' },
+      ], order: [] } } };
+    } });
+  await h.runtime.start();
+  for (const floor of h.runtime.getState().floors) await h.runtime.extractFloor(floor.floorId, { analyzeState: false });
+  rejudging = true;
+  return h;
+}
+
+test('短档同笔千事在最终暂存输入和端点相同时省掉尾审，漏答只单补尾审，变更另读新图', async t => {
+  for (const mode of ['same', 'missing', 'changed']) await t.test(mode, async () => {
+    let missing = mode === 'missing';
+    const h = await prepareFollowingFixture({ count: 1,
+      historyResult: row => ({ recordDecisions: row.records.map(record => ({ key: record.key,
+        status: mode === 'changed' ? 'inProgress' : 'planned', actionStatus: 'planned', following: true, matter: true, links: [] })) }),
+      review: request => ({ jsonData: missing ? {} : { decisions: request.matters.map(matter => ({ key: matter.key, status: matter.status,
+        following: true, reason: '约定仍有效。', evidenceFloorKeys: ['floor-1'] })) } }) });
+    const plan = await h.runtime.prepareQianshiRejudge();
+    assert.equal(plan.followup.combinedEligible, true); assert.equal(plan.apiCalls, 1);
+    const before = h.calls.length;
+    const result = await h.runtime.startQianshiRejudge(plan.planId);
+    const requests = h.calls.slice(before).map(call => JSON.parse(call.taskMessages[0].content));
+    assert.equal(requests[0].task, 'qianshi-history-and-followup');
+    assert.equal(result.commitStatus, 'saved');
+    if (mode === 'changed') {
+      assert.equal(requests.length, 2);
+      assert.equal(requests[1].task, 'reviewQianshiFollowingV1');
+      assert.equal(requests[1].matters[0].status, 'inProgress');
+    } else {
+      assert.equal(requests.length, 1);
+      assert.equal(result.followup.combined, true);
+    }
+    if (mode === 'missing') {
+      assert.equal(result.status, 'partial'); assert.equal(result.followup.status, 'failed');
+      const graph = await h.store.readReachable({ mode: 'runtime' });
+      assert.equal(graph.floorMemories[0].qianshiDelta.status, 'ready');
+      missing = false;
+      const next = await h.runtime.prepareQianshiRejudge({ onlyIncomplete: true });
+      assert.equal(next.historyApiCalls, 0);
+      const retry = await h.runtime.startQianshiRejudge(next.planId);
+      assert.equal(retry.calls, 1); assert.equal(retry.followup.status, 'completed');
+    } else assert.equal(result.status, 'completed');
+  });
+});
+
+test('整理收尾看历史暂存新图，缺重复坏单项保旧，有效停追与历史partial同次CAS', async () => {
+  let observed = null;
+  const h = await prepareFollowingFixture({ count: 4, historyResult: row => ({ recordDecisions: row.records.map(record => ({
+    key: record.key, status: row.floorKey === 'floor-2' ? 'inProgress' : 'planned', actionStatus: 'planned', following: true, matter: true, links: [] })),
+    ...(row.floorKey === 'floor-1' ? { newEvents: [{ key: 'event-1', title: '一次性漏记', description: '原楼有据新事实。', status: 'occurred', matter: false }] } : {}) }),
+    review: request => {
+      observed = request;
+      const rows = request.matters;
+      assert.ok(rows.some(row => row.status === 'inProgress'), '尾审读取本轮暂存状态');
+      return { jsonData: { decisions: [
+        { key: rows[0].key, status: rows[0].status, following: false, reason: '临时目标已无后续价值。', evidenceFloorKeys: ['floor-4'] },
+        { key: rows[1].key, status: 'planned', following: false, reason: '重复键。', evidenceFloorKeys: [] },
+        { key: rows[1].key, status: 'completed', following: false, reason: '重复键。', evidenceFloorKeys: [] },
+        { key: rows[2].key, status: 'invalid', following: false, reason: '坏状态。', evidenceFloorKeys: [] },
+        { key: 'unknown', status: 'completed', following: false, reason: '未知身份。', evidenceFloorKeys: [] },
+      ] } };
+    } });
+  const before = await h.store.readReachable({ mode: 'runtime' });
+  const puts = h.backend.calls.filter(call => call[0] === 'put' && call[2] === 'v3-root').length;
+  const plan = await h.runtime.prepareQianshiRejudge();
+  assert.equal(plan.apiCalls, plan.historyApiCalls + plan.followup.apiCalls - Number(Boolean(plan.followup.combinedEligible)));
+  const result = await h.runtime.startQianshiRejudge(plan.planId);
+  assert.equal(result.status, 'partial', JSON.stringify(result));
+  assert.equal(result.commitStatus, 'saved');
+  assert.equal(result.followup.evaluated, 1);
+  assert.equal(result.followup.missing, 3);
+  assert.equal(result.request.outcome, 'failed');
+  assert.equal(result.request.error.code, 'QIANSHI_FOLLOWUP_PARTIAL');
+  assert.equal(result.followup.appended, 1);
+  assert.equal(result.calls, plan.historyApiCalls + result.followup.calls);
+  const after = await h.store.readReachable({ mode: 'runtime' });
+  assert.equal(h.backend.calls.filter(call => call[0] === 'put' && call[2] === 'v3-root').length - puts, 1);
+  assert.ok(observed.timeline.every(row => !Object.hasOwn(row, 'source')));
+  for (const memory of before.floorMemories) assert.deepEqual(after.floorMemories.find(row => row.floorId === memory.floorId).summary, memory.summary);
+  assert.equal(after.floorMemories.at(-1).qianshiDelta.events.length, 2);
+  assert.equal(after.floorMemories[0].qianshiDelta.events.length, 2, '新漏记保留，复核不重拆旧线');
+});
+
+test('整理末阶段失败或无关外部引用变化保健康历史，自身取消仍零提交', async t => {
+  for (const mode of ['failure', 'failureSensitive', 'cancel', 'external']) await t.test(mode, async () => {
+    let h, references = [];
+    h = await prepareFollowingFixture({ external: () => references, review: async (request, options) => {
+      if (mode === 'cancel') {
+        queueMicrotask(() => { void h.runtime.stopQianshiHistory(); });
+        await new Promise(resolve => options.signal.addEventListener('abort', resolve, { once: true }));
+      }
+      if (mode === 'external') references = [{ id: 'new-reminder', qianshiRef: { matterId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', originEventId: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb' } }];
+      throw new TypeError(mode === 'failureSensitive' ? '读取 https://private.test sk-private-token 失败' : "Cannot read properties of undefined (reading 'matters')");
+    } });
+    const before = await h.store.readReachable({ mode: 'runtime' });
+    const plan = await h.runtime.prepareQianshiRejudge();
+    const result = await h.runtime.startQianshiRejudge(plan.planId);
+    const after = await h.store.readReachable({ mode: 'runtime' });
+    if (mode === 'failure' || mode === 'failureSensitive' || mode === 'external') {
+      assert.equal(result.status, 'partial'); assert.equal(result.commitStatus, 'saved');
+      assert.equal(result.savedFloors, 2); assert.equal(result.followup.status, 'failed');
+      assert.equal(result.request.outcome, 'failed');
+      assert.equal(result.request.error.code, plan.followup.combinedEligible ? 'QIANSHI_FOLLOWUP_RESPONSE_INVALID' : 'QIANSHI_FOLLOWUP_FAILED');
+      assert.equal(after.rootRevision, before.rootRevision + 1);
+      assert.equal(result.failure.stage, 'followup');
+      assert.equal(result.failure.detail, plan.followup.combinedEligible ? '没有取得有效的当前跟进审阅表。' : mode === 'failureSensitive' ? '[REDACTED]' : "Cannot read properties of undefined (reading 'matters')");
+      assert.doesNotMatch(JSON.stringify(result), /private\.test|sk-private-token/u);
+    } else {
+      assert.equal(result.status, 'stopped', JSON.stringify(result));
+      assert.deepEqual(after, before, '真实数据变动/取消不发布历史与收尾暂存结果');
+    }
+  });
+});
+
+test('整理全局末阶段按容量扫描全部摘要窗口，末窗承接累计判断且计划实际一致', async () => {
+  const requests = [];
+  const h = await prepareFollowingFixture({ count: 3, summaryLength: 2000, review: request => {
+    requests.push(request);
+    assert.deepEqual(new Set(request.users.map(row => row.key)), new Set(request.timeline.flatMap(row => row.userRefs)), '每窗只携带本窗引用USER');
+    if (requests.length > 1 && request.previousDecisions.length) assert.ok(request.previousDecisions.every(row => row.reason));
+    return { jsonData: { decisions: request.matters.map(matter => ({ key: matter.key, status: matter.status,
+      following: !request.finalWindow, reason: request.finalWindow ? '完整扫描后停止临时跟进。' : '保留前窗评估等待后文。',
+      evidenceFloorKeys: request.timeline.length ? [request.timeline.at(-1).floorKey] : [] })) } };
+  } });
+  const plan = await h.runtime.prepareQianshiRejudge({ onlyIncomplete: true, maxInputTokens: 6500 });
+  assert.ok(plan.followup.apiCalls > 1);
+  const result = await h.runtime.startQianshiRejudge(plan.planId);
+  assert.equal(result.status, 'completed', JSON.stringify(result));
+  assert.equal(result.followup.calls, plan.followup.apiCalls);
+  assert.equal(result.followup.stopped, 3);
+  assert.equal(result.followup.appended, 3);
+  const covered = new Set(requests.flatMap(request => request.timeline.map(row => row.floorKey)));
+  assert.deepEqual([...covered].sort(), ['floor-1', 'floor-2', 'floor-3']);
+  assert.ok(requests.some(request => request.previousDecisions.length), '后窗承接前窗判断');
+});
+
+test('整理末阶段保护人工head状态和整线状态跟进，不借新进展绕过人工权威', async () => {
+  let changing = false, seen;
+  const h = await prepareFollowingFixture({ count: 3, review: request => {
+    seen = request;
+    return { jsonData: { decisions: request.matters.map(matter => ({ key: matter.key,
+      status: changing ? 'completed' : matter.status, following: changing ? false : matter.following,
+      reason: '复核判断。', evidenceFloorKeys: [] })) } };
+  } });
+  let plan = await h.runtime.prepareQianshiRejudge({ onlyIncomplete: true });
+  await h.runtime.startQianshiRejudge(plan.planId);
+  let snapshot = h.runtime.getQianshiSnapshot();
+  const first = snapshot.events.find(event => event.assistantSeq === 1 || event.sourceAssistantSeq === 1);
+  await h.runtime.editQianshiEventText({ eventId: first.id, expected: { memoryId: first.sourceFloorMemoryId, title: first.title, description: first.description, object: first.object }, title: first.title, description: first.description, object: first.object, status: 'inProgress' });
+  snapshot = h.runtime.getQianshiSnapshot();
+  const second = snapshot.matters.find(matter => matter.sourceAssistantSeq === 2);
+  await h.runtime.setQianshiMatterFollowing({ matterId: second.matterId, following: false, expectedFollowing: true });
+  await h.runtime.setQianshiMatterFollowing({ matterId: second.matterId, following: true, expectedFollowing: false });
+  const third = h.runtime.getQianshiSnapshot().matters.find(matter => matter.sourceAssistantSeq === 3);
+  await h.runtime.setQianshiMatterStatus({ matterId: third.matterId, status: 'inProgress', expectedStatus: 'planned', expectedManualStatus: null });
+  const before = await h.store.readReachable({ mode: 'runtime' });
+  plan = await h.runtime.prepareQianshiRejudge({ onlyIncomplete: true });
+  assert.equal(plan.totalFloors, 0); assert.equal(plan.followup.protectedMatters, 1);
+  changing = true;
+  const result = await h.runtime.startQianshiRejudge(plan.planId);
+  assert.equal(result.status, 'completed', JSON.stringify(result));
+  assert.equal(seen.matters.length, 2);
+  snapshot = h.runtime.getQianshiSnapshot();
+  const firstMatter = snapshot.matters.find(matter => matter.currentEventId === first.id);
+  assert.equal(firstMatter.status, 'inProgress'); assert.equal(firstMatter.currentStatusManuallyEdited, true);
+  assert.equal(snapshot.matters.find(matter => matter.matterId === second.matterId).following, true);
+  assert.equal(snapshot.matters.find(matter => matter.matterId === third.matterId).status, 'inProgress');
+  const after = await h.store.readReachable({ mode: 'runtime' });
+  for (const memory of before.floorMemories) {
+    const saved = after.floorMemories.find(row => row.floorId === memory.floorId);
+    for (const field of ['manualEventOverrides', 'manualMatterStatusOverrides', 'trackingOverrides']) assert.deepEqual(saved.qianshiDelta[field], memory.qianshiDelta[field]);
+  }
+});
+
+test('整理零历史时最新楼160事件容量不足在prepare拒绝，零模型零存档写入', async () => {
+  const seed = await prepareFollowingFixture();
+  const source = await seed.store.readReachable({ mode: 'runtime' });
+  for (const memory of source.floorMemories) {
+    const stored = seed.backend.records.get([...seed.backend.records.keys()].find(key => key.endsWith('/' + seed.store.recordKey(memory))));
+    stored.data.qianshiDelta.status = 'ready'; stored.data.qianshiDelta.reason = null;
+    if (memory.floorId === source.floors.at(-1).id) {
+      for (let index = 1; index < 160; index += 1) stored.data.qianshiDelta.events.push({ ...stored.data.qianshiDelta.events[0],
+        id: await deterministicUuid(['followup-capacity', index]), matterId: null, updatesMatter: false, status: 'occurred', following: false });
+    }
+  }
+  const h = harness({ sharedBackend: seed.backend, sharedContext: seed.context, utility: options => { throw new Error('不应调用模型'); } });
+  await h.runtime.start();
+  const puts = h.backend.calls.filter(call => call[0] === 'put').length;
+  await assert.rejects(h.runtime.prepareQianshiRejudge({ onlyIncomplete: true }), error => error.code === 'QIANSHI_FOLLOWUP_CAPACITY');
+  assert.equal(h.calls.length, 0);
+  assert.equal(h.backend.calls.filter(call => call[0] === 'put').length, puts);
+});
+
+test('整理尾审实际容量增长超限不再调用模型，历史有效结果仍一次保存并明确尾审未成', async () => {
+  let reviewCalls = 0;
+  const h = await prepareFollowingFixture({ historyResult: row => ({ recordDecisions: row.records.map(record => ({
+    key: record.key, status: 'planned', actionStatus: 'planned', following: true, matter: true, links: [] })),
+    ...(row.floorKey === 'floor-2' ? { newEvents: Array.from({ length: 158 }, (_, index) => ({ key: `event-${index + 1}`,
+      title: `中性事实${index}`, description: '原楼独立事实。', status: 'occurred', matter: false })) } : {}) }),
+    review: () => { reviewCalls += 1; throw new Error('实际容量不足时不可调用尾审'); } });
+  const plan = await h.runtime.prepareQianshiRejudge();
+  assert.equal(plan.followup.apiCalls, 1);
+  const before = await h.store.readReachable({ mode: 'runtime' });
+  const result = await h.runtime.startQianshiRejudge(plan.planId);
+  assert.equal(result.status, 'partial', JSON.stringify(result));
+  assert.equal(result.commitStatus, 'saved'); assert.equal(result.savedFloors, 2);
+  assert.equal(result.followup.status, 'failed'); assert.equal(result.followup.reasonCode, 'QIANSHI_FOLLOWUP_CAPACITY');
+  assert.equal(result.followup.totalMatters, 2); assert.equal(reviewCalls, Number(Boolean(plan.followup.combinedEligible)));
+  assert.equal(result.calls, plan.historyApiCalls);
+  const after = await h.store.readReachable({ mode: 'runtime' });
+  assert.equal(after.rootRevision, before.rootRevision + 1);
+  assert.equal(after.floorMemories.at(-1).qianshiDelta.events.length, 159);
+});
+
+test('整理尾审材料视图空摘要仍保USER和事项线，后楼有据完成可追加进展', async () => {
+  const seed = await prepareFollowingFixture();
+  const source = await seed.store.readReachable({ mode: 'runtime' });
+  for (const memory of source.floorMemories) {
+    const stored = seed.backend.records.get([...seed.backend.records.keys()].find(key => key.endsWith('/' + seed.store.recordKey(memory))));
+    stored.data.qianshiDelta.status = 'ready'; stored.data.qianshiDelta.reason = null;
+    if (memory.floorId === source.floors[1].id) stored.data.summary = { ...stored.data.summary, aiText: '后楼材料明确记载第一项已完成。' };
+  }
+  let requestSeen, returned = false;
+  const h = harness({ sharedBackend: seed.backend, sharedContext: seed.context,
+    // 只对取材视图注入空值。正式schema仍拒绝空人工摘要，提交保留真实有效档案。
+    memoryRuntimeFactory: options => createV3MemoryRuntime({ ...options, store: { ...options.store, readRoot: undefined,
+      async readReachable(...args) {
+        const current = await options.store.readReachable(...args);
+        if (returned || current.status !== 'ready') return current;
+        return { ...current, floorMemories: current.floorMemories.map(memory => memory.floorId !== current.floors[0].id ? memory
+          : { ...memory, summary: { ...memory.summary, effectiveSource: 'user', userText: '' } }) };
+      } } }),
+    todoReview: request => {
+      requestSeen = request; returned = true;
+      assert.equal(request.timeline[0].summary, '');
+      assert.ok(request.timeline[0].userRefs.length);
+      assert.ok(request.users.some(row => row.content === 'USER材料0'));
+      assert.ok(request.timeline[1].summary.includes('第一项已完成'));
+      return { jsonData: { decisions: request.matters.map(matter => ({ key: matter.key,
+        status: matter.records.some(row => row.floorKey === 'floor-1') ? 'completed' : matter.status,
+        following: !matter.records.some(row => row.floorKey === 'floor-1'), reason: '后楼明确完成证据。', evidenceFloorKeys: ['floor-2'] })) } };
+    } });
+  await h.runtime.start();
+  const plan = await h.runtime.prepareQianshiRejudge({ onlyIncomplete: true });
+  assert.equal(plan.status, 'ready'); assert.equal(plan.followup.apiCalls, 1);
+  const result = await h.runtime.startQianshiRejudge(plan.planId);
+  assert.ok(requestSeen); assert.equal(result.status, 'completed', JSON.stringify(result));
+  assert.equal(result.followup.completed, 1); assert.equal(result.followup.appended, 1);
+  const after = await h.store.readReachable({ mode: 'runtime' });
+  assert.deepEqual(after.floorMemories[0].summary, source.floorMemories[0].summary);
+  assert.equal(after.floorMemories.at(-1).qianshiDelta.events.at(-1).status, 'completed');
+  assert.deepEqual(after.floorMemories[0].qianshiDelta.events, source.floorMemories[0].qianshiDelta.events);
+});
+
+test('274共享池旧阶段同事项键重绑本楼有效端点，早期context不因相关度子表丢状态，未来仍拒绝', async t => {
+  for (const future of [false, true]) await t.test(future ? '真实未来仍partial' : '旧阶段及早期context有效', async () => {
+    let rejudging = false;
+    const fixtureOptions = { initialChat: [user('开始'), assistant('旧书约定与车票。'), user('继续'), assistant('待续旧书和车票。'),
+      user('继续'), assistant('旧书有了新进展。'), user('继续'), assistant('待续旧书。'), user('稳定')], utility: options => {
+      const request = JSON.parse(options.taskMessages[0].content);
+      if (!rejudging) {
+        const candidate = request.payload.qianshiCandidates.find(row => row.candidateType === 'matter');
+        return { jsonData: { summary: request.payload.canonicalContent, qianshi: { events: [{ key: 'old', title: '旧书约定',
+          description: '按原约定继续归还旧书。', status: 'planned', following: true, matter: true,
+          ...(candidate ? { links: [{ candidateKey: candidate.key, kind: 'progress' }] } : {}) },
+          ...(!candidate ? [{ key: 'ticket', title: '车票提示', description: '收到车票信息。', status: 'occurred', matter: false }] : []),
+          ...(request.payload.canonicalContent.includes('待续') ? [{ key: 'bad', title: '坏项', description: '原返回坏值。', status: 'invalid' }] : [])], order: [] } } };
+      }
+      const early = request.qianshiCandidates.find(row => row.candidateType === 'matter' && row.latestProgress.sourceAssistantSeq === 1);
+      const later = request.qianshiCandidates.find(row => row.candidateType === 'matter' && row.latestProgress.sourceAssistantSeq === 3);
+      const context = request.qianshiCandidates.find(row => row.candidateType === 'event');
+      assert.ok(early && later && context);
+      assert.equal(request.floors[1].qianshiCandidateKeys.includes(early.key), false);
+      assert.equal(request.floors[1].qianshiCandidateKeys.includes(context.key), false);
+      return rejudgeBatchResponse(request, row => ({ recordDecisions: row.records.map(record => ({ key: record.key, status: 'inProgress',
+        actionStatus: 'inProgress', matter: true, following: true, links: [
+          { candidateKey: row.floorKey === 'floor-2' && future ? later.key : early.key, kind: 'progress' },
+          ...(row.floorKey === 'floor-4' ? [{ candidateKey: context.key, kind: 'context' }] : []),
+        ] })) }));
+    } };
+    let h = harness(fixtureOptions);
+    await h.runtime.start();
+    for (const row of h.runtime.getState().floors) await h.runtime.extractFloor(row.floorId, { analyzeState: false });
+    const before = await h.store.readReachable({ mode: 'runtime' });
+    for (const memory of before.floorMemories.filter(memory => memory.qianshiDelta.status === 'partial')) {
+      const row = h.backend.records.get(`chat-${CHAT}/v3-floor-memory-${memory.id}`);
+      row.data = { ...memory, qianshiDelta: { ...memory.qianshiDelta, status: 'pending', reason: '原请求尚未完成，待继续。' } };
+    }
+    const seed = h; h = harness({ ...fixtureOptions, sharedBackend: seed.backend, sharedContext: seed.context }); await h.runtime.start();
+    const plan = await h.runtime.prepareQianshiRejudge({ onlyIncomplete: true }); rejudging = true;
+    const result = await h.runtime.startQianshiRejudge(plan.planId);
+    assert.equal(result.commitStatus, 'saved', JSON.stringify(result));
+    assert.equal(result.status, 'completed', JSON.stringify(result));
+    const after = await h.store.readReachable({ mode: 'runtime' });
+    const last = after.floorMemories[3].qianshiDelta.events[0];
+    assert.equal(last.status, 'inProgress');
+    assert.deepEqual(last.continuesFromEventIds, [before.floorMemories[2].qianshiDelta.events[0].id], '旧阶段编号只指同一稳定事项，采用本楼前有效最新端点');
+    if (future) {
+      assert.equal(after.floorMemories[1].qianshiDelta.events[0].status, 'planned', '真正未来绑定保持按条拒绝');
+      assert.equal(after.floorMemories[1].qianshiDelta.status, 'partial', '质量保旧仍记录partial，运行终态不重复付费');
+    }
+  });
+});
+
+test('274全档再审保已存复核与原progress，records及末阶段完整线只给剧情事实', async () => {
+  let round = 0, reviewId, reviewedRecords = [];
+  const h = await prepareFollowingFixture({ historyResult: row => {
+    reviewedRecords.push(...row.records);
+    assert.ok(row.records.every(record => !record.description.includes('跟进复核')));
+    return { recordDecisions: row.records.map(record => ({ key: record.key, keepLine: record.preserveLine === true,
+      status: 'planned', actionStatus: 'planned', following: true, matter: true, links: [] })) };
+  }, review: request => {
+    assert.ok(request.matters.every(matter => matter.records.every(record => !record.description.includes('跟进复核'))));
+    return { jsonData: { decisions: request.matters.map((matter, index) => ({ key: matter.key, status: matter.status,
+      following: round === 0 && index === 0 ? false : matter.following, reason: '临时场景无后续价值。', evidenceFloorKeys: ['floor-2'] })) } };
+  } });
+  let plan = await h.runtime.prepareQianshiRejudge({ onlyIncomplete: true });
+  assert.equal((await h.runtime.startQianshiRejudge(plan.planId)).status, 'completed');
+  const before = await h.store.readReachable({ mode: 'runtime' });
+  assert.equal(before.followingReviewEventIds.length, 1); reviewId = before.followingReviewEventIds[0];
+  const rawReview = before.floorMemories.at(-1).qianshiDelta.events.find(event => event.id === reviewId);
+  round = 1; reviewedRecords = [];
+  plan = await h.runtime.prepareQianshiRejudge({ fromMessageIndex: 0 });
+  assert.equal(plan.floors.reduce((sum, row) => sum + row.recordCount, 0), 2);
+  const result = await h.runtime.startQianshiRejudge(plan.planId);
+  assert.equal(result.status, 'completed', JSON.stringify(result));
+  assert.equal(result.followup.appended, 0); assert.equal(reviewedRecords.length, 2);
+  const after = await h.store.readReachable({ mode: 'runtime' });
+  assert.deepEqual(after.followingReviewEventIds, [reviewId]);
+  assert.deepEqual(after.floorMemories.at(-1).qianshiDelta.events.find(event => event.id === reviewId), rawReview);
+  assert.equal(h.runtime.getQianshiSnapshot().timeline.undatedEventIds.includes(reviewId), false);
+});
+
+test('274已删273复核后再全档，删除原记录只保留一次且不复活', async () => {
+  let round = 0;
+  const h = await prepareFollowingFixture({ review: request => ({ jsonData: { decisions: request.matters.map((matter, index) => ({
+    key: matter.key, status: matter.status, following: round === 0 && index === 0 ? false : matter.following,
+    reason: '临时跟进已无后续意义。', evidenceFloorKeys: ['floor-2'] })) } }) });
+  let plan = await h.runtime.prepareQianshiRejudge({ onlyIncomplete: true });
+  assert.equal((await h.runtime.startQianshiRejudge(plan.planId)).status, 'completed');
+  let before = await h.store.readReachable({ mode: 'runtime' });
+  const reviewId = before.followingReviewEventIds[0]; assert.ok(reviewId);
+  await h.runtime.deleteQianshiEvent({ eventId: reviewId });
+  before = await h.store.readReachable({ mode: 'runtime' });
+  round = 1; plan = await h.runtime.prepareQianshiRejudge({ fromMessageIndex: 0 });
+  const result = await h.runtime.startQianshiRejudge(plan.planId);
+  assert.equal(result.commitStatus, 'saved', JSON.stringify(result));
+  assert.equal(result.status, 'completed', JSON.stringify(result));
+  const after = await h.store.readReachable({ mode: 'runtime' });
+  const delta = after.floorMemories.at(-1).qianshiDelta;
+  assert.equal(delta.events.filter(event => event.id === reviewId).length, 1);
+  assert.ok(delta.deletedEventIds.includes(reviewId));
+  assert.equal(projectQianshiGraph(after).events.some(event => event.id === reviewId), false);
+  assert.equal(after.followingReviewEventIds.includes(reviewId), false);
+  assert.deepEqual(delta.events.find(event => event.id === reviewId), before.floorMemories.at(-1).qianshiDelta.events.find(event => event.id === reviewId));
+});
+
+test('含非空复核的CAS返回与独立full读取等价，热投影保同一复核身份', async () => {
+  const commits = [];
+  const captureStore = store => ({ ...store,
+    async commitRoot(...args) { const result = await store.commitRoot(...args); commits.push(result); return result; },
+    forIdentity(identity) { return captureStore(store.forIdentity(identity)); },
+  });
+  const h = harness({ initialChat: [user('约好核对清单'), assistant('约好核对清单。'), user('稳定')],
+    memoryRuntimeFactory: options => createV3MemoryRuntime({ ...options, store: captureStore(options.store) }),
+    utility: options => ({ jsonData: { summary: '约好核对清单。', qianshi: { events: [{ key: 'original', title: '核对清单', description: '核对清单的原约定。', matter: true, status: 'planned', following: true }], order: [] } } }),
+    todoReview: request => ({ jsonData: { decisions: request.matters.map(matter => ({ key: matter.key, status: matter.status, following: false, reason: '当前场景已结束，无独立未决后果。', evidenceFloorKeys: ['floor-1'] })) } }),
+  });
+  await h.runtime.start(); await h.runtime.extractNext({ analyzeState: false });
+  const plan = await h.runtime.prepareQianshiRejudge({ onlyIncomplete: true });
+  const result = await h.runtime.startQianshiRejudge(plan.planId);
+  assert.equal(result.status, 'completed'); assert.equal(result.followup.appended, 1);
+  const committed = commits.at(-1).reachable, fresh = await h.store.readReachable();
+  assert.equal(fresh.followingReviewEventIds.length, 1);
+  assert.deepEqual(committed.followingReviewEventIds, fresh.followingReviewEventIds);
+  assert.deepEqual(committed, fresh, 'CAS快照与fresh完整图使用同一派生规则');
+  const readsBefore = h.backend.calls.length;
+  const snapshot = h.runtime.getQianshiSnapshot();
+  assert.equal(h.backend.calls.length, readsBefore, 'CAS返回的热投影不再整图回读');
+  assert.equal(snapshot.events.filter(event => event.followingReviewOfEventId).length, 1);
+  assert.equal(snapshot.events.find(event => event.followingReviewOfEventId).id, fresh.followingReviewEventIds[0]);
+});
+
+
+test('整理读取原档即失败时记录启动阶段与安全原因，零模型零写且新计划清除旧失败', async () => {
+  let fail = false;
+  const h = harness({ initialChat: [user('开始'), assistant('一条原事实。'), user('稳定')],
+    identityProjectionProvider: async () => {
+      if (fail === 'technical') throw new TypeError("Cannot read properties of undefined (reading 'matters')");
+      if (fail === 'unknown') throw new TypeError('读取失败 https://private.test sk-private-token');
+      if (fail) throw Object.assign(new Error('读取失败 https://private.test sk-private-token'), { code: 'BACKEND_TIMEOUT' });
+      return {};
+    },
+    utility: options => {
+      const request = JSON.parse(options.taskMessages[0].content);
+      return request.task === 'rejudgeStoredQianshiV1'
+        ? rejudgeBatchResponse(request, row => ({ events: row.records.map(record => ({ key: record.key, status: 'occurred', matter: false })), order: [] }))
+        : { jsonData: { summary: '原摘要。', qianshi: { events: [{ key: 'e', title: '原事实', description: '事实。', status: 'occurred', matter: false }], order: [] } } };
+    } });
+  await h.runtime.start(); await h.runtime.extractFloor(h.runtime.getState().floors[0].floorId, { analyzeState: false });
+  const plan = await h.runtime.prepareQianshiRejudge(), before = h.calls.length;
+  const writes = h.backend.calls.filter(call => call[0] === 'put').length;
+  fail = true;
+  const result = await h.runtime.startQianshiRejudge(plan.planId);
+  assert.equal(result.status, 'failed'); assert.equal(result.commitStatus, 'notAttempted');
+  assert.equal(result.request, null); assert.deepEqual(result.outcomes, []);
+  assert.equal(result.failure.stage, 'preparing'); assert.equal(result.failure.code, 'BACKEND_TIMEOUT');
+  assert.match(result.failure.message, /记忆存储请求超时/u); assert.doesNotMatch(JSON.stringify(result), /private/u);
+  assert.equal(h.calls.length, before); assert.equal(h.backend.calls.filter(call => call[0] === 'put').length, writes);
+  assert.equal(h.runtime.getQianshiStatus().history.failure.code, 'BACKEND_TIMEOUT');
+  fail = false;
+  const next = await h.runtime.prepareQianshiRejudge();
+  const completed = await h.runtime.startQianshiRejudge(next.planId);
+  assert.equal(completed.status, 'completed', JSON.stringify(completed)); assert.equal(completed.failure, undefined);
+  const unknownPlan = await h.runtime.prepareQianshiRejudge(); fail = 'unknown';
+  const unknown = await h.runtime.startQianshiRejudge(unknownPlan.planId);
+  assert.equal(unknown.failure.name, 'TypeError'); assert.match(unknown.failure.message, /程序异常/u);
+  assert.equal(unknown.failure.detail, '[REDACTED]');
+  assert.doesNotMatch(JSON.stringify(unknown), /private/u);
+  fail = false; const technicalPlan = await h.runtime.prepareQianshiRejudge(); fail = 'technical';
+  const technical = await h.runtime.startQianshiRejudge(technicalPlan.planId);
+  assert.equal(technical.failure.detail, "Cannot read properties of undefined (reading 'matters')");
+  assert.match(technical.failure.message, /程序异常/u);
+});
+
+async function manualSourceRejudgeHarness(onRejudge = () => {}) {
+  let h, rejudging = false;
+  h = harness({ modernAnchors: true, initialChat: [user('开始'), assistant('第一楼归档正文。'), user('继续'), assistant('第二楼归档正文。'), user('稳定')],
+    captureBusinessIdentity: () => h ? ({ hostChatId: h.context.chatId, chatId: h.context.chatMetadata.qianqianjie.chatId,
+      characterLocator: 'character.png', personaLocator: 'persona.png' }) : null,
+    utility: async options => {
+      const request = JSON.parse(options.taskMessages[0].content);
+      if (!rejudging) return { jsonData: { summary: '归档摘要。', qianshi: { events: [{ key: 'e', title: '归档事项', description: '原事实。', status: 'occurred', matter: false }], order: [] } } };
+      await onRejudge(request, h);
+      return rejudgeBatchResponse(request, row => ({ events: row.records.map(record => ({ key: record.key,
+        status: 'completed', actionStatus: 'completed', matter: false })), order: [] }));
+    } });
+  await h.runtime.start();
+  for (const floor of h.runtime.getState().floors) {
+    await h.runtime.extractFloor(floor.floorId, { analyzeState: false });
+    h.context.chat[floor.messageIndex].extra = { qianqianjie_floor: { schemaVersion: 1, chatId: CHAT, floorId: floor.floorId } };
+  }
+  rejudging = true;
+  return h;
+}
+
+const setRejudgeSource = (h, index, raw) => { h.context.chat[index].mes = raw; h.context.chat[index].swipes[0] = raw; };
+
+test('Studio blocker only releases proven old-floor network waits across both history lanes', async () => {
+  const summaryGate = Promise.withResolvers(), cseGate = Promise.withResolvers();
+  const awaiting = new Set();
+  const compactClient = createCompactApiClient({ fetchImpl: async (_path, { body }) => {
+    const request = JSON.parse(JSON.parse(body).messages[1].content);
+    const payload = request.payload;
+    const summary = request.task === 'extractFloorSemantics';
+    if (summary && payload.canonicalContent === 'Old floor three') {
+      awaiting.add('summary'); await summaryGate.promise;
+    }
+    if (!summary && payload.canonicalContent === 'Old floor two') {
+      awaiting.add('cse'); await cseGate.promise;
+    }
+    const result = summary ? { summary: payload.canonicalContent } : {
+      subjects: payload.trackedSubjects.map(subject => ({ subject: subject.name, situational: [{
+        text: payload.canonicalContent, reason: payload.canonicalContent, visibility: 'observable',
+      }] })),
+    };
+    return Response.json({ choices: [{ message: { content: JSON.stringify(result) }, finish_reason: 'stop' }] });
+  } });
+  const h = harness({
+    initialChat: [user('Start'), assistant('Old floor one'), user('Continue'), assistant('Old floor two'),
+      user('Continue again'), assistant('Old floor three'), user('Confirm'), assistant('Studio target draft')],
+    utility: options => compactClient.generateTask({ ...options,
+      config: { url: 'https://fixture.invalid', key: 'test', model: 'test', timeoutSec: 30, stream: false } }),
+  });
+  const { chat } = h.context;
+  const bridge = createPublicMemoryBridge({ session: { identity() {}, getState() {} }, store: h.store, hostAdapter: h.hostAdapter,
+    studioRewriteBlocker: target => readStudioRewriteBlocker(target, { currentHost: h.hostAdapter.snapshot(), compactClient, memoryRuntime: h.runtime,
+      otherActivity: h.foundationRuntime.hasStudioBlockingActivity }) });
+  const blocker = (index = 7) => bridge.getStudioRewriteBlocker({ chat, messageId: index, message: chat[index] });
+  await h.runtime.start();
+  assert.equal(blocker(), '');
+  assert.notEqual(bridge.getStudioRewriteBlocker({ chat: [...chat], messageId: 7, message: chat[7] }), '');
+  const running = h.runtime.startHistoricalRebuild();
+  let write;
+  try {
+    assert.notEqual(blocker(), '', 'preparation makes Studio wait');
+    await waitFor(() => awaiting.size === 2);
+    assert.equal(blocker(), '', 'both requests only wait for a reply from stable floors before the Studio target');
+    assert.notEqual(blocker(5), '', 'a target in the captured input range makes Studio wait');
+    const hostChatId = h.context.chatId;
+    h.context.chatId = 'a-different-chat-reusing-the-array';
+    try { assert.notEqual(blocker(), '', 'the host array can be reused for a different chat'); }
+    finally { h.context.chatId = hostChatId; }
+    write = h.backend.holdNextRootPut();
+    summaryGate.resolve();
+    await write.started;
+    assert.notEqual(blocker(), '', 'the other lane waiting on a reply cannot hide an in-flight root write');
+    write.release();
+    await waitFor(() => blocker() === '');
+  } finally {
+    summaryGate.resolve(); cseGate.resolve(); write?.release(); await running;
+  }
+  assert.equal(blocker(), '');
+  assert.equal((await h.store.readReachable({ mode: 'runtime' })).floorMemories.length, 3);
+});
+
+test('重判双基线允许预览前已确认正文修订，新正文与人工校准进入请求并保留', async () => {
+  const requests = [];
+  const h = await manualSourceRejudgeHarness(request => requests.push(request));
+  const first = h.runtime.getState().floors[0], before = await h.store.readReachable({ mode: 'runtime' });
+  await h.runtime.editSummary(first.floorId, '人工确认摘要。');
+  const event = h.runtime.getQianshiSnapshot().events[0];
+  await h.runtime.editQianshiEventText({ eventId: event.id, expected: { memoryId: event.sourceFloorMemoryId,
+    title: event.title, description: event.description, object: event.object }, title: '人工确认事项', description: event.description,
+    object: event.object, status: 'inProgress' });
+  const calibrated = await h.store.readReachable({ mode: 'runtime' });
+  setRejudgeSource(h, 1, '第一楼人工确认的新正文。'); setRejudgeSource(h, 3, '第二楼人工确认的新正文。');
+  const calls = h.calls.length;
+  const previousPlan = await h.runtime.prepareQianshiRejudge({ fromMessageIndex: 1, toMessageIndex: 1 });
+  setRejudgeSource(h, 3, '第二楼再次确认的新正文。');
+  const cutoffPlan = await h.runtime.prepareQianshiRejudge({ fromMessageIndex: 1, toMessageIndex: 1 });
+  assert.notEqual(previousPlan.planId, cutoffPlan.planId, '跟进落点的新见证也使旧预览失效');
+  setRejudgeSource(h, 1, '第一楼再次确认的新正文。');
+  const plan = await h.runtime.prepareQianshiRejudge({ fromMessageIndex: 1, toMessageIndex: 1 });
+  assert.notEqual(cutoffPlan.planId, plan.planId, '新预览绑定新的正文见证');
+  await assert.rejects(h.runtime.startQianshiRejudge(previousPlan.planId), { code: 'QIANSHI_REJUDGE_PLAN_STALE' });
+  assert.equal(h.calls.length, calls, '重新预览不调用模型');
+  const result = await h.runtime.startQianshiRejudge(plan.planId);
+  assert.equal(result.status, 'completed', JSON.stringify(result));
+  assert.equal(requests[0].floors[0].source, '第一楼再次确认的新正文。');
+  assert.equal(requests[0].floors[0].summary, '人工确认摘要。');
+  assert.equal(requests[0].floors[0].records[0].title, '人工确认事项');
+  assert.equal(requests[0].floors[0].records[0].status, 'inProgress');
+  const after = await h.store.readReachable({ mode: 'runtime' }), memory = after.floorMemories.find(item => item.floorId === first.floorId);
+  assert.deepEqual(after.floors, before.floors, '归档正文指纹保持');
+  assert.equal(memory.sourceCanonicalContent, '第一楼归档正文。');
+  assert.deepEqual(memory.summary, calibrated.floorMemories.find(item => item.floorId === first.floorId).summary);
+  assert.deepEqual(memory.qianshiDelta.manualEventOverrides, calibrated.floorMemories.find(item => item.floorId === first.floorId).qianshiDelta.manualEventOverrides);
+  assert.equal(h.runtime.getQianshiSnapshot().events.find(item => item.id === event.id).status, 'inProgress');
+  assert.deepEqual(after.stateDeltas, before.stateDeltas);
+});
+
+test('重判所选楼正文真变只保旧并待续，无关后楼变化不反撤健康结果', async () => {
+  for (const duringRequest of [false, true]) for (const index of [1, 3]) {
+    const h = await manualSourceRejudgeHarness((request, current) => {
+      if (duringRequest) setRejudgeSource(current, index, '请求期间再次变化。');
+    });
+    setRejudgeSource(h, 1, '预览前已确认的正文。');
+    const plan = await h.runtime.prepareQianshiRejudge({ fromMessageIndex: 1, toMessageIndex: 1 });
+    const before = await h.store.readReachable({ mode: 'runtime' });
+    if (!duringRequest) setRejudgeSource(h, index, '确认后再次变化。');
+    const result = await h.runtime.startQianshiRejudge(plan.planId);
+    assert.equal(result.commitStatus, 'saved');
+    const after = await h.store.readReachable({ mode: 'runtime' });
+    assert.deepEqual(after.floorMemories.map(memory => memory.summary), before.floorMemories.map(memory => memory.summary), '人工及原摘要不改');
+    assert.deepEqual(after.stateDeltas, before.stateDeltas);
+    if (index === 1) {
+      assert.equal(result.status, 'partial'); assert.equal(result.savedFloors, 0);
+      assert.equal(result.outcomes[0].reasonCode, 'QIANSHI_REJUDGE_SOURCE_CHANGED');
+      assert.equal(result.calls, duringRequest ? 1 : 0);
+      assert.equal(result.followup.status, 'deferred');
+      assert.deepEqual(after.floorMemories[0].qianshiDelta.events, before.floorMemories[0].qianshiDelta.events, '变动楼保当前旧判断');
+      assert.equal(after.floorMemories[0].qianshiDelta.status, 'pending', '真实来源缺口持久待续');
+    } else {
+      assert.equal(result.status, 'completed'); assert.equal(result.savedFloors, 1); assert.equal(result.calls, 1);
+      assert.deepEqual(after.floorMemories[1], before.floorMemories[1], '无关后楼原稿保留');
+    }
+  }
+});
+
+test('重判双基线拒绝错楼标、重复楼标、换swipe及明确清空，不借旧正文继续', async () => {
+  for (const mutation of ['wrongFloor', 'foreignFloor', 'duplicateFloor', 'swipe', 'blank', 'unmarkedChange']) {
+    const h = await manualSourceRejudgeHarness();
+    if (mutation === 'wrongFloor') h.context.chat[1].extra.qianqianjie_floor.floorId = 'ffffffff-ffff-4fff-8fff-ffffffffffff';
+    if (mutation === 'foreignFloor') h.context.chat[1].extra.qianqianjie_floor.chatId = 'ffffffff-ffff-4fff-8fff-ffffffffffff';
+    if (mutation === 'duplicateFloor') h.context.chat[3].extra.qianqianjie_floor = { ...h.context.chat[1].extra.qianqianjie_floor };
+    if (mutation === 'swipe') { h.context.chat[1].swipes.push(h.context.chat[1].mes); h.context.chat[1].swipe_id = 1; }
+    if (mutation === 'blank') setRejudgeSource(h, 1, '   ');
+    if (mutation === 'unmarkedChange') { delete h.context.chat[1].extra.qianqianjie_floor; setRejudgeSource(h, 1, '没有身份依据的新正文。'); }
+    const calls = h.calls.length, puts = h.backend.calls.filter(call => call[0] === 'put').length;
+    await assert.rejects(h.runtime.prepareQianshiRejudge({ fromMessageIndex: 1, toMessageIndex: 1 }),
+      error => ['QIANSHI_REJUDGE_SOURCE_CHANGED', 'QIANSHI_REJUDGE_SOURCE_EMPTY'].includes(error.code), mutation);
+    assert.equal(h.calls.length, calls); assert.equal(h.backend.calls.filter(call => call[0] === 'put').length, puts);
+  }
+});
+
+test('重判双基线切聊后保存原目标，离页准备沿原目标归档取材', async () => {
+  for (const switchBeforePreview of [false, true]) {
+    const requests = [], h = await manualSourceRejudgeHarness(request => requests.push(request));
+    const targetIdentity = h.runtime.captureBusinessIdentity(), originalStore = h.store.forIdentity(targetIdentity);
+    setRejudgeSource(h, 1, 'A预览时人工确认的正文。');
+    const switchChat = () => { h.context.chat = [user('B输入'), assistant('B正文'), user('B稳定')];
+      h.context.chatId = 'host-b'; h.context.chatMetadata = { qianqianjie: { schemaVersion: 1, chatId: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb' } }; };
+    try {
+      if (switchBeforePreview) switchChat();
+      const plan = await h.runtime.prepareQianshiRejudge({ targetIdentity, fromMessageIndex: 1, toMessageIndex: 1 });
+      if (!switchBeforePreview) switchChat();
+      const result = await h.runtime.startQianshiRejudge(plan.planId);
+      assert.equal(result.status, 'completed', JSON.stringify(result));
+      assert.equal(requests[0].floors[0].source, switchBeforePreview ? '第一楼归档正文。' : 'A预览时人工确认的正文。');
+      const saved = await originalStore.readReachable({ mode: 'runtime' }); assert.equal(saved.root.chatId, CHAT);
+      assert.equal(h.context.chat[1].mes, 'B正文');
+    } finally { originalStore.release(); }
+  }
+});
+
+test('局部坏楼不阻健康摘要与新尾自动维护，不读取坏前文也不覆盖其人工记忆', async () => {
+  const requests = [];
+  const h = harness({ modernAnchors: true, initialChat: [assistant('不能借用的坏楼原文。'), user('确认坏楼'), assistant('健康楼原文。'), user('确认健康楼')], utility: options => {
+    const request = JSON.parse(options.taskMessages[0].content); requests.push(request);
+    return { jsonData: { summary: '健康结果。', qianshi: { events: [] } } };
+  } });
+  await h.runtime.start(); const initial = await h.store.readReachable({ mode: 'runtime' });
+  for (const floor of initial.floors) h.context.chat[floor.hostLocator.messageIndex].extra = { qianqianjie_floor: { schemaVersion: 1, chatId: CHAT, floorId: floor.id } };
+  await h.runtime.extractFloor(initial.floors[0].id, { analyzeState: false });
+  await h.runtime.editSummary(initial.floors[0].id, '坏楼的人工确认摘要。');
+  const preserved = (await h.store.readReachable({ mode: 'runtime' })).floorMemories.find(memory => memory.floorId === initial.floors[0].id);
+  h.context.chat[0].extra.qianqianjie_floor.chatId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+  await h.runtime.refreshStatus({ reconcileFoundation: true }); requests.length = 0;
+  const result = await h.runtime.extractFloor(initial.floors[1].id);
+  const saved = await h.store.readReachable({ mode: 'runtime' });
+  assert.equal(saved.floorMemories.find(memory => memory.floorId === initial.floors[1].id)?.summary.aiText, '健康结果。', JSON.stringify(result));
+  assert.deepEqual(saved.floorMemories.find(memory => memory.floorId === initial.floors[0].id), preserved);
+  assert.equal(h.runtime.getState().lastCseError, null);
+  assert.equal(requests.length, 1); assert.doesNotMatch(JSON.stringify(requests[0]), /不能借用的坏楼原文|坏楼的人工确认摘要/u);
+  assert.equal(h.runtime.getState().status, 'needsReview'); assert.equal(h.runtime.getState().memoryWorkBusy, false);
+  h.context.chat.push(assistant('自动维护的健康新尾。'), user('确认新尾'));
+  h.setAutomation({ enabled: true, batchSize: 1 });
+  await h.runtime.retryAutomation();
+  const after = await h.store.readReachable({ mode: 'runtime' });
+  assert.equal(after.floorMemories.some(memory => memory.sourceCanonicalContent === '自动维护的健康新尾。'), true, JSON.stringify({ last: h.runtime.getState().lastAutoMemory, foundation: h.foundationRuntime.getState(), floors: after.floors.map(floor => [floor.id, floor.hostLocator]) }));
+  assert.deepEqual(after.floorMemories.find(memory => memory.floorId === initial.floors[0].id), preserved);
+  assert.equal(h.runtime.getState().lastAutoMemory.status, 'partial');
+  assert.equal(h.runtime.getState().memoryWorkBusy, false);
+  h.context.chat.push(assistant('局部隔离后的连续甲'), assistant('局部隔离后的连续乙'), user('确认连续段'));
+  await h.runtime.refreshStatus({ reconcileFoundation: true });
+  const scope = h.runtime.getState().consecutiveAssistantConfirmation;
+  assert.ok(scope);
+  await h.runtime.confirmConsecutiveAssistants(scope);
+  await waitFor(() => !h.runtime.getState().memoryWorkBusy && !h.runtime.getState().activeRun);
+  const confirmed = h.runtime.getState();
+  assert.equal(confirmed.status, 'needsReview');
+  assert.equal(confirmed.memoryWorkBusy, false);
+  assert.equal(confirmed.lastAutoMemory.status, 'partial');
+});
+
+test('局部隔离仍拒绝目标在模型请求中失去身份，旧人工稿保留且不写另一聊天', async () => {
+  let mutate = false;
+  const h = harness({ modernAnchors: true, initialChat: [assistant('健康目标。'), user('确认目标'), assistant('待核末楼。'), user('确认末楼')],
+    utility: options => { if (mutate) h.context.chat[0].extra.qianqianjie_floor.chatId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+      return { jsonData: { summary: mutate ? '不应保存的新结果。' : '原结果。' } }; } });
+  await h.runtime.start(); const initial = await h.store.readReachable({ mode: 'runtime' });
+  for (const floor of initial.floors) h.context.chat[floor.hostLocator.messageIndex].extra = { qianqianjie_floor: { schemaVersion: 1, chatId: CHAT, floorId: floor.id } };
+  await h.runtime.extractFloor(initial.floors[0].id, { analyzeState: false });
+  await h.runtime.editSummary(initial.floors[0].id, '人工确认原稿。');
+  const original = (await h.store.readReachable({ mode: 'runtime' })).floorMemories.find(memory => memory.floorId === initial.floors[0].id);
+  h.context.chat[2].extra.qianqianjie_floor.chatId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+  await h.runtime.refreshStatus({ reconcileFoundation: true }); mutate = true;
+  await h.runtime.extractFloor(initial.floors[0].id, { analyzeState: false });
+  const saved = await h.store.readReachable({ mode: 'runtime' });
+  assert.deepEqual(saved.floorMemories.find(memory => memory.floorId === initial.floors[0].id), original);
+  assert.equal(h.runtime.getState().lastExtractorError.code, 'V3_MEMORY_PREFIX_CHANGED');
+  assert.equal(h.runtime.getState().memoryWorkBusy, false);
+});
+
+test('历史保旧partial完成后直接尾审，留空仅复核跟进无需重判历史', async () => {
+  let complete = false, reviews = 0;
+  const h = await prepareFollowingFixture({ historyResult: row => ({ recordDecisions: row.records.map(record => ({
+    key: record.key, status: 'planned', actionStatus: 'planned', following: true, matter: true,
+    links: !complete && row.floorKey === 'floor-2' ? [{ candidateKey: 'floor-99:record-1', kind: 'progress' }] : [] })) }),
+    review: request => {
+      reviews += 1;
+      assert.deepEqual(request.timeline.map(row => row.floorKey), ['floor-1', 'floor-2']);
+      return { jsonData: { decisions: request.matters.map(matter => ({ key: matter.key, status: matter.status,
+        following: true, reason: '约定仍有效。', evidenceFloorKeys: ['floor-2'] })) } };
+    } });
+  const before = await h.store.readReachable({ mode: 'runtime' });
+  let plan = await h.runtime.prepareQianshiRejudge();
+  let result = await h.runtime.startQianshiRejudge(plan.planId);
+  assert.equal(result.commitStatus, 'saved'); assert.equal(result.savedCompleteFloors, 1); assert.equal(result.savedPartialFloors, 1);
+  assert.equal(reviews, 1); assert.equal(result.followup.status, 'completed'); assert.equal(result.followup.calls, plan.followup.combinedEligible ? 0 : 1);
+  assert.equal(result.status, 'completed');
+  const cold = harness({ sharedBackend: h.backend, sharedContext: h.context }); await cold.runtime.start();
+  const coldPlan = await cold.runtime.prepareQianshiRejudge({ onlyIncomplete: true });
+  assert.equal(coldPlan.totalFloors, 0); assert.equal(coldPlan.historyApiCalls, 0);
+  assert.equal(cold.calls.length, 0, '冷读保旧质量结果不重判历史');
+  const partial = await h.store.readReachable({ mode: 'runtime' });
+  assert.equal(partial.rootRevision, before.rootRevision + 1);
+  complete = true;
+  plan = await h.runtime.prepareQianshiRejudge({ onlyIncomplete: true });
+  assert.equal(plan.totalFloors, 0); assert.equal(plan.historyApiCalls, 0);
+  result = await h.runtime.startQianshiRejudge(plan.planId);
+  assert.equal(result.status, 'completed', JSON.stringify(result)); assert.equal(reviews, 2);
+  const after = await h.store.readReachable({ mode: 'runtime' });
+  assert.deepEqual(after.floorMemories[0], partial.floorMemories[0], '已经完成楼不重复付费或改写');
+});
+
+
+test('存量可用partial与候选质量诊断零历史调用，旧档原值保留', async () => {
+  const h = await prepareFollowingFixture();
+  const initial = await h.store.readReachable({ mode: 'runtime' });
+  const reason = '1 条旧记录仍被范围外引用，归线结构沿用原值；有效状态和跟进判断已接收。';
+  const protectedMemories = initial.floorMemories.map((memory, index) => validateFloorMemory({ ...memory, qianshiDelta: {
+    ...memory.qianshiDelta, status: 'partial', reason,
+    ...(index ? { historyReview: { rawFingerprint: memory.sourceRawFingerprint, priorStatus: 'partial', priorReason: null,
+      reconciliationStatus: 'pending', reconciliationReason: null, candidates: [{ candidateId: memory.qianshiDelta.events[0].id,
+        decision: 'duplicate', event: memory.qianshiDelta.events[0], relations: [], recommendedEventId: memory.qianshiDelta.events[0].id, matchBasis: ['同一事件'] }] } } : {}),
+  } }, { expectedChatId: CHAT }));
+  for (const memory of protectedMemories) {
+    const key = `chat-${CHAT}/v3-floor-memory-${memory.id}`;
+    h.backend.records.set(key, { ...h.backend.records.get(key), data: memory });
+  }
+  const cold = harness({ sharedBackend: h.backend, sharedContext: h.context, utility: options => assert.fail('预览不调模型') });
+  await cold.runtime.start();
+  const before = await cold.store.readReachable({ mode: 'runtime' });
+  let plan = await cold.runtime.prepareQianshiRejudge({ onlyIncomplete: true });
+  assert.equal(plan.totalFloors, 0); assert.equal(plan.historyApiCalls, 0);
+  assert.deepEqual((await cold.store.readReachable({ mode: 'runtime' })).floorMemories, before.floorMemories);
+  const mixed = { ...protectedMemories[1], qianshiDelta: { ...protectedMemories[1].qianshiDelta, reason: reason + '；1 条旧记录没有得到有效重判。' } };
+  const key = `chat-${CHAT}/v3-floor-memory-${mixed.id}`;
+  h.backend.records.set(key, { ...h.backend.records.get(key), data: mixed });
+  const mixedCold = harness({ sharedBackend: h.backend, sharedContext: h.context, utility: options => assert.fail('预览不调模型') });
+  await mixedCold.runtime.start();
+  plan = await mixedCold.runtime.prepareQianshiRejudge({ onlyIncomplete: true });
+  assert.equal(plan.totalFloors, 0); assert.equal(plan.historyApiCalls, 0);
+});
+
+test('本轮完整重判只吸收已正式存在的重复pending，真实待决及人工new候选保留', async () => {
+  for (const kind of ['redundant', 'pending', 'manualNew']) {
+    const h = await prepareFollowingFixture({ count: 1, review: request => ({ jsonData: { decisions: request.matters.map(matter => ({
+      key: matter.key, status: matter.status, following: true, reason: '约定仍有效。', evidenceFloorKeys: ['floor-1'] })) } }) });
+    const initial = await h.store.readReachable({ mode: 'runtime' }), memory = initial.floorMemories[0], event = memory.qianshiDelta.events[0];
+    const candidate = { candidateId: kind === 'manualNew' ? '99999999-9999-4999-8999-999999999999' : event.id,
+      decision: kind === 'manualNew' ? 'new' : 'pending', event: kind === 'manualNew' ? { ...event,
+        id: '99999999-9999-4999-8999-999999999999', matterId: null, updatesMatter: false, status: 'occurred', title: '人工确认的新事件' } : event,
+      relations: [], recommendedEventId: kind === 'pending' ? event.id : null, matchBasis: kind === 'pending' ? ['仍需核对'] : [] };
+    const modified = validateFloorMemory({ ...memory, qianshiDelta: { ...memory.qianshiDelta,
+      historyReview: { rawFingerprint: memory.sourceRawFingerprint, priorStatus: 'partial', priorReason: null, candidates: [candidate] } } }, { expectedChatId: CHAT });
+    const key = `chat-${CHAT}/v3-floor-memory-${memory.id}`;
+    h.backend.records.set(key, { ...h.backend.records.get(key), data: modified });
+    const cold = harness({ sharedBackend: h.backend, sharedContext: h.context, utility: options => {
+      const request = JSON.parse(options.taskMessages[0].content);
+      return rejudgeBatchResponse(request, row => ({ recordDecisions: row.records.map(record => ({ key: record.key,
+        status: 'planned', actionStatus: 'planned', following: true, matter: true, links: [] })) }));
+    }, todoReview: request => ({ jsonData: { decisions: request.matters.map(matter => ({ key: matter.key, status: matter.status,
+      following: true, reason: '约定仍有效。', evidenceFloorKeys: ['floor-1'] })) } }) });
+    await cold.runtime.start();
+    const plan = await cold.runtime.prepareQianshiRejudge();
+    const result = await cold.runtime.startQianshiRejudge(plan.planId);
+    assert.equal(result.commitStatus, 'saved', kind);
+    const saved = (await cold.store.readReachable({ mode: 'runtime' })).floorMemories[0].qianshiDelta;
+    assert.deepEqual(saved.historyReview.candidates, kind === 'redundant' ? [] : [candidate], kind);
+    assert.equal(saved.status, kind === 'pending' ? 'partial' : 'ready', kind);
+    assert.ok(result.followup.calls > 0 || result.followup.combined, '有可用正式结果的旧待决质量不阻尾审');
+  }
+});
+
+test('离线长USER分窗仅携带引用材料，完整时间线与累计判断保留并量化输入节省', async () => {
+  const requests = [], count = 8;
+  let currentTokens = 0, oldTokens = 0;
+  const h = await prepareFollowingFixture({ count, userLength: 800, summaryLength: 900, review: (request, options) => {
+    requests.push({ request, systemPrompt: options.systemPrompt });
+    assert.deepEqual(new Set(request.users.map(row => row.key)), new Set(request.timeline.flatMap(row => row.userRefs)));
+    const tokens = estimateRecallTokens(`${BASE_PROCESSING_PROMPT}\n\n${options.systemPrompt}\n${JSON.stringify(request)}`);
+    assert.ok(tokens <= 10000); currentTokens += tokens;
+    return { jsonData: { decisions: request.matters.map(matter => ({ key: matter.key, status: matter.status, following: true,
+      reason: '本窗材料已核对，继续结合后文。', evidenceFloorKeys: request.timeline.length ? [request.timeline.at(-1).floorKey] : [] })) } };
+  } });
+  const plan = await h.runtime.prepareQianshiRejudge({ onlyIncomplete: true, maxInputTokens: 10000 });
+  assert.ok(plan.followup.apiCalls > 1);
+  const result = await h.runtime.startQianshiRejudge(plan.planId);
+  assert.equal(result.status, 'completed', JSON.stringify(result));
+  assert.equal(requests.length, plan.followup.apiCalls);
+  const allUsers = [...new Map(requests.flatMap(({ request }) => request.users).map(row => [row.key, row])).values()];
+  assert.equal(allUsers.length, count);
+  const covered = new Set(requests.flatMap(({ request }) => request.timeline.map(row => row.floorKey)));
+  assert.equal(covered.size, count);
+  assert.ok(requests.some(({ request }) => request.previousDecisions.length));
+  for (const { request, systemPrompt } of requests) oldTokens += estimateRecallTokens(`${BASE_PROCESSING_PROMPT}\n\n${systemPrompt}\n${JSON.stringify({ ...request, users: allUsers })}`);
+  assert.ok(currentTokens < oldTokens);
+  process.stdout.write('FOLLOWUP_WINDOW_SAVINGS ' + JSON.stringify({ floors: count, users: allUsers.length, calls: requests.length,
+    currentTokens, repeatedAllUsersTokens: oldTokens, savedTokens: oldTokens - currentTokens, userAppearances: requests.reduce((sum, row) => sum + row.request.users.length, 0), oldUserAppearances: requests.length * allUsers.length }) + '\n');
+});
+
+
+test('预览已延后尾审时不取无关清空截止楼，健康范围保存且尾审始终零调用', async () => {
+  let reviews = 0;
+  const h = await prepareFollowingFixture({ review: () => { reviews += 1; return { jsonData: { decisions: [] } }; } });
+  const before = await h.store.readReachable({ mode: 'runtime' });
+  const last = before.floors.at(-1), old = before.floorMemories.at(-1);
+  const recordKey = `chat-${CHAT}/v3-floor-memory-${old.id}`;
+  h.backend.records.set(recordKey, { ...h.backend.records.get(recordKey), data: { ...old, qianshiDelta: { ...old.qianshiDelta, status: 'pending', reason: '本次请求尚未完成，旧记录保留。' } } });
+  const current = harness({ sharedBackend: h.backend, sharedContext: h.context, utility: options => rejudgeBatchResponse(JSON.parse(options.taskMessages[0].content), row => ({ recordDecisions: row.records.map(record => ({ key: record.key, status: 'planned', actionStatus: 'planned', following: true, matter: true, links: [] })) })),
+    todoReview: () => { reviews += 1; return { jsonData: { decisions: [] } }; } });
+  await current.runtime.start();
+  h.context.chat[last.hostLocator.messageIndex].mes = '';
+  h.context.chat[last.hostLocator.messageIndex].swipes[0] = '';
+  const plan = await current.runtime.prepareQianshiRejudge({ fromMessageIndex: before.floors[0].hostLocator.messageIndex,
+    toMessageIndex: before.floors[0].hostLocator.messageIndex });
+  assert.equal(plan.followup.status, 'deferred'); assert.equal(plan.followup.apiCalls, 0);
+  assert.equal(plan.apiCalls, plan.historyApiCalls);
+  const result = await current.runtime.startQianshiRejudge(plan.planId);
+  assert.equal(result.commitStatus, 'saved', JSON.stringify(result)); assert.equal(result.savedCompleteFloors, 1);
+  assert.equal(result.followup.status, 'deferred'); assert.equal(reviews, 0);
+  assert.equal(result.status, 'partial');
+  assert.equal(result.request.outcome, 'completed'); assert.equal(result.request.error, null);
+  assert.equal(result.calls, plan.historyApiCalls);
+  const saved = await current.store.readReachable({ mode: 'runtime' });
+  assert.equal(saved.floorMemories.find(memory => memory.floorId === last.id).qianshiDelta.status, 'pending');
+  assert.deepEqual(saved.floorMemories.find(memory => memory.floorId === last.id).qianshiDelta.events, old.qianshiDelta.events);
+  h.setEnabled(false); h.runtime.invalidate(); current.setEnabled(false); current.runtime.invalidate();
+});
+
+test('摘要链修复：编辑窗忙态明确未保存并保留人工草稿', async () => {
+  let hold = false, started, release;
+  const ready = new Promise(resolve => { started = resolve; });
+  const h = harness({ utility: async options => {
+    if (hold) { started(); await new Promise(resolve => { release = resolve; }); }
+    return { jsonData: { summary: '模型摘要。' } };
+  } });
+  await h.runtime.start(); const floor = h.runtime.getState().floors[0];
+  await h.runtime.extractFloor(floor.floorId, { analyzeState: false });
+  const ui = viewHarness(h.runtime); await ui.view.activate();
+  const card = ui.flatten(ui.container).find(node => node.attributes['data-qqj-floor-id'] === floor.floorId);
+  card.open = true; card.fire('toggle'); ui.flatten(card).find(node => node.textContent === '编辑').click();
+  const field = ui.flatten(ui.editorContent()).find(node => node.placeholder === '输入用户修订摘要');
+  field.value = '必须保留的人工草稿'; field.fire('input');
+  hold = true; const pending = h.runtime.extractFloor(floor.floorId, { analyzeState: false }); await ready;
+  const saved = await ui.submitEditor(); release(); await pending;
+  assert.equal(saved, false); assert.ok(ui.editorContent());
+  assert.equal(field.value, '必须保留的人工草稿'); assert.ok(ui.editorError()); ui.view.deactivate();
+});
+
+test('摘要链修复：明确目标人工保存不依赖live正文或swipe', async t => {
+  for (const change of ['empty', 'body', 'swipe']) await t.test(change, async () => {
+    let h; h = harness({ captureBusinessIdentity: () => h ? ({ hostChatId: h.context.chatId,
+      chatId: h.context.chatMetadata.qianqianjie.chatId, characterLocator: 'character.png', personaLocator: 'persona.png' }) : null });
+    await h.runtime.start(); const floor = h.runtime.getState().floors[0];
+    await h.runtime.extractFloor(floor.floorId, { analyzeState: false });
+    const message = h.context.chat[floor.messageIndex];
+    const mutate = () => {
+      if (change === 'empty') { message.mes = ''; message.swipes = []; }
+      else if (change === 'body') { message.mes = '保存期间修过的正文'; message.swipes[0] = message.mes; }
+      else { message.swipes.push('另一个回复'); message.swipe_id = 1; message.mes = message.swipes[1]; }
+    };
+    if (change === 'empty') mutate();
+    else { let changed = false; h.backend.setBeforeGet(({ key }) => { if (!changed && key === 'v3-root') { changed = true; mutate(); } }); }
+    await h.runtime.editSummary(floor.floorId, '独立人工校准');
+    const graph = await h.store.readReachable({ mode: 'runtime' });
+    assert.equal(graph.floorMemories.find(memory => memory.floorId === floor.floorId).summary.userText, '独立人工校准');
+  });
+});
+
+test('摘要链修复：同楼自动版本更新不阻人工字段并保自动新字段', async () => {
+  const identity = h => ({ hostChatId: h.context.chatId, chatId: h.context.chatMetadata.qianqianjie.chatId,
+    characterLocator: 'character.png', personaLocator: 'persona.png' });
+  let h; h = harness({ captureBusinessIdentity: () => h ? identity(h) : null });
+  await h.runtime.start(); const floor = h.runtime.getState().floors[0]; await h.runtime.extractFloor(floor.floorId, { analyzeState: false });
+  const gate = h.backend.holdNextRootPut();
+  const pending = h.runtime.editSummary(floor.floorId, '人工最终稿'); await gate.started;
+  let other; other = harness({ sharedBackend: h.backend, sharedContext: h.context,
+    captureBusinessIdentity: () => other ? identity(other) : null, utility: options => ({ jsonData: { summary: '最新模型稿', people: [{ name: '后来的人' }] } }) });
+  await other.runtime.start(); await other.runtime.extractFloor(floor.floorId, { analyzeState: false }); gate.release(); await pending;
+  const graph = await h.store.readReachable({ mode: 'runtime' }); const saved = graph.floorMemories.find(memory => memory.floorId === floor.floorId);
+  assert.equal(saved.summary.userText, '人工最终稿'); assert.equal(saved.summary.aiText, '最新模型稿');
+  assert.ok(saved.participants.some(person => graph.entities.find(entity => entity.id === person.entityId)?.displayName === '后来的人'));
+});
+
+test('摘要链修复：人工时间地点人物含清空经冷读重提仍保留', async () => {
+  const h = harness(); await h.runtime.start(); const floor = h.runtime.getState().floors[0];
+  await h.runtime.extractFloor(floor.floorId, { analyzeState: false });
+  await h.runtime.editMemory(floor.floorId, { summary: '人工摘要', timeText: '人工时间', originalTimeText: '时间未明确', timeChanged: true,
+    locations: [{ name: '人工地点' }], participantNames: ['人工人物'] });
+  let cold = harness({ sharedBackend: h.backend, sharedContext: h.context }); await cold.runtime.start();
+  await cold.runtime.extractFloor(floor.floorId, { analyzeState: false });
+  let graph = await cold.store.readReachable({ mode: 'runtime' }), saved = graph.floorMemories.find(memory => memory.floorId === floor.floorId);
+  assert.equal(saved.summary.userText, '人工摘要'); assert.equal(saved.chronology[0].time.sourceText, '人工时间');
+  assert.deepEqual(saved.locations.map(item => item.name), ['人工地点']);
+  assert.deepEqual(saved.participants.map(item => graph.entities.find(entity => entity.id === item.entityId)?.displayName), ['人工人物']);
+  await cold.runtime.editMemory(floor.floorId, { summary: '人工摘要', timeText: '', originalTimeText: '人工时间', timeChanged: true,
+    locations: [], participantNames: [] });
+  cold = harness({ sharedBackend: h.backend, sharedContext: h.context }); await cold.runtime.start();
+  await cold.runtime.extractFloor(floor.floorId, { analyzeState: false });
+  graph = await cold.store.readReachable({ mode: 'runtime' }); saved = graph.floorMemories.find(memory => memory.floorId === floor.floorId);
+  assert.equal(saved.chronology[0].time.sourceText, '时间未明确'); assert.deepEqual(saved.locations, []); assert.deepEqual(saved.participants, []);
+});
+
+test('摘要链修复：别楼楼标待核不阻健康千事人工文字与整线状态', async () => {
+  const h = harness({ modernAnchors: true, initialChat: [user('开始'), assistant('归还旧书'), user('稳定'), assistant('另一楼'), user('继续')],
+    utility: options => ({ jsonData: { summary: '归还旧书', qianshi: { events: [{ key: 'matter', title: '归还旧书', description: '准备归还旧书', status: 'inProgress', matter: true }], order: [] } } }) });
+  await h.runtime.start(); const [first, other] = h.runtime.getState().floors;
+  await h.runtime.extractFloor(first.floorId, { analyzeState: false });
+  for (const floor of [first, other]) h.context.chat[floor.messageIndex].extra = { qianqianjie_floor: { schemaVersion: 1,
+    chatId: floor === first ? CHAT : 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb', floorId: floor.floorId } };
+  assert.equal((await h.foundationRuntime.refreshStatus()).status, 'needsReview');
+  let event = h.runtime.getQianshiSnapshot().events[0];
+  await h.runtime.editQianshiEventText({ eventId: event.id, expected: { memoryId: event.sourceFloorMemoryId, title: event.title,
+    description: event.description, object: event.object }, title: '人工归还事项', description: event.description, object: event.object });
+  const matter = h.runtime.getQianshiSnapshot().matters[0];
+  await h.runtime.setQianshiMatterStatus({ matterId: matter.matterId, status: 'completed', expectedStatus: matter.status, expectedManualStatus: matter.manualStatusOverride });
+  const cold = harness({ sharedBackend: h.backend, sharedContext: h.context }); await cold.runtime.start();
+  assert.equal(cold.runtime.getQianshiSnapshot().events[0].title, '人工归还事项');
+  assert.equal(cold.runtime.getQianshiSnapshot().matters[0].status, 'completed');
+});
+
+test('摘要链修复：本楼候选异常降为千事pending保摘要，历史同CSE输入本批仅派一次', async t => {
+  for (const failCandidate of [true, false]) await t.test(failCandidate ? 'candidate' : 'cse', async () => {
+    const seed = await seedContinuousSummaryTail(4);
+    const h = harness({ sharedBackend: seed.backend, sharedContext: seed.context, automation: { enabled: true, batchSize: 1 },
+      qianshiCandidatePreparer: (graph, options) => {
+        if (failCandidate && options.canonicalContent.includes('尾部欠账 2')) throw new TypeError('本楼准备故障');
+        return prepareQianshiCandidates(graph, options);
+      }, utility: options => {
+        if (options.systemPrompt === EXTRACTOR_SYSTEM_PROMPT) return { jsonData: { summary: JSON.parse(options.taskMessages[0].content).payload.canonicalContent, qianshi: { events: [], order: [] } } };
+        if (!failCandidate) throw new Error('同输入CSE失败');
+        return { jsonData: reviewedCsePacket(options) };
+      } });
+    await h.runtime.start(); await h.runtime.startHistoricalRebuild();
+    await waitFor(() => h.runtime.getState().lastAutoMemory?.reason === 'manualHistoricalRebuild' && !h.runtime.getState().memoryWorkBusy);
+    const state = h.runtime.getState();
+    assert.equal(state.summaryCompletedCount, 5);
+    if (failCandidate) {
+      assert.equal(state.lastAutoMemory.status, 'completed');
+      assert.equal(state.lastAutoMemory.failedItems?.length ?? 0, 0);
+      const prepared = state.floors.find(floor => floor.memory?.summary.aiText === '尾部欠账 2');
+      assert.equal(prepared.memory.qianshiDelta.status, 'pending');
+      assert.equal(state.floors.filter(floor => floor.assistantSeq > 1 && floor.memory?.qianshiDelta.status === 'pending').length, 1);
+      assert.equal(h.calls.filter(options => options.systemPrompt === EXTRACTOR_SYSTEM_PROMPT).length, 4, '四个新楼摘要各派一次');
+    } else assert.equal(h.calls.filter(options => options.systemPrompt === CSE_SYSTEM_PROMPT).length, 4, '四楼独立CSE各派一次');
+    h.setEnabled(false); h.runtime.invalidate();
+  });
+});
+
+test('摘要链修复：人工原文逐项合并保留并发删除及不同字段', async t => {
+  for (const change of ['deleteOther', 'deleteTarget', 'editOther', 'editOtherField']) await t.test(change, async () => {
+    const h = harness({ utility: options => ({ jsonData: { summary: '模型摘要' } }) });
+    await h.runtime.start(); const floorId = h.runtime.getState().floors[0].floorId;
+    await h.runtime.extractFloor(floorId, { analyzeState: false });
+    const readMemory = async () => (await h.store.readReachable({ mode: 'runtime' })).floorMemories.find(item => item.floorId === floorId);
+    const metadata = anchors => ({ summary: '模型摘要', locations: [], participantNames: [], exactAnchors: anchors });
+    await h.runtime.editMemory(floorId, metadata([
+      { carrier: '载体甲', exactText: '人工甲', knownEntityIds: [] },
+      { carrier: '载体乙', exactText: '人工乙', knownEntityIds: [] },
+    ]));
+    const old = await readMemory();
+    const other = harness({ sharedBackend: h.backend, sharedContext: h.context }); await other.runtime.start();
+    const gate = h.backend.holdNextRootPut();
+    const pending = h.runtime.editMemory(floorId, metadata(old.exactAnchors.map((item, index) => index === 0 ? { ...item, exactText: '人工甲修改' } : item)))
+      .then(() => ({ saved: true }), error => ({ saved: false, code: error.code }));
+    await gate.started;
+    const anchors = change === 'deleteOther' ? [old.exactAnchors[0]] : change === 'deleteTarget' ? [old.exactAnchors[1]]
+      : old.exactAnchors.map((item, index) => change === 'editOther' && index === 1 ? { ...item, exactText: '人工乙修改' }
+        : change === 'editOtherField' && index === 0 ? { ...item, carrier: '甲新载体' } : item);
+    await other.runtime.editMemory(floorId, metadata(anchors));
+    gate.release(); const result = await pending; const saved = await readMemory();
+    if (change === 'deleteTarget') {
+      assert.deepEqual(result, { saved: false, code: 'V3_MEMORY_STALE' });
+      assert.deepEqual(saved.exactAnchors.map(item => item.exactText), ['人工乙']);
+    } else {
+      assert.equal(result.saved, true);
+      assert.deepEqual(saved.exactAnchors.map(item => item.exactText), change === 'deleteOther' ? ['人工甲修改']
+        : ['人工甲修改', change === 'editOther' ? '人工乙修改' : '人工乙']);
+      if (change === 'editOtherField') assert.equal(saved.exactAnchors[0].carrier, '甲新载体');
+    }
+  });
+});
+
+test('摘要链修复：自动原文换代仍接受人工校准，明确人工删除仍保留', async t => {
+  for (const removedByHuman of [false, true]) await t.test(removedByHuman ? 'humanDelete' : 'modelReplace', async () => {
+    const h = harness({ initialChat: [assistant('原句。'), user('确认'), assistant('尾楼。')],
+      utility: options => ({ jsonData: { summary: '原摘要', exactQuotes: [{ exactText: '原句。', whyPreserve: '载体原文' }] } }) });
+    await h.runtime.start(); const floorId = h.runtime.getState().floors[0].floorId;
+    await h.runtime.extractFloor(floorId, { analyzeState: false });
+    const old = (await h.store.readReachable({ mode: 'runtime' })).floorMemories.find(item => item.floorId === floorId);
+    assert.equal(old.exactAnchors.length, 1); assert.notEqual(old.exactAnchors[0].manual, true);
+    const other = harness({ sharedBackend: h.backend, sharedContext: h.context,
+      utility: options => ({ jsonData: { summary: '新模型稿' } }) }); await other.runtime.start();
+    const gate = h.backend.holdNextRootPut();
+    const pending = h.runtime.editMemory(floorId, { summary: '原摘要', locations: [], participantNames: [],
+      exactAnchors: [{ ...old.exactAnchors[0], carrier: '手动载体', exactText: '人工原句', knownEntityIds: [] }] })
+      .then(() => ({ saved: true }), error => ({ saved: false, code: error.code }));
+    await Promise.race([gate.started, pending.then(result => assert.fail(JSON.stringify(result)))]);
+    if (removedByHuman) await other.runtime.editMemory(floorId, { summary: '原摘要', locations: [], participantNames: [], exactAnchors: [] });
+    else await other.runtime.extractFloor(floorId, { analyzeState: false });
+    gate.release(); const result = await pending;
+    const saved = (await h.store.readReachable({ mode: 'runtime' })).floorMemories.find(item => item.floorId === floorId);
+    if (removedByHuman) {
+      assert.deepEqual(result, { saved: false, code: 'V3_MEMORY_STALE' }); assert.deepEqual(saved.exactAnchors, []);
+      assert.ok(saved.suppressedExactAnchorIds.includes(old.exactAnchors[0].anchorId));
+    } else {
+      assert.equal(result.saved, true); assert.equal(saved.summary.aiText, '新模型稿');
+      assert.equal(saved.exactAnchors[0].manual, true); assert.equal(saved.exactAnchors[0].exactText, '人工原句');
+    }
+  });
+});
+
+test('摘要链修复：编辑窗只提交实际改动字段，保留打开后自动更新', async () => {
+  const h = harness({ initialChat: [assistant('旧原句。新原句。'), user('确认'), assistant('尾楼。')],
+    utility: options => ({ jsonData: { summary: '原摘要', locations: [{ name: '原地点' }], exactQuotes: [{ exactText: '旧原句。', whyPreserve: '旧载体' }] } }) });
+  await h.runtime.start(); const floorId = h.runtime.getState().floors[0].floorId;
+  await h.runtime.extractFloor(floorId, { analyzeState: false });
+  const ui = viewHarness(h.runtime); await ui.view.activate();
+  const card = ui.flatten(ui.container).find(node => node.attributes['data-qqj-floor-id'] === floorId);
+  card.open = true; card.fire('toggle'); ui.flatten(card).find(node => node.textContent === '编辑').click();
+  const field = ui.flatten(ui.editorContent()).find(node => node.placeholder === '输入用户修订摘要');
+  field.value = '只改人工摘要'; field.fire('input');
+  const other = harness({ sharedBackend: h.backend, sharedContext: h.context,
+    utility: options => ({ jsonData: { summary: '新模型摘要', locations: [{ name: '新地点' }], people: [{ name: '新人物' }],
+      exactQuotes: [{ exactText: '新原句。', whyPreserve: '新载体' }] } }) });
+  await other.runtime.start(); await other.runtime.extractFloor(floorId, { analyzeState: false });
+  assert.equal(await ui.submitEditor(), true);
+  const graph = await h.store.readReachable({ mode: 'runtime' }), saved = graph.floorMemories.find(item => item.floorId === floorId);
+  assert.equal(saved.summary.userText, '只改人工摘要'); assert.equal(saved.summary.aiText, '新模型摘要');
+  assert.deepEqual(saved.locations.map(item => item.name), ['新地点']);
+  assert.deepEqual(saved.exactAnchors.map(item => item.exactText), ['新原句。']);
+  assert.ok(saved.participants.some(person => graph.entities.find(entity => entity.id === person.entityId)?.displayName === '新人物'));
+  ui.view.deactivate();
+});
+
+test('摘要链修复：不同人工字段可并发保存，同摘要冲突保当前', async t => {
+  for (const change of ['location', 'summary', 'restoreAi']) await t.test(change, async () => {
+    const h = harness(); await h.runtime.start(); const floorId = h.runtime.getState().floors[0].floorId;
+    await h.runtime.extractFloor(floorId, { analyzeState: false });
+    if (change === 'restoreAi') await h.runtime.editSummary(floorId, '旧人工摘要');
+    const other = harness({ sharedBackend: h.backend, sharedContext: h.context }); await other.runtime.start();
+    const gate = h.backend.holdNextRootPut();
+    const pending = h.runtime.editSummary(floorId, '本次人工摘要').then(() => ({ saved: true }), error => ({ saved: false, code: error.code }));
+    await gate.started;
+    if (change === 'summary') await other.runtime.editSummary(floorId, '另一份已保存人工摘要');
+    else if (change === 'restoreAi') await other.runtime.restoreAi(floorId);
+    else await other.runtime.editMemory(floorId, { locations: [{ name: '另一份人工地点' }] });
+    gate.release(); const result = await pending;
+    const cold = harness({ sharedBackend: h.backend, sharedContext: h.context }); await cold.runtime.start();
+    await cold.runtime.extractFloor(floorId, { analyzeState: false });
+    const saved = (await cold.store.readReachable({ mode: 'runtime' })).floorMemories.find(item => item.floorId === floorId);
+    if (change !== 'location') {
+      assert.deepEqual(result, { saved: false, code: 'V3_MEMORY_STALE' }); if (change === 'summary') assert.equal(saved.summary.userText, '另一份已保存人工摘要');
+      else assert.equal(saved.summary.effectiveSource, 'ai');
+    } else {
+      assert.equal(result.saved, true); assert.equal(saved.summary.userText, '本次人工摘要');
+      assert.deepEqual(saved.locations.map(item => item.name), ['另一份人工地点']);
+    }
+  });
+});
+
+test('CSE局部隔离：历史中间楼失败仍保存后楼人物状态，本批不重复失败楼', async () => {
+  const seed = await seedContinuousSummaryTail(4), requests = [];
+  const h = harness({ automation: { enabled: true, batchSize: 1 }, sharedBackend: seed.backend, sharedContext: seed.context,
+    utility: options => {
+      const request = JSON.parse(options.taskMessages[0].content), content = request.payload?.canonicalContent ?? '';
+      if (options.systemPrompt === EXTRACTOR_SYSTEM_PROMPT) return { jsonData: { summary: '摘要-' + content } };
+      requests.push(content);
+      if (/尾部欠账\s*2/.test(content)) throw new Error('单楼CSE失败');
+      return { jsonData: reviewedCsePacket(options) };
+    } });
+  await h.runtime.start(); await h.runtime.startHistoricalRebuild();
+  await waitFor(() => h.runtime.getState().lastAutoMemory?.reason === 'manualHistoricalRebuild' && !h.runtime.getState().memoryWorkBusy, 'history settles');
+  const state = h.runtime.getState();
+  assert.equal(state.summaryCompletedCount, 5);
+  assert.equal(state.cseFloors.filter(item => ['ready', 'noChange'].includes(item.status)).length, 4);
+  assert.equal(requests.filter(content => /尾部欠账\s*2/.test(content)).length, 1);
+  assert.equal(requests.length, 4, '已完成前缀不重复分析，仅处理四楼欠账');
+  h.setEnabled(false); h.runtime.invalidate();
+});
+
+test('CSE局部隔离：重构中间缺口持久记录，冷开继续只补失败楼', async () => {
+  const seed = await seedContinuousSummaryTail(4, { includeCse: true }); let mode = 'seed'; const requests = [];
+  const options = { automation: { enabled: true, batchSize: 20 }, sharedBackend: seed.backend, sharedContext: seed.context,
+    utility: call => {
+      const content = JSON.parse(call.taskMessages[0].content).payload?.canonicalContent ?? '';
+      if (call.systemPrompt === EXTRACTOR_SYSTEM_PROMPT) { assert.equal(mode, 'seed'); return { jsonData: { summary: '摘要-' + content } }; }
+      if (mode !== 'seed') requests.push(content);
+      if (mode === 'fail' && /尾部欠账\s*2/.test(content)) throw new Error('中间缺口');
+      return { jsonData: content === '已完成前缀' ? { subjects: [{ subject: '裴晚生', situational: [{ text: '保留前缀状态', visibility: 'observable', reason: '依据' }] }] } : reviewedCsePacket(call) };
+    } };
+  const h = harness(options); await h.runtime.start(); await h.runtime.startHistoricalRebuild();
+  await waitFor(() => registeredGraphCaughtUp(h.runtime.getState()), 'seed caught up');
+  mode = 'fail'; await h.runtime.rebuildCse(CHAT);
+  assert.equal(requests.length, 5);
+  assert.equal(h.runtime.getState().cseRebuildStatus, 'failed');
+  assert.equal(h.runtime.getState().cseRebuildCompletedCount, 4);
+  const graph = await h.store.readReachable({ mode: 'runtime' });
+  assert.equal(graph.run.diagnostics.cseRebuild.completedFloorIds.length, 4);
+  const healthy = h.runtime.getState().floors.find(item => item.assistantSeq === 4);
+  await h.runtime.retryStateAnalysis(healthy.floorId);
+  const person = h.runtime.getState().cseSubjects[0]; assert.ok(person);
+  await h.runtime.correctSubjectState(person.subjectEntityId, { situational: [{ text: '重构间隙人工状态', visibility: 'private' }] });
+  const afterOtherCse = await h.store.readReachable({ mode: 'runtime' });
+  assert.equal(afterOtherCse.run.diagnostics.cseRebuild.completedFloorIds.length, 4, '普通重分析及人工编辑继承仍有效的原job进度');
+  h.setEnabled(false); h.runtime.invalidate();
+  const cold = harness(options); await cold.runtime.start();
+  assert.equal(cold.runtime.getState().cseRebuildCompletedCount, 4);
+  mode = 'resume'; requests.length = 0; await cold.runtime.resumeCseRebuild(CHAT);
+  assert.equal(cold.runtime.getState().cseRebuildStatus, 'completed');
+  assert.equal(cold.runtime.getState().summaryCompletedCount, 5);
+  assert.equal(requests.length, 1); assert.match(requests[0], /尾部欠账\s*2/);
+  cold.setEnabled(false); cold.runtime.invalidate();
+});
+
+test('第一批辅助隔离：普通准备及千事沿局部不可用合同继续健康存档', async () => {
+  let unavailable = false, rejudging = false;
+  const h = harness({ withPlaces: true, identityProjectionProvider: async (_identity, options = {}) => {
+    if (unavailable) {
+      assert.equal(options.allowUnavailable, true);
+      return { unavailableSources: ['people', 'places'] };
+    }
+    return {};
+  }, utility: options => {
+    const request = JSON.parse(options.taskMessages[0].content);
+    if (rejudging) return rejudgeBatchResponse(request, row => ({ recordDecisions: row.records.map(record => ({
+      key: record.key, status: 'occurred', actionStatus: 'occurred', matter: false, links: [], following: false,
+    })) }));
+    return { jsonData: { summary: '健康摘要', qianshi: { events: [{ key: 'old', title: '既有事实', description: '已发生', status: 'occurred', matter: false }], order: [] } } };
+  } });
+  await h.runtime.start(); await h.runtime.extractFloor(h.runtime.getState().floors[0].floorId, { analyzeState: false });
+  unavailable = true;
+  await h.runtime.refreshStatus({ allowCached: false });
+  assert.equal((await h.runtime.prepareCurrent()).status, 'ready');
+  const plan = await h.runtime.prepareQianshiRejudge();
+  rejudging = true;
+  const result = await h.runtime.startQianshiRejudge(plan.planId);
+  assert.equal(result.commitStatus, 'saved', JSON.stringify(result)); assert.equal(result.savedFloors, 1);
+  assert.equal((await h.store.readReachable({ mode: 'runtime' })).floorMemories[0].summary.aiText, '健康摘要');
+  h.setEnabled(false); h.runtime.invalidate();
+});
+
+test('CSE辅助目录：冷开不可用与提交期间不可用继续已知人物，沿allowUnavailable', async t => {
+  for (const failAt of [1, 2]) await t.test(String(failAt), async () => {
+    let count = 0;
+    const h = harness({ identityProjectionProvider: async (identity, options = {}) => {
+      if (options.includePlaces !== false) return {};
+      count += 1;
+      if (count >= failAt) {
+        assert.equal(options.allowUnavailable, true);
+        return { unavailableSources: ['people'] };
+      }
+      return {};
+    } });
+    await h.runtime.start(); await h.runtime.extractNext();
+    assert.equal(h.runtime.getState().lastCseError, null);
+    assert.equal(h.runtime.getState().cseFloors.filter(item => ['ready', 'noChange'].includes(item.status)).length, 1);
+    assert.equal(count, 2);
+  });
+});
+
+test('CSE人工合并：正常编辑窗仅提交实际条目，后台新增同类与其他分类保留', async () => {
+  let addNew = false;
+  const h = harness({ utility: options => options.systemPrompt === EXTRACTOR_SYSTEM_PROMPT
+    ? { jsonData: { summary: '角色停留', people: [{ name: '你', role: 'user' }] } }
+    : { jsonData: { subjects: [{ subject: '林岚', situational: [
+      { text: '原状态A', visibility: 'observable', reason: '依据' },
+      ...(addNew ? [{ text: '新状态B', visibility: 'observable', reason: '依据' }] : []),
+    ], ...(addNew ? { adaptive: [{ text: '新增长期倾向', visibility: 'private', reason: '依据' }] } : {}) }] } } });
+  await h.runtime.start(); await h.runtime.extractNext();
+  const state = h.runtime.getState(), subject = state.cseSubjects.find(item => item.situational.some(value => value.text === '原状态A'));
+  const ui = viewHarness(h.runtime, { page: 'people' }); await ui.view.activate();
+  const card = ui.flatten(ui.container).find(node => node.attributes?.['data-qqj-cse-entity-id'] === subject.subjectEntityId);
+  ui.flatten(card).find(node => ['编辑状态', '编辑我的状态', '编辑人物状态'].includes(node.textContent)).click();
+  const field = ui.flatten(ui.editorContent()).find(node => node.placeholder === '当前情境内容');
+  field.value = '人工状态A'; field.fire('input');
+  addNew = true; await h.runtime.retryStateAnalysis(state.floors[0].floorId);
+  const submitted = await ui.submitEditor();
+  assert.equal(submitted, true, ui.editorError()?.stack);
+  const target = h.runtime.getState().cseSubjects.find(item => item.subjectEntityId === subject.subjectEntityId);
+  assert.deepEqual(target.situational.map(item => item.text).sort(), ['人工状态A', '新状态B'].sort());
+  assert.deepEqual(target.adaptive.map(item => item.text), ['新增长期倾向']);
+  ui.view.deactivate();
+});
+
+test('CSE人工合并：无关摘要CAS竞争有界重基，忙态明确未保存', async () => {
+  let blocking = false, entered, release;
+  const started = new Promise(resolve => { entered = resolve; });
+  const utility = async options => {
+    if (options.systemPrompt === EXTRACTOR_SYSTEM_PROMPT) return { jsonData: { summary: '角色状态', people: [{ name: '裴晚生' }] } };
+    if (blocking) { entered(); await new Promise(resolve => { release = resolve; }); }
+    return { jsonData: { subjects: [{ subject: '裴晚生', situational: [{ text: '原状态', visibility: 'observable', reason: '依据' }] }] } };
+  };
+  const h = harness({ utility }); await h.runtime.start(); await h.runtime.extractNext();
+  const state = h.runtime.getState(), subject = state.cseSubjects.find(item => item.situational.length);
+  const copy = values => values.map(item => ({ itemId: item.id, text: item.text, visibility: item.visibility, towardEntityId: item.towardEntityId ?? null, origin: item.origin }));
+  const edits = { expectedChatId: state.chatId, anchorFloorId: state.replayedCurrentState.headFloorId,
+    original: { core: copy(subject.core), adaptive: copy(subject.adaptive), situational: copy(subject.situational) },
+    situational: copy(subject.situational).map(item => ({ ...item, text: 'CAS人工状态' })) };
+  const other = harness({ sharedBackend: h.backend, sharedContext: h.context, utility }); await other.runtime.start();
+  const gate = h.backend.holdNextRootPut();
+  const pending = h.runtime.correctSubjectState(subject.subjectEntityId, edits); await gate.started;
+  await other.runtime.editSummary(state.floors[0].floorId, '并发摘要'); gate.release(); await pending;
+  const graph = await h.store.readReachable({ mode: 'runtime' });
+  assert.equal(graph.floorMemories[0].summary.userText, '并发摘要');
+  assert.ok(h.runtime.getState().cseSubjects.some(item => item.situational.some(value => value.text === 'CAS人工状态')));
+  blocking = true; const running = h.runtime.retryStateAnalysis(state.floors[0].floorId); await started;
+  await assert.rejects(h.runtime.correctSubjectState(subject.subjectEntityId, edits), error => error.code === 'V3_MEMORY_BUSY');
+  release(); await running;
+});
+
+test('CSE局部隔离：核心存储提交失败停止本批，保存摘要和旧人物链保留', async () => {
+  const seed = await seedContinuousSummaryTail(3); let inject = false; let models = 0;
+  const h = harness({ sharedBackend: seed.backend, sharedContext: seed.context, automation: { enabled: true, batchSize: 20 },
+    utility: options => {
+      if (options.systemPrompt === EXTRACTOR_SYSTEM_PROMPT) return { jsonData: { summary: '健康摘要' } };
+      if (inject) { models += 1; h.backend.setBeforePut(({ key }) => { if (key === 'v3-root') throw Object.assign(new Error('核心存储不可用'), { code: 'BACKEND_NETWORK' }); }); }
+      return { jsonData: reviewedCsePacket(options) };
+    } });
+  await h.runtime.start(); await h.runtime.startHistoricalRebuild(); await waitFor(() => registeredGraphCaughtUp(h.runtime.getState()));
+  const before = await h.store.readReachable({ mode: 'runtime' }); inject = true; await h.runtime.rebuildCse(CHAT);
+  h.backend.setBeforePut(null);
+  assert.equal(models, 1); assert.equal(h.runtime.getState().cseRebuildStatus, 'failed');
+  const after = await h.store.readReachable({ mode: 'runtime' });
+  assert.deepEqual(after.floorMemories.map(item => item.id), before.floorMemories.map(item => item.id));
+  assert.deepEqual(after.stateDeltas.map(item => item.id), before.stateDeltas.map(item => item.id));
+  h.setEnabled(false); h.runtime.invalidate();
+});
+
+test('CSE人工合并：在途模型遇另一实例明确清空时保人工，目标删除拒绝旧稿', async () => {
+  let block = false, entered, release;
+  const started = new Promise(resolve => { entered = resolve; });
+  const utility = async options => {
+    if (options.systemPrompt === EXTRACTOR_SYSTEM_PROMPT) return { jsonData: { summary: '状态摘要', people: [{ name: '裴晚生' }] } };
+    if (block) { entered(); await new Promise(resolve => { release = resolve; }); }
+    return { jsonData: { subjects: [{ subject: '裴晚生', situational: [{ text: '自动状态', visibility: 'observable', reason: '依据' }] }] } };
+  };
+  const h = harness({ utility }); await h.runtime.start(); await h.runtime.extractNext();
+  const state = h.runtime.getState(), subject = state.cseSubjects.find(item => item.situational.length);
+  const other = harness({ sharedBackend: h.backend, sharedContext: h.context, utility }); await other.runtime.start();
+  block = true; const running = h.runtime.retryStateAnalysis(state.floors[0].floorId); await started;
+  await other.runtime.correctSubjectState(subject.subjectEntityId, { core: subject.core, adaptive: subject.adaptive, situational: [] });
+  release(); await running;
+  assert.equal(h.runtime.getState().lastCseError, null);
+  assert.deepEqual(h.runtime.getState().cseSubjects.find(item => item.subjectEntityId === subject.subjectEntityId).situational, []);
+  h.runtime.setIdentityProjection({ deletedEntityIds: [subject.subjectEntityId] });
+  await assert.rejects(h.runtime.correctSubjectState(subject.subjectEntityId, { situational: [{ text: '旧稿', visibility: 'private' }] }), error => error.code === 'V3_CSE_MANUAL_TARGET_INVALID');
+});
+
+test('CSE局部隔离：同楼另一自动结果先保存时旧回包仍stale', async () => {
+  let block = false, entered, release;
+  const started = new Promise(resolve => { entered = resolve; });
+  const result = text => ({ jsonData: { subjects: [{ subject: '裴晚生', situational: [{ text, visibility: 'observable', reason: '依据' }] }] } });
+  const h = harness({ utility: async options => {
+    if (options.systemPrompt === EXTRACTOR_SYSTEM_PROMPT) return { jsonData: { summary: '已存摘要', people: [{ name: '裴晚生' }] } };
+    if (block) { entered(); await new Promise(resolve => { release = resolve; }); }
+    return result('较早自动状态');
+  } });
+  await h.runtime.start(); await h.runtime.extractNext();
+  const floorId = h.runtime.getState().floors[0].floorId;
+  const other = harness({ sharedBackend: h.backend, sharedContext: h.context, utility: options => result('已保存的新自动状态') });
+  await other.runtime.start(); block = true;
+  const running = h.runtime.retryStateAnalysis(floorId); await started;
+  await other.runtime.retryStateAnalysis(floorId); release(); await running;
+  assert.equal(h.runtime.getState().lastCseError?.code, 'V3_CSE_STALE');
+  const graph = await h.store.readReachable({ mode: 'runtime' });
+  assert.deepEqual(graph.currentStates[0].subjects.flatMap(subject => subject.situational.map(item => item.text)), ['已保存的新自动状态']);
+});
+
+
+test('第一批千事隔离：第二批失败仍保存前后健康楼，冷开仅继续失败楼', async () => {
+  let rejudging = false, requests = 0, fail = true;
+  const utility = options => {
+    if (!rejudging) return { jsonData: { summary: '稳定摘要', qianshi: { events: [{ key: 'old', title: '原事实', description: '已经发生', status: 'occurred', matter: false }], order: [] } } };
+    requests += 1;
+    if (fail && requests === 2) throw new Error('受控第二批请求失败');
+    return rejudgeBatchResponse(JSON.parse(options.taskMessages[0].content), row => ({ recordDecisions: row.records.map(record => ({ key: record.key, status: 'occurred', actionStatus: 'occurred', matter: false, links: [], following: false })) }));
+  };
+  const h = harness({ initialChat: [user('开始'), assistant('第一段'), user('继续'), assistant('第二段'), user('继续'), assistant('第三段'), user('稳定')], utility });
+  await h.runtime.start();
+  for (const floor of h.runtime.getState().floors) await h.runtime.extractFloor(floor.floorId, { analyzeState: false });
+  const firstFloor = h.runtime.getState().floors[0];
+  await h.runtime.editMemory(firstFloor.floorId, { timeText: '2026-08-01 10:00', originalTimeText: '时间未明确', timeChanged: true });
+  const before = await h.store.readReachable({ mode: 'runtime' });
+  const plan = await h.runtime.prepareQianshiRejudge({ maxOutputTokens: 1200 });
+  assert.equal(plan.historyApiCalls, 3); rejudging = true;
+  const result = await h.runtime.startQianshiRejudge(plan.planId);
+  assert.equal(requests, 3); assert.equal(result.savedFloors, 2, JSON.stringify(result));
+  assert.equal(result.failedFloors, 1); assert.equal(result.attemptedFloors, 3); assert.equal(result.processedFloors, 2);
+  assert.equal(result.commitStatus, 'saved'); assert.equal(result.status, 'partial');
+  assert.deepEqual(result.outcomes.map(row => row.status), ['saved-complete', 'failed', 'saved-complete']);
+  const saved = await h.store.readReachable({ mode: 'runtime' });
+  assert.equal(saved.rootRevision, before.rootRevision + 1);
+  assert.equal(saved.run.diagnostics.floorProvenance[firstFloor.floorId].timeEdited, true);
+  assert.equal(saved.run.diagnostics.floorProvenance[saved.floors[1].id].timeEdited ?? false, false, '失败楼保本楼人工归属，不继承首楼标记');
+  assert.equal(saved.floorMemories[1].qianshiDelta.status, 'pending');
+  assert.deepEqual(saved.floorMemories[1].qianshiDelta.events, before.floorMemories[1].qianshiDelta.events);
+  assert.equal(h.runtime.getQianshiSnapshot().events.length, 3);
+  fail = false;
+  const cold = harness({ sharedBackend: h.backend, sharedContext: h.context, utility }); await cold.runtime.start();
+  const remaining = await cold.runtime.prepareQianshiRejudge({ onlyIncomplete: true });
+  assert.equal(remaining.totalFloors, 1); assert.equal(remaining.floors[0].assistantSeq, 2);
+  const resumed = await cold.runtime.startQianshiRejudge(remaining.planId);
+  assert.equal(resumed.status, 'completed', JSON.stringify(resumed)); assert.equal(requests, 4);
+  assert.equal((await cold.runtime.prepareQianshiRejudge({ onlyIncomplete: true })).totalFloors, 0);
+  h.setEnabled(false); h.runtime.invalidate(); cold.setEnabled(false); cold.runtime.invalidate();
+});
+
+test('第一批千事隔离：同批缺楼重复归属与坏单楼编译隔离，健康同批保存', async t => {
+  for (const mode of ['missing', 'duplicate', 'compile']) await t.test(mode, async () => {
+    let rejudging = false;
+    const h = harness({ initialChat: [user('开始'), assistant('第一段'), user('继续'), assistant('第二段'), user('继续'), assistant('第三段'), user('稳定')], utility: options => {
+      if (!rejudging) return { jsonData: { summary: '稳定摘要', qianshi: { events: [{ key: 'old', title: '原事实', description: '已经发生', status: 'occurred', matter: false }], order: [] } } };
+      const packet = rejudgeBatchResponse(JSON.parse(options.taskMessages[0].content), row => ({ events: row.records.map(record => ({ key: record.key,
+        status: mode === 'compile' && row.floorKey === 'floor-2' ? 'invalid' : 'occurred', actionStatus: 'occurred', matter: false })), order: [] }));
+      if (mode === 'missing') packet.jsonData.floors.splice(1, 1);
+      if (mode === 'duplicate') packet.jsonData.floors.push(structuredClone(packet.jsonData.floors[1]));
+      return packet;
+    } });
+    await h.runtime.start(); for (const floor of h.runtime.getState().floors) await h.runtime.extractFloor(floor.floorId, { analyzeState: false });
+    const plan = await h.runtime.prepareQianshiRejudge(); assert.equal(plan.historyApiCalls, 1); rejudging = true;
+    const result = await h.runtime.startQianshiRejudge(plan.planId);
+    assert.equal(result.savedFloors, 2, JSON.stringify(result)); assert.equal(result.failedFloors, 1); assert.equal(result.calls, 1);
+    assert.deepEqual(result.outcomes.map(row => row.status), ['saved-complete', 'failed', 'saved-complete']);
+    assert.equal((await h.runtime.prepareQianshiRejudge({ onlyIncomplete: true })).totalFloors, 1);
+    h.setEnabled(false); h.runtime.invalidate();
+  });
+});
+
+test('第一批千事收口：可靠保旧partial完成本轮并进入尾审，默认历史零重复', async () => {
+  let reviews = 0;
+  const h = await prepareFollowingFixture({ historyResult: row => ({ recordDecisions: row.records.map(record => ({ key: record.key,
+    status: 'planned', actionStatus: 'planned', following: true, matter: true,
+    links: row.floorKey === 'floor-2' ? [{ candidateKey: 'floor-99:record-1', kind: 'progress' }] : [] })) }),
+    review: request => { reviews += 1; return { jsonData: { decisions: request.matters.map(matter => ({ key: matter.key, status: matter.status, following: true, reason: '保留现判断', evidenceFloorKeys: ['floor-2'] })) } }; } });
+  const plan = await h.runtime.prepareQianshiRejudge();
+  const result = await h.runtime.startQianshiRejudge(plan.planId);
+  assert.equal(result.commitStatus, 'saved'); assert.equal(result.savedPartialFloors, 1);
+  assert.equal(result.status, 'completed', JSON.stringify(result)); assert.equal(result.request.outcome, 'completed');
+  assert.equal(reviews, 1); assert.equal(result.followup.status, 'completed');
+  const next = await h.runtime.prepareQianshiRejudge({ onlyIncomplete: true });
+  assert.equal(next.totalFloors, 0); assert.equal(next.historyApiCalls, 0);
+  h.setEnabled(false); h.runtime.invalidate();
+});
+
+test('第一批千事并发：独立CSE更新后千事照常提交并保最新CSE', async () => {
+  let rejudging = false, entered, release;
+  const started = new Promise(resolve => { entered = resolve; });
+  const h = harness({ utility: async options => {
+    if (!rejudging) return { jsonData: { summary: '稳定摘要', qianshi: { events: [{ key: 'old', title: '原事实', description: '已经发生', status: 'occurred', matter: false }], order: [] } } };
+    entered(); await new Promise(resolve => { release = resolve; });
+    return rejudgeBatchResponse(JSON.parse(options.taskMessages[0].content), row => ({ recordDecisions: row.records.map(record => ({ key: record.key, status: 'occurred', actionStatus: 'occurred', matter: false, links: [], following: false })) }));
+  } });
+  await h.runtime.start(); await h.runtime.extractFloor(h.runtime.getState().floors[0].floorId, { analyzeState: false });
+  const other = harness({ sharedBackend: h.backend, sharedContext: h.context, utility: options => ({ jsonData: reviewedCsePacket(options) }) });
+  await other.runtime.start(); const plan = await h.runtime.prepareQianshiRejudge(); rejudging = true;
+  const pending = h.runtime.startQianshiRejudge(plan.planId); await started;
+  await other.runtime.retryStateAnalysis(other.runtime.getState().floors[0].floorId);
+  const withCse = await other.store.readReachable({ mode: 'runtime' }); assert.equal(withCse.stateDeltas.length, 1);
+  release(); const result = await pending;
+  assert.equal(result.commitStatus, 'saved', JSON.stringify(result)); assert.equal(result.status, 'completed');
+  const after = await h.store.readReachable({ mode: 'runtime' });
+  assert.deepEqual(after.stateDeltas, withCse.stateDeltas);
+  h.setEnabled(false); h.runtime.invalidate(); other.setEnabled(false); other.runtime.invalidate();
+});
+
+
+test('第一批千事引用：后批可引用失败批保留的原合法事项', async () => {
+  let rejudging = false, seeded = 0, requests = 0;
+  const h = harness({ initialChat: [user('开始'), assistant('第一段'), user('继续'), assistant('第二段'), user('继续'), assistant('第三段'), user('稳定')], utility: options => {
+    if (!rejudging) return { jsonData: { summary: '稳定摘要', qianshi: { events: [{ key: 'old', title: `第${++seeded}旧约定`, description: '独立约定', status: 'planned', matter: true }], order: [] } } };
+    requests += 1; if (requests === 2) throw new Error('第二批请求失败');
+    const request = JSON.parse(options.taskMessages[0].content);
+    return rejudgeBatchResponse(request, row => {
+      const prior = request.qianshiCandidates.find(candidate => candidate.origin?.title === '第2旧约定');
+      if (row.floorKey === 'floor-3') assert.ok(prior, '失败批的原合法事项仍可作为候选');
+      return { recordDecisions: row.records.map(record => ({ key: record.key, status: row.floorKey === 'floor-3' ? 'completed' : 'planned',
+        actionStatus: 'occurred', following: row.floorKey !== 'floor-3', matter: true,
+        links: row.floorKey === 'floor-3' ? [{ candidateKey: prior.key, kind: 'progress' }] : [] })) };
+    });
+  } });
+  await h.runtime.start(); for (const floor of h.runtime.getState().floors) await h.runtime.extractFloor(floor.floorId, { analyzeState: false });
+  const before = await h.store.readReachable({ mode: 'runtime' }), secondId = before.floorMemories[1].qianshiDelta.events[0].matterId;
+  const plan = await h.runtime.prepareQianshiRejudge({ maxOutputTokens: 1200 }); rejudging = true;
+  const result = await h.runtime.startQianshiRejudge(plan.planId);
+  assert.equal(result.savedFloors, 2, JSON.stringify(result)); assert.equal(result.failedFloors, 1); assert.equal(requests, 3);
+  const saved = await h.store.readReachable({ mode: 'runtime' });
+  assert.equal(saved.floorMemories[2].qianshiDelta.events[0].matterId, secondId);
+  assert.equal(h.runtime.getQianshiSnapshot().matters.find(matter => matter.matterId === secondId).status, 'completed');
+  h.setEnabled(false); h.runtime.invalidate();
+});
+
+test('第一批辅助隔离：同聊已知人工姓名保留，恢复读取后明确删除立即生效', async () => {
+  let projection = {}, unavailable = false;
+  const h = harness({ withPlaces: true, identityProjectionProvider: async (_identity, options = {}) => {
+    assert.equal(options.allowUnavailable, true);
+    return unavailable ? { unavailableSources: ['people'], currentNamesByEntityId: {}, manualAliasesByEntityId: {}, reviewedAliasesByEntityId: {} } : projection;
+  } });
+  await h.runtime.start(); await h.runtime.extractFloor(h.runtime.getState().floors[0].floorId, { analyzeState: false });
+  const source = await h.store.readReachable({ mode: 'runtime' });
+  const person = source.entities.find(entity => entity.entityType === 'person');
+  assert.ok(person);
+  projection = { currentNamesByEntityId: { [person.id]: '人工姓名' } };
+  await h.runtime.prepareCurrent();
+  assert.ok(h.runtime.getQianshiEditPeople().some(value => value.entityId === person.id && value.name === '人工姓名'));
+  unavailable = true; await h.runtime.prepareCurrent();
+  assert.ok(h.runtime.getQianshiEditPeople().some(value => value.entityId === person.id && value.name === '人工姓名'));
+  unavailable = false; projection = { deletedEntityIds: [person.id] }; await h.runtime.prepareCurrent();
+  assert.equal(h.runtime.getQianshiEditPeople().some(value => value.entityId === person.id), false);
+  h.setEnabled(false); h.runtime.invalidate();
+});
+
+
+test('第一批千事CAS：保存期独立CSE冲突沿原提交层重基，人工源变更拒绝', async t => {
+  for (const change of ['cse', 'summary']) await t.test(change, async () => {
+    let rejudging = false, requests = 0;
+    const h = harness({ utility: options => {
+      if (!rejudging) return { jsonData: { summary: '原摘要', qianshi: { events: [{ key: 'old', title: '原事实', description: '原事实', status: 'occurred', matter: false }], order: [] } } };
+      requests += 1;
+      return rejudgeBatchResponse(JSON.parse(options.taskMessages[0].content), row => ({ recordDecisions: row.records.map(record => ({ key: record.key, status: 'occurred', actionStatus: 'occurred', matter: false, links: [], following: false })) }));
+    } });
+    await h.runtime.start(); const id = h.runtime.getState().floors[0].floorId;
+    await h.runtime.extractFloor(id, { analyzeState: false });
+    const other = harness({ sharedBackend: h.backend, sharedContext: h.context, utility: options => ({ jsonData: reviewedCsePacket(options) }) }); await other.runtime.start();
+    const plan = await h.runtime.prepareQianshiRejudge(); rejudging = true;
+    let fired = false;
+    h.backend.setBeforePut(async ({ key }) => {
+      if (key !== 'v3-root' || fired) return;
+      fired = true;
+      if (change === 'cse') await other.runtime.retryStateAnalysis(id);
+      else await other.runtime.editSummary(id, '并发人工摘要');
+    });
+    const result = await h.runtime.startQianshiRejudge(plan.planId);
+    assert.equal(fired, true); assert.equal(requests, 1);
+    const after = await h.store.readReachable({ mode: 'runtime' });
+    if (change === 'cse') {
+      assert.equal(result.commitStatus, 'saved', JSON.stringify(result)); assert.equal(result.savedFloors, 1);
+      assert.equal(after.stateDeltas.length, 1);
+    } else {
+      assert.equal(result.savedFloors, 0); assert.equal(result.status, 'partial');
+      assert.ok(result.outcomes.some(outcome => outcome.reasonCode === 'QIANSHI_REJUDGE_SOURCE_CHANGED'));
+      assert.equal(after.floorMemories[0].summary.userText, '并发人工摘要');
+    }
+    h.backend.setBeforePut(null); h.setEnabled(false); h.runtime.invalidate(); other.setEnabled(false); other.runtime.invalidate();
+  });
+});
+
+
+test('第一批千事通道：明确配置认证错误停止后批，已有健康结果照常保存', async t => {
+  for (const failure of [{ code: 'QQJ_CONFIG' }, { code: 'QQJ_PRESET_INVALID' }, { code: 'QQJ_AUTH' }, { httpStatus: 401 }, { status: 403 }]) await t.test(JSON.stringify(failure), async () => {
+    let rejudging = false, requests = 0;
+    const h = harness({ initialChat: [user('开始'), assistant('第一段'), user('继续'), assistant('第二段'), user('继续'), assistant('第三段'), user('稳定')], utility: options => {
+      if (!rejudging) return { jsonData: { summary: '稳定摘要', qianshi: { events: [{ key: 'old', title: '原事实', description: '已经发生', status: 'occurred', matter: false }], order: [] } } };
+      requests += 1; if (requests === 2) throw Object.assign(new Error('模型通道不可用'), failure);
+      return rejudgeBatchResponse(JSON.parse(options.taskMessages[0].content), row => ({ recordDecisions: row.records.map(record => ({ key: record.key, status: 'occurred', actionStatus: 'occurred', matter: false, links: [], following: false })) }));
+    } });
+    await h.runtime.start(); for (const floor of h.runtime.getState().floors) await h.runtime.extractFloor(floor.floorId, { analyzeState: false });
+    const plan = await h.runtime.prepareQianshiRejudge({ maxOutputTokens: 1200 }); rejudging = true;
+    const result = await h.runtime.startQianshiRejudge(plan.planId);
+    assert.equal(requests, 2); assert.equal(result.calls, 2); assert.equal(result.attemptedFloors, 2);
+    assert.equal(result.savedFloors, 1, JSON.stringify(result)); assert.equal(result.failedFloors, 2);
+    assert.equal(result.commitStatus, 'saved'); assert.equal(h.runtime.getQianshiSnapshot().events.length, 3);
+    const cold = harness({ sharedBackend: h.backend, sharedContext: h.context }); await cold.runtime.start();
+    assert.equal((await cold.runtime.prepareQianshiRejudge({ onlyIncomplete: true })).totalFloors, 2);
+    h.setEnabled(false); h.runtime.invalidate(); cold.setEnabled(false); cold.runtime.invalidate();
+  });
+});
+
+
+test('第一批千事待续：人工追加保pending，补齐后的尾审预估与实际一致', async () => {
+  let rejudging = false, failing = true, reviews = 0;
+  const h = harness({ initialChat: [user('开始'), assistant('旧约定仍有效。'), user('稳定')],
+    utility: options => {
+      if (!rejudging) return { jsonData: { summary: '原摘要', qianshi: { events: [{ key: 'old', title: '旧约定', description: '已存约定', status: 'planned', matter: true }], order: [] } } };
+      if (failing) throw Object.assign(new Error('单批请求超时'), { code: 'QQJ_TIMEOUT' });
+      return rejudgeBatchResponse(JSON.parse(options.taskMessages[0].content), row => ({ recordDecisions: row.records.map(record => ({ key: record.key,
+        status: 'planned', actionStatus: 'planned', matter: true, links: [], following: true })) }));
+    }, todoReview: request => { reviews += 1; return { jsonData: { decisions: request.matters.map(matter => ({ key: matter.key, status: matter.status,
+      following: true, reason: '维持已存判断', evidenceFloorKeys: ['floor-1'] })) } }; } });
+  await h.runtime.start(); await h.runtime.extractFloor(h.runtime.getState().floors[0].floorId, { analyzeState: false });
+  const first = await h.runtime.prepareQianshiRejudge(); rejudging = true;
+  const failed = await h.runtime.startQianshiRejudge(first.planId);
+  assert.equal(failed.commitStatus, 'saved'); assert.equal(failed.savedFloors, 0); assert.equal(failed.failedFloors, 1);
+  assert.equal((await h.runtime.createQianshiTodo({ title: '人工待办', description: '人工独立新增', people: [] })).status, 'saved');
+  const pending = await h.store.readReachable({ mode: 'runtime' });
+  assert.equal(pending.floorMemories[0].qianshiDelta.status, 'pending');
+  const next = await h.runtime.prepareQianshiRejudge({ onlyIncomplete: true });
+  assert.equal(next.totalFloors, 1); assert.equal(next.followup.apiCalls, 1);
+  failing = false;
+  const completed = await h.runtime.startQianshiRejudge(next.planId);
+  assert.equal(completed.status, 'completed', JSON.stringify(completed)); assert.equal(completed.calls, next.apiCalls);
+  assert.equal(reviews, 1); assert.ok(h.runtime.getQianshiSnapshot().events.some(event => event.title === '人工待办'));
+  h.setEnabled(false); h.runtime.invalidate();
+});
+
+
+test('第一批CSE通道：明确配置认证故障停止后楼，健康结果保留且原入口可继续', async t => {
+  for (const mode of ['historical', 'rebuild']) for (const failure of [{ code: 'QQJ_CONFIG' }, { code: 'QQJ_AUTH' }, { httpStatus: 401 }]) {
+    await t.test(`${mode}/${JSON.stringify(failure)}`, async () => {
+      const seed = await seedContinuousSummaryTail(4, { includeCse: true });
+      let failing = mode === 'historical', requests = [], summaries = 0;
+      const h = harness({ automation: { enabled: true, batchSize: 1 }, sharedBackend: seed.backend, sharedContext: seed.context,
+        utility: options => {
+          const content = JSON.parse(options.taskMessages[0].content).payload?.canonicalContent ?? '';
+          if (options.systemPrompt === EXTRACTOR_SYSTEM_PROMPT) { summaries += 1; return { jsonData: { summary: '摘要-' + content } }; }
+          if (failing) {
+            requests.push(content);
+            if (requests.length >= 2) throw Object.assign(new Error('受控模型通道故障'), failure);
+          }
+          return { jsonData: reviewedCsePacket(options) };
+        } });
+      await h.runtime.start();
+      let before = await h.store.readReachable({ mode: 'runtime' });
+      await h.runtime.startHistoricalRebuild();
+      await waitFor(() => !h.runtime.getState().memoryWorkBusy && h.runtime.getState().lastAutoMemory?.reason === 'manualHistoricalRebuild', 'history settled');
+      if (mode === 'rebuild') {
+        assert.ok(registeredGraphCaughtUp(h.runtime.getState()));
+        before = await h.store.readReachable({ mode: 'runtime' }); failing = true; requests = [];
+        await h.runtime.rebuildCse(CHAT);
+      }
+      const failed = h.runtime.getState(), after = await h.store.readReachable({ mode: 'runtime' });
+      assert.equal(requests.length, 2, '首楼健康保存，通道故障后停止逐楼派发');
+      assert.equal(failed.summaryCompletedCount, 5);
+      assert.equal(failed.lastCseError.code, failure.code ?? 'V3_CSE_FAILED');
+      if (failure.httpStatus) assert.equal(failed.lastCseError.httpStatus, failure.httpStatus);
+      const untouched = mode === 'rebuild' ? before.stateDeltas.filter(delta => delta.floorId !== before.floors[0].id) : before.stateDeltas;
+      assert.ok(untouched.every(delta => after.stateDeltas.some(value => value.id === delta.id)), '已有健康CSE保留');
+      const completed = mode === 'rebuild' ? failed.cseRebuildCompletedCount : after.stateDeltas.length;
+      assert.equal(completed, mode === 'rebuild' ? 1 : 2);
+      const summaryCount = summaries; failing = false; const resumed = [];
+      const callsBefore = h.calls.length;
+      if (mode === 'rebuild') await h.runtime.resumeCseRebuild(CHAT);
+      else {
+        await h.runtime.startHistoricalRebuild();
+        await waitFor(() => registeredGraphCaughtUp(h.runtime.getState()) && !h.runtime.getState().memoryWorkBusy, 'resume settled');
+      }
+      resumed.push(...h.calls.slice(callsBefore).filter(options => options.systemPrompt !== EXTRACTOR_SYSTEM_PROMPT));
+      assert.equal(resumed.length, mode === 'rebuild' ? 4 : 3, '原继续入口只补本轮尚未完成目标');
+      assert.equal(summaries, summaryCount, '已保存摘要不重跑');
+      assert.ok(registeredGraphCaughtUp(h.runtime.getState()));
+      if (mode === 'rebuild') assert.equal(h.runtime.getState().cseRebuildStatus, 'completed');
+      h.setEnabled(false); h.runtime.invalidate(); seed.setEnabled(false); seed.runtime.invalidate();
+    });
+  }
+});
+
+
+test('第二批人工待办按稳定存档保存，正文和回复变化仍零模型，冷读保pending', async () => {
+  const h = harness({ modernAnchors: true, readOnlyLifecycle: true,
+    initialChat: [user('开始'), assistant('原正文。'), user('稳定')], utility: options => ({ jsonData: { summary: '原摘要' } }) });
+  await h.foundationRuntime.reconcile('batch2-todo'); await h.runtime.start();
+  const floorId = h.runtime.getState().floors[0].floorId;
+  await h.runtime.extractFloor(floorId, { analyzeState: false });
+  const calls = h.calls.length;
+  h.context.chat[1].mes = '已改正文。'; h.context.chat[1].swipes = ['另一回复。']; h.context.chat[1].swipe_id = 0;
+  const result = await h.runtime.createQianshiTodo({ title: '人工待办', description: '以人工登记为准', people: [] });
+  assert.equal(result.status, 'saved'); assert.equal(h.calls.length, calls);
+  const source = await h.store.readReachable({ mode: 'runtime' });
+  assert.equal(source.floorMemories[0].qianshiDelta.status, 'pending');
+  assert.ok(source.floorMemories[0].qianshiDelta.manualEventIds.includes(result.eventId));
+  const cold = harness({ sharedBackend: h.backend, sharedContext: h.context, utility: options => assert.fail('冷读不调用模型') });
+  await cold.runtime.start(); assert.ok(cold.runtime.getQianshiSnapshot().events.some(event => event.id === result.eventId));
+});
+
+test('第二批已删地点的旧编辑窗明确未保存，删除和冷读保持一致', async () => {
+  const h = harness({ withPlaces: true, modernAnchors: true, readOnlyLifecycle: true,
+    initialChat: [user('开始'), assistant('原正文。'), user('稳定')], utility: options => ({ jsonData: { summary: '原摘要' } }) });
+  await h.foundationRuntime.reconcile('batch2-place'); await h.runtime.start();
+  await h.runtime.extractFloor(h.runtime.getState().floors[0].floorId, { analyzeState: false });
+  const made = await h.runtime.createPlace({ name: '人工地点' }, h.runtime.getPlaceEditContext(null));
+  const context = h.runtime.getPlaceEditContext(made.entityId);
+  await h.runtime.deletePlace(made.entityId, context);
+  await assert.rejects(h.runtime.savePlace(made.entityId, { description: '旧窗迟到修改' }, context), error => error.code === 'QQJ_PLACE_UNAVAILABLE');
+  assert.equal(h.runtime.getQianchuangSnapshot().places.some(place => place.entityId === made.entityId), false);
+});
+
+
+test('第二批地点保存期间删除准确拒绝，读工作区期间切聊仍保存原目标', async t => {
+  for (const mode of ['deleteDuringPut', 'switchDuringRead']) await t.test(mode, async () => {
+    const h = harness({ withPlaces: true, modernAnchors: true, readOnlyLifecycle: true,
+      initialChat: [user('开始'), assistant('原正文。'), user('稳定')], utility: options => ({ jsonData: { summary: '原摘要' } }) });
+    await h.foundationRuntime.reconcile('batch2-place-race'); await h.runtime.start();
+    await h.runtime.extractFloor(h.runtime.getState().floors[0].floorId, { analyzeState: false });
+    const made = await h.runtime.createPlace({ name: '人工地点' }, h.runtime.getPlaceEditContext(null));
+    const context = h.runtime.getPlaceEditContext(made.entityId);
+    if (mode === 'deleteDuringPut') {
+      let race = true;
+      h.backend.setBeforePut(async ({ key }) => {
+        if (key === 'v3-place-workspace' && race) { race = false; await h.runtime.deletePlace(made.entityId, context); }
+      });
+      await assert.rejects(h.runtime.savePlace(made.entityId, { description: '迟到内容' }, context), error => error.status === 409 || error.httpStatus === 409);
+      assert.equal(h.runtime.getQianchuangSnapshot().places.some(place => place.entityId === made.entityId), false);
+    } else {
+      const read = h.placeWorkspaceStore.read;
+      let race = true;
+      h.backend.setBeforeGet(async ({ key }) => {
+        if (key !== 'v3-place-workspace' || !race) return;
+        race = false; h.runtime.invalidate();
+        h.context.chatMetadata.qianqianjie.chatId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+      });
+      await h.runtime.savePlace(made.entityId, { description: '原目标人工内容' }, context);
+      const saved = await read({ chatId: CHAT }, { fresh: true });
+      assert.equal(saved.data.placesByEntityId[made.entityId].description, '原目标人工内容');
+      const other = await read({ chatId: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb' }, { fresh: true });
+      assert.equal(other.data?.placesByEntityId?.[made.entityId], undefined);
+    }
+  });
+});
+
+test('运行保存解耦：中楼摘要失败仍分析后楼有效摘要，用户继续只补缺口', async () => {
+  let failSecond = true;
+  const calls = [];
+  const h = harness({ initialChat: [user('开始'), assistant('健康一'), user('继续二'), assistant('失败二'), user('继续三'), assistant('健康三'), user('确认')],
+    utility: options => {
+      const request = JSON.parse(options.taskMessages[0].content), body = request.payload.canonicalContent;
+      calls.push({ task: request.task, body });
+      if (request.task === 'understandCharacterStateAfterFloor') return { jsonData: reviewedCsePacket(options) };
+      if (body === '失败二' && failSecond) throw Object.assign(new Error('本楼摘要失败'), { code: 'TEST_LOCAL_SUMMARY' });
+      return { jsonData: { summary: body, people: [{ name: '你', role: 'user' }, { name: '裴晚生' }] } };
+    } });
+  await h.runtime.start(); await h.runtime.startHistoricalRebuild();
+  let graph = await h.store.readReachable({ mode: 'runtime' });
+  const sequence = new Map(graph.floors.map(floor => [floor.id, floor.assistantSeq]));
+  assert.deepEqual(graph.floorMemories.map(memory => sequence.get(memory.floorId)).sort(), [1, 3]);
+  assert.deepEqual(graph.stateDeltas.map(delta => sequence.get(delta.floorId)).sort(), [1, 3]);
+  assert.equal(h.runtime.getState().memoryWorkBusy, false);
+  assert.equal(h.runtime.getState().lastAutoMemory.status, 'partial');
+  const firstCalls = calls.length;
+  failSecond = false; await h.runtime.startHistoricalRebuild();
+  assert.deepEqual(calls.slice(firstCalls).map(call => call.body), ['失败二', '失败二']);
+  graph = await h.store.readReachable({ mode: 'runtime' });
+  assert.equal(graph.floorMemories.length, 3); assert.equal(graph.stateDeltas.length, 3);
+});
+
+test('运行保存解耦：人工摘要及待办忽略无关root元数据版本，原目标CAS保存', async t => {
+  for (const action of ['summary', 'todo']) await t.test(action, async () => {
+    let armed = false, reads = 0, injected = false;
+    const h = harness({ utility: options => ({ jsonData: { summary: '原摘要' } }), memoryRuntimeFactory: options => {
+      const original = options.store;
+      return createV3MemoryRuntime({ ...options, store: { ...original, async readRoot(...args) {
+        if (armed && ++reads === 2) {
+          const previous = await original.readRoot(...args);
+          assert.equal((await original.commitRoot({ ...previous.data, updatedAt: new Date(Date.parse(previous.data.updatedAt) + 1).toISOString() }, previous.revision)).status, 'saved');
+          injected = true;
+        }
+        return original.readRoot(...args);
+      } } });
+    } });
+    await h.runtime.start(); const floorId = h.runtime.getState().floors[0].floorId;
+    await h.runtime.extractFloor(floorId, { analyzeState: false }); armed = true;
+    if (action === 'summary') await h.runtime.editSummary(floorId, '人工最高摘要');
+    else assert.equal((await h.runtime.createQianshiTodo({ title: '人工待办', description: '明确登记' })).status, 'saved');
+    armed = false; assert.equal(injected, true);
+    const graph = await h.store.readReachable({ mode: 'runtime' });
+    const saved = graph.floorMemories.find(memory => memory.floorId === floorId);
+    if (action === 'summary') assert.equal(saved.summary.userText, '人工最高摘要');
+    else assert.ok(saved.qianshiDelta.events.some(event => event.title === '人工待办'));
+  });
+});
+
+test('运行保存解耦：已提交人工摘要的覆盖同步失败准确保存，刷新恢复且零模型重跑', async () => {
+  let armed = false, afterCommit = false;
+  const h = harness({ utility: options => ({ jsonData: { summary: '自动摘要' } }), memoryRuntimeFactory: options => {
+    const original = options.store, originalSanitizer = options.sanitizerOptions;
+    return createV3MemoryRuntime({ ...options, store: { ...original, async commitRoot(...args) {
+      const result = await original.commitRoot(...args); if (armed && result.status === 'saved') afterCommit = true; return result;
+    } }, sanitizerOptions: () => {
+      if (afterCommit) throw Object.assign(new Error('覆盖读取失败'), { code: 'TEST_COVERAGE' });
+      return originalSanitizer();
+    } });
+  } });
+  await h.runtime.start(); const floorId = h.runtime.getState().floors[0].floorId;
+  await h.runtime.extractFloor(floorId, { analyzeState: false }); const calls = h.calls.length;
+  armed = true; await h.runtime.editSummary(floorId, '已提交的人工内容');
+  assert.equal(h.runtime.getState().floors[0].summary, '已提交的人工内容');
+  assert.equal(h.runtime.getState().memorySyncStatus, 'error');
+  assert.equal(h.runtime.getState().memorySyncError.code, 'TEST_COVERAGE');
+  assert.equal(h.runtime.getState().activeExtraction, null);
+  const graph = await h.store.readReachable({ mode: 'runtime' });
+  assert.equal(graph.floorMemories[0].summary.userText, '已提交的人工内容');
+  armed = false; afterCommit = false; await h.runtime.refreshStatus();
+  await waitFor(() => h.runtime.getState().memorySyncStatus === 'idle');
+  assert.equal(h.calls.length, calls);
+});
+
+test('运行保存解耦：自动摘要已提交后的覆盖同步失败保完成计数，刷新零重跑', async () => {
+  let armed = false, afterCommit = false;
+  const h = harness({ utility: options => ({ jsonData: { summary: '独立已存摘要' } }), memoryRuntimeFactory: options => {
+    const original = options.store, originalSanitizer = options.sanitizerOptions;
+    return createV3MemoryRuntime({ ...options, store: { ...original, async commitRoot(...args) {
+      const result = await original.commitRoot(...args);
+      if (armed && result.status === 'saved') afterCommit = true;
+      return result;
+    } }, sanitizerOptions: () => {
+      if (afterCommit) throw Object.assign(new Error('覆盖读取失败'), { code: 'TEST_COVERAGE' });
+      return originalSanitizer();
+    } });
+  } });
+  await h.runtime.start();
+  const floorId = h.runtime.getState().floors[0].floorId;
+  armed = true;
+  await h.runtime.extractFloor(floorId, { analyzeState: false });
+  assert.equal(h.runtime.getState().summaryCompletedCount, 1);
+  assert.equal(h.runtime.getState().floors[0].summary, '独立已存摘要');
+  assert.equal(h.runtime.getState().memorySyncError.code, 'TEST_COVERAGE');
+  assert.equal(h.runtime.getState().lastExtractorError?.floorId ?? null, null);
+  assert.equal(h.runtime.getState().activeExtraction, null);
+  const calls = h.calls.length;
+  afterCommit = false; await h.runtime.refreshStatus();
+  await waitFor(() => h.runtime.getState().memorySyncStatus === 'idle');
+  assert.equal(h.calls.length, calls);
+  assert.equal(h.runtime.getState().summaryCompletedCount, 1);
+});
+
+test('局部时间戳沿真实摘要入口保存健康字段，日期冲突不借模型或前楼补齐', async () => {
+  const stamp = (ns, date, weekday, time) => `<!-- ${ns}-start | date=${date} | weekday=${weekday} | time=${time} -->正文<!-- ${ns}-end | date=${date} | weekday=${weekday} | time=${time} -->`;
+  for (const [raw, expected, precision] of [
+    [stamp('QQJ', '2026年5月10日', '周一', '09:00') + stamp('SDC', '2026年5月10日', '周二', '09:00'), '2026年5月10日 09:00', 'exact'],
+    [stamp('QQJ', '2026年5月10日', '未知', '99:99'), '2026年5月10日', 'unresolved'],
+    [stamp('QQJ', '2026年5月10日', '未知', '09:00') + stamp('SDC', '2026年5月11日', '未知', '09:00'), '日期未知 09:00', 'unresolved'],
+  ]) {
+    const h = harness({ initialChat: [user('继续'), assistant(raw), assistant('确认稳定。')],
+      utility: options => ({ jsonData: { summary: '摘要。', time: [{ sourceText: '模型另造时间', description: '不得补齐' }] } }) });
+    await h.runtime.start();
+    await h.runtime.extractFloor(h.runtime.getState().floors[0].floorId, { analyzeState: false });
+    const calls = h.calls.filter(call => call.systemPrompt === EXTRACTOR_SYSTEM_PROMPT);
+    assert.equal(calls.length, 1);
+    const saved = h.runtime.getState().floors[0].memory.chronology;
+    assert.equal(saved[0].time.sourceText, `${expected} → ${expected}`);
+    assert.equal(saved[0].time.precision, precision);
+  }
+});
+
+test('新档身份首次保存失败后，原空档事实随同目标正常准备成功接回首楼自动摘要', async () => {
+  let session, continuation = null, captureCount = 0, failIdentity = true;
+  const h = harness({ initialChat: [assistant('无时间戳开场。')], modernAnchors: true, readOnlyLifecycle: true,
+    automation: { enabled: true, batchSize: 1 }, captureBusinessIdentity: options => options?.allowUnprepared ? { hostChatId: h.context.chatId, characterLocator: h.context.characters[0].avatar, personaLocator: h.context.userAvatar } : session.identity(),
+    utility: options => options.systemPrompt === EXTRACTOR_SYSTEM_PROMPT ? { jsonData: { summary: '正常接回首楼。' } } : { jsonData: reviewedCsePacket(options) } });
+  h.context.chatMetadata = {};
+  session = createChatSession({ contextProvider: () => h.context, identityCoordinator: {
+    async prepare(raw, _host, options) {
+      if (failIdentity) throw Object.assign(new Error('首次保存发生真实版本冲突'), { code: 'V3_TARGET_CHAT_CHANGED' });
+      options.getTaskInputs(); raw.chatMetadata.qianqianjie = { schemaVersion: 2, chatId: CHAT }; return CHAT;
+    },
+  }, captureTaskInputs: ({ raw, host, observeOnly = false }) => {
+    if (observeOnly) {
+      captureCount++;
+      void h.runtime.start({ preparationSnapshot: { chat: raw.chat, identity: { hostChatId: host.hostChatId, characterLocator: host.characterAvatar, personaLocator: host.personaAvatar } } });
+      return null;
+    }
+    return { chat: structuredClone(raw.chat), chatMetadata: structuredClone(raw.chatMetadata) };
+  }, onPrepared: ({ result }) => { continuation = h.runtime.start({ preparedIdentity: result.identity }); } });
+  await assert.rejects(session.prepare({ entryPoint: 'chatChanged' }), error => error.code === 'V3_TARGET_CHAT_CHANGED');
+  assert.equal(captureCount, 1, '身份I/O失败前即观察唯一零稳定楼，不要求复制整档');
+  assert.equal(h.calls.length, 0);
+  h.context.chat.push(user('确认开场。')); h.emit('MESSAGE_SENT', 1);
+  h.context.chat.push(assistant('下一条正常回复。')); h.emit('MESSAGE_RECEIVED', 2);
+  await waitFor(() => h.foundationRuntime.getState().inspectedStableCount === 1);
+  assert.equal(h.calls.length, 0, '未准备好身份不派摘要模型');
+  failIdentity = false;
+  await session.prepare({ entryPoint: 'sourcePrepare' }); await continuation;
+  await waitFor(() => h.runtime.getState().rememberedCount === 1 && h.runtime.getState().cseReady, '正常准备恢复后没有接回真实新楼事件');
+  assert.equal(h.calls.filter(call => call.systemPrompt === EXTRACTOR_SYSTEM_PROMPT).length, 1);
+  assert.equal(h.runtime.getState().floors[0].summary, '正常接回首楼。');
+  const calls = h.calls.length;
+  await session.prepare(); h.emit('MESSAGE_RECEIVED', 2); h.emit('MESSAGE_SENT', 1);
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(h.calls.length, calls, '准备完成和相同宿主事件不重复消费');
+});
+
+test('空档身份准备事实不授予冷开稳定旧档、后来聊天或关闭后的调用', async () => {
+  for (const mode of ['history', 'changed', 'character', 'persona', 'disabled']) {
+    let session, continuation = null, failIdentity = true;
+    const h = harness({ initialChat: mode === 'history' ? [assistant('旧首楼'), user('旧确认')] : [assistant('新首楼')], modernAnchors: true, readOnlyLifecycle: true,
+      automation: { enabled: true, batchSize: 1 }, captureBusinessIdentity: options => options?.allowUnprepared ? { hostChatId: h.context.chatId, characterLocator: h.context.characters[0].avatar, personaLocator: h.context.userAvatar } : session.identity(), utility: options => { throw new Error('不应调用'); } });
+    h.context.chatMetadata = {};
+    session = createChatSession({ contextProvider: () => h.context, identityCoordinator: { async prepare(raw, _host, options) {
+      if (failIdentity) throw Object.assign(new Error('identity conflict'), { code: 'V3_TARGET_CHAT_CHANGED' });
+      // 复用已存在文件头，无需复制整份旧档。
+      raw.chatMetadata.qianqianjie = { schemaVersion: 2, chatId: CHAT }; return CHAT;
+    } }, captureTaskInputs: ({ raw, host }) => {
+      assert.notEqual(mode, 'history', '稳定旧历史不为起步观察额外复制整档');
+      const inputs = { chat: structuredClone(raw.chat), chatMetadata: structuredClone(raw.chatMetadata) };
+      void h.runtime.start({ preparationSnapshot: { chat: inputs.chat, identity: { hostChatId: host.hostChatId, characterLocator: host.characterAvatar, personaLocator: host.personaAvatar } } }); return inputs;
+    }, onPrepared: ({ result }) => { continuation = h.runtime.start({ preparedIdentity: result.identity }); } });
+    await assert.rejects(session.prepare(), error => error.code === 'V3_TARGET_CHAT_CHANGED');
+    if (mode === 'changed') { h.context.chatId = 'different-host'; h.emit('CHAT_CHANGED'); }
+    if (mode === 'character') h.context.characters = [{ avatar: 'different-character.png' }];
+    if (mode === 'persona') h.context.userAvatar = 'different-persona.png';
+    if (mode === 'disabled') { h.setEnabled(false); await h.runtime.setEnabled(false); }
+    failIdentity = false; await session.prepare(); if (continuation) await continuation;
+    if (mode === 'history') await h.runtime.start();
+    h.context.chat.push(assistant('正常后楼'), user('后楼确认')); h.emit('MESSAGE_RECEIVED', h.context.chat.length - 2); h.emit('MESSAGE_SENT', h.context.chat.length - 1);
+    await new Promise(resolve => setTimeout(resolve, 25));
+    assert.equal(h.calls.length, 0, mode); assert.equal([...h.backend.records.keys()].some(key => key.endsWith('/v3-root')), false, mode);
+  }
+});
+
+test('身份完成后的接续读取期间切聊，不给后来聊天写新根或调用模型', async () => {
+  const owner = () => ({ chatId: h.context.chatMetadata.qianqianjie?.chatId ?? null, hostChatId: h.context.chatId, characterLocator: h.context.characters[0].avatar, personaLocator: h.context.userAvatar });
+  const h = harness({ initialChat: [assistant('A开场')], modernAnchors: true, readOnlyLifecycle: true, automation: { enabled: true, batchSize: 1 }, captureBusinessIdentity: owner,
+    utility: options => { throw new Error('不可派给B'); } });
+  h.context.chatMetadata = {};
+  await h.runtime.start({ preparationSnapshot: { chat: structuredClone(h.context.chat), identity: owner() } });
+  h.context.chat.push(user('A的确认')); h.emit('MESSAGE_SENT', 1);
+  await waitFor(() => h.foundationRuntime.getState().inspectedStableCount === 1);
+  await new Promise(resolve => setTimeout(resolve, 5));
+  h.context.chatMetadata.qianqianjie = { schemaVersion: 2, chatId: CHAT };
+  const preparedIdentity = owner(); let entered, release;
+  const gateEntered = new Promise(resolve => { entered = resolve; }); const gate = new Promise(resolve => { release = resolve; }); let held = false;
+  h.setReadReachableGate(async () => { if (!held) { held = true; entered(); await gate; } });
+  const reconnect = h.runtime.start({ preparedIdentity }); await gateEntered;
+  h.context.chatId = 'host-B'; h.context.chatMetadata = { qianqianjie: { schemaVersion: 2, chatId: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb' } };
+  h.context.chat = [assistant('B旧楼'), user('B旧确认')]; h.emit('CHAT_CHANGED'); release();
+  await reconnect; await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(h.calls.length, 0);
+  assert.equal([...h.backend.records.keys()].some(key => key.endsWith('/v3-root')), false);
+});
+
+test('地点初始化补独立世界书地点，整理只读库内来源，交替不回滚剧情人工与删除', async () => {
+  const roomQuote='青石城有青石馆，青石馆内有书房，书房有旧书桌。';
+  const remoteQuote='青石城内有远山馆。', newQuote='青石城内有新岚阁。'; let addNew=false, libraryReads=0;
+  const book={kind:'worldbook',world:'地点测试',locator:'book:dual',fingerprint:'sha256:dual',hostEnabled:true,content:roomQuote+'\n\n'+remoteQuote+'\n\n禁区有荒废遗迹。'};
+  const requests=[];let storyChange=false,deleted=false;
+  const h=harness({withPlaces:true,modernAnchors:true,readOnlyLifecycle:true,initialChat:[assistant('本楼尚未到访地图地点。'),user('确认')],
+    placeWorldInfoProvider:async()=>{libraryReads++;return {chatId:CHAT,candidates:[{...book,content:book.content+(addNew?'\n\n'+newQuote:'')}],macros:{}};},
+    utility:options=>{
+      const request=JSON.parse(options.taskMessages[0].content),p=request.payload;
+      if(request.task!=='organizePlaces'){if(deleted)assert.equal(p.knownPlaces.some(row=>row.displayName==='远山馆'),false,'普通摘要目录不暴露删除种子');return {jsonData:storyChange?{summary:'书房换了书架。',placePaths:[{path:[{name:'书房',sameAsPlaceKey:p.knownPlaces.find(row=>row.displayName==='书房').entityKey,description:'书房已换成新书架。'}],source:'canonicalContent',sourceFloorKey:p.sourceFloorKey,exactQuote:p.canonicalContent}]}:{summary:'尚未到访地图地点。'}};}
+      requests.push(p);assert.ok(['initialize','organize'].includes(p.mode));
+      const known=new Map(p.knownPlaces.map(row=>[row.displayName,row]));
+      if(p.mode==='organize'){
+        assert.ok(p.placeWorldbookSources.length);assert.ok(!p.placeWorldbookSources.some(source=>source.content.includes('荒废遗迹')),'整理不重新送整份世界书');
+        return {jsonData:{placePaths:[]}};
+      }
+      assert.match(options.systemPrompt,/世界书.*不执行/,'全量世界书只作地点资料');
+      assert.ok(p.placeWorldbookSources[0].content.includes('荒废遗迹'),'初始化读取完整允许世界书');
+      const node=(name,extra={})=>({name,...(known.get(name)?{sameAsPlaceKey:known.get(name).entityKey}:{}),...extra});
+      const path=(names,quote)=>({path:names,evidence:[{source:'worldbook',sourceKey:p.placeWorldbookSources[0].sourceKey,exactQuote:quote}]});
+      return {jsonData:{placePaths:[path([node('青石城',{mapLevel:'city',mapStyle:'modern'}),node('青石馆'),node('书房',{description:'书房有旧书桌。',facilities:[{icon:'Table2',label:'书桌'}]})],roomQuote),path([node('青石城'),node('远山馆',{description:'旧世界书馆舍'})],remoteQuote),...(addNew?[path([node('青石城'),node('新岚阁')],newQuote)]:[])]}};
+    }});
+  await h.foundationRuntime.reconcile('dual-place-fixture');await h.runtime.start();await h.runtime.extractFloor(h.runtime.getState().floors[0].floorId,{analyzeState:false});
+  const before=h.calls.length;await h.runtime.organizePlaces({mode:'initialize'});assert.equal(h.calls.length,before+1);
+  let snapshot=h.runtime.getQianchuangSnapshot();const ids=new Map(snapshot.places.map(place=>[place.displayName,place.entityId]));assert.equal(ids.size,4);assert.equal(snapshot.places.find(place=>place.displayName==='远山馆').parentEntityId,ids.get('青石城'));
+  const readsAfterInitialization=libraryReads;await h.runtime.organizePlaces({mode:'organize'});assert.equal(libraryReads,readsAfterInitialization,'整理不调用完整世界书provider');
+  storyChange=true;h.context.chat.push(assistant('你在书房把旧书桌换成新书架。'),user('确认改造'));h.emit('MESSAGE_SENT',3);
+  await h.foundationRuntime.reconcile('dual-story-change');await h.runtime.refreshStatus({preferCached:false});
+  await h.runtime.extractFloor(h.runtime.getState().floors.find(floor=>floor.messageIndex===2).floorId,{analyzeState:false});
+  await h.runtime.savePlace(ids.get('青石馆'),{description:'',parentEntityId:null},h.runtime.getPlaceEditContext(ids.get('青石馆')));
+  const beforeDelete=await h.placeWorkspaceStore.read({chatId:CHAT});beforeDelete.data.foundation.entities.find(entity=>entity.id===ids.get('远山馆')).identityBrief='将被删除的旧简介';await h.placeWorkspaceStore.put({chatId:CHAT},beforeDelete.data,beforeDelete.revision);await h.runtime.refreshStatus({preferCached:false});
+  await h.runtime.deletePlace(ids.get('远山馆'),h.runtime.getPlaceEditContext(ids.get('远山馆')));
+  deleted=true;await h.runtime.extractFloor(h.runtime.getState().floors.find(floor=>floor.messageIndex===2).floorId,{analyzeState:false});
+  addNew=true;await h.runtime.organizePlaces({mode:'initialize'});await h.runtime.organizePlaces({mode:'organize'});
+  snapshot=h.runtime.getQianchuangSnapshot();assert.equal(snapshot.places.find(place=>place.displayName==='书房').entityId,ids.get('书房'));
+  assert.ok(snapshot.places.find(place=>place.displayName==='书房').features.some(row=>row.text==='书房已换成新书架。'));
+  assert.ok(!snapshot.places.find(place=>place.displayName==='书房').features.some(row=>row.text.includes('旧书桌')));
+  assert.equal(snapshot.places.find(place=>place.displayName==='青石馆').parentEntityId,null);assert.equal(snapshot.places.find(place=>place.displayName==='青石馆').features.length,0);
+  assert.equal(snapshot.places.some(place=>place.displayName==='远山馆'),false);assert.ok(snapshot.places.some(place=>place.displayName==='新岚阁'),'删除path隔离仍保健康新地点');
+  assert.throws(()=>h.runtime.getPlaceEditContext(ids.get('远山馆')),error=>error.code==='QQJ_PLACE_UNAVAILABLE');
+  assert.equal(requests.at(-1).knownPlaces.some(row=>row.displayName==='远山馆'),false,'整理库不含已删种子');
+  const stored=(await h.placeWorkspaceStore.read({chatId:CHAT})).data;assert.ok(stored.placesByEntityId[ids.get('远山馆')].createdEntity);assert.deepEqual(Object.keys(stored.placesByEntityId[ids.get('远山馆')]).sort(),['createdEntity','scopes']);assert.equal(Object.hasOwn(stored.placesByEntityId[ids.get('远山馆')].createdEntity,'identityBrief'),false,'删除种子不保已删简介');
+});
+
+test('无摘要初始化的已有地点可编辑，独立新增归属删除可冷读保存', async t => {
+ for(const mode of ['empty','ordinary','excluded'])await t.test(mode==='excluded'?'排除开场且尾楼待稳定':mode==='ordinary'?'普通开局尚无摘要':'普通空聊',async()=>{
+  const book={...foundationBookCandidate,constant:true,content:'青石馆内有书房。'};
+  const initialChat=mode==='empty'?[]:[{...assistant('开场介绍'),...(mode==='excluded'?{extra:{qianqianjie_memory_excluded:true}}:{})},user('继续'),assistant('等待下一条用户消息')];
+  const h=harness({withPlaces:true,modernAnchors:true,readOnlyLifecycle:true,initialChat,
+   placeWorldInfoProvider:async()=>({chatId:CHAT,candidates:[book],macros:{}}),utility:options=>{
+    const request=JSON.parse(options.taskMessages[0].content);assert.equal(request.task,'organizePlaces');
+    return{jsonData:{placePaths:[{path:[{name:'青石馆'},{name:'书房'}],source:'worldbook',sourceKey:request.payload.placeWorldbookSources[0].sourceKey,exactQuote:book.content}]}};
+   }});
+  await h.runtime.start();assert.equal((await h.runtime.organizePlaces({mode:'initialize'})).status,'saved');
+  const before=h.runtime.getQianchuangSnapshot(),room=before.places.find(place=>place.displayName==='书房'),building=before.places.find(place=>place.displayName==='青石馆');
+  assert.equal(before.places.length,2);assert.equal(before.summarizedThroughAssistantSeq,0);
+  assert.equal(h.runtime.getState().rememberedCount,0);
+  const initialized=await h.store.readReachable({mode:'runtime'});
+  assert.deepEqual(initialized.floors.map(floor=>floor.hostLocator.messageIndex),mode==='empty'?[]:[0],'待下一条USER的尾楼没有进入已登记范围');
+  const context=h.runtime.getPlaceEditContext(room.entityId);
+  assert.equal(context.scope.knownThroughFloorId,null);assert.deepEqual(context.scope.coveredFloorIds,[]);
+  const fields={name:'人工书房',description:'人工确认有圆桌',relations:'走廊尽头',parentEntityId:null};
+  await h.runtime.savePlace(room.entityId,fields,context);
+  const created=await h.runtime.createPlace({name:'小庭院',description:'石阶',parentEntityId:building.entityId},h.runtime.getPlaceEditContext(null));
+  await h.runtime.attachPlaceChildren(created.entityId,[room.entityId],h.runtime.getPlaceEditContext(created.entityId));
+  await assert.rejects(h.runtime.savePlace(created.entityId,{parentEntityId:room.entityId},h.runtime.getPlaceEditContext(created.entityId)),{code:'QQJ_PLACE_PARENT_INVALID'});
+  await h.runtime.deletePlace(building.entityId,h.runtime.getPlaceEditContext(building.entityId));
+  const cold=harness({withPlaces:true,sharedBackend:h.backend,sharedContext:h.context,modernAnchors:true,readOnlyLifecycle:true,utility:()=>{throw Error('冷读与人工编辑不发模型');}});
+  await cold.runtime.start();
+  const after=cold.runtime.getQianchuangSnapshot(),edited=after.places.find(place=>place.entityId===room.entityId);
+  assert.equal(after.places.some(place=>place.entityId===building.entityId),false);
+  assert.equal(edited.displayName,fields.name);assert.deepEqual(edited.features.map(item=>item.text),[fields.description]);assert.deepEqual(edited.relations.map(item=>item.text),[fields.relations]);
+  assert.equal(edited.parentEntityId,created.entityId);assert.equal(after.places.find(place=>place.entityId===created.entityId).parentEntityId,null);
+  const source=await cold.store.readReachable({mode:'runtime'}),saved=await cold.placeWorkspaceStore.read({chatId:CHAT});
+  const historical=projectQianchuangSnapshot(source,{identityProjection:{placeWorkspace:saved.data},throughAssistantSeq:0});
+  assert.equal(historical.places.find(place=>place.entityId===room.entityId).displayName,fields.name);
+  assert.deepEqual(historical.places.find(place=>place.entityId===room.entityId).features.map(item=>item.text),[fields.description]);
+  assert.equal(historical.places.find(place=>place.entityId===room.entityId).parentEntityId,created.entityId);
+  assert.equal(historical.places.some(place=>place.entityId===building.entityId),false);
+  await cold.runtime.savePlace(room.entityId,{description:''},cold.runtime.getPlaceEditContext(room.entityId));
+  assert.deepEqual(cold.runtime.getQianchuangSnapshot().places.find(place=>place.entityId===room.entityId).features,[]);
+  const wrongChat={...cold.runtime.getPlaceEditContext(room.entityId),chatId:'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'};
+  await assert.rejects(cold.runtime.savePlace(room.entityId,{name:'错误聊天'},wrongChat),{code:'QQJ_PLACE_UNAVAILABLE'});
+  assert.equal(cold.calls.length,0);assert.equal(h.calls.length,1);assert.equal((await cold.store.readReachable({mode:'runtime'})).floorMemories.length,0);
+  cold.context.chatMetadata.qianqianjie.chatId='bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+  assert.throws(()=>cold.runtime.getPlaceEditContext(null),{code:'QQJ_PLACE_UNAVAILABLE'},'切聊后残留旧root不能打开新建地点编辑');
+ });
+});
+
+test('空聊天初始化与无世界书零调用，并保初始化后的正常实时起步', async()=>{
+  let available=false;const book={kind:'worldbook',world:'空聊地图',locator:'book:empty-init',fingerprint:'sha256:empty-init',hostEnabled:true,content:'青石馆内有书房。'};
+  const h=harness({withPlaces:true,modernAnchors:true,readOnlyLifecycle:true,initialChat:[],automation:{enabled:true,batchSize:1},placeWorldInfoProvider:async()=>({candidates:available?[book]:[],macros:{}}),utility:options=>{
+    const r=JSON.parse(options.taskMessages[0].content);if(r.task==='organizePlaces'){assert.ok(r.payload.placeWorldbookSources.length,'无世界书不得进入模型');return {jsonData:{placePaths:[{path:[{name:'青石馆'},{name:'书房'}],source:'worldbook',sourceKey:r.payload.placeWorldbookSources[0].sourceKey,exactQuote:book.content}]}};}
+    return options.systemPrompt===EXTRACTOR_SYSTEM_PROMPT?{jsonData:{summary:'后续开场摘要。'}}:{jsonData:reviewedCsePacket(options)};
+  }});
+  await h.runtime.start();assert.equal((await h.runtime.organizePlaces({mode:'initialize'})).status,'skipped');assert.equal(h.calls.length,0);
+  available=true;await h.runtime.organizePlaces({mode:'initialize'});assert.equal(h.calls.length,1);assert.equal(h.runtime.getState().rememberedCount,0);
+  const cold=harness({withPlaces:true,sharedBackend:h.backend,sharedContext:h.context,modernAnchors:true,readOnlyLifecycle:true,automation:{enabled:true,batchSize:1},utility:options=>options.systemPrompt===EXTRACTOR_SYSTEM_PROMPT?{jsonData:{summary:'后续开场摘要。'}}:{jsonData:reviewedCsePacket(options)}});
+  await cold.runtime.start();assert.equal(cold.runtime.allowsRealtimeTailFromEmpty(),true,'空root冷开仍保实时起点');
+  cold.context.chat.push(assistant('新开场'),user('确认'));cold.emit('MESSAGE_SENT',1);cold.context.chat.push(assistant('新回复'));cold.emit('MESSAGE_RECEIVED',2);
+  await waitFor(()=>cold.runtime.getState().rememberedCount===1,'初始化后的真实新楼未自动摘要');
+  assert.equal(cold.calls.filter(call=>call.systemPrompt===EXTRACTOR_SYSTEM_PROMPT).length,1);
+});
+
+
+test('千事候选局部不可用保摘要，空或独立Q不二次准备', async t => {
+ for(const phase of ['before','after','healthy','independent','abort'])await t.test(phase,async()=>{
+  let calls=0,preparations=0,broken=phase==='before'||phase==='abort';
+  const h=harness({modernAnchors:true,readOnlyLifecycle:true,initialChat:[user('开始'),assistant('甲递来信。'),user('稳定')],qianshiCandidateIndexFactory:(...args)=>{
+   const index=createQianshiCandidateIndex(...args);return{...index,prepare(...args){preparations++;if(broken)throw Object.assign(new Error('候选不可用'),phase==='abort'?{name:'AbortError'}:{code:'Q_CANDIDATE_UNAVAILABLE'});return index.prepare(...args);}};
+  },utility:()=>{calls++;if(phase==='after')broken=true;return{jsonData:{summary:'合法摘要',qianshi:{events:phase==='independent'?[{key:'new',title:'收到信',description:'甲递来信。',status:'occurred',matter:false}]:[],order:[]}}};}});
+  await h.foundationRuntime.reconcile('candidate-isolation');await h.runtime.start();
+  const run=h.runtime.extractFloor(h.runtime.getState().floors[0].floorId,{analyzeState:false});
+  if(phase==='abort'){await assert.rejects(run,error=>error.name==='AbortError');assert.equal(calls,0);return;}
+  await run;const graph=await h.store.readReachable({mode:'runtime'});
+  assert.equal(calls,1);assert.equal(graph.floorMemories[0]?.summary.aiText,'合法摘要');assert.equal(preparations,1);
+  assert.equal(graph.floorMemories[0].qianshiDelta.status,phase==='before'?'pending':phase==='independent'?'ready':'empty');
+ });
+});
+
+test('千事仅核实际progress/context/order旧端点，候选故障变化局部待补',async t=>{
+ for(const kind of ['progress','context','order'])for(const change of ['healthy','throw','changed','reorder','unrelated'])await t.test(`${kind}/${change}`,async()=>{
+  let calls=0,preparations=0,after=false,usedKey;
+  const h=harness({modernAnchors:true,readOnlyLifecycle:true,initialChat:[user('开始'),assistant('甲准备还书。'),user('继续'),assistant('甲归还旧书。'),user('稳定')],qianshiCandidateIndexFactory:(...args)=>{
+   const index=createQianshiCandidateIndex(...args);return{...index,prepare(...args){preparations++;if(after&&change==='throw')throw new Error('提交候选故障');const value=index.prepare(...args);if(!after)return value;return {...value,request:value.request.map(item=>({...item,...(change==='changed'||change==='unrelated'&&item.key!==usedKey?{title:'人工改过的事项'}:{}),...(change==='reorder'?{key:'candidate-99'}:{})})),bindings:value.bindings.map(item=>({...item,...(change==='reorder'?{key:'candidate-99'}:{})}))};}};
+  },utility:options=>{
+   calls++;if(calls===1)return{jsonData:{summary:'甲准备还书。',qianshi:{events:[{key:'old',title:'还书',description:'甲准备还书。',status:'planned',matter:true},{key:'other',title:'整理卡片',description:'甲另有整理卡片计划。',status:'planned',matter:true}],order:[]}}};
+   const key=JSON.parse(options.taskMessages[0].content).payload.qianshiCandidates[0].key;usedKey=key;after=true;
+   return{jsonData:{summary:'甲归还旧书。',qianshi:{events:[{key:'new',title:'归还旧书',description:'甲归还旧书。',status:'completed',matter:kind!=='order',...(kind==='order'?{}:{links:[{candidateKey:key,kind}]})}],order:kind==='order'?[{before:key,after:'new',certainty:'explicit'}]:[]}}};
+  }});
+  await h.foundationRuntime.reconcile('used-candidate');await h.runtime.start();const floors=h.runtime.getState().floors;
+  await h.runtime.extractFloor(floors[0].floorId,{analyzeState:false});await h.runtime.extractFloor(floors[1].floorId,{analyzeState:false});
+  const graph=await h.store.readReachable({mode:'runtime'}),saved=graph.floorMemories.find(item=>item.floorId===floors[1].floorId);
+  assert.equal(calls,2);assert.equal(saved?.summary.aiText,'甲归还旧书。');assert.equal(saved.qianshiDelta.status,['throw','changed'].includes(change)?'pending':'ready');
+  assert.equal(preparations,3,'两次初备及仅第二楼真实旧引用的一次复核');
+ });
+});
+
+test('摘要模型返回后持久化故障回执保本次安全metadata与指纹，pending不增调用',async()=>{
+ let calls=0;
+ const h=harness({utility:()=>{calls++;return{jsonData:calls===1?{invalidPacket:true}:{summary:'有效摘要'},taskMetadata:{source:'shared-utility',sourceLabel:'安全测试',model:'returned-model',finishReason:'stop',transportAttempts:2}};}});
+ await h.runtime.start();const floor=h.runtime.getState().floors[0];let failed=false;
+ h.backend.setBeforePut(({key})=>{if(!failed&&key.startsWith('v3-index-')){failed=true;throw Object.assign(new Error('safe storage failure'),{code:'TEST_COMMIT_STORAGE'});}});
+ await h.runtime.extractFloor(floor.floorId,{analyzeState:false});const failure=h.runtime.getState().lastExtractorError;
+ assert.equal(failure.code,'TEST_COMMIT_STORAGE');assert.equal(failure.api.model,'returned-model');assert.equal(failure.api.finishReason,'stop');assert.equal(failure.attempts,2);assert.equal(failure.transportAttempts,2);
+ const audit=[...h.backend.records.values()].map(row=>row.data).find(row=>row.recordType==='run'&&row.diagnostics?.code==='TEST_COMMIT_STORAGE');
+ assert.equal(audit.diagnostics.stage,'committing');assert.match(audit.diagnostics.responseFingerprint,/^sha256:[a-f0-9]{64}$/);
+ assert.doesNotMatch(JSON.stringify(audit.diagnostics),/有效摘要/);
+ h.backend.setBeforePut(null);await h.runtime.extractFloor(floor.floorId,{analyzeState:false});assert.equal(calls,2);assert.equal(h.runtime.getState().lastExtractorError,null);
+});
+
+
+test('千事初备失败后同楼摘要与CSE仍各自一次运行',async()=>{
+ let summaries=0,analyses=0;
+ const h=harness({qianshiCandidateIndexFactory:()=>({prepare(){throw new Error('Q unavailable');},invalidate(){}}),utility:options=>{
+  if(options.systemPrompt===EXTRACTOR_SYSTEM_PROMPT){summaries++;return{jsonData:{summary:'顾砚读完信。',people:[{name:'顾砚'}]}};}
+  analyses++;return{jsonData:reviewedCsePacket(options)};
+ }});
+ await h.runtime.start();await h.runtime.extractFloor(h.runtime.getState().floors[0].floorId);
+ const graph=await h.store.readReachable({mode:'runtime'});assert.equal(graph.floorMemories[0].qianshiDelta.status,'pending');assert.equal(graph.stateDeltas.length,1);assert.equal(summaries,1);assert.equal(analyses,1);
+});
+
+test('人物绑定歧义的局部隔离保schema空间兄弟项与健康承诺的可空锚关联',async t=>{
+ for(const kind of ['space','anchor'])await t.test(kind,async()=>{
+  let projection={},stage=0;
+  const body='顾砚与周宁在东屋，周宁转述顾砚的话：“明天还书”，并答应归还书。';
+  const h=harness({withPlaces:true,modernAnchors:true,readOnlyLifecycle:true,initialChat:[user('开始'),assistant('顾砚与周宁在场。'),user('继续'),assistant(body),user('稳定')],identityProjectionProvider:()=>projection,utility:options=>{
+   if(stage++===0)return{jsonData:{summary:'顾砚与周宁在场。',people:[{name:'顾砚'},{name:'周宁'}]}};
+   const payload=JSON.parse(options.taskMessages[0].content).payload;
+   projection={reviewedAliasesByEntityId:{[other.id]:['顾砚']}};
+   return{jsonData:{summary:'周宁在东屋答应归还书。',people:[{name:'顾砚'},{name:'周宁'}],actions:[{actor:'周宁',action:'答应归还书',completion:'completed'}],
+    ...(kind==='space'?{spatialFacts:{places:[{key:'place-mention-1',name:'东屋',identity:'new',exactQuote:body,source:'canonicalContent',sourceFloorKey:payload.sourceFloorKey}],containments:[],positions:[{subject:'周宁',placeKey:'place-mention-1',status:'confirmed',exactQuote:body,source:'canonicalContent',sourceFloorKey:payload.sourceFloorKey}]}}:
+      {exactQuotes:[{exactText:'明天还书',speaker:'顾砚',whyPreserve:'转述原句'}],commitments:[{issuer:'周宁',content:'答应归还书',exactQuote:'明天还书'}]}),
+    qianshi:{events:[{key:'bad',title:'原说话',description:'顾砚的话。',status:'occurred',matter:false,people:['顾砚']},{key:'healthy',title:'还书',description:'周宁答应还书。',status:'planned',matter:true,people:['周宁']}],order:[{before:'bad',after:'healthy',certainty:'explicit'}]}}};
+  }});
+  await h.foundationRuntime.reconcile('mixed-binding');await h.runtime.start();const floors=h.runtime.getState().floors;
+  await h.runtime.extractFloor(floors[0].floorId,{analyzeState:false});const entities=(await h.store.readReachable({mode:'runtime'})).entities,other=entities.find(item=>item.displayName==='周宁');
+  await h.runtime.extractFloor(floors[1].floorId,{analyzeState:false});const graph=await h.store.readReachable({mode:'full'}),saved=graph.floorMemories.find(item=>item.floorId===floors[1].floorId);
+  assert.equal(h.runtime.getState().lastExtractorError,null);assert.equal(saved?.summary.aiText,'周宁在东屋答应归还书。');assert.equal(saved.actions.length,1);
+  if(kind==='space'){assert.equal(saved.spatialFacts.schemaVersion,1);assert.equal(saved.spatialFacts.positions.length,1);}
+  else{assert.equal(saved.exactAnchors.length,0);assert.equal(saved.commitments[0].content,'答应归还书');assert.equal(saved.commitments[0].exactAnchorId,null);}
+  assert.deepEqual(saved.qianshiDelta.events.map(event=>event.title),['还书']);assert.deepEqual(saved.qianshiDelta.relations,[]);
+  const projected=projectQianshiGraph(graph);assert.ok(projected.matters.some(matter=>matter.title==='还书'));assert.deepEqual(projected.diagnostics.danglingRelationIds,[]);
+ });
+});
+
+test('已付费pending按原绑定基线隔离后来撤销的别名，保摘要健康动作且不重发',async()=>{
+ let projection={},calls=0;
+ const h=harness({modernAnchors:true,readOnlyLifecycle:true,initialChat:[user('开始'),assistant('顾砚与周宁在场。'),user('继续'),assistant('顾先生接信，周宁还书。'),user('稳定')],identityProjectionProvider:()=>projection,utility:()=>({jsonData:++calls===1?
+  {summary:'顾砚与周宁在场。',people:[{name:'顾砚',aliases:['顾先生']},{name:'周宁'}]}:
+  {summary:'顾先生接信，周宁还书。',people:[{name:'顾先生'},{name:'周宁'}],actions:[{actor:'顾先生',action:'接信',completion:'completed'},{actor:'周宁',action:'还书',completion:'completed'}]}})});
+ await h.foundationRuntime.reconcile('paid-binding');await h.runtime.start();const floors=h.runtime.getState().floors;
+ await h.runtime.extractFloor(floors[0].floorId,{analyzeState:false});const person=(await h.store.readReachable({mode:'runtime'})).entities.find(item=>item.displayName==='顾砚');
+ let failed=false;h.backend.setBeforePut(({key})=>{if(!failed&&key.startsWith('v3-index-')){failed=true;throw new Error('temporary save failure');}});
+ await h.runtime.extractFloor(floors[1].floorId,{analyzeState:false});assert.ok(h.runtime.getState().lastExtractorError);assert.equal(calls,2);
+ projection={manualAliasesByEntityId:{[person.id]:[]}};h.backend.setBeforePut(null);
+ await h.runtime.extractFloor(floors[1].floorId,{analyzeState:false});const graph=await h.store.readReachable({mode:'full'}),saved=graph.floorMemories.find(item=>item.floorId===floors[1].floorId);
+ assert.equal(calls,2);assert.equal(h.runtime.getState().lastExtractorError,null);assert.equal(saved?.summary.aiText,'顾先生接信，周宁还书。');assert.deepEqual(saved.actions.map(item=>item.action),['还书']);
+});
+
+test('同名人物与地点沿实体类型独立，投影无关更新不隔离健康绑定',async()=>{
+ let projection={},stage=0,otherId;
+ const body='顾砚与周宁在名为“顾砚”的书斋。';
+ const h=harness({withPlaces:true,modernAnchors:true,readOnlyLifecycle:true,initialChat:[user('开始'),assistant(body),user('继续'),assistant(body+'顾砚接过信。'),user('稳定')],identityProjectionProvider:()=>projection,utility:options=>{
+  const payload=JSON.parse(options.taskMessages[0].content).payload,first=stage++===0,place=payload.knownPlaces.find(item=>item.displayName==='顾砚');
+  if(!first)projection={currentNamesByEntityId:{[otherId]:'周远'}};
+  return{jsonData:{summary:first?body:'顾砚在书斋接信。',people:[{name:'顾砚'},{name:'周宁'}],...(first?{}:{actions:[{actor:'顾砚',action:'接信',completion:'completed'}]}),spatialFacts:{places:[{key:'place-mention-1',name:'顾砚',identity:first?'new':'existing',...(place?{sameAsPlaceKey:place.entityKey}:{}),exactQuote:body,source:'canonicalContent',sourceFloorKey:payload.sourceFloorKey}],containments:[],positions:[{subject:'周宁',placeKey:'place-mention-1',status:'confirmed',exactQuote:body,source:'canonicalContent',sourceFloorKey:payload.sourceFloorKey}]}}};
+ }});
+ await h.foundationRuntime.reconcile('typed-bindings');await h.runtime.start();const floors=h.runtime.getState().floors;
+ await h.runtime.extractFloor(floors[0].floorId,{analyzeState:false});const source=await h.store.readReachable({mode:'runtime'});otherId=source.entities.find(item=>item.displayName==='周宁').id;
+ assert.equal(source.entities.filter(item=>item.displayName==='顾砚').length,2);
+ await h.runtime.extractFloor(floors[1].floorId,{analyzeState:false});const graph=await h.store.readReachable({mode:'full'}),saved=graph.floorMemories.find(item=>item.floorId===floors[1].floorId);
+ assert.equal(h.runtime.getState().lastExtractorError,null);assert.equal(saved.summary.aiText,'顾砚在书斋接信。');assert.deepEqual(saved.actions.map(item=>item.action),['接信']);assert.equal(saved.spatialFacts.positions.length,1);
+});
+
+test('聚合摘要共享候选失败边界，保整批来源和pending千事而不增加摘要请求',async()=>{
+ let summaries=0,preparations=0;
+ const h=harness({modernAnchors:true,initialChat:[assistant('甲收到信。'),user('继续'),assistant('甲收起信。'),user('确认')],qianshiCandidatePreparer:()=>{preparations++;throw new Error('aggregate candidates unavailable');},utility:options=>{
+  if(JSON.parse(options.taskMessages[0].content).task==='extractFloorSemantics'){summaries++;return{jsonData:{summary:'甲收到并收起信。'}};}
+  return{jsonData:reviewedCsePacket(options)};
+ }});
+ h.context.chatMetadata.integrity='complete';await h.runtime.start();await h.runtime.startHistoricalRebuild({aggregate:true});
+ await waitFor(()=>h.runtime.getState().rememberedCount===2&&!h.runtime.getState().memoryWorkBusy);
+ const graph=await h.store.readReachable({mode:'full'});assert.equal(summaries,1);assert.equal(preparations,1);assert.equal(graph.floorMemories.length,1);assert.equal(graph.floorMemories[0].sourceFloorIds.length,2);assert.equal(graph.floorMemories[0].qianshiDelta.status,'pending');
+});
+
+async function localQianshiRejudgeSeed({ matter = false, external = () => [], decide = null, review = null, linkEarlier = false } = {}) {
+  let reviewing = false, wait = false, entered, release, calls = 0, referenceReads = 0;
+  const started = new Promise(resolve => { entered = resolve; });
+  const h = harness({ initialChat: [user('开始'), assistant('第一件独立事情。'), user('继续'), assistant('第二件独立事情。'), user('继续'), assistant('第三件独立事情。'), user('稳定')],
+    qianshiExternalReferenceProvider: (...args) => { referenceReads++; return external(...args); },
+    todoReview: request => review ? review(request) : ({ jsonData: { decisions: request.matters.map(row => ({ key: row.key, status: row.status, following: false, reason: '本次复核已完成', evidenceFloorKeys: [] })) } }),
+    utility: async options => {
+      const request = JSON.parse(options.taskMessages[0].content);
+      if (!reviewing) return { jsonData: { summary: request.payload.canonicalContent, qianshi: { events: [{ key: 'old', title: request.payload.canonicalContent,
+        description: '本楼独立原事实', status: matter ? 'planned' : 'occurred', matter, following: matter,
+        ...(linkEarlier && request.payload.qianshiCandidates.find(row => row.candidateType === 'matter') ? { links: [{ candidateKey: request.payload.qianshiCandidates.find(row => row.candidateType === 'matter').key, kind: 'progress' }] } : {}) }], order: [] } } };
+      calls++; if (wait) { entered(); await new Promise(resolve => { release = resolve; }); }
+      return decide ? decide(request) : rejudgeBatchResponse(request, row => ({ recordDecisions: row.records.map(record => ({ key: record.key, status: 'completed', actionStatus: 'occurred', matter: false, following: false, links: [] })), order: [] }));
+    } });
+  await h.runtime.start();
+  for (const floor of h.runtime.getState().floors) await h.runtime.extractFloor(floor.floorId, { analyzeState: false });
+  return { h, started, begin(pending = false) { reviewing = true; wait = pending; referenceReads = 0; }, release() { release(); }, calls: () => calls, reads: () => referenceReads };
+}
+
+test('千事整理实际依赖局部重基，范围外变更与单楼真变不连带健康楼', async t => {
+  for (const change of ['none', 'outside-summary', 'outside-title', 'outside-todo', 'selected-summary']) await t.test(change, async () => {
+    const s = await localQianshiRejudgeSeed(), { h } = s, floors = h.runtime.getState().floors;
+    const editor = harness({ sharedBackend: h.backend, sharedContext: h.context }); await editor.runtime.start();
+    s.begin(true); const plan = await h.runtime.prepareQianshiRejudge({ fromMessageIndex: floors[0].messageIndex,
+      toMessageIndex: floors[change === 'selected-summary' ? 1 : 0].messageIndex });
+    const task = h.runtime.startQianshiRejudge(plan.planId); await s.started;
+    if (change.endsWith('summary')) await editor.runtime.editSummary(floors[change === 'selected-summary' ? 0 : 1].floorId, '人工最新摘要');
+    if (change === 'outside-title') {
+      const event = editor.runtime.getQianshiSnapshot().events.find(event => event.sourceFloorId === floors[1].floorId);
+      await editor.runtime.editQianshiEventText({ eventId: event.id, expected: { memoryId: event.sourceFloorMemoryId, title: event.title, description: event.description, object: event.object }, title: '人工最新标题', description: event.description, object: event.object });
+    }
+    if (change === 'outside-todo') await editor.runtime.createQianshiTodo({ title: '范围外新人工待办', description: '本次请求未使用的新待办', people: [] });
+    const current = await h.store.readReachable({ mode: 'runtime' }), roots = h.backend.calls.filter(call => call[0] === 'put' && call[2] === 'v3-root').length;
+    s.release(); const result = await task, saved = await h.store.readReachable({ mode: 'runtime' });
+    assert.equal(result.savedFloors, 1, JSON.stringify(result)); assert.equal(s.calls(), 1); assert.equal(result.calls, 1, '范围外新增事项不扩大本轮付费复核范围');
+    assert.equal(h.backend.calls.filter(call => call[0] === 'put' && call[2] === 'v3-root').length - roots, 1);
+    const healthy = saved.floorMemories.find(memory => memory.floorId === floors[change === 'selected-summary' ? 1 : 0].floorId);
+    assert.equal(healthy.qianshiDelta.events[0].status, 'completed');
+    if (change === 'selected-summary') {
+      const changed = saved.floorMemories.find(memory => memory.floorId === floors[0].floorId);
+      assert.equal(changed.summary.userText, '人工最新摘要'); assert.equal(changed.summary.effectiveSource, 'user');
+      assert.equal(changed.qianshiDelta.status, 'pending'); assert.equal(changed.qianshiDelta.events[0].status, 'occurred');
+      assert.equal(result.failedFloors, 1);
+    } else assert.deepEqual(saved.floorMemories.find(memory => memory.floorId === floors[1].floorId), current.floorMemories.find(memory => memory.floorId === floors[1].floorId));
+    assert.deepEqual(saved.stateDeltas, current.stateDeltas);
+  });
+});
+
+test('千事整理人工原线优先且恢复自动不复活暂存旧覆盖', async t => {
+  for (const scenario of ['manual', 'restore', 'linked']) await t.test(scenario, async () => {
+    const restore = scenario === 'restore';
+    const s = await localQianshiRejudgeSeed({ matter: true, linkEarlier: scenario === 'linked' }), { h } = s;
+    let matter = h.runtime.getQianshiSnapshot().matters[0];
+    await h.runtime.setQianshiMatterStatus({ matterId: matter.matterId, status: 'completed', expectedStatus: matter.status, expectedManualStatus: matter.manualStatusOverride });
+    const editor = harness({ sharedBackend: h.backend, sharedContext: h.context }); await editor.runtime.start();
+    s.begin(restore); const plan = await h.runtime.prepareQianshiRejudge(), task = h.runtime.startQianshiRejudge(plan.planId);
+    if (restore) { await s.started; matter = editor.runtime.getQianshiSnapshot().matters.find(row => row.matterId === matter.matterId);
+      await editor.runtime.setQianshiMatterStatus({ matterId: matter.matterId, status: null, expectedStatus: matter.status, expectedManualStatus: matter.manualStatusOverride }); s.release(); }
+    const result = await task; assert.equal(result.savedFloors, 3, JSON.stringify(result)); assert.equal(s.calls(), 1);
+    const saved = await h.store.readReachable({ mode: 'runtime' }), graph = projectQianshiGraph(saved);
+    assert.equal(saved.floorMemories.flatMap(memory => memory.qianshiDelta.manualMatterStatusOverrides ?? []).some(override => override.matterId === matter.matterId), !restore);
+    if (!restore) { const actual = graph.matters.find(row => row.matterId === matter.matterId); assert.ok(actual); assert.equal(actual.status, 'completed'); assert.equal(actual.origin.eventId, matter.origin.eventId);
+      if (scenario === 'linked') assert.deepEqual(actual.recordIds, matter.recordIds, '整线人工状态保每个进展的原归线'); }
+    const cold = harness({ sharedBackend: h.backend, sharedContext: h.context, utility: options => assert.fail('冷读不调用模型') }); await cold.runtime.start();
+    assert.equal(cold.runtime.getQianshiSnapshot().matters.find(row => row.matterId === matter.matterId)?.manualStatusOverride ?? null, restore ? null : 'completed');
+  });
+});
+
+test('千事整理辅助时间引用未知保线，范围外变化不挡保存且健康仅两次读取', async t => {
+  for (const kind of ['healthy', 'unavailable', 'auxiliary-abort', 'outside-removed', 'related-added']) await t.test(kind, async () => {
+    let unavailable = false, references = [];
+    const s = await localQianshiRejudgeSeed({ matter: true, external: () => { if (unavailable) throw kind === 'auxiliary-abort' ? new DOMException('auxiliary read aborted', 'AbortError') : Object.assign(new Error('optional time source unavailable'), { code: 'BACKEND_NETWORK' }); return references; } }), { h } = s;
+    const floors = h.runtime.getState().floors, matters = h.runtime.getQianshiSnapshot().matters;
+    const first = matters.find(row => row.origin.sourceFloorId === floors[0].floorId), outside = matters.find(row => row.origin.sourceFloorId === floors[1].floorId);
+    if (kind === 'outside-removed') references = [{ id: 'outside-time', qianshiRef: { matterId: outside.matterId, originEventId: outside.origin.eventId } }];
+    unavailable = ['unavailable', 'auxiliary-abort'].includes(kind); s.begin(kind.endsWith('removed') || kind.endsWith('added'));
+    const plan = await h.runtime.prepareQianshiRejudge({ fromMessageIndex: floors[0].messageIndex, toMessageIndex: floors[0].messageIndex });
+    const task = h.runtime.startQianshiRejudge(plan.planId);
+    if (kind.endsWith('removed') || kind.endsWith('added')) { await s.started; references = kind === 'related-added' ? [{ id: 'new-time', qianshiRef: { matterId: first.matterId, originEventId: first.origin.eventId } }] : []; s.release(); }
+    const result = await task; assert.equal(result.savedFloors, 1, JSON.stringify(result)); assert.equal(s.calls(), 1); assert.equal(s.reads(), 2);
+    const saved = await h.store.readReachable({ mode: 'runtime' }), graph = projectQianshiGraph(saved), event = graph.events.find(event => event.id === first.origin.eventId);
+    assert.equal(event.status, 'completed');
+    if (['unavailable', 'auxiliary-abort', 'related-added'].includes(kind)) assert.equal(event.matterId, first.matterId);
+  });
+});
+
+
+test('千事整理实际旧候选变动只保使用楼，独立楼同次保存', async t => {
+ for (const kind of ['progress', 'order']) await t.test(kind, async () => {
+  const s = await localQianshiRejudgeSeed({ matter: true, decide: request => rejudgeBatchResponse(request, row => ({ recordDecisions: row.records.map(record => ({
+    key: record.key, status: 'completed', actionStatus: 'occurred', matter: kind === 'progress' && row.floorKey === 'floor-2', following: false,
+    links: kind === 'progress' && row.floorKey === 'floor-2' ? [{ candidateKey: row.qianshiCandidates.find(candidate => candidate.latestProgress?.sourceAssistantSeq === 1).key, kind: 'progress' }] : [],
+  })), order: kind === 'order' && row.floorKey === 'floor-2' ? [row.qianshiCandidates.find(candidate => candidate.latestProgress?.sourceAssistantSeq === 1).key, 'record-1'] : [] })) }), { h } = s, floors = h.runtime.getState().floors;
+  const editor = harness({ sharedBackend: h.backend, sharedContext: h.context }); await editor.runtime.start();
+  s.begin(true); const plan = await h.runtime.prepareQianshiRejudge({ fromMessageIndex: floors[1].messageIndex, toMessageIndex: floors[2].messageIndex });
+  const task = h.runtime.startQianshiRejudge(plan.planId); await s.started;
+  const event = editor.runtime.getQianshiSnapshot().events.find(row => row.sourceFloorId === floors[0].floorId);
+  await editor.runtime.editQianshiEventText({ eventId: event.id, expected: { memoryId: event.sourceFloorMemoryId, title: event.title, description: event.description, object: event.object }, title: '人工更新旧候选事实', description: event.description, object: event.object });
+  s.release(); const result = await task, saved = await h.store.readReachable({ mode: 'runtime' });
+  assert.equal(result.savedFloors, 1, JSON.stringify(result)); assert.equal(result.failedFloors, 1); assert.equal(s.calls(), 1);
+  assert.equal(saved.floorMemories.find(memory => memory.floorId === floors[1].floorId).qianshiDelta.status, 'pending');
+  assert.equal(saved.floorMemories.find(memory => memory.floorId === floors[2].floorId).qianshiDelta.events[0].status, 'completed');
+  assert.equal(projectQianshiGraph(saved).events.find(row => row.id === event.id).title, '人工更新旧候选事实');
+ });
+});
+
+test('千事整理尾审真实用到的摘要变化仅撤尾审，健康历史同次保存', async t => {
+ for (const timing of ['current-window', 'later-window']) await t.test(timing, async () => {
+  let entered, release, editor, floors, reviewCalls = 0;
+  const started = new Promise(resolve => { entered = resolve; });
+  const response = request => ({ jsonData: { decisions: request.matters.map(row => ({ key: row.key, status: 'completed', following: false, reason: '本次完整复核', evidenceFloorKeys: [request.timeline[0].floorKey] })) } });
+  const s = await localQianshiRejudgeSeed({ matter: true,
+    decide: request => rejudgeBatchResponse(request, row => ({ recordDecisions: row.records.map(record => ({ key: record.key, status: 'planned', actionStatus: 'occurred', matter: true, following: true, links: [] })), order: [] })),
+    review: async request => {
+      reviewCalls++;
+      if (timing === 'later-window') {
+        if (reviewCalls === 1) { assert.equal(request.finalWindow, false); assert.equal(request.timeline.some(row => row.floorKey === 'floor-3'), false);
+          await editor.runtime.editSummary(floors[2].floorId, '尾审实际用到的人工最新摘要'); }
+        return response(request);
+      }
+      entered(); return new Promise(resolve => { release = () => resolve(response(request)); });
+    },
+  }), { h } = s; floors = h.runtime.getState().floors;
+  editor = harness({ sharedBackend: h.backend, sharedContext: h.context }); await editor.runtime.start();
+  if (timing === 'later-window') {
+    for (const floor of floors.slice(1)) { await editor.runtime.editSummary(floor.floorId, '后续复核窗口材料。'.repeat(380));
+      const matter = editor.runtime.getQianshiSnapshot().matters.find(row => row.origin.sourceFloorId === floor.floorId);
+      await editor.runtime.setQianshiMatterFollowing({ matterId: matter.matterId, following: false, expectedFollowing: matter.following }); }
+  }
+  s.begin(); const plan = await h.runtime.prepareQianshiRejudge({ fromMessageIndex: floors[0].messageIndex, toMessageIndex: floors[0].messageIndex,
+    ...(timing === 'later-window' ? { maxInputTokens: 4000 } : {}) });
+  if (timing === 'later-window') assert.ok(plan.followup.apiCalls > 1);
+  const task = h.runtime.startQianshiRejudge(plan.planId);
+  if (timing === 'current-window') { await started; await editor.runtime.editSummary(floors[1].floorId, '尾审实际用到的人工最新摘要'); release(); }
+  const result = await task, saved = await h.store.readReachable({ mode: 'runtime' });
+  assert.equal(result.savedFloors, 1, JSON.stringify(result)); assert.equal(result.followup.status, 'failed', JSON.stringify(result));
+  assert.equal(result.followup.reasonCode, 'QIANSHI_REJUDGE_SOURCE_CHANGED');
+  if (timing === 'later-window') assert.ok(reviewCalls < plan.followup.apiCalls, '旧后窗材料在发请求前停止，不多付该窗调用');
+  assert.equal(saved.floorMemories.find(memory => memory.floorId === floors[timing === 'later-window' ? 2 : 1].floorId).summary.userText, '尾审实际用到的人工最新摘要');
+  assert.equal(saved.followingReviewEventIds.length, 0);
+ });
+});
+
+test('千事删除只读核心标记，暖态和冷态不依赖人物地点目录', async t => {
+  for (const kind of ['warm', 'warm-broken', 'cold-broken', 'warm-foundation-advanced']) await t.test(kind, async () => {
+    let projectionReads = 0, broken = false;
+    const provider = () => { projectionReads++; if (broken) throw Object.assign(new Error('目录辅助故障'), { code: 'BACKEND_TIMEOUT' }); return {}; };
+    let h = harness({ withPlaces: true, identityProjectionProvider: provider, initialChat: [user('开始'), assistant('归还旧书。'), user('稳定')],
+      utility: options => ({ jsonData: { summary: '归还旧书。', qianshi: { events: [{ key: 'old', title: '旧书', description: '归还旧书', status: 'planned', matter: true }], order: [] } } }) });
+    await h.runtime.start(); await h.runtime.extractFloor(h.runtime.getState().floors[0].floorId, { analyzeState: false });
+    const event = h.runtime.getQianshiSnapshot().events[0];
+    if (kind === 'warm-foundation-advanced') {
+      const editor = harness({ sharedBackend: h.backend, sharedContext: h.context, withPlaces: true, identityProjectionProvider: provider }); await editor.runtime.start();
+      await editor.runtime.deleteQianshiEvent({ eventId: event.id });
+      h.foundationRuntime.adoptReachable(await editor.store.readReachable({ mode: 'runtime' }));
+    } else await h.runtime.deleteQianshiEvent({ eventId: event.id });
+    if (kind === 'cold-broken') h = harness({ sharedBackend: h.backend, sharedContext: h.context, withPlaces: true, identityProjectionProvider: provider });
+    projectionReads = 0; broken = kind !== 'warm'; const callsBefore = h.backend.calls.length;
+    const result = await h.runtime.getQianshiDeletions();
+    assert.equal(projectionReads, 0); assert.equal(result.chatId, CHAT); assert.deepEqual(result.events, [{ eventId: event.id, matterId: event.matterId }]);
+    if (kind.startsWith('warm')) assert.equal(h.backend.calls.length, callsBefore);
+  });
+});
+
+
+test('Batch17 地点补充合并最新工作区，保人工且不因无关revision吞新地点', async () => {
+  let h, changed=false;
+  h=harness({withPlaces:true,modernAnchors:true,readOnlyLifecycle:true,initialChat:[user('继续'),assistant('青石馆有灶房。'),user('稳定')],utility:async options=>{
+    const p=JSON.parse(options.taskMessages[0].content).payload;
+    if(!changed){changed=true;const current=await h.placeWorkspaceStore.read({chatId:CHAT});
+      await createPlaceWorkspaceStore({client:h.backend.client}).put({chatId:CHAT},{schemaVersion:1,kind:'qqj-v3-place-workspace',chatId:CHAT,placesByEntityId:{},deletionsByEntityId:{},mapStyle:'modern'},current.revision);}
+    return {jsonData:{summary:'你查看青石馆。',placePaths:[{path:[{name:'青石馆',mapRole:'site'},{name:'灶房',description:'灶房内有石灶。'}],source:'canonicalContent',sourceFloorKey:p.sourceFloorKey,exactQuote:p.canonicalContent}]}};
+  }});
+  await h.foundationRuntime.reconcile('batch17-workspace');await h.runtime.start();
+  await h.runtime.extractFloor(h.runtime.getState().floors[0].floorId,{analyzeState:false});
+  const saved=await h.placeWorkspaceStore.read({chatId:CHAT},{fresh:true});
+  assert.equal((await h.store.readReachable({mode:'runtime'})).floorMemories.length,1);
+  assert.equal(saved.data.mapStyle,'modern');
+  assert.ok(saved.data.foundation?.facts.some(f=>f.kind==='feature'&&f.text==='灶房内有石灶。'),'健康地点补充应合入最新工作区');
+  assert.equal(h.calls.length,1);
+});
+
+test('Batch17 Core提交后切聊仍保存原目标地点补充', async () => {
+  const h=harness({withPlaces:true,modernAnchors:true,readOnlyLifecycle:true,initialChat:[user('继续'),assistant('青石馆有灶房。'),user('稳定')],utility:options=>{
+    const p=JSON.parse(options.taskMessages[0].content).payload;
+    return {jsonData:{summary:'你查看青石馆。',placePaths:[{path:[{name:'青石馆'},{name:'灶房',description:'灶房内有石灶。'}],source:'canonicalContent',sourceFloorKey:p.sourceFloorKey,exactQuote:p.canonicalContent}]}};
+  }});
+  await h.foundationRuntime.reconcile('batch17-target');await h.runtime.start();
+  h.backend.setAfterPut(({key})=>{if(key==='v3-root')h.context.chatMetadata.qianqianjie.chatId='bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';});
+  await h.runtime.extractFloor(h.runtime.getState().floors[0].floorId,{analyzeState:false});
+  const saved=await h.placeWorkspaceStore.read({chatId:CHAT},{fresh:true});
+  assert.ok(saved.data?.foundation?.facts.some(f=>f.kind==='feature'&&f.text==='灶房内有石灶。'),'原目标Core成功后地点补充仍应保存');
+  assert.equal(h.backend.records.has('chat-bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb/v3-place-workspace'),false);
+  assert.equal(h.calls.length,1);
+});
+
+
+test('Batch17 双输出父链经runtime冷读与后楼目录承接，原整理可补旧散点', async t => {
+ for(const mode of ['ordinary','organize','leaf','top-leaf']) await t.test(mode,async()=>{
+  const scattered=mode==='organize',requests=[];
+  const h=harness({withPlaces:true,modernAnchors:true,readOnlyLifecycle:true,initialChat:[user('青石馆灶房内有石灶。'),assistant('青石馆灶房内有石灶。'),user('继续'),assistant('你留在灶房。'),user('稳定')],utility:options=>{
+   const r=JSON.parse(options.taskMessages[0].content),p=r.payload;requests.push(r);
+   if(r.task==='organizePlaces'){
+    const row=storedEvidenceRows(p).find(row=>row.content.includes('青石馆'));
+    return {jsonData:{placePaths:[{path:[{name:'青石馆',sameAsPlaceKey:p.knownPlaces.find(x=>x.displayName==='青石馆').entityKey},{name:'灶房',sameAsPlaceKey:p.knownPlaces.find(x=>x.displayName==='灶房').entityKey}],source:'storedPlaceEvidence',sourceKey:row.sourceKey,exactQuote:row.content}]}};
+   }
+   if(requests.filter(r=>r.task==='extractFloorSemantics').length>1){
+    const room=p.knownPlaces.find(x=>x.displayName==='灶房');assert.match(room.pathLabel,/青石馆/);return {jsonData:{summary:'你留在灶房。'}};
+   }
+   const ev={source:'canonicalContent',sourceFloorKey:p.sourceFloorKey,exactQuote:p.canonicalContent};
+   return {jsonData:{summary:'你查看灶房。',spatialFacts:{places:['青石馆','灶房'].map((name,i)=>({key:`place-mention-${i+1}`,name,identity:'new',...ev})),containments:[],positions:[]},...(scattered?{}:{placePaths:[{...(mode==='top-leaf'?{placeKey:'place-mention-2'}:{}),path:[{name:'青石馆'},{name:'灶房',...(mode==='leaf'?{placeKey:'place-mention-2'}:{}),description:'灶房内有石灶。'}],...ev}]})}};
+  }});
+  await h.foundationRuntime.reconcile('batch17-consumer');await h.runtime.start();const floors=h.runtime.getState().floors;
+  await h.runtime.extractFloor(floors[0].floorId,{analyzeState:false});
+  if(scattered)await h.runtime.organizePlaces();
+  const before=h.runtime.getQianchuangSnapshot(),parent=before.places.find(p=>p.displayName==='青石馆'),room=before.places.find(p=>p.displayName==='灶房');
+  assert.equal(before.places.length,2);assert.equal(room.parentEntityId,parent.entityId);
+  const cold=harness({withPlaces:true,sharedBackend:h.backend,sharedContext:h.context,modernAnchors:true,readOnlyLifecycle:true});await cold.runtime.start();
+  assert.equal(cold.runtime.getQianchuangSnapshot().places.find(p=>p.entityId===room.entityId).parentEntityId,parent.entityId);assert.equal(cold.calls.length,0);
+  await h.runtime.extractFloor(floors[1].floorId,{analyzeState:false});assert.equal(h.calls.length,scattered?3:2);
+ });
+});
+
+test('Batch17 另一runtime人工名称简介方位父级及删除优先，健康补充同次保存',async t=>{
+ for(const action of ['manual','delete'])await t.test(action,async()=>{
+  let h,editor;
+  h=harness({withPlaces:true,modernAnchors:true,readOnlyLifecycle:true,initialChat:[user('继续'),assistant('青石馆有灶房。'),user('继续'),assistant('青石馆有灶房和廊房。'),user('稳定')],utility:async(options,count)=>{
+   const p=JSON.parse(options.taskMessages[0].content).payload,ev={source:'canonicalContent',sourceFloorKey:p.sourceFloorKey,exactQuote:p.canonicalContent};
+   const known=name=>p.knownPlaces.find(p=>p.displayName===name)?.entityKey;
+   if(count===2){
+    editor=harness({withPlaces:true,sharedBackend:h.backend,sharedContext:h.context,modernAnchors:true,readOnlyLifecycle:true});await editor.runtime.start();
+    const room=editor.runtime.getQianchuangSnapshot().places.find(p=>p.displayName==='灶房'),context=editor.runtime.getPlaceEditContext(room.entityId);
+    if(action==='delete')await editor.runtime.deletePlace(room.entityId,context);
+    else await editor.runtime.savePlace(room.entityId,{name:'手订灶房',description:'',relations:'人工方位',parentEntityId:null},context);
+   }
+   return{jsonData:{summary:p.canonicalContent,placePaths:[{path:[{name:'青石馆',...(known('青石馆')?{sameAsPlaceKey:known('青石馆')}:{})},{name:'灶房',...(known('灶房')?{sameAsPlaceKey:known('灶房')}:{}) ,description:'自动旧灶简介。',relations:['自动旧方位']}],...ev},...(count===2?[{path:[{name:'青石馆',sameAsPlaceKey:known('青石馆')},{name:'廊房',description:'廊房有木窗。'}],...ev}]:[])]}};
+  }});
+  await h.foundationRuntime.reconcile('batch17-manual');await h.runtime.start();const floors=h.runtime.getState().floors;
+  await h.runtime.extractFloor(floors[0].floorId,{analyzeState:false});const roomId=h.runtime.getQianchuangSnapshot().places.find(p=>p.displayName==='灶房').entityId;
+  await h.runtime.extractFloor(floors[1].floorId,{analyzeState:false});
+  const saved=await h.placeWorkspaceStore.read({chatId:CHAT},{fresh:true}),snapshot=h.runtime.getQianchuangSnapshot();
+  assert.ok(saved.data.foundation.facts.some(f=>f.text==='廊房有木窗。'));assert.equal((await h.store.readReachable({mode:'runtime'})).floorMemories.length,2);assert.equal(h.calls.length,2);
+  if(action==='delete'){assert.ok(saved.data.deletionsByEntityId[roomId]);assert.equal(snapshot.places.some(p=>p.entityId===roomId),false);}
+  else {const room=snapshot.places.find(p=>p.entityId===roomId);assert.equal(room.displayName,'手订灶房');assert.equal(room.parentEntityId,null);assert.deepEqual(room.features,[]);assert.deepEqual(room.relations.map(f=>f.text),['人工方位']);}
+ });
+});
+
+test('Batch17 地点真实read put CAS失败局部提示，摘要已存且模型不重调',async t=>{
+ for(const failure of ['read','put','cas'])await t.test(failure,async()=>{
+  const warnings=[];
+  const h=harness({withPlaces:true,modernAnchors:true,readOnlyLifecycle:true,notifyUser:value=>warnings.push(value),initialChat:[user('继续'),assistant('青石馆有灶房。'),user('稳定')],utility:options=>{
+   const p=JSON.parse(options.taskMessages[0].content).payload;return{jsonData:{summary:'健康摘要。',placePaths:[{path:[{name:'青石馆'},{name:'灶房',description:'灶房内有石灶。'}],source:'canonicalContent',sourceFloorKey:p.sourceFloorKey,exactQuote:p.canonicalContent}]}};
+  }});
+  await h.foundationRuntime.reconcile('batch17-io');await h.runtime.start();
+  const fail=()=>{throw Object.assign(Error('place storage failure'),{status:failure==='cas'?409:500});};
+  h.backend.setAfterPut(({key})=>{if(key==='v3-root'){
+   if(failure==='read')h.backend.setBeforeGet(({key})=>{if(key==='v3-place-workspace')fail();});
+   else h.backend.setBeforePut(({key})=>{if(key==='v3-place-workspace')fail();});
+  }});
+  await h.runtime.extractFloor(h.runtime.getState().floors[0].floorId,{analyzeState:false});
+  h.backend.setBeforeGet(null);h.backend.setBeforePut(null);
+  assert.equal((await h.store.readReachable({mode:'runtime'})).floorMemories[0].summary.aiText,'健康摘要。');
+  assert.ok(warnings.some(value=>value.text==='摘要已保存，地点补充未保存。'));assert.equal(h.calls.length,1);
+  assert.equal(h.backend.calls.filter(row=>row[0]==='put'&&row[2]==='v3-place-workspace').length,failure==='read'?0:1);
+ });
+});
+
+
+test('Batch17 省略选填key的已知父短链与USER简介共用原编译，坏源同名歧义局部隔离',async t=>{
+ const content='青石馆内有灶房，灶房内有石灶。',ev={source:'canonicalContent',sourceFloorKey:'floor-1',exactQuote:content};
+ for(const variant of ['known-parent','user','ambiguous','invalid-place-source','invalid-path-source'])await t.test(variant,async()=>{
+  const known=variant==='known-parent',userSource=variant==='user',evidence=userSource?{source:'precedingUserInput',sourceSnapshotIndex:0,exactQuote:content}:ev;
+  const packet={summary:'健康摘要。',spatialFacts:{places:[{key:'place-mention-1',name:'灶房',identity:'new',...evidence}],containments:[],positions:[]},placePaths:[{path:[{name:'青石馆',...(known?{sameAsPlaceKey:'place-1'}:{})},{name:'灶房',description:'灶房内有石灶。'}],...evidence}]};
+  if(variant==='ambiguous')packet.spatialFacts.places.push({...packet.spatialFacts.places[0],key:'place-mention-2'});
+  if(variant==='invalid-place-source')packet.spatialFacts.places[0].sourceFloorKey='floor-999';
+  if(variant==='invalid-path-source')packet.placePaths[0].sourceFloorKey='floor-999';
+  const result=await direct(packet,{content,entities:known?[precisionPlace(900,'青石馆')]:[],...(userSource?{sourceUserInputSnapshot:{messages:[{content,messageIndex:0,swipeId:null,selectedSwipeIndex:null}]}}:{})});
+  assert.equal(result.memory.summary.aiText,'健康摘要。');
+  if(variant.startsWith('invalid')||variant==='ambiguous'){assert.ok(result.isolated.some(row=>row.field==='placePaths'));assert.equal(result.foundationPatch.facts.some(f=>f.text==='灶房内有石灶。'),false);}
+  else {assert.deepEqual(result.isolated,[]);assert.equal(result.memory.spatialFacts.containments.length,1);assert.ok(result.foundationPatch.facts.some(f=>f.text==='灶房内有石灶。'));assert.equal(result.newEntities.filter(e=>e.displayName==='灶房').length,1);if(known)assert.equal(result.memory.spatialFacts.containments[0].parentEntityId,precisionPlace(900,'青石馆').id);}
+ });
+});
+
+test('Batch17 顶层显式叶key消歧同名声明，省略key父节点仍唯一承接',async()=>{
+ const content='青石馆有灶房，另有一处同名灶房。',ev={source:'canonicalContent',sourceFloorKey:'floor-1',exactQuote:content};
+ const result=await direct({summary:'健康摘要。',spatialFacts:{places:['青石馆','灶房','灶房'].map((name,index)=>({key:`place-mention-${index+1}`,name,identity:'new',...ev})),containments:[],positions:[]},placePaths:[{placeKey:'place-mention-2',path:[{name:'青石馆'},{name:'灶房',description:'选定灶房简介。'}],...ev}]},{content});
+ assert.deepEqual(result.isolated,[]);assert.equal(result.newEntities.length,3);assert.equal(result.newEntities.filter(row=>row.displayName==='青石馆').length,1);
+ const feature=result.foundationPatch.facts.find(f=>f.text==='选定灶房简介。'),edge=result.memory.spatialFacts.containments[0];
+ assert.equal(result.memory.spatialFacts.containments.length,1);assert.equal(edge.placeEntityId,feature.placeEntityId);assert.equal(edge.parentEntityId,result.newEntities.find(row=>row.displayName==='青石馆').id);
+});
+
+test('328继续CSE重构保待重构楼后来人工修改和清空，冷开只补缺楼', async t => {
+  for (const clear of [false,true]) await t.test(clear?'人工清空':'人工修改', async()=>{
+    let mode='seed';
+    const h=harness({initialChat:[user('开始'),assistant('第一楼'),assistant('第二楼'),assistant('尾楼')],automation:{enabled:true,batchSize:20},utility:options=>{
+      const p=JSON.parse(options.taskMessages[0].content).payload;
+      if(options.systemPrompt===EXTRACTOR_SYSTEM_PROMPT)return{jsonData:{summary:p.canonicalContent,people:[{name:'裴晚生'}]}};
+      if(mode==='fail'&&p.canonicalContent==='第二楼')throw Error('独立尾楼失败');
+      return{jsonData:{subjects:[{subject:'裴晚生',situational:[{text:'模型状态',visibility:'observable',reason:'现场'}]}]}};
+    }});
+    await h.runtime.start();await h.runtime.startHistoricalRebuild();await waitFor(()=>registeredGraphCaughtUp(h.runtime.getState()));
+    mode='fail';await h.runtime.rebuildCse(CHAT);assert.equal(h.runtime.getState().cseRebuildCompletedCount,1);
+    const s=h.runtime.getState(),subject=s.cseSubjects.find(x=>x.displayName==='裴晚生');assert.ok(subject);
+    await h.runtime.correctSubjectState(subject.subjectEntityId,{expectedCurrentStateId:s.currentStateId,expectedCurrentStateFingerprint:s.currentStateFingerprint,core:subject.core,adaptive:subject.adaptive,situational:clear?[]:[{text:'暂停后人工状态',visibility:'private',reason:'人工',towardEntityId:null}]});
+    const before=await h.store.readReachable({mode:'runtime'});
+    const cold=harness({sharedBackend:h.backend,sharedContext:h.context,utility:options=>{assert.equal(options.systemPrompt,CSE_SYSTEM_PROMPT);return{jsonData:{subjects:[{subject:'裴晚生',situational:[{text:'继续模型状态',visibility:'observable',reason:'现场'}]}]}};}});
+    await cold.runtime.start();await cold.runtime.resumeCseRebuild(CHAT);
+    assert.equal(cold.runtime.getState().cseRebuildStatus,'completed');assert.equal(cold.calls.length,1);
+    const kept=cold.runtime.getState().cseSubjects.find(x=>x.displayName==='裴晚生').situational;
+    if(clear)assert.deepEqual(kept,[]);else assert.ok(kept.some(x=>x.text==='暂停后人工状态'&&x.origin==='manual'));
+    const after=await cold.store.readReachable({mode:'runtime'});assert.deepEqual(after.floorMemories.map(x=>x.id),before.floorMemories.map(x=>x.id));
+    assert.equal(cold.runtime.getState().memoryWorkBusy,false);
+  });
+});
+
+test('328地点整理保存前GET等待时取消，释放后不派发PUT',async()=>{
+  const h=harness({withPlaces:true,utility:options=>JSON.parse(options.taskMessages[0].content).task==='organizePlaces'?{jsonData:{placePaths:[],mapStyle:'sci-fi'}}:{jsonData:{summary:'查看房间。'}}});
+  await h.runtime.start();await h.runtime.extractFloor(h.runtime.getState().floors[0].floorId,{analyzeState:false});await h.runtime.createPlace({name:'房间'},h.runtime.getPlaceEditContext(null));
+  let release;const controller=new AbortController();
+  h.backend.setBeforeGet(({key})=>key==='v3-place-workspace'?new Promise(resolve=>{release=resolve;}):undefined);h.backend.calls.length=0;
+  const pending=h.runtime.organizePlaces({signal:controller.signal});await waitFor(()=>release);controller.abort();release();
+  await assert.rejects(pending,{name:'AbortError'});h.backend.setBeforeGet(null);
+  assert.equal(h.backend.calls.filter(x=>x[0]==='put'&&x[2]==='v3-place-workspace').length,0);
+  assert.equal(h.runtime.getState().memoryWorkBusy,false);
+});
+
+test('328地点已存丢回执沿原保存确认，人工名称空描述进入真实召回且新增不重复',async()=>{
+ const h=harness({withPlaces:true,readOnlyLifecycle:true,initialChat:[assistant('查看灶房。'),user('稳定')],utility:options=>{const p=JSON.parse(options.taskMessages[0].content).payload;return{jsonData:{summary:'查看灶房。',locations:[{name:'灶房',change:'present',people:[]}],placePaths:[{path:[{name:'灶房',description:'灶房内有石灶'}],evidence:[{source:'canonicalContent',sourceFloorKey:p.sourceFloorKey,exactQuote:p.canonicalContent}]}]}};}});
+ await h.foundationRuntime.reconcile('test');await h.runtime.start();await h.runtime.extractFloor(h.runtime.getState().floors[0].floorId,{analyzeState:false});
+ const first={entityId:h.runtime.getQianchuangSnapshot().places.find(x=>x.displayName==='灶房').entityId};
+ let lose=true;h.backend.setAfterPut(({key})=>{if(lose&&key==='v3-place-workspace'){lose=false;throw Object.assign(Error('lost'),{code:'BACKEND_NETWORK'});}});
+ await h.runtime.savePlace(first.entityId,{name:'人工灶房',description:''},h.runtime.getPlaceEditContext(first.entityId));
+ await h.runtime.prepareCurrent();await h.runtime.refreshStatus({preferCached:false});
+ const value=await h.placeWorkspaceStore.read({chatId:CHAT});const source=await readRecallSource({store:h.store,identityProjection:{placeWorkspace:value.data,placeWorkspaceRevision:value.revision}});
+ const selected=JSON.stringify(historySelectionContext(source,{text:'灶房 石灶',latestUserText:'灶房 石灶'}));assert.equal(source.entities.find(x=>x.entityId===first.entityId).displayName,'人工灶房');assert.ok(!selected.includes('灶房内有石灶'));
+ assert.equal(h.runtime.getQianchuangSnapshot().places.find(x=>x.entityId===first.entityId).displayName,'人工灶房');
+ lose=true;const added=await h.runtime.createPlace({name:'原稿新地点'},h.runtime.getPlaceEditContext(null));assert.ok(added.entityId);
+ assert.equal(h.runtime.getQianchuangSnapshot().places.filter(x=>x.displayName==='原稿新地点').length,1);assert.equal(h.calls.length,1);
+});
+
+test('328千事补齐按通道认证停止后批，独立Abort只隔离本批并沿原入口续缺楼',async t=>{
+ for(const mode of ['auth','abort'])await t.test(mode,async()=>{
+  let phase='seed',historyCalls=0;const h=harness({readOnlyLifecycle:true,initialChat:[1,2,3].flatMap(i=>[assistant(`第${i}楼`+'甲'.repeat(10000)),user(`确认${i}`)]),utility:options=>{
+   const r=JSON.parse(options.taskMessages[0].content);if(r.task==='extractFloorSemantics')return{jsonData:{summary:r.payload.canonicalContent.slice(0,3)}};if(r.task!=='extractQianshiHistoryV1')return{jsonData:reviewedCsePacket(options)};
+   historyCalls++;if(phase==='fail'&&historyCalls===2){assert.equal(options.signal.aborted,false);throw mode==='auth'?Object.assign(Error('auth'),{code:'QQJ_AUTH',httpStatus:401}):new DOMException('独立请求中止','AbortError');}
+   return{jsonData:{floors:r.floors.map(f=>({floorKey:f.floorKey,qianshi:{events:[{key:'fact',title:'独立事实',description:'此楼记录独立事实。',status:'occurred',matter:false}],order:[]}}))}};
+  }});
+  await h.foundationRuntime.reconcile('test');await h.runtime.start();for(const floor of h.runtime.getState().floors)await h.runtime.extractFloor(floor.floorId,{analyzeState:false});
+  phase='fail';const plan=await h.runtime.prepareQianshiHistory({maxInputTokens:38000});assert.equal(plan.batchCount,3,JSON.stringify({batchCount:plan.batchCount,batches:plan.batches.map(x=>({seq:x.assistantSeqs,tokens:x.estimatedInputTokens})),maxInputTokens:plan.maxInputTokens,budgetSkipped:plan.budgetSkippedFloors}));const result=await h.runtime.startQianshiHistory(plan.planId);
+  assert.equal(historyCalls,mode==='auth'?2:3);assert.equal(result.status,'partial');assert.equal(result.processedFloors,mode==='auth'?1:2);assert.equal(h.runtime.getState().qianshiHistoryActive,false);
+  phase='resume';historyCalls=0;const next=await h.runtime.prepareQianshiHistory({maxInputTokens:38000});assert.deepEqual(next.batches.flatMap(x=>x.assistantSeqs),mode==='auth'?[2,3]:[2]);assert.equal((await h.runtime.startQianshiHistory(next.planId)).status,'completed');assert.equal((await h.runtime.prepareQianshiHistory()).apiCalls,0);
+ });
+});
+
+test('328千事混合档整理补完旧记录后，延后尾审总结指向剩余无记录楼的补齐入口',async()=>{
+ const h=harness({readOnlyLifecycle:true,initialChat:[assistant('第一楼留下旧记录。'),user('确认1'),assistant('第二楼尚无记录。'),user('确认2')],utility:options=>{const p=JSON.parse(options.taskMessages[0].content).payload;return{jsonData:{summary:p.canonicalContent,...(p.canonicalContent.includes('第一楼')?{qianshi:{events:[{key:'old',title:'旧事实',description:'已存第一楼事实',status:'occurred',matter:false}],order:[]}}:{})}};}});
+ await h.foundationRuntime.reconcile('test');await h.runtime.start();for(const f of h.runtime.getState().floors)await h.runtime.extractFloor(f.floorId,{analyzeState:false});
+ const original=await h.store.readReachable({mode:'runtime'}),first=original.floorMemories.find(x=>x.floorId===original.floors[0].id);h.backend.records.get(`chat-${CHAT}/v3-floor-memory-${first.id}`).data.qianshiDelta.status='pending';
+ const cold=harness({sharedBackend:h.backend,sharedContext:h.context,readOnlyLifecycle:true,utility:options=>{const r=JSON.parse(options.taskMessages[0].content);assert.equal(r.task,'rejudgeStoredQianshiV1');return rejudgeBatchResponse(r,f=>({recordDecisions:f.records.map(record=>({key:record.key,status:'occurred',actionStatus:'occurred',matter:false,following:false,links:[]})),order:[]}));}});
+ await cold.runtime.start();const plan=await cold.runtime.prepareQianshiRejudge({onlyIncomplete:true});assert.equal(plan.totalFloors,1);const result=await cold.runtime.startQianshiRejudge(plan.planId);assert.equal(result.followup.status,'deferred');assert.equal(result.savedFloors,1);assert.match(result.message,/无旧记录.*补齐旧楼/);assert.doesNotMatch(result.message,/点“整理”留空继续历史缺口/);
+ const next=await cold.runtime.prepareQianshiHistory();assert.deepEqual(next.batches.flatMap(x=>x.assistantSeqs),[2]);assert.equal(cold.calls.length,1);
+});
+
+
+test('地点标签贯通原摘要保存冷读、旧档整理与地图，篇末位置仅取正文',async t=>{
+ for(const mode of ['ordinary','organize','manual-clear'])await t.test(mode,async()=>{
+  const tag='河湾镇·临江客栈·东厢房',body='你离开房里，来到码头。',requests=[];
+  const utility=options=>{
+   const r=JSON.parse(options.taskMessages[0].content),p=r.payload;requests.push(r);
+   const path=(room,key)=>[{name:'河湾镇',mapRole:'area',mapLevel:'scope'},{name:'临江客栈',mapRole:'site'},{name:room,...key,mapRole:'interior'}];
+   if(r.task==='organizePlaces'){
+    const room=p.knownPlaces.find(x=>x.displayName===(mode==='manual-clear'?'人工房':'房里'));
+    const row=storedEvidenceRows(p).find(x=>x.sourceType==='locationReference');assert.ok(row,'旧档整理必须提供独立标签来源');assert.equal(row.content,tag);assert.ok(row.placeKeys.includes(room.entityKey));
+    return{jsonData:{placePaths:[{path:path(room.displayName,{sameAsPlaceKey:room.entityKey,...(mode==='manual-clear'?{mapLevel:'scope',description:'不应回填的描述'}:{})}),evidence:[{source:'storedPlaceEvidence',sourceKey:row.sourceKey,exactQuote:row.content}]}]}};
+   }
+   assert.deepEqual(p.locationReference,[tag]);assert.equal(p.canonicalContent,body);
+   const ev={source:'canonicalContent',sourceFloorKey:p.sourceFloorKey,exactQuote:body};
+   return{jsonData:{summary:body,people:[{name:'林岚',role:'user',presence:'present'}],spatialFacts:{places:[{key:'place-mention-1',name:'房里',identity:'new',...ev},{key:'place-mention-2',name:'码头',identity:'new',...ev}],containments:[],positions:[{subject:'林岚',placeKey:'place-mention-2',status:'confirmed',...ev}]},...(mode==='ordinary'?{placePaths:[{path:path('东厢房',{placeKey:'place-mention-1'}),source:'locationReference',sourceFloorKey:p.sourceFloorKey,sourceSnapshotIndex:0,exactQuote:tag}]}:{})}};
+  };
+  const h=harness({withPlaces:true,modernAnchors:true,readOnlyLifecycle:true,initialChat:[user('继续'),assistant(`<location>${tag}</location>${body}`),user('稳定')],utility});
+  await h.foundationRuntime.reconcile('location-source');await h.runtime.start();await h.runtime.extractFloor(h.runtime.getState().floors[0].floorId,{analyzeState:false});
+  let snapshot=h.runtime.getQianchuangSnapshot(),room=snapshot.places.find(p=>p.displayName===(mode==='ordinary'?'东厢房':'房里'));assert.ok(room);assert.equal(snapshot.places.filter(p=>['房里','东厢房'].includes(p.displayName)).length,1,'泛称与具体路径复用一个叶ID');
+  if(mode==='manual-clear')await h.runtime.savePlace(room.entityId,{name:'人工房',parentEntityId:null,mapLevel:null,description:'',relations:''},h.runtime.getPlaceEditContext(room.entityId));
+  const cold=harness({withPlaces:true,modernAnchors:true,readOnlyLifecycle:true,sharedBackend:h.backend,sharedContext:h.context,utility});await cold.runtime.start();assert.equal(cold.calls.length,0);
+  const saved=await cold.store.readReachable({mode:'runtime'});assert.deepEqual(saved.floorMemories[0].sourceLocationReference,[tag]);assert.equal(saved.floorMemories[0].sourceCanonicalContent,body);assert.doesNotThrow(()=>validateFloorMemory(saved.floorMemories[0],{expectedChatId:CHAT}));
+  if(mode!=='ordinary')await cold.runtime.organizePlaces();
+  snapshot=cold.runtime.getQianchuangSnapshot();room=snapshot.places.find(p=>p.entityId===room.entityId);
+  if(mode==='manual-clear'){assert.equal(room.displayName,'人工房');assert.equal(room.parentEntityId,null);assert.equal(room.mapLevel,null);assert.deepEqual(room.features,[]);assert.deepEqual(room.relations,[]);}
+  else{const inn=snapshot.places.find(p=>p.displayName==='临江客栈'),town=snapshot.places.find(p=>p.displayName==='河湾镇');assert.equal(room.parentEntityId,inn.entityId);assert.equal(inn.parentEntityId,town.entityId);assert.equal(town.mapLevel,'scope');assert.ok(snapshot.mapRootIds.includes(town.entityId));}
+  assert.equal(snapshot.places.find(p=>p.entityId===snapshot.userPosition.placeEntityId)?.displayName,'码头','标签不可覆盖正文末位');
+  assert.equal(requests.length,mode==='ordinary'?1:2);
+  const reload=harness({withPlaces:true,modernAnchors:true,readOnlyLifecycle:true,sharedBackend:h.backend,sharedContext:h.context,utility:()=>assert.fail('保存冷读不调用模型')});await reload.runtime.start();assert.equal(reload.runtime.getQianchuangSnapshot().places.find(p=>p.entityId===room.entityId).parentEntityId,room.parentEntityId);
+ });
+});
+
+test('聚合标签编译只保各成员来源，移动船舱不沿停靠镇归属，坏标签不连坐摘要',async()=>{
+ const first={id:'11111111-1111-4111-8111-111111111111',chatId:CHAT,narrativeGeneration:GENERATION,assistantSeq:1,content:{canonicalContent:'驳船临时停靠河湾镇，舱底有一张短榻。',rawFingerprint:'sha256:'+'a'.repeat(64)}};
+ const second={...first,id:'11111111-1111-4111-8111-111111111112',assistantSeq:2,content:{canonicalContent:'驳船离镇驶向江心，你还在舱底。',rawFingerprint:'sha256:'+'b'.repeat(64)}};
+ const envelope=await createExtractorEnvelope({batchId:'33333333-3333-4333-8333-333333333333',chatId:CHAT,narrativeGeneration:GENERATION,floor:second,sourceFloors:[{floor:first,locationReference:['河湾镇·临江客栈']},{floor:second,locationReference:['驳船·舱底']}],userIdentity:null});
+ const response={summary:'驳船离镇，你留在舱底。',placePaths:[{path:[{name:'河湾镇',mapLevel:'scope'},{name:'临江客栈'}],source:'locationReference',sourceFloorKey:'floor-1',sourceSnapshotIndex:0,exactQuote:'河湾镇·临江客栈'},{path:[{name:'驳船',mapRole:'site'},{name:'舱底',mapRole:'interior'}],source:'locationReference',sourceFloorKey:'floor-2',sourceSnapshotIndex:0,exactQuote:'驳船·舱底'},{path:[{name:'错误楼源'}],source:'locationReference',sourceFloorKey:'floor-1',exactQuote:'驳船·舱底'}]};
+ const result=await normalizeExtractorResponse({response,envelope,floor:second,now:NOW,expectedScope:envelope.scope});assert.equal(result.memory.summary.aiText,response.summary);assert.equal(result.isolated.filter(x=>x.field==='placePaths').length,1);assert.equal(result.foundationPatch.entities.some(e=>e.displayName==='错误楼源'),false);
+ const ship=result.foundationPatch.entities.find(e=>e.displayName==='驳船'),cabin=result.foundationPatch.entities.find(e=>e.displayName==='舱底');const edges=result.foundationPatch.facts.filter(f=>f.kind==='containment');assert.ok(edges.some(f=>f.placeEntityId===cabin.id&&f.parentEntityId===ship.id&&f.source.floorId===second.id));assert.equal(edges.some(f=>f.placeEntityId===ship.id),false);assert.equal(result.memory.spatialFacts?.positions?.length??0,0);
+ assert.deepEqual(result.memory.sourceFloorSnapshots.map(s=>s.locationReference),[['河湾镇·临江客栈'],['驳船·舱底']]);assert.doesNotThrow(()=>validateFloorMemory(JSON.parse(JSON.stringify(result.memory)),{expectedChatId:CHAT}));
+});
+
+test('地点标签source不能冒充正文证据，即使同句正文存在也不生成标签在场',async()=>{
+ const body='你在码头。',floor={id:'11111111-1111-4111-8111-111111111111',chatId:CHAT,narrativeGeneration:GENERATION,assistantSeq:1,content:{canonicalContent:body}};
+ const envelope=await createExtractorEnvelope({batchId:'33333333-3333-4333-8333-333333333333',chatId:CHAT,narrativeGeneration:GENERATION,floor,locationReference:[body],userIdentity:{displayName:'林岚',aliases:['你','林岚']}});
+ const result=await normalizeExtractorResponse({response:{summary:'健康摘要。',people:[{name:'林岚',role:'user',presence:'present'}],spatialFacts:{places:[{key:'place-mention-1',name:'码头',identity:'new',source:'canonicalContent',sourceFloorKey:'floor-1',exactQuote:body}],containments:[],positions:[{subject:'林岚',placeKey:'place-mention-1',status:'confirmed',source:'locationReference',sourceFloorKey:'floor-1',exactQuote:body}]}},envelope,floor,now:NOW,expectedScope:envelope.scope});
+ assert.equal(result.memory.summary.aiText,'健康摘要。');assert.equal(result.memory.spatialFacts?.positions?.length??0,0);
+});
+
+
+test('单地点标签基础来源也沿原整理取材，不要求先有父边或正文位置',async()=>{
+ const tag='河湾镇',body='你眺望远处。';
+ const h=harness({withPlaces:true,modernAnchors:true,readOnlyLifecycle:true,initialChat:[user('继续'),assistant(`<location>${tag}</location>${body}`),user('稳定')],utility:options=>{
+  const r=JSON.parse(options.taskMessages[0].content),p=r.payload;
+  if(r.task==='organizePlaces'){const row=storedEvidenceRows(p).find(x=>x.sourceType==='locationReference');assert.ok(row);assert.equal(row.content,tag);return{jsonData:{placePaths:[]}};}
+  return{jsonData:{summary:body,placePaths:[{path:[{name:tag,mapLevel:'scope'}],source:'locationReference',sourceFloorKey:p.sourceFloorKey,exactQuote:tag}]}};
+ }});
+ await h.foundationRuntime.reconcile('single-tag');await h.runtime.start();await h.runtime.extractFloor(h.runtime.getState().floors[0].floorId,{analyzeState:false});assert.equal(h.runtime.getQianchuangSnapshot().places.length,1);await h.runtime.organizePlaces();assert.equal(h.calls.length,2);
+});
+
+test('地点提取协议同次开放标签路径来源与独立区域职责',()=>{
+ const schema=EXTRACTOR_RESPONSE_SCHEMA.properties.placePaths.items.properties;
+ assert.ok(schema.evidence.items.properties.source.enum.includes('locationReference'));assert.ok(schema.source.enum.includes('locationReference'));
+ assert.match(buildExtractorSystemPrompt(),/source:locationReference/);assert.match(buildExtractorSystemPrompt(),/临时停靠/);assert.match(buildExtractorSystemPrompt(),/镇.*scope/);
+});
+
+test('同批标签父链与正文明确归属相冲突时保正文链，坏标签路径不抹健康地点',async t=>{
+ for(const revision of [false,true])await t.test(revision?'标签显式修订':'普通标签',async()=>{
+ const body='客房实际属于乙馆。',floor={id:'11111111-1111-4111-8111-111111111111',chatId:CHAT,narrativeGeneration:GENERATION,assistantSeq:1,content:{canonicalContent:body}};
+ const envelope=await createExtractorEnvelope({batchId:'33333333-3333-4333-8333-333333333333',chatId:CHAT,narrativeGeneration:GENERATION,floor,locationReference:['甲馆·客房'],userIdentity:null});
+ const ev={source:'canonicalContent',sourceFloorKey:'floor-1',exactQuote:body};
+ const response={summary:'健康摘要。',spatialFacts:{places:[{key:'place-mention-1',name:'客房',identity:'new',...ev}],containments:[],positions:[]},placePaths:[{path:[{name:'甲馆'},{name:'客房',placeKey:'place-mention-1'}],source:'locationReference',sourceFloorKey:'floor-1',exactQuote:'甲馆·客房',...(revision?{identityChange:'ownershipChanged'}:{})},{path:[{name:'乙馆'},{name:'客房',placeKey:'place-mention-1'}],...ev}]};
+ const result=await normalizeExtractorResponse({response,envelope,floor,now:NOW,expectedScope:envelope.scope});assert.equal(result.memory.summary.aiText,'健康摘要。');const room=result.newEntities.find(e=>e.displayName==='客房'),hall=result.newEntities.find(e=>e.displayName==='乙馆');assert.ok(hall);assert.ok(result.memory.spatialFacts.containments.some(f=>f.placeEntityId===room.id&&f.parentEntityId===hall.id));assert.equal(result.foundationPatch.facts.some(f=>f.kind==='containment'&&f.source.kind==='locationReference'),false);assert.ok(result.isolated.some(f=>f.field==='placePaths'&&f.index===0));
+ });
+});
+
+test('泛称房里与标签具体厢房用同一叶ID，正文位置沿父链落在独立镇分区',async()=>{
+ const tag='河湾镇·临江客栈·东厢房',body='你在房里歇下。';
+ const h=harness({withPlaces:true,modernAnchors:true,readOnlyLifecycle:true,initialChat:[user('继续'),assistant(`<location>${tag}</location>${body}`),user('稳定')],utility:options=>{
+  const p=JSON.parse(options.taskMessages[0].content).payload,ev={source:'canonicalContent',sourceFloorKey:p.sourceFloorKey,exactQuote:body};
+  return{jsonData:{summary:body,people:[{name:'林岚',role:'user',presence:'present'}],spatialFacts:{places:[{key:'place-mention-1',name:'房里',identity:'new',...ev}],containments:[],positions:[{subject:'林岚',placeKey:'place-mention-1',status:'confirmed',...ev}]},placePaths:[{path:[{name:'河湾镇',mapLevel:'scope',mapRole:'area'},{name:'临江客栈',mapRole:'site'},{name:'东厢房',placeKey:'place-mention-1',mapRole:'interior'}],source:'locationReference',sourceFloorKey:p.sourceFloorKey,exactQuote:tag}]}};
+ }});
+ await h.foundationRuntime.reconcile('tag-room-position');await h.runtime.start();await h.runtime.extractFloor(h.runtime.getState().floors[0].floorId,{analyzeState:false});
+ const snapshot=h.runtime.getQianchuangSnapshot(),room=snapshot.places.find(p=>p.displayName==='东厢房'),town=snapshot.places.find(p=>p.displayName==='河湾镇');assert.equal(snapshot.places.length,3);assert.equal(snapshot.places.some(p=>p.displayName==='房里'),false);assert.equal(snapshot.userPosition.placeEntityId,room.entityId);assert.equal(snapshot.userPosition.mapRootEntityId,town.entityId);assert.equal(snapshot.userPosition.isCurrent,true);assert.equal(town.mapLevel,'scope');
+});
+
+test('坏地点标签局部隔离后健康摘要、CSE与召回继续沿原入口保存',async()=>{
+ const body='裴晚生在书房提醒你带伞。',tag='河湾镇·客栈';
+ const h=harness({withPlaces:true,modernAnchors:true,readOnlyLifecycle:true,initialChat:[user('继续'),assistant(`<location>${tag}</location>${body}`),user('稳定')],utility:options=>{
+  if(options.systemPrompt===CSE_SYSTEM_PROMPT)return{jsonData:{subjects:[{subject:'裴晚生',situational:[{text:'提醒林岚带伞。',visibility:'observable',reason:'本楼明确提醒'}]}]}};
+  const p=JSON.parse(options.taskMessages[0].content).payload,ev={source:'canonicalContent',sourceFloorKey:p.sourceFloorKey,exactQuote:body};
+  return{jsonData:{summary:body,people:[{name:'裴晚生',presence:'present'},{name:'林岚',role:'user',presence:'present'}],spatialFacts:{places:[{key:'place-mention-1',name:'书房',identity:'new',...ev}],containments:[],positions:[]},placePaths:[{path:[{name:'错误客栈'}],source:'locationReference',sourceFloorKey:p.sourceFloorKey,exactQuote:'不存在的标签'}]}};
+ }});
+ await h.foundationRuntime.reconcile('bad-tag-cse');await h.runtime.start();await h.runtime.extractFloor(h.runtime.getState().floors[0].floorId);
+ const saved=await h.store.readReachable({mode:'runtime'});assert.equal(saved.floorMemories[0].summary.aiText,body);assert.equal(saved.stateDeltas.length,1);assert.equal(h.calls.length,2);assert.equal(h.runtime.getState().lastExtractorError,null);assert.ok(h.runtime.getQianchuangSnapshot().places.some(p=>p.displayName==='书房'));assert.equal(h.runtime.getQianchuangSnapshot().places.some(p=>p.displayName==='错误客栈'),false);assert.ok(h.runtime.getState().cseSubjects.some(p=>p.displayName==='裴晚生'&&p.situational.some(x=>x.text==='提醒林岚带伞。')));
+ const recall=await readRecallSource({store:h.store,now:()=>new Date(NOW)});assert.equal(recall.status,'ready');assert.equal(recall.floorMemories[0].summary,body);assert.equal(recall.coverage.cseCurrent,true);
+});
+
+test('摘要参与者：旧楼群体无空间记录仍可展示、编辑并原样保存', async () => {
+  const h = harness({ text: '值班员和守夜组巡视。', utility: options => options.systemPrompt === EXTRACTOR_SYSTEM_PROMPT
+    ? { jsonData: { summary: '值班员和守夜组巡视。', people: [
+      { name: '值班员', entityKind: 'individual', presence: 'present', exactQuote: '值班员和守夜组巡视。' },
+      { name: '守夜组', entityKind: 'group', presence: 'mentioned', exactQuote: '值班员和守夜组巡视。' },
+    ] } } : { jsonData: reviewedCsePacket(options) } });
+  await h.runtime.start(); await h.runtime.extractNext({ analyzeState: false });
+  let state = h.runtime.getState(); const floorId = state.floors[0].floorId;
+  const before = await h.store.readReachable({ mode: 'runtime' });
+  const group = before.entities.find(entity => entity.entityType === 'group');
+  assert.ok(group); assert.equal(state.floors[0].memory.spatialFacts, undefined);
+  assert.ok(before.floorMemories[0].participants.find(item => item.entityId === group.id).evidenceRefs.length > 0, '前置：群体有正式原文证据');
+  assert.ok(state.memoryGroupEntities.some(entity => entity.entityId === group.id), '群体目录不依赖空间事实');
+  const calls = h.calls.length;
+  const ui = viewHarness(h.runtime); await ui.view.activate();
+  let card = ui.flatten(ui.container).find(node => node.attributes['data-qqj-floor-id'] === floorId);
+  card.open = true; card.fire('toggle');
+  assert.ok(ui.flatten(card).some(node => node.textContent === '值班员、守夜组'));
+  const inline = projectInlineMemoryFloor(state, state.floors[0].messageIndex);
+  assert.equal(inline.people, '值班员、守夜组');
+  ui.flatten(card).find(node => node.textContent === '编辑').fire('click');
+  let fields = ui.flatten(ui.editorContent());
+  const peopleInput = fields.find(node => node.placeholder === '张三、李四、路人甲');
+  assert.equal(peopleInput.value, '值班员、守夜组');
+  const summaryInput = fields.find(node => node.placeholder === '输入用户修订摘要');
+  summaryInput.value = '只修改本楼正文。'; summaryInput.fire('input');
+  await ui.submitEditor();
+  let saved = await h.store.readReachable({ mode: 'runtime' });
+  assert.deepEqual(saved.floorMemories[0].participants, before.floorMemories[0].participants, '正文修改保留原群体引用和证据');
+  await h.runtime.editMemory(floorId, { participantNames: ['值班员', '守夜组', '新路人'] });
+  saved = await h.store.readReachable({ mode: 'runtime' });
+  assert.deepEqual(saved.floorMemories[0].participants.slice(0, 2), before.floorMemories[0].participants, '改名单保留原群体presence/证据');
+  assert.equal(saved.entities.filter(entity => entity.displayName === '守夜组').length, 1, '不能新建同名个人');
+  state = h.runtime.getState();
+  assert.equal(projectInlineMemoryFloor(state, state.floors[0].messageIndex).people, '值班员、守夜组、新路人');
+  const cold = harness({ sharedBackend: h.backend, sharedContext: h.context }); await cold.runtime.start();
+  assert.equal(projectInlineMemoryFloor(cold.runtime.getState(), state.floors[0].messageIndex).people, '值班员、守夜组、新路人');
+  assert.equal(h.calls.length, calls, '编辑和读旧楼均不重新提取');
+  ui.view.deactivate();
+});
+
+test('摘要参与者：个人与群体同名时编辑名单保留两个稳定身份', async () => {
+  const h = harness({ utility: options => options.systemPrompt === EXTRACTOR_SYSTEM_PROMPT
+    ? { jsonData: { summary: '猎隼与猎隼小队在场。', people: [
+      { name: '猎隼', entityKind: 'group', presence: 'present' },
+      { name: '猎隼', entityKind: 'individual', presence: 'mentioned' },
+    ] } } : { jsonData: reviewedCsePacket(options) } });
+  await h.runtime.start(); await h.runtime.extractNext({ analyzeState: false });
+  const before = await h.store.readReachable({ mode: 'runtime' });
+  assert.equal(before.floorMemories[0].participants.length, 2);
+  const state = h.runtime.getState();
+  const ui = viewHarness(h.runtime); await ui.view.activate();
+  const card = ui.flatten(ui.container).find(node => node.attributes['data-qqj-floor-id'] === state.floors[0].floorId);
+  card.open = true; card.fire('toggle');
+  ui.flatten(card).find(node => node.textContent === '编辑').fire('click');
+  const peopleInput = ui.flatten(ui.editorContent()).find(node => node.placeholder === '张三、李四、路人甲');
+  assert.equal(peopleInput.value, '猎隼、猎隼');
+  peopleInput.value += '、新路人'; peopleInput.fire('input'); await ui.submitEditor();
+  const saved = await h.store.readReachable({ mode: 'runtime' });
+  assert.deepEqual(saved.floorMemories[0].participants.slice(0, 2), before.floorMemories[0].participants);
+  assert.equal(saved.floorMemories[0].participants.length, 3);
+  ui.view.deactivate();
+});
+
+test('摘要参与者：合并旧成员显示当前名，删除后不显示未知人物', () => {
+  const person = { id: 'person', entityType: 'person', displayName: '原名', specialRole: 'none', recordStatus: 'active', status: 'established' };
+  const merged = { ...person, id: 'old', displayName: '旧人', status: 'merged', mergedIntoEntityId: 'person' };
+  const people = projectMemoryPersonEntities([person, merged], { currentNamesByEntityId: { person: '当前名' } });
+  assert.deepEqual(people[0].memberEntityIds, ['old', 'person']);
+  const state = { floors: [{ floorId: 'floor', messageIndex: 1, status: 'ready', memory: { participants: [{ entityId: 'old' }, { entityId: 'deleted' }] } }], memoryEntities: people };
+  assert.equal(projectInlineMemoryFloor(state, 1).people, '当前名');
+});
+
+test('摘要参与者：删除个人后群体正式名优先于个人同名别名', async () => {
+  const h = harness({ utility: options => options.systemPrompt === EXTRACTOR_SYSTEM_PROMPT
+    ? { jsonData: { summary: '队长和守夜组巡视。', people: [
+      { name: '队长', aliases: ['守夜组'], entityKind: 'individual', presence: 'present' },
+      { name: '守夜组', entityKind: 'group', presence: 'mentioned' },
+    ] } } : { jsonData: reviewedCsePacket(options) } });
+  await h.runtime.start(); await h.runtime.extractNext({ analyzeState: false });
+  const before = await h.store.readReachable({ mode: 'runtime' });
+  const group = before.entities.find(entity => entity.entityType === 'group');
+  const original = before.floorMemories[0].participants.find(item => item.entityId === group.id);
+  await h.runtime.editMemory(h.runtime.getState().floors[0].floorId, { participantNames: ['守夜组'] });
+  const saved = await h.store.readReachable({ mode: 'runtime' });
+  assert.deepEqual(saved.floorMemories[0].participants, [original], '群体正式名称不能被本楼个人的别名抢走');
+});
+
+test('摘要参与者：编辑追加姓名保留含顿号的原群体完整名称', async () => {
+  const h = harness({ utility: options => options.systemPrompt === EXTRACTOR_SYSTEM_PROMPT
+    ? { jsonData: { summary: '值班员与甲、乙两组巡视。', people: [
+      { name: '值班员', entityKind: 'individual' }, { name: '甲、乙两组', entityKind: 'group' },
+    ] } } : { jsonData: reviewedCsePacket(options) } });
+  await h.runtime.start(); await h.runtime.extractNext({ analyzeState: false });
+  const before = await h.store.readReachable({ mode: 'runtime' });
+  const state = h.runtime.getState(), ui = viewHarness(h.runtime); await ui.view.activate();
+  const card = ui.flatten(ui.container).find(node => node.attributes['data-qqj-floor-id'] === state.floors[0].floorId);
+  card.open = true; card.fire('toggle'); ui.flatten(card).find(node => node.textContent === '编辑').fire('click');
+  const peopleInput = ui.flatten(ui.editorContent()).find(node => node.placeholder === '张三、李四、路人甲');
+  assert.equal(peopleInput.value, '值班员、甲、乙两组');
+  peopleInput.value += '、新路人'; peopleInput.fire('input'); await ui.submitEditor();
+  const saved = await h.store.readReachable({ mode: 'runtime' });
+  assert.deepEqual(saved.floorMemories[0].participants.slice(0, 2), before.floorMemories[0].participants);
+  assert.deepEqual(saved.entities.filter(entity => ['甲', '乙两组'].includes(entity.displayName)), [], '群体名称不能被拆成新人物');
+  ui.view.deactivate();
+});
+
+test('摘要参与者：明确空名单清除已删除引用，省略名单仍保原记录', async () => {
+  const h = harness(); await h.runtime.start(); await h.runtime.extractNext({ analyzeState: false });
+  const state = h.runtime.getState(), floor = state.floors[0];
+  h.runtime.setIdentityProjection({ deletedEntityIds: state.memoryEntities.map(item => item.entityId) });
+  await h.runtime.editMemory(floor.floorId, { summary: '仅修正文' });
+  const before = await h.store.readReachable({ mode: 'runtime' });
+  assert.deepEqual(before.floorMemories[0].participants, floor.memory.participants);
+  await h.runtime.editMemory(floor.floorId, { participantNames: [] });
+  const saved = await h.store.readReachable({ mode: 'runtime' });
+  assert.deepEqual(saved.floorMemories[0].participants, []);
+});
+
+test('临时人物语义随原摘要保存，揭名沿原实体并保留原称呼检索', async () => {
+  const initial = await direct({ summary: '戴斗笠的人递来地图。', people: [{ name: '戴斗笠的人', nameKind: 'temporary' }], actions: [{ actor: '戴斗笠的人', action: '递来地图' }] }, { content: '戴斗笠的人递来地图。' });
+  const original = initial.newEntities[0];
+  assert.equal(original.nameKind, 'temporary');
+  const revealed = await direct({ summary: '戴斗笠的人说自己叫青禾。', people: [{ name: '青禾', nameKind: 'named', sameAsEntityKey: 'catalog-1' }], actions: [{ actor: '青禾', action: '报出姓名' }] }, { entities: [original], content: '戴斗笠的人说自己叫青禾。', batchId: '44444444-4444-4444-8444-444444444444' });
+  assert.equal(revealed.memory.actions[0].actorEntityId, original.id);
+  const directory = buildEntityIdentityDirectory({ entities: [original, ...revealed.newEntities] });
+  assert.equal(directory.length, 1); assert.equal(directory[0].entityId, original.id);
+  assert.equal(directory[0].displayName, '青禾'); assert.equal(directory[0].nameKind, 'named');
+  assert.ok(directory[0].labels.includes('戴斗笠的人'));
+  const similar = await direct({ summary: '另一个戴斗笠的人到了。', people: [{ name: '另一个戴斗笠的人', nameKind: 'temporary' }] }, { entities: [original], content: '另一个戴斗笠的人到了。' });
+  assert.notEqual(similar.memory.participants[0].entityId, original.id);
+  for (const nameKind of [undefined, 'bad']) {
+    const old = await direct({ summary: '青禾递来地图。', people: [{ name: '青禾', ...(nameKind ? { nameKind } : {}) }] }, { content: '青禾递来地图。' });
+    assert.equal(old.newEntities[0].nameKind, undefined, '旧输出或无效可选标记保持未知');
+  }
+});
+
+test('稳定称谓揭名与自动档案同步显示，人工姓名保留且相同升级不重复落记录', async () => {
+ const first=await direct({summary:'师父点头。',people:[{name:'师父',nameKind:'stable'}]},{content:'师父点头。'}),original=first.newEntities[0];
+ const second=await direct({summary:'师父自报姓名为青禾。',people:[{name:'青禾',nameKind:'named',sameAsEntityKey:'catalog-1'}]},{content:'师父自报姓名为青禾。',entities:[original],batchId:'44444444-4444-4444-8444-444444444444'});
+ const entities=[original,...second.newEntities];
+ for(const [name,manualFields,expected] of [['师父',[],'青禾'],['师父',['name'],'师父'],['自己取的资料名',[],'自己取的资料名']]){
+  const entry=buildEntityIdentityDirectory({entities,identityProjection:{profilesByEntityId:{[original.id]:{name,manualFields}}}})[0];
+  assert.equal(entry.displayName,expected);assert.ok(entry.labels.includes('师父'));
+ }
+ const repeat=await direct({summary:'青禾点头。',people:[{name:'青禾',nameKind:'named',sameAsEntityKey:'catalog-1'}]},{content:'青禾点头。',entities,batchId:'55555555-5555-4555-8555-555555555555'});
+ assert.equal(repeat.newEntities.length,0);
+});
+
+test('临时岗位纯同名不跨楼合并，明示同人指针正常承接', async () => {
+ const first=await direct({summary:'保安打开门。',people:[{name:'保安',nameKind:'temporary'}]},{content:'保安打开门。'}),original=first.newEntities[0];
+ const second=await direct({summary:'保安关上门。',people:[{name:'保安',nameKind:'temporary'}]},{content:'保安关上门。',entities:[original],batchId:'44444444-4444-4444-8444-444444444444'});
+ assert.notEqual(second.memory.participants[0].entityId,original.id);
+ const same=await direct({summary:'同一个保安关上门。',people:[{name:'保安',nameKind:'temporary',sameAsEntityKey:'catalog-1'}]},{content:'同一个保安关上门。',entities:[original],batchId:'44444444-4444-4444-8444-444444444444'});
+ assert.equal(same.memory.participants[0].entityId,original.id);assert.equal(same.newEntities.length,0);
+});
+
+test('目录外姓名未在本楼正文或USER出现时不提前揭名，本楼USER明确姓名可承接', async () => {
+ const first=await direct({summary:'戴帽子的人点头。',people:[{name:'戴帽子的人',nameKind:'temporary'}]},{content:'戴帽子的人点头。'}),original=first.newEntities[0];
+ const response={summary:'他点头。',people:[{name:'青禾',nameKind:'named',sameAsEntityKey:'catalog-1'}]};
+ const noName=await direct(response,{content:'他点头。',entities:[original]});
+ assert.equal(noName.newEntities.length,0);assert.equal(buildEntityIdentityDirectory({entities:[original,...noName.newEntities]})[0].displayName,'戴帽子的人');
+ const sourceUserInputSnapshot={messages:[{messageIndex:0,swipeId:null,selectedSwipeIndex:null,content:'戴帽子的人名叫青禾。'}]};
+ const source=await direct(response,{content:'他点头。',entities:[original],sourceUserInputSnapshot});
+ assert.equal(buildEntityIdentityDirectory({entities:[original,...source.newEntities]})[0].displayName,'青禾');
+});
+
+async function temporaryPlacePruningFixture() {
+  const transient=Array.from({length:30},(_,i)=>`临时车厢${i+1}`),names=[...transient,'旧码头','约定旅馆','失物寄存站','独立展馆','现居'],
+    texts=[`${names.join('、')}均有记录。你乘坐这些临时车厢。旧码头约好下周取件，约定旅馆尚待赴约，失物寄存站留有手提箱，独立展馆有常设展览。`,
+      '同一趟行程继续，临时车厢1里仍有人候车。',
+      '这一趟车程已经结束，你下车告别，随后回到现居。之前的约定、失物及独立展馆仍有后续用途。'];
+  let organization=()=>({placePaths:[]}),lastRequest;
+  const h=harness({withPlaces:true,modernAnchors:true,readOnlyLifecycle:true,initialChat:[...texts.flatMap(text=>[user('继续'),assistant(text)]),user('稳定')],placeWorldInfoProvider:async()=>({chatId:CHAT,candidates:[{kind:'worldbook',world:'地点设定',locator:'book:1',fingerprint:'sha256:pruning',hostEnabled:true,content:'世界书远山馆有客房。',constant:true}],macros:{}}),utility:async options=>{
+    const request=JSON.parse(options.taskMessages[0].content),p=request.payload;
+    if(request.task==='organizePlaces'){lastRequest={request,options};return {jsonData:await organization(p)};}
+    const first=p.canonicalContent===texts[0],current=first?names:p.canonicalContent===texts[1]?[transient[0]]:p.canonicalContent.includes('又有了新的行程')||p.canonicalContent.includes('又登上同一趟车')?[transient[0],'现居']:['现居'];
+    const evidence={source:'canonicalContent',sourceFloorKey:p.sourceFloorKey,exactQuote:p.canonicalContent};
+    return {jsonData:{summary:p.canonicalContent,placePrunes:[{placeKey:'place-1',reason:'普通提取不得清理',evidenceKeys:[]}],locations:current.map(name=>({name,change:first?'mentioned':name==='现居'?'present':'mentioned',...evidence})),spatialFacts:{
+      places:current.map((name,i)=>{const known=p.knownPlaces.find(place=>place.displayName===name);return {key:`place-mention-${i+1}`,name,identity:known?'existing':'new',...(known?{sameAsPlaceKey:known.entityKey}:{}),...evidence};}),containments:[],positions:[]}}};
+  }});
+  await h.foundationRuntime.reconcile('temporary-pruning');await h.runtime.start();
+  for(const floor of h.runtime.getState().floors)await h.runtime.extractFloor(floor.floorId,{analyzeState:false});
+  const proposal=(p,name)=>{const place=p.knownPlaces.find(row=>row.displayName===name),source=storedEvidenceRows(p).find(row=>row.placeKeys.includes(place.entityKey)&&row.sourceType!=='locationReference');return {placeKey:place.entityKey,reason:'同一趟车程已结束，临时场所无后续用途。',evidenceKeys:[source.sourceKey]};};
+  return {h,names,transient,texts,proposal,setOrganization(fn){organization=fn;},get lastRequest(){return lastRequest;}};
+}
+
+test('手动整理同笔批清30处临时地点，一次写入，保旧摘要与未来新来源再收录',async()=>{
+  const f=await temporaryPlacePruningFixture(),{h}=f,graph=await h.store.readReachable(),before=JSON.stringify(graph.floorMemories),head=graph.root.headCheckpointId;
+  const writes=()=>h.backend.calls.filter(call=>call[0]==='put'&&call[2]==='v3-place-workspace').length,initialWrites=writes(),initialCalls=h.calls.length;
+  f.setOrganization(p=>{
+    assert.ok(p.pruningContext.rows.some(row=>row.content.includes('同一趟行程继续')));
+    assert.ok(p.pruningContext.rows.some(row=>row.content.includes('车程已经结束')));
+    return {placePrunes:f.transient.map(name=>f.proposal(p,name))};
+  });
+  const result=await h.runtime.organizePlaces();assert.equal(result.prunedCount,30);assert.equal(result.status,'saved');
+  assert.equal(h.calls.length,initialCalls+1);assert.equal(writes(),initialWrites+1);assert.equal(h.runtime.getQianchuangSnapshot().places.length,5);
+  const after=await h.store.readReachable();assert.equal(JSON.stringify(after.floorMemories),before);assert.equal(after.root.headCheckpointId,head);
+  h.placeWorkspaceStore.invalidate(CHAT);await h.runtime.refreshStatus({preferCached:false});assert.equal(h.runtime.getQianchuangSnapshot().places.length,5);
+  h.context.chat.push(assistant('临时车厢1又有了新的行程，你进入现居。'),user('新楼稳定'));await h.foundationRuntime.reconcile('new-place-source');await h.runtime.refreshStatus({preferCached:false});
+  const floor=h.runtime.getState().floors.at(-1);
+  await h.runtime.extractFloor(floor.floorId,{analyzeState:false});
+  assert.equal(h.runtime.getQianchuangSnapshot().places.some(place=>place.displayName==='临时车厢1'),true);
+  assert.equal(h.runtime.getQianchuangSnapshot().places.length,6);
+  assert.equal(JSON.stringify((await h.store.readReachable()).floorMemories.slice(0,3)),before);
+  // A genuinely new source may reintroduce a removed identity through the existing extraction path.
+  f.setOrganization(()=>({placePaths:[]}));
+  assert.equal((await h.placeWorkspaceStore.read({chatId:CHAT})).data.lastOrganization.acceptedPrunes,30);
+  assert.ok(f.lastRequest.options.systemPrompt.includes('一次出现本身不是清理依据'));
+  assert.equal(f.lastRequest.options.transportBudget.remaining,1);
+});
+
+test('手动整理清理结构保护人工空值、当前地点、必要父层、未知键及同包修改',async()=>{
+  const f=await temporaryPlacePruningFixture(),{h}=f;
+  const nodes=new Map(h.runtime.getQianchuangSnapshot().places.map(place=>[place.displayName,place]));
+  await h.runtime.savePlace(nodes.get('临时车厢1').entityId,{description:''},h.runtime.getPlaceEditContext(nodes.get('临时车厢1').entityId));
+  await h.runtime.savePlace(nodes.get('独立展馆').entityId,{parentEntityId:nodes.get('临时车厢2').entityId},h.runtime.getPlaceEditContext(nodes.get('独立展馆').entityId));
+  f.setOrganization(p=>({placePrunes:['临时车厢1','临时车厢2','临时车厢3','现居'].map(name=>f.proposal(p,name)).concat({placeKey:'unknown',reason:'不应删除',evidenceKeys:['unknown']}),placePaths:[{path:[{sameAsPlaceKey:p.knownPlaces.find(row=>row.displayName==='临时车厢3').entityKey}],source:'storedPlaceEvidence',sourceKey:storedEvidenceRows(p)[0].sourceKey,exactQuote:storedEvidenceRows(p)[0].content}]}));
+  const result=await h.runtime.organizePlaces();assert.equal(result.prunedCount,0);assert.equal(h.runtime.getQianchuangSnapshot().places.length,35);
+});
+
+test('手动整理清理保存冲突与在途人工修订保原库，均不增加模型调用',async()=>{
+  for(const race of ['cas','manual']){
+    const f=await temporaryPlacePruningFixture(),{h}=f,before=JSON.stringify((await h.placeWorkspaceStore.read({chatId:CHAT})).data),calls=h.calls.length;
+    f.setOrganization(async p=>{
+      if(race==='manual'){const id=h.runtime.getQianchuangSnapshot().places.find(place=>place.displayName==='临时车厢1').entityId;await h.runtime.savePlace(id,{description:'人工保留'},h.runtime.getPlaceEditContext(id));}
+      return {placePrunes:[f.proposal(p,'临时车厢1')]};
+    });
+    if(race==='cas')h.backend.setBeforePut(({key})=>{if(key==='v3-place-workspace')throw Object.assign(Error('CAS conflict'),{status:409});});
+    if(race==='cas')await assert.rejects(h.runtime.organizePlaces());else assert.equal((await h.runtime.organizePlaces()).status,'skipped');
+    h.placeWorkspaceStore.invalidate(CHAT);const saved=await h.placeWorkspaceStore.read({chatId:CHAT},{fresh:true});
+    if(race==='cas')assert.equal(JSON.stringify(saved.data),before);else assert.equal(Object.values(saved.data.placesByEntityId).find(row=>row.description==='人工保留').description,'人工保留');
+    assert.equal(h.calls.length,calls+1);assert.equal(h.runtime.getQianchuangSnapshot().places.length,35);
+  }
+});
+
+
+test('地点初始化忽略模型附带的临时地点清理，不影响普通摘要和现有目录',async()=>{
+ const f=await temporaryPlacePruningFixture(),{h}=f,calls=h.calls.length;
+ f.setOrganization(p=>{assert.equal(p.mode,'initialize');assert.equal(Object.hasOwn(p,'pruningContext'),false);return {placePaths:[],placePrunes:[{placeKey:p.knownPlaces[0].entityKey,reason:'不应执行',evidenceKeys:['context-1']}]};});
+ const result=await h.runtime.organizePlaces({mode:'initialize'});assert.equal(result.prunedCount,0);assert.equal(h.runtime.getQianchuangSnapshot().places.length,35);assert.equal(h.calls.length,calls+1);
+});
+
+test('当前手工待办中约定会合和联系取失物命中的临时地点保留，不额外调用',async()=>{
+ const f=await temporaryPlacePruningFixture(),{h}=f;
+ await h.runtime.createQianshiTodo({title:'会合',description:'周五去临时车厢1会合。'});
+ const lost=await h.runtime.createQianshiTodo({title:'取回失物',description:'联系临时车厢2取回手提箱。'});
+ await h.runtime.setQianshiMatterFollowing({matterId:lost.matterId,following:false,expectedFollowing:true});
+ const calls=h.calls.length;
+ f.setOrganization(p=>({placePrunes:['临时车厢1','临时车厢2','临时车厢3'].map(name=>f.proposal(p,name))}));
+ const result=await h.runtime.organizePlaces();assert.equal(result.prunedCount,1);assert.equal(h.calls.length,calls+1);
+ const names=h.runtime.getQianchuangSnapshot().places.map(place=>place.displayName);assert.ok(names.includes('临时车厢1'));assert.ok(names.includes('临时车厢2'));assert.equal(names.includes('临时车厢3'),false);
+});
+
+test('无关摘要待补不挡整理，清理只覆盖已有有效记忆楼',async()=>{
+ const f=await temporaryPlacePruningFixture(),{h}=f;
+ h.context.chat.push(assistant('这是一楼尚待摘要的无关日常。'),user('该楼稳定'));await h.foundationRuntime.reconcile('pending-source');await h.runtime.refreshStatus({preferCached:false});
+ const pendingFloor=h.runtime.getState().floors.at(-1),calls=h.calls.length;
+ f.setOrganization(p=>({placePrunes:[f.proposal(p,'临时车厢1')]}));
+ const result=await h.runtime.organizePlaces();assert.equal(result.prunedCount,1);assert.equal(h.calls.length,calls+1);
+ const saved=await h.placeWorkspaceStore.read({chatId:CHAT}),deletion=Object.values(saved.data.deletionsByEntityId)[0];assert.equal(deletion.coveredFloorIds.includes(pendingFloor.floorId),false);assert.equal(deletion.coveredFloorIds.length,3);
+});
+
+test('同笔地点合并与独立临时清理一次保存，合并两端不被同包清理',async()=>{
+ const f=await temporaryPlacePruningFixture(),{h}=f,writes=()=>h.backend.calls.filter(call=>call[0]==='put'&&call[2]==='v3-place-workspace').length,before=writes(),calls=h.calls.length;
+ f.setOrganization(p=>({placeMerges:[{sourceKey:p.knownPlaces.find(row=>row.displayName==='临时车厢1').entityKey,targetKey:p.knownPlaces.find(row=>row.displayName==='临时车厢2').entityKey}],placePrunes:['临时车厢1','临时车厢2','临时车厢3'].map(name=>f.proposal(p,name))}));
+ const result=await h.runtime.organizePlaces();assert.equal(result.prunedCount,1);assert.equal(writes(),before+1);assert.equal(h.calls.length,calls+1);
+ const names=h.runtime.getQianchuangSnapshot().places.map(place=>place.displayName);assert.equal(names.includes('临时车厢3'),false);assert.ok(names.includes('临时车厢2'));
+ const saved=await h.placeWorkspaceStore.read({chatId:CHAT});assert.equal(saved.data.lastOrganization.acceptedMerges,1);assert.equal(saved.data.lastOrganization.acceptedPrunes,1);
+});
+
+
+test('清理后补齐已登记的待补楼仍可由新证据再收录同一地点',async()=>{
+ const f=await temporaryPlacePruningFixture(),{h}=f;
+ h.context.chat.push(assistant('你又登上同一趟车，随后进入现居。'),user('该楼稳定'));await h.foundationRuntime.reconcile('pending-new-evidence');await h.runtime.refreshStatus({preferCached:false});
+ const floor=h.runtime.getState().floors.at(-1);
+ f.setOrganization(p=>({placePrunes:[f.proposal(p,'临时车厢1')]}));assert.equal((await h.runtime.organizePlaces()).prunedCount,1);
+ assert.equal(h.runtime.getQianchuangSnapshot().places.some(place=>place.displayName==='临时车厢1'),false);
+ await h.runtime.extractFloor(floor.floorId,{analyzeState:false});assert.ok(h.runtime.getQianchuangSnapshot().places.some(place=>place.displayName==='临时车厢1'));
 });

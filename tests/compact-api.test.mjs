@@ -10,14 +10,15 @@ import { publicErrorMessage } from '../src/public-error.js';
 const config = overrides => ({ url: 'https://api.example.test', key: 'TEST_KEY', model: 'compact-model', excludeParams: [], timeoutSec: 5, stream: false, ...overrides });
 
 test('等待诊断沿原budget记录fetch正文流阶段，取消保留等待处且不采请求材料', async t => {
-  for (const phase of ['fetch', 'responseBody', 'sseBody']) await t.test(phase, async () => {
+  const cases = [['fetch', true], ['responseBody', true], ['sseBody', true], ['responseBody', false]];
+  for (const [phase, knownNetworkWait] of cases) await t.test(knownNetworkWait ? phase : 'opaque JSON read', async () => {
     let started;
     const ready = new Promise(resolve => { started = resolve; });
     const pending = () => { started(); return new Promise(() => {}); };
     const budget = { remaining: 3, used: 0, diagnostic: { startedAt: Date.now(), phase: 'preparing', outcome: 'running' } };
     const controller = new AbortController();
     const client = createCompactApiClient({ timeoutMs: () => 1000, fetchImpl: () => phase === 'fetch' ? pending()
-      : phase === 'responseBody' ? { ok: true, json: pending }
+      : phase === 'responseBody' ? { ok: true, [knownNetworkWait ? 'arrayBuffer' : 'json']: pending }
         : { ok: true, headers: { get: () => 'text/event-stream' }, body: { getReader: () => ({ read: pending, cancel() {}, releaseLock() {} }) } } });
     const settled = client.generateTask({ config: config({ stream: phase === 'sseBody' }), taskMessages: [{ role: 'user', content: 'PRIVATE_BODY' }], signal: controller.signal, transportBudget: budget }).catch(error => error);
     try {
@@ -25,11 +26,54 @@ test('等待诊断沿原budget记录fetch正文流阶段，取消保留等待处
       assert.equal(budget.diagnostic.phase, phase);
       assert.equal(budget.used, 1);
       assert.equal(budget.diagnostic.timeoutMs, 1000);
+      assert.equal(client.isWaitingForReply(budget), knownNetworkWait);
+      assert.equal(client.hasStudioBlockingActivity(new Set([budget])), !knownNetworkWait);
+      assert.equal(client.hasStudioBlockingActivity(new Set()), true);
     } finally { controller.abort(); await settled; }
+    assert.equal(client.isWaitingForReply(budget), false);
+    assert.equal(client.hasStudioBlockingActivity(new Set()), false);
     assert.equal(budget.diagnostic.phase, phase);
     assert.equal(budget.diagnostic.outcome, 'cancelled');
     assert.doesNotMatch(JSON.stringify(budget.diagnostic), /PRIVATE_BODY|TEST_KEY|https:|compact-model/u);
   });
+});
+
+test('Studio 只放行已确认来源且独占预算的等待请求', async () => {
+  const bodyRead = Promise.withResolvers();
+  const body = Promise.withResolvers();
+  const budget = { remaining: 3, used: 0 };
+  const approved = new Set([budget]);
+  const controller = new AbortController();
+  const client = createCompactApiClient({ fetchImpl: async (_path, options) => {
+    const label = JSON.parse(options.body).messages[1].content;
+    if (label === 'earlier') {
+      return { ok: true, arrayBuffer() { bodyRead.resolve(); return body.promise; } };
+    }
+    return jsonResponse({ choices: [{ message: { content: 'OK' } }] });
+  } });
+  const run = (content, transportBudget) => client.generateTask({ config: config(),
+    taskMessages: [{ role: 'user', content }], transportBudget, signal: controller.signal, parseMode: 'semantic' });
+  const earlier = run('earlier', budget);
+  try {
+    assert.equal(client.isWaitingForReply(budget), false, '准备阶段尚未等待网络');
+    await bodyRead.promise;
+    assert.equal(client.hasStudioBlockingActivity(approved), false);
+    const foreign = run('connection check', null);
+    assert.equal(client.isWaitingForReply(budget), true);
+    assert.equal(client.hasStudioBlockingActivity(approved), true, '另一份预算的准备工作也须计入');
+    await foreign;
+    const duplicate = run('duplicate', budget);
+    assert.equal(client.isWaitingForReply(budget), false);
+    assert.equal(client.hasStudioBlockingActivity(approved), true, '同一份预算被多次使用时无法证明独占');
+    await duplicate;
+    assert.equal(client.hasStudioBlockingActivity(approved), false);
+    body.resolve(new TextEncoder().encode('{"choices":[{"message":{"content":"完成"}}]}').buffer);
+    assert.equal((await earlier).textData, '完成');
+    assert.equal(client.hasStudioBlockingActivity(approved), false);
+  } finally {
+    controller.abort();
+    await earlier.catch(() => {});
+  }
 });
 
 test('附加参数走宿主自定义通道，保留独立凭证、材料与 schema；排除参数最后生效', async () => {
@@ -63,6 +107,136 @@ test('非法附加 JSON、危险对象键或试图改任务归属时在请求前
     await assert.rejects(client.generateTask({ config: config({ qqjAdditionalParams }), taskMessages: [] }), TypeError);
   }
   assert.equal(calls, 0);
+});
+
+test('GPT-6输出上限使用completion字段，避免原400且只发送一次', async () => {
+  let calls = 0;
+  const client = createCompactApiClient({ fetchImpl: async (_path, options) => {
+    calls += 1;
+    const body = JSON.parse(options.body);
+    if (Object.hasOwn(body, 'max_tokens')) return jsonResponse({ error: { message: "Unsupported parameter: 'max_tokens' is not supported with this model. Use 'max_completion_tokens' instead." } }, 400);
+    if (Object.hasOwn(body, 'temperature')) return jsonResponse({ error: { message: "Unsupported parameter: 'temperature' is not supported with this reasoning mode." } }, 400);
+    assert.equal(body.max_completion_tokens, 12000);
+    return jsonResponse({ choices: [{ message: { content: '{"ok":true}' } }] });
+  } });
+  assert.deepEqual((await client.generateTask({ config: config({ model: 'gpt-6-luna' }), taskMessages: [] })).jsonData, { ok: true });
+  assert.equal(calls, 1);
+});
+
+test('输出上限按已知模型系列选择字段，旧模型与未知别名保留原字段', async t => {
+  for (const [model, field] of [
+    ['gpt-5', 'max_completion_tokens'], ['gpt-5.1-mini', 'max_completion_tokens'],
+    ['gpt-6-luna', 'max_completion_tokens'], ['openai/gpt-6-luna', 'max_completion_tokens'],
+    [' OPENAI/GPT-5.2-2026-10-01 ', 'max_completion_tokens'],
+    ['o1', 'max_completion_tokens'], ['o1-preview', 'max_completion_tokens'],
+    ['o3-mini', 'max_completion_tokens'], ['openai/o4-mini', 'max_completion_tokens'],
+    ['gpt-4o-mini', 'max_tokens'], ['glm-5.2', 'max_tokens'], ['private-model', 'max_tokens'],
+    ['gpt-50', 'max_tokens'], ['o10', 'max_tokens'],
+  ]) await t.test(model, async () => {
+    let calls = 0;
+    const client = createCompactApiClient({ fetchImpl: async (_path, options) => {
+      calls += 1;
+      const body = JSON.parse(options.body);
+      assert.equal(body.chat_completion_source, 'openai');
+      assert.deepEqual(Object.keys(body).filter(key => ['max_tokens', 'max_completion_tokens'].includes(key)), [field]);
+      assert.equal(body[field], 16000);
+      return jsonResponse({ choices: [{ message: { content: '{"ok":true}' } }] });
+    } });
+    await client.generateTask({ config: config({ model }), taskMessages: [], maxTokens: 16000 });
+    assert.equal(calls, 1);
+  });
+});
+
+test('输出上限尊重排除后的显式附加字段，普通与自定义上游合并后互斥', async t => {
+  const cases = [
+    { name: '旧模型显式completion', model: 'gpt-4o-mini', additional: { max_completion_tokens: 321 }, expected: { max_completion_tokens: 321 } },
+    { name: '新模型显式legacy', additional: { max_tokens: 654 }, expected: { max_tokens: 654 } },
+    { name: '两者显式以completion为准', additional: { max_tokens: 654, max_completion_tokens: 321 }, expected: { max_completion_tokens: 321 } },
+    { name: '显式零值', additional: { max_completion_tokens: 0 }, expected: { max_completion_tokens: 0 } },
+    { name: '显式null', additional: { max_tokens: null }, expected: { max_tokens: null } },
+    { name: '先排除completion后采用显式legacy', additional: { max_tokens: 654, max_completion_tokens: 321 }, excluded: ['max_completion_tokens'], expected: { max_tokens: 654 } },
+    { name: '先排除legacy后采用显式completion', additional: { max_tokens: 654, max_completion_tokens: 321 }, excluded: ['max_tokens'], expected: { max_completion_tokens: 321 } },
+    { name: '排除新模型默认字段', excluded: [' max_completion_tokens '], expected: {} },
+    { name: '排除旧模型默认字段', model: 'gpt-4o-mini', excluded: ['max_tokens'], expected: {} },
+    { name: '排除旧字段不影响新默认', excluded: ['max_tokens'], expected: { max_completion_tokens: 12000 } },
+    { name: '排除显式字段后使用未排除默认', additional: { max_tokens: 654 }, excluded: ['max_tokens'], expected: { max_completion_tokens: 12000 } },
+    { name: '排除两个字段', additional: { max_tokens: 654, max_completion_tokens: 321 }, excluded: ['max_tokens', 'max_completion_tokens'], expected: {} },
+  ];
+  for (const item of cases) for (const extra of [false, true]) await t.test(`${item.name}/${extra ? 'custom' : 'token only'}`, async () => {
+    let calls = 0;
+    const additional = { ...(item.additional ?? {}), ...(extra ? { seed: 42 } : {}) };
+    const client = createCompactApiClient({ fetchImpl: async (_path, options) => {
+      calls += 1;
+      const body = JSON.parse(options.body);
+      const included = JSON.parse(body.custom_include_body ?? '{}');
+      const upstream = { ...body, ...included };
+      assert.deepEqual(Object.fromEntries(Object.entries(upstream).filter(([key]) => ['max_tokens', 'max_completion_tokens'].includes(key))), item.expected);
+      for (const field of item.excluded ?? []) {
+        assert.equal(Object.hasOwn(body, field.trim()), false);
+        assert.equal(Object.hasOwn(included, field.trim()), false);
+      }
+      if (extra) { assert.equal(body.chat_completion_source, 'custom'); assert.equal(included.seed, 42); }
+      return jsonResponse({ choices: [{ message: { content: '{"ok":true}' } }] });
+    } });
+    await client.generateTask({ config: config({ model: item.model ?? 'gpt-6-luna', qqjAdditionalParams: JSON.stringify(additional), excludeParams: item.excluded ?? [] }), taskMessages: [] });
+    assert.equal(calls, 1);
+  });
+});
+
+test('推理系列省略程序默认温度，显式温度与none推理配置沿用当前参数', async t => {
+  const cases = [
+    { name: 'Luna服务默认推理', model: 'gpt-6-luna' },
+    { name: 'GPT5服务默认推理', model: 'openai/gpt-5.2' },
+    { name: 'o系列默认推理', model: 'o3-mini' },
+    { name: '显式非none推理', additional: { reasoning_effort: 'medium' } },
+    { name: 'none推理保留自动温度', additional: { reasoning_effort: 'none' }, expected: 0.2 },
+    { name: '被排除的none无效', additional: { reasoning_effort: 'none' }, excluded: ['reasoning_effort'] },
+    { name: '配置温度零值', temperature: 0, expected: 0 },
+    { name: '配置显式温度', temperature: 0.63, expected: 0.63 },
+    { name: '附加温度优先', temperature: 0.63, additional: { temperature: 0.4 }, expected: 0.4 },
+    { name: '附加温度零值', additional: { temperature: 0 }, expected: 0 },
+    { name: '附加温度null', additional: { temperature: null }, expected: null },
+    { name: '清空配置温度', temperature: '' },
+    { name: '无效配置温度', temperature: true },
+    { name: '温度排除优先', temperature: 0.63, additional: { reasoning_effort: 'none', temperature: 0.4 }, excluded: ['temperature'] },
+    { name: '旧模型保留自动温度', model: 'gpt-4o-mini', expected: 0.2 },
+    { name: '未知模型保留自动温度', model: 'private-model', expected: 0.2 },
+  ];
+  for (const item of cases) await t.test(item.name, async () => {
+    let calls = 0;
+    const client = createCompactApiClient({ fetchImpl: async (_path, options) => {
+      calls += 1;
+      const body = JSON.parse(options.body);
+      const upstream = { ...body, ...JSON.parse(body.custom_include_body ?? '{}') };
+      assert.equal(Object.hasOwn(upstream, 'temperature'), Object.hasOwn(item, 'expected'));
+      assert.equal(upstream.temperature, item.expected);
+      return jsonResponse({ choices: [{ message: { content: '{"ok":true}' } }] });
+    } });
+    await client.generateTask({ config: config({ model: item.model ?? 'gpt-6-luna', qqjTemperature: item.temperature, qqjAdditionalParams: JSON.stringify(item.additional ?? {}), excludeParams: item.excluded ?? [] }), taskMessages: [] });
+    assert.equal(calls, 1);
+  });
+});
+
+test('分析副API召回与连接测试共享输出上限兼容且各发送一次', async () => {
+  const requests = [];
+  const client = createCompactApiClient({ fetchImpl: async (path, options) => {
+    const body = JSON.parse(options.body);
+    const upstream = { ...body, ...JSON.parse(body.custom_include_body ?? '{}') };
+    requests.push({ path, upstream });
+    assert.equal(Object.hasOwn(upstream, 'max_tokens'), false);
+    return jsonResponse({ choices: [{ message: { content: '{"ok":true}' } }] });
+  } });
+  const route = source => ({ kind: 'independent', source, sourceLabel: source, config: config({ model: 'gpt-6-luna', qqjAdditionalParams: source === 'recall' ? '{"max_completion_tokens":4321}' : '' }) });
+  const router = createTaskRouter({ compactClient: client, resolver: { resolve: () => route('analysis'), resolveUtility: () => route('utility'), resolveRecall: () => route('recall') } });
+  for (const method of ['generateAnalysisTask', 'generateUtilityTask', 'generateRecallTask']) {
+    const result = await router[method]({ taskMessages: [], maxTokens: 16000 });
+    assert.equal(result.taskMetadata.transportAttempts, 1);
+  }
+  await client.testConnection({ config: config({ model: 'gpt-6-luna' }) });
+  assert.equal(requests.length, 4);
+  assert.ok(requests.every(request => request.path === '/api/backends/chat-completions/generate'));
+  assert.deepEqual(requests.map(request => request.upstream.max_completion_tokens), [16000, 16000, 4321, 12000]);
+  assert.ok(requests.every(request => !Object.hasOwn(request.upstream, 'temperature')));
 });
 const jsonResponse = (data, status = 200) => ({ ok: status >= 200 && status < 300, status, json: async () => data });
 const sseResponse = (chunks, contentType = 'text/event-stream') => {
@@ -572,13 +746,17 @@ test('统一 request 忙灯覆盖并发、运输重试、失败和取消，最�
   await reading; assert.deepEqual(streamBusy, [true], '收到响应头但 SSE 正文未完成时仍须保持忙灯');
   releaseStream(); assert.deepEqual((await streamResult).jsonData, { ok: true }); assert.deepEqual(streamBusy, [true, false]);
 
-  const retryBusy = []; let attempts = 0;
+  const retryBusy = [], retryBudget = { remaining: 3, used: 0 }; let attempts = 0;
   const retrying = createCompactApiClient({
     onBusyChange: value => retryBusy.push(value),
-    retryWait: async () => { assert.deepEqual(retryBusy, [true]); },
+    retryWait: async () => {
+      assert.deepEqual(retryBusy, [true]);
+      assert.equal(retrying.isWaitingForReply(retryBudget), false);
+      assert.equal(retrying.hasStudioBlockingActivity(new Set([retryBudget])), true);
+    },
     fetchImpl: async () => ++attempts === 1 ? jsonResponse({}, 503) : jsonResponse({ choices: [{ message: { content: '{"ok":true}' } }] }),
   });
-  await retrying.generateTask({ config: config(), taskMessages: [] }); assert.deepEqual(retryBusy, [true, false]); assert.equal(attempts, 2);
+  await retrying.generateTask({ config: config(), taskMessages: [], transportBudget: retryBudget }); assert.deepEqual(retryBusy, [true, false]); assert.equal(attempts, 2);
 
   const failedBusy = [];
   const failing = createCompactApiClient({ onBusyChange: value => failedBusy.push(value), fetchImpl: async () => jsonResponse({}, 401) });
@@ -740,4 +918,37 @@ test('不可重试HTTP与主动取消不因高重试次数重复请求，工具�
   await assert.rejects(client.generateTask({ config: config({ qqjRetryCount: 4 }), taskMessages: [], signal: controller.signal }), { name: 'AbortError' }); assert.equal(calls, 1);
   const check = createCompactApiClient({ retryWait: async () => {}, fetchImpl: async () => { calls++; return jsonResponse({}, 503); } });
   const before = calls; await assert.rejects(check.testConnection({ config: config({ qqjRetryCount: 0 }) })); assert.equal(calls - before, 1);
+});
+
+test('运行保存解耦：已知HTTP失败正文挂起保原分类且不重派，主动取消仍AbortError', async t => {
+  for (const status of [400, 401, 403]) for (const stage of ['read', 'cancel']) await t.test(`${status}/${stage}`, async () => {
+    let calls = 0, cancelled = 0, released = 0;
+    const busy = [];
+    const client = createCompactApiClient({ timeoutMs: () => 8, retryWait: async () => {}, onBusyChange: value => busy.push(value), fetchImpl: async () => {
+      calls++;
+      return { ok: false, status, body: { getReader: () => ({
+        read: () => stage === 'read' ? new Promise(() => {}) : Promise.resolve({ done: false, value: new TextEncoder().encode('x'.repeat(5000)) }),
+        cancel: () => { cancelled++; return new Promise(() => {}); }, releaseLock: () => { released++; },
+      }) } };
+    } });
+    await assert.rejects(client.generateTask({ config: config({ qqjRetryCount: 2 }), taskMessages: [] }), error => error.code === (status === 400 ? 'QQJ_REQUEST_FORMAT' : 'QQJ_AUTH') && error.httpStatus === status);
+    assert.equal(calls, 1); assert.equal(cancelled, 1); assert.equal(released, 1); assert.deepEqual(busy, [true, false]);
+  });
+  const controller = new AbortController(); let start; const started = new Promise(resolve => { start = resolve; });
+  const client = createCompactApiClient({ fetchImpl: async () => ({ ok: false, status: 401, body: { getReader: () => ({ read: () => { start(); return new Promise(() => {}); }, cancel() {}, releaseLock() {} }) } }) });
+  const pending = client.generateTask({ config: config(), taskMessages: [], signal: controller.signal }); await started; controller.abort();
+  await assert.rejects(pending, { name: 'AbortError' });
+});
+
+test('运行保存解耦：重试释放弃用HTTP正文，默认backoff结束清abort监听', async () => {
+  const controller = new AbortController(), listeners = new Set();
+  const add = controller.signal.addEventListener.bind(controller.signal), remove = controller.signal.removeEventListener.bind(controller.signal);
+  controller.signal.addEventListener = (type, listener, options) => { if (type === 'abort') listeners.add(listener); return add(type, listener, options); };
+  controller.signal.removeEventListener = (type, listener, options) => { if (type === 'abort') listeners.delete(listener); return remove(type, listener, options); };
+  let calls = 0, cancelled = 0;
+  const client = createCompactApiClient({ timeoutMs: () => 100, fetchImpl: async () => ++calls === 1
+    ? { ok: false, status: 503, body: { cancel: () => { cancelled++; return new Promise(() => {}); } } }
+    : jsonResponse({ choices: [{ message: { content: '{"ok":true}' } }] }) });
+  assert.deepEqual((await client.generateTask({ config: config({ qqjRetryCount: 1 }), taskMessages: [], signal: controller.signal })).jsonData, { ok: true });
+  assert.equal(calls, 2); assert.equal(cancelled, 1); assert.equal(listeners.size, 0);
 });

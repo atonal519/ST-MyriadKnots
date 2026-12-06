@@ -396,6 +396,11 @@ test('正文状态栏古法钟点与中文纪年由实际extractor入口完整�
   const value = inferCanonicalCurrentTime('<status><date>嘉靖三年正月初五</date><time>卯時</time></status>');
   assert.equal(value?.text, '嘉靖三年正月初五 卯時');
   assert.equal(inferCanonicalCurrentTime('<status><date>正月初五</date><time>卯时</time></status>')?.text,'正月初五 卯时');
+  for (const clock of ['戌时初刻', '戌时正刻', '戌时末刻']) {
+    const raw = `大梁二十九年十二月十四${clock}`;
+    assert.equal(inferCanonicalCurrentTime(`<status><date>大梁二十九年十二月十四</date><time>${clock}</time></status>`)?.text, `大梁二十九年十二月十四 ${clock}`);
+    assert.equal(inferCanonicalCurrentTime(raw)?.text, `大梁二十九年十二月十四 ${clock}`);
+  }
   for (const raw of ['任务尚未正式开始','人物张子正正在等候']) assert.equal(projectTime(`2026年10月23日 ${raw}`).clock,null,raw);
   assert.equal(inferCanonicalCurrentTime('2026年10月23日，任务尚未正式开始')?.text,'2026年10月23日');
   for (const raw of ['约辰时','辰时（左右）']) {
@@ -403,4 +408,18 @@ test('正文状态栏古法钟点与中文纪年由实际extractor入口完整�
     assert.ok(approximate?.text.includes(raw));
     assert.equal(projectTime(approximate.text).clock,null);
   }
+});
+
+test('时间自动校正保人工CSE原句和原接收范围', () => {
+  const state = { stateId: 'manual-state', sourceFloorId: FLOOR, subjectEntityId: PERSON, subject: '甲', layer: 'situational', text: '人工确认的情感变化', reason: '用户纠正', visibility: 'private', origin: 'manual' };
+  const source = { entities: [{ entityId: PERSON, displayName: '甲' }], identityProjection: {}, currentState: [{ subjectEntityId: PERSON, core: [], adaptive: [], situational: [state] }] };
+  const item = { id: 'item', subjectEntityId: PERSON, type: 'body', label: '旧观察', status: 'active', observation: '当时观察', observationKey: 'key', observationTime: projectTime('2026-05-09'), occurrenceTime: projectTime('2026-05-09'), dueTime: projectTime(''), stateRefs: [{ stateId: state.stateId, sourceFloorId: FLOOR }], projection: { text: '自动时间推测', observationKey: 'key', applicableTime: projectTime('2026-05-11') } };
+  const projection = timeRecallProjection([item], source, projectTime('2026-05-11'));
+  assert.deepEqual(projection.corrections, {});
+  const text = formatRecallInjection({ floors: [], states: [state], coverage: { memoryComplete: true, cseCurrent: true }, entityById: new Map(), timeProjection: projection });
+  assert.match(text, /人工确认的情感变化/u);
+  const oldProjection = { corrections: { [`${state.stateId}|${PERSON}|${FLOOR}`]: { itemId: item.id, text: '旧票自动推测', sourceSignature: 'old' } }, reminders: [] };
+  const legacyText = formatRecallInjection({ floors: [], states: [state], coverage: { memoryComplete: true, cseCurrent: true }, entityById: new Map(), timeProjection: oldProjection });
+  assert.match(legacyText, /人工确认的情感变化/u);
+  assert.doesNotMatch(legacyText, /旧票自动推测/u);
 });

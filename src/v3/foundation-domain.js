@@ -2,6 +2,7 @@ import { sha256 } from '../identity.js';
 import { sanitizeMemoryContent } from '../memory-content-sanitizer.js';
 import { inspectMessageFloorAnchor } from './message-floor-anchor.js';
 import { isMemoryExcludedMessage } from './memory-exclusion.js';
+import { isStudioFeedbackMessage } from './studio-message.js';
 
 export const FOUNDATION_CAPABILITIES = Object.freeze({
   foundationReady: true,
@@ -85,16 +86,20 @@ export function selectAssistantMessage(message) {
   if (Array.isArray(message.swipes)) {
     const selectedSwipeIndex = Number.isSafeInteger(message.swipe_id) ? message.swipe_id : 0;
     const selected = message.swipes[selectedSwipeIndex];
-    if (typeof selected !== 'string') return null;
-    return { rawContent: normalizeRaw(selected), swipeId: message.swipe_id ?? selectedSwipeIndex, selectedSwipeIndex };
+    const rawContent = typeof selected === 'string' && selected.trim() ? selected
+      : typeof message.mes === 'string' && message.mes.trim() ? message.mes : selected;
+    if (typeof rawContent !== 'string') return null;
+    return { rawContent: normalizeRaw(rawContent), swipeId: message.swipe_id ?? selectedSwipeIndex, selectedSwipeIndex };
   }
   if (typeof message.mes !== 'string') return null;
   return { rawContent: normalizeRaw(message.mes), swipeId: message.swipe_id ?? null, selectedSwipeIndex: null };
 }
 
-export function selectUserStabilityAnchor(message) {
+export function selectUserStabilityAnchor(chat, messageIndex) {
+  const message = chat?.[messageIndex];
   if (!message || typeof message !== 'object' || message.is_user !== true) return null;
   if (isHostNarratorMessage(message) || (message.is_system === true && message.extra?.type)) return null;
+  if (isStudioFeedbackMessage(chat, messageIndex)) return null;
   return Object.freeze({
     sentAt: typeof message.send_date === 'string' || typeof message.send_date === 'number' ? String(message.send_date) : null,
     name: typeof message.name === 'string' ? message.name.trim().slice(0, 200) : '',
@@ -118,6 +123,7 @@ export async function scanAssistantCandidates(chat, {
   yieldEvery = 50,
   yieldControl = () => new Promise(resolve => setTimeout(resolve, 0)),
   metrics,
+  onContentIssue,
 } = {}) {
   const source = Array.isArray(chat) ? chat : [];
   const candidates = [];
@@ -125,18 +131,28 @@ export async function scanAssistantCandidates(chat, {
   let assistantSeq = 0;
   let lastYieldAt = globalThis.performance?.now?.() ?? Date.now();
   let maximumChunkMs = 0;
+  let afterStudioFeedback = false;
   for (let messageIndex = 0; messageIndex < source.length; messageIndex += 1) {
-    const selected = selectAssistantMessage(source[messageIndex]);
+    const message = source[messageIndex];
+    if (message?.is_user === true) afterStudioFeedback = isStudioFeedbackMessage(source, messageIndex);
+    if (afterStudioFeedback) continue;
+    const selected = selectAssistantMessage(message);
     if (!selected) continue;
     const canonicalContent = sanitizeMemoryContent(selected.rawContent, sanitizerOptions);
     const messageAnchor = inspectMessageFloorAnchor(source[messageIndex], chatId);
-    if (!canonicalContent && (!chatId || messageAnchor.status !== 'valid' || messageAnchor.anchor.chatId !== chatId)) continue;
+    let issueRawFingerprint = null;
+    if (!canonicalContent && selected.rawContent.trim() && !isMemoryExcludedMessage(source[messageIndex])
+      && typeof onContentIssue === 'function') {
+      issueRawFingerprint = await prefixedHash(selected.rawContent);
+      onContentIssue(Object.freeze({ messageIndex, reason: 'emptyAfterSanitizing', rawFingerprint: issueRawFingerprint, sanitizerFingerprint: sanitizerHash }));
+    }
+    if (!canonicalContent && (!chatId || messageAnchor.status === 'none')) continue;
     assistantSeq += 1;
     const [rawFingerprint, canonicalFingerprint] = await Promise.all([
-      prefixedHash(selected.rawContent),
+      issueRawFingerprint ?? prefixedHash(selected.rawContent),
       prefixedHash(canonicalContent),
     ]);
-    const anchor = selectUserStabilityAnchor(source[messageIndex + 1]);
+    const anchor = selectUserStabilityAnchor(source, messageIndex + 1);
     const stabilityProof = anchor ? Object.freeze({
       kind: 'nextUser',
       messageIndex: messageIndex + 1,

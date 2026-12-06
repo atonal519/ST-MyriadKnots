@@ -151,7 +151,7 @@ test('楼层召回与记忆卡片默认显示，分别持久化且旧设置继�
 test('存储维护进度只保存合法的逐聊天楼号与完整回收站检查时间', () => {
   const extensionSettings = {};
   const { settings, saves } = setup(extensionSettings);
-  assert.equal(settings.get().storageAutoCleanupEnabled, false);
+  assert.equal(settings.get().storageAutoCleanupEnabled, true);
   assert.deepEqual(settings.get().storageAutoCleanupProgress, {});
   assert.equal(settings.get().storageTrashGcLastCompletedAt, '');
   settings.update({ storageAutoCleanupEnabled: true, storageAutoCleanupProgress: {
@@ -165,6 +165,22 @@ test('存储维护进度只保存合法的逐聊天楼号与完整回收站检�
   settings.update({ storageTrashGcLastCompletedAt: 'invalid' });
   assert.equal(settings.get().storageTrashGcLastCompletedAt, '');
   assert.equal(saves(), 2);
+});
+
+test('自动清理新建及旧缺字段默认开启，已保存关闭在重载后保持，读取不另存设置', () => {
+  for (const extensionSettings of [{}, { qianqianjie: {} }, { qianqianjie: { storageAutoCleanupEnabled: false } }]) {
+    const expected = extensionSettings.qianqianjie?.storageAutoCleanupEnabled !== false;
+    const { settings, saves } = setup(extensionSettings);
+    assert.equal(settings.get().storageAutoCleanupEnabled, expected);
+    assert.equal(settings.get().storageAutoCleanupEnabled, expected);
+    assert.equal(saves(), 0, '补缺默认值和读取不会额外保存');
+  }
+  const extensionSettings = {}, { settings, saves } = setup(extensionSettings);
+  settings.update({ storageAutoCleanupEnabled: false });
+  assert.equal(saves(), 1);
+  const reloaded = setup(extensionSettings);
+  assert.equal(reloaded.settings.get().storageAutoCleanupEnabled, false);
+  assert.equal(reloaded.saves(), 0);
 });
 
 test('旧千事重要覆盖设置读取时保持原样，但不再进入默认值或更新接口', () => {
@@ -823,4 +839,20 @@ test('并发正常任务各自使用连接重试额度，缺省字段的失败�
  const router=createTaskRouter({resolver:createApiResolver({settings}),compactClient:client});const first=router.generateAnalysisTask({taskMessages:[]});await ready;
  settings.saveMainConfig({...settings.mainConfig(),model:'new-model',qqjRetryCount:0});await assert.rejects(router.generateAnalysisTask({taskMessages:[]}));release();await first;
  assert.deepEqual(calls,['test-model','new-model','test-model']);
+});
+
+
+test('召回估算token上限全局持久化，旧设置默认8000，独立于API参数', () => {
+  const extensionSettings = {}, {settings, saves} = setup(extensionSettings);
+  assert.equal(settings.get().recallTokenLimit, 8000);
+  const before = structuredClone(settings.mainConfig());
+  for (const value of [800, 4000, 12000, 32000]) {
+    settings.update({ recallTokenLimit: value });
+    assert.equal(setup(JSON.parse(JSON.stringify(extensionSettings))).settings.get().recallTokenLimit, value);
+  }
+  assert.equal(saves(), 4);
+  assert.deepEqual(settings.mainConfig(), before);
+  for (const value of [0, '', 799, 32001, 4000.5, 'bad']) {
+    assert.equal(setup({qianqianjie:{recallTokenLimit:value}}).settings.get().recallTokenLimit, 8000);
+  }
 });

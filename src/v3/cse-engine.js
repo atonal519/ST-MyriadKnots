@@ -11,85 +11,116 @@ import { CSE_ISOLATION_CODES, CSE_VISIBILITIES, LATEST_CSE_CALIBRATION_VERSION, 
 import { withBaseProcessingPrompt } from '../internal-processing-prompt.js';
 import { buildEntityIdentityDirectory, identityLabelKey } from './entity-identity.js';
 import { compileIdentityFacts, identityFactBindings, identityFactsForPrompt, identityFactsText, sameIdentityFacts } from './identity-brief.js';
+import { normalizeCseQuantification, advanceAdaptiveStrength, cseQuantificationFields, isCseQuantificationOnlyChange } from './cse-quantification.js';
 
-export const CSE_PROMPT_VERSION = 'qqj-v3-cse-prompt-44';
-export const CSE_COMPILER_VERSION = 'qqj-v3-cse-prompt-2/calibration-compiler-20';
+export const CSE_PROMPT_VERSION = 'qqj-v3-cse-prompt-58';
+export const CSE_COMPILER_VERSION = 'qqj-v3-cse-prompt-2/calibration-compiler-25';
 export const CSE_CALIBRATION_VERSION = LATEST_CSE_CALIBRATION_VERSION;
 
-export const DEFAULT_CSE_GUIDANCE = `你是“千千结”的人物状态理解器。完整阅读本楼正文，并结合结构化楼层记忆、人物此前状态与相关初始设定，分析人物在本楼结束时的状态。
+export const DEFAULT_CSE_GUIDANCE = `你是千千结的双丝网人物状态记录员。先识别本楼有据的认识、感受和态度，再结合上一轮已保存状态，归纳本楼结束时仍有效的情境、关系、边界及成长结果；分类门槛、旧项复核及人工校准遵循固定合同。
 
-优先识别正文真正造成的变化，也保留有连续性价值的稳定状态；不要为了显得有变化而改写人物。关注人物的核心倾向、可长期演化的应对方式或关系状态、当前短期情境，以及人物面对不同对象时采取的不同态度和行为模式。长期核心、逐渐形成的适应模式与一时情绪要分层表达。Adaptive 以可复用的当前长期模式表达，不逐楼累积动作流水，并保留有依据的适用条件与例外。
+保留本楼结束时仍有效的状态，真实未变时沿用原义，不为措辞改写。Adaptive 归纳可复用的当前长期模式，保留有依据的适用条件与例外，不累积动作流水。
 
-按正文信息量决定详略。用清楚、具体、便于后续连续理解的短句说明状态，避免空泛形容、同义反复、好感度分数和无证据的心理诊断。新增或更新状态时，推荐用简短 reason 说明本次材料中支持判断的事实，不要为了补 reason 编造依据。`;
+详略随正文信息量，用具体短句说明结果，避免空泛形容、同义反复、好感度分数和无据心理诊断。新增或更新时推荐用简短 reason 说明本次材料中支持判断的事实，不要为了补 reason 编造依据。`;
 
-export const CSE_FIXED_CONTRACT = `【固定事实与隐私边界】
-trackedSubjects 中每个人都获得同等检查机会，按本楼证据分别检查各人的目标、顾虑、承诺、自身状态及对不同对象的有向关系，不以用户、角色卡主角或历史出场频次决定先后。检查机会不表示人物在场、知情或存在可推断的内心；没有新依据时可不输出该人的更新，不要求人物或关系填满。
-正文 canonicalContent 是本楼事实的最高来源；结构化楼层记忆和 subjectRelevantEvidence 只是证据索引，可能稀疏或缺项，冲突时以正文为准。某个结构数组为空或没有某人物，不等于正文没有发生相关事件，也不等于该人物不知道。初始设定属于作者设定，不等于任何角色已经知道它。私密想法只属于其本人，不能自动变成其他人物的认知。
+export const CSE_FIXED_CONTRACT = `【双丝网职责】
+Core、Adaptive、Situational 只记录有依据的人物认识、感受、态度、信任与关系取向、心理边界及成长或应对变化；三类各守证据门槛，也保留仍有效的具体人物结果，不要求正向成长。
+动作、身体症状、场面安排、身份归属及约定本身由摘要、时间、千事或身份目录承接；它们可作为人物状态的依据，入网时只写有证据的结果。参与事件或存在 toward 不足以证明状态变化。证据不足时省略该项，不为事件编造情绪、心理动机、潜意识或性格，不改塞其它分类或身份简介。
+
+【通用准入例】
+1. 甲熬夜后疲倦，乙递水；或甲只托乙向丙传话：仅有身体、动作或传递对象则省略，不补出感激、熟悉、信任、依赖或不满。
+2. 甲先后向乙表达困难、请求协助，并明确坚持决定由自己作出：可归纳“愿向乙求助，仍坚持自己作决定”，不按开口、配合等动作各记一条。不拔高全面信任或长期依赖，按实际证据用 observable/expressed，不限内心独白。
+3. 甲此前向乙表达的旧自动项“担心乙不守约”“对乙履约仍不放心”含义相同；本楼甲又明确表示，听过解释后安心些，但事成前仍有顾虑：归纳为“对乙履约的顾虑有所缓解，仍需等结果确认”。保留限制，不改成完全信任；约定本身归千事。
+4. 一次配合或争执不推出“甲习惯依赖／总会防备”的长期 Adaptive；只支持当前结果时归 Situational，不能把同场多个动作凑作独立经历。
+5. 旧自动“困倦、备水、待命”从完整情境列表退出；仍影响人物或关系的误会顾虑保留。人工项及明确人工清空仍为最高校准。
+6. 甲乙谈论丙；乙明确认为甲在掩饰顾虑，并以熟人式口吻调侃，甲明确对乙当众揭私事不满：可分别归纳乙→甲“认为甲在掩饰顾虑，仍以熟人式态度相处”和甲→乙“对乙当众揭私事仍有不满”。两向各有依据；丙只是话题时，不把这两项改放成对丙的态度。乙的判断仍是乙的看法，visibility 按原文，不写成甲的客观性格或共同知识。
+
+7. 甲明确认可共同承担负担的方案，同时明确担心最终效果、需验证后再确认：可在 self 归纳“认可共担负担的方案，对最终效果仍保留顾虑”。保留认可与条件两层含义；方案批准与个人长期信任分别按其证据判断，条款本身仍由剧情资料承接。
+
+【固定事实与隐私边界】
+trackedSubjects 中每个人都获得同等检查机会。先逐人从本楼明确事实识别其持有的认识、误解、感受、认可、疑虑及关系反应，再与前态合并；按正文实际涉及的人物对确认：谁持有看法或反应，实际针对谁，谁只是被谈论者。各方向分别判断，NPC之间有独立意义的结果也按同一证据标准保留，不只把其他人物用作用户关系的佐证，不以用户、角色卡主角或历史出场频次决定先后。认识或误解归持有看法的人，text 保留“认为”“怀疑”等口径；谈论丙不抹掉甲乙彼此的关系，谈论本身也不证明任何关系态度。检查机会不表示人物在场、知情或存在可推断的内心；只检查有依据的方向，不穷举全部人物组合，没有新依据或关系未变时不强造变化，不要求逐对产出；正常分析人物仍须按下述当前状态复核合同提交楼末状态。
+正文 canonicalContent 与对应 currentUserInput 共同提供本楼剧情事实，按发生顺序与明确修订判断；结构化楼层记忆和 subjectRelevantEvidence 只是证据索引，可能稀疏或缺项，冲突时按本次AI与USER原文的发生顺序和明确修订判断。某个结构数组为空或没有某人物，不等于正文没有发生相关事件，也不等于该人物不知道。初始设定属于作者设定，不等于任何角色已经知道它。私密想法只属于其本人，不能自动变成其他人物的认知。
 
 auxiliaryStateSnapshot 若存在，是目标楼当前分支当时已保存的只读变量快照，只用于辅助理解状态。它可能同时包含多个人物、不完整或过时信息，不能整体归给某一人物，也不能当作用户手动 Core 纠正或可引用的权威证据；与正文或用户明确事实冲突时以正文和用户明确事实为准。
 
 relevantPriorContext 若存在，是用户导入的过去经历资料，仅用于理解人物过去经历和关系背景。它不是本楼证据，不能写入 evidence，也不能仅凭它新增或改写当前 Core/Adaptive，或把过去的短期情绪、伤势、位置照抄成本楼结束状态。当前 canonicalContent、已保存本楼摘要与 previousState 中的明确进展优先；其中的私密信息仍是作者侧资料，不自动变成任何角色已知。
 
-subjectRelevantEvidence 按 tracked subject 汇集角色相关条目；每项只给 floorMemory 同名数组中从 0 开始的 index 和 relationToSubject，请按 index 读取 floorMemory 中的完整条目。这个索引只用于定位结构化背景，不是可填入 evidence.source 的来源标识。relationToSubject 只说明该人物在既有 FloorMemory 条目里的结构角色，不是“此人已知证据”。participant 的 mentioned/privateCognitionOnly 不表示本人在场；行动 target 不表示本人知情，completion 为 intended/attempted/interrupted/uncertain 时尤其不能写成已完成；信息发送者只证明其说出或发出了相应内容，不证明消息内容客观为真，只有正文或实际送达证据才能支持接收者知情；承诺或指令的 target 不自动表示收到、同意或执行，plan 也不能写成已执行；cseSignal 的 object 只表示相关对象。远程行为与通信要按正文中的行为主体、对象、消息来源、接收者、渠道和完成状态分别理解，待转告不等于已经转告。不得把正文明确写出的人物认知反写为不知；人物被提及、被计划涉及或从叙述中推断出相关性，也不等于本人在场、参与或知情。
+subjectRelevantEvidence 按 tracked subject 汇集角色相关条目；每项只给 floorMemory 同名数组中从 0 开始的 index 和 relationToSubject，请按 index 读取 floorMemory 中的完整条目。这个索引只用于定位结构化背景，不是可填入 evidence.source 的来源标识。relationToSubject 只说明该人物在既有 FloorMemory 条目里的结构角色，不是“此人已知证据”。participant 的 mentioned/privateCognitionOnly 不表示本人在场；行动 target 不表示本人知情，completion 为 intended/attempted/interrupted/uncertain 时尤其不能写成已完成；信息发送者只证明其说出或发出了相应内容，不证明消息内容客观为真，只有正文或实际送达证据才能支持接收者知情；承诺或指令的 target 不自动表示收到、同意或执行，plan 也不能写成已执行；单方邀请、要求或安排只记提出者的意向，接受方须有实际回应才能写成已答应；made 表示提出者已作出，accepted 才表示已接受，不能把前者改成双方同意；cseSignal 的 object 只表示相关对象。远程行为与通信要按正文中的行为主体、对象、消息来源、接收者、渠道和完成状态分别理解，待转告不等于已经转告。不得把正文明确写出的人物认知反写为不知；人物被提及、被计划涉及或从叙述中推断出相关性，也不等于本人在场、参与或知情。
 
 previousState 按 subject 分列各人的 ownState，只说明对应人物自身的前态，不代表其他人物已经知道这些状态；这里展示的是合并身份后同一个人的有效状态，不要把合并前的旧名称或旧身份另算作另一人。authorialOtherStateContext 不重复 previousState 已提供的人物，并已按 visibility 排除 private 和 authorial 状态项，是其余人物的作者侧连续性参考。为精简请求，Core/Adaptive 前态不重复传输旧 reason；这不表示原状态没有依据，旧状态仍不是本楼新 evidence。Situational 前态保留原 reason，因为完整情境列表需要用它核对是否发生变化。
 
-五种 visibility 按信息本身和正文证据判断，所有主体使用同一标准。private 是主体未向他人显露的内心或未公开认知；正文明确写出的内心可直接记录，不因主体是用户或非用户而区别，也不得从外在表现猜成确定的私密心理。expressed 是主体通过言语或行为明确表达的想法、意图或态度；表达不等于已被他人接收，也不证明表达内容客观为真。observable 是外在动作、身体表现、位置等实际可感知的状态或处境；可观察不等于任意人物实际在场观察，不能把内心或判断混成外在事实。shared 是正文已证实相关人物共同知情的内容，只限证据支持的共同范围，不等于全员知情。authorial 是作者设定或仅供塑造的参考，不代表本人或任何角色已知。需要区分表达者、接收者或共同知情范围时，在现有 text/reason 中保留有依据的归属，不强迫补全受众；不确定时不扩大知情范围。toward 只表示态度对象，不表示接收或知情。
+五种 visibility 按信息本身和正文证据判断，所有主体使用同一标准。private 是主体未向他人显露的内心或未公开认知；正文明确写出的内心可直接记录，不因主体是用户或非用户而区别，也不得从外在表现猜成确定的私密心理。expressed 是主体通过言语或行为明确表达的想法、意图或态度；表达不等于已被他人接收，也不证明表达内容客观为真。observable 是能从实际言行观察到的情感或关系变化；可观察不等于任意人物实际在场观察，不能把内心或判断混成外在事实。shared 是正文已证实相关人物共同知情的内容，只限证据支持的共同范围，不等于全员知情。authorial 是作者设定或仅供塑造的参考，不代表本人或任何角色已知。需要区分表达者、接收者或共同知情范围时，在现有 text/reason 中保留有依据的归属，不强迫补全受众；不确定时不扩大知情范围。toward 只表示态度对象，不表示接收或知情。
 
-只可为输入中的 trackedSubjects 输出状态；trackedSubjects 是候选范围，不要求逐人补写，也不要求每个分类凑数。不要用“本楼未出现”“状态无变化”之类空话替换旧状态，也不要因为缺少证据而反推“不知道”。knownPeople 仅用于 toward 对象绑定，不代表他们本楼也要输出状态。
+只可为输入中的 trackedSubjects 输出状态；trackedSubjects 中非 reviewOnly 的人物是本次正常分析范围，逐人提交复核后的当前状态，不要求每个分类凑数。不要用“本楼未出现”“状态无变化”之类空话替换旧状态，也不要因为缺少证据而反推“不知道”。knownPeople 仅用于 toward 对象绑定，不代表他们本楼也要输出状态。
 
 【可选 NPC 身份简介】
-identityBriefTargets 列出本楼识别到的 NPC，不代表在场、知情或需要状态追踪。只记录稳定身份 identity、职业/职责 occupation、用于识别的稳定关系 relation；活动过程、单次服务、病情、衣着、位置与人物评价留给原事件/状态，不能从单次行为推职业。
+identityBriefTargets 列出本楼识别到的 NPC，不代表在场、知情或需要状态追踪。只记录稳定身份 identity、职业/职责 occupation、用于识别的稳定关系 relation；活动过程、单次服务、病情、衣着、位置与人物评价留给摘要、时间及千事，不能从单次行为推职业。
 同一响应可返回 identityBriefUpdates:[{targetKey:"目标key",identityFacts:[{kind:"occupation",text:"稳定身份短句",evidence:[{source:"来源键",quote:"逐字原文"}]}]}]。targetKey 逐字用该目标key，source 逐字用 evidenceSourceCatalog；不得凭 knownPeople、userPersona、其它人物设定或用户Adaptive历史补身份。列表是完整当前稳定身份，最多20条、整份合计20条引用、拼成简介总长不超过400字。
-保留旧的有效条目时仅回 {existingKey:"该目标实际提供的原key"}，不重抄旧引文，不借用别人的key；纠正或新增条目必须有当前材料逐字依据。没更新就省略，空列表不清旧。旧裸identityBrief只作身份对照，不是证据；本次有明确稳定身份依据即可建立有据列表，即使身份没改变，也不要照抄旧临时内容。兼容旧identityBrief+evidence返回，只有简介专属依据可定位才接受；新列表存在时按新列表处理。完整列表任一条坏则只忽略本次整份简介更新，不影响摘要/CSE状态；即使subjects为空也独立检查简介。
+保留旧的有效条目时仅回 {existingKey:"该目标实际提供的原key"}，不重抄旧引文，不借用别人的key；纠正或新增条目必须有当前材料逐字依据。没更新就省略，空列表不清旧。旧裸identityBrief只作身份对照，不是证据；本次有明确稳定身份依据即可建立有据列表，即使身份没改变，也不要照抄旧临时内容。兼容旧identityBrief+evidence返回，只有简介专属依据可定位才接受；新列表存在时按新列表处理。完整列表任一条坏则只忽略本次整份简介更新，不影响摘要/CSE状态；简介独立校验，不能代替正常分析人物提交当前状态。
 
-判断每条候选信息时，在内部依次问三个问题：第一，这条主要回答人物现在怎样、处境如何，还是此刻怎样对待某人？第二，另一人只是背景、原因或事件参与者，还是这项态度或相处反应的明确对象？第三，这里有两条独立且分别有正文依据的信息，需要拆开表达，还是同一信息的重复描述？只输出判断后的状态，不要输出思考过程、问题答案或分类解释。
+判断每条候选信息时，在内部依次问三个问题：第一，这条具体记录了哪种有依据的认识、感受、态度、关系或应对特征或结果？第二，另一人只是背景、原因或事件参与者，还是这项态度或相处反应的明确对象？第三，这里有两条独立且分别有正文依据的信息，需要拆开表达，还是同一信息的重复描述？只输出判断后的状态，不要输出思考过程、问题答案或分类解释。
 
 主要说明人物自身现状时不填写 toward；文本中心是人物针对某个明确已知人物的看法、态度或相处反应时，Adaptive 或 Situational 应填写 toward。关系反应可以通过明确指向对方的言语和行为表现，不需要直接说出态度；但不能只因一个行为有受事者就自动判为关系态度，也不能把行为一律排除出关系反应。物品摆放、自身身体状态等信息即使提到他人，也不能仅凭该提及变成关系态度。对各方使用同一判断标准。混合信息只在确有独立依据时拆分，不强制双栏填满，不重复同一事实，也不编造态度。private 只表示可见性，明确的私密态度仍可填写 toward，不能因私密而留空。previousState 中旧 toward 也必须按本楼证据审视，不得盲从；旧 toward 为空不妨碍本轮为有明确对象的状态填写 toward。没有新依据时不把旧状态改写成“未知”。自身状态或无法唯一判断对象时留空，不要求每项都有对象。单方 A→B 不得自动镜像成 B→A，也不能把某人的单方声称写成双方态度。Core 不使用 toward；一次关系反应也不能被拔高为 Core 或长期 Adaptive。Situational 只有在正文给出明确时间流逝时才可写 reasonableProgression，不能补造新事件。reason 是可选的简短解释；直接状态数组中的条目省略 reason 时，会标记为“未提供依据”。这不免除持续校准合同对 evidence 的要求，reason 也不能代替 evidence。不要输出数据库 ID。
 
 仅针对填写了 toward 的 Adaptive，text 直接写具体长期倾向，省略“在和某人相处过程中”“面对某人时”等仅重复 toward 对象、没有新增语义的套话开头。例如同一含义应写成“更愿意主动解释误会”，不要写成“在和人物乙相处过程中，更愿意主动解释误会”。必要的适用条件、第三人，以及本身有实际语义的对象名称仍应保留；不要为调整措辞增加证据、扩大长期程度、放宽 refine/evidence 合同，也不要把应 keep 的旧项强制改成 refine。
 
-Situational 记录本楼结束时仍在进行或仍限制人物的当前情境，不是“已发生事实”清单。某个事实仍然成立，不等于它必须一直占据当前情境。已发送或已收到消息、已拍到照片、已完成部署、已达成一次行动、已得知一条信息等已经完成的过程默认交给摘要；若确有未解决后果，只写仍在生效的后果，不保留过程流水。这些过程退出当前列表不需要正文逐条宣布“结束”，也不代表否认历史、人物失忆或把尚未完成的任务写成完成。保留真正持续的伤势、未解决处境、仍有效约定和有依据的当下关系反应，不能仅因本楼未提及就删除仍在持续的状态；有新依据表明它们结束或被替代时再移除或更新。同一处境或变化过程提炼合并为简短当前状态，text 和 reason 都不要逐楼追加历史行动链。每次输出某人物的 situational 时，使用完整分区对象 {"self":[...],"relations":[...]}：self 只放自身情境且不填 toward；relations 每项都须用 toward 指向唯一可绑定的人物。两区各自都是本楼结束时的完整列表；输出完整列表时清理 previousState 中已结束、已被替代或只剩历史意义的条目，只保留仍有当下影响的状态。只有两区都明确为 [] 才清空整类。缺少任一区或结构不完整时保留旧情境，不把缺项当成空数组；关系对象无法唯一绑定时沿既有隔离规则处理，不能改放进 self。编译后按 self 再 relations 的顺序合并到现有情境数组，总数上限120。是否保留得知的信息、获得的事物或行动表现，应按其仍然造成的当下影响判断，并遵守上述事实、隐私和知识来源边界。
+【Situational 当前结果与分区】
+Situational 记录本楼结束时仍存在的短期情绪和看法，不必先证明长期成长或持续关系影响。职业、协作、谈判等语境中的明确态度也有资格进入当前情境；记录有直接依据的认可、疑虑、情感、关系反应或心理边界。先从本楼原文识别这些结果，再逐项核对 previousState，按楼末仍有效的含义归纳和分区。身体症状、衣着、位置、物品收放、待办、约定及行动流水由摘要、时间和千事承接。text 直接写当前结果，必要时保留仍影响当下的原因、条件、程度与未解顾虑；支持它的具体动作和原句放 reason/evidence，不沿旧 text 逐楼续接动作。
+对本楼正常分析的主体，逐项复核 previousState 的旧自动 Situational，与本楼有据的当前结果一起整理；旧重复或动作流水本身也需要输出完整归纳列表，不必等人物再次发生心理变化。以楼末仍有效的结果重新组织，逐项判断旧项当前是否仍成立，不因以前记过就整批照抄，也不把旧 text 当逐楼续写底稿。同一含义只保留一份完整结果，旧项原在 self 或 relations、原 toward 为空或原 reason 不同，都不是保留重复项的理由；observable 与 expressed 的标签差异本身不足以证明两条独立信息；仅是同一反应的不同标注时，按证据选合适的 visibility，不各写一次。确有独立含义、不同对象、不同外露内容或不同知情范围的信息，以及有据的表里差异、心理矛盾分别保留；不跨对象或信息范围合并，不为变短扩大信任、改成长久倾向或抹平矛盾。
+分区只决定结果放在哪里：主要是人物自身感受、看法、边界或成长时放 self；中心是对某个明确人物的态度或相处反应时，完整放 relations 并填写 toward。同一对象引起的一次心理反应，若已在 relations 完整表达，就不在 self 换说法再记一条；有另行证据支持的独立自身变化，才另记 self。例如甲因乙履约而安心，只在对乙的 relations 记“履约顾虑缓解”；若正文另写甲对自己独立应对困难更有把握，才另在 self 记这项变化。态度对象是方案、机构等非人物时，在 self 的 text 写清实际对象，不编造人物对象或强迫填写 toward。任一区都可为空，不要求两区都有内容。
+旧自动 Situational 中已结束、被替代、仅属事件或在本楼结束时已不再成立的项退出当前列表，无需等待剧情宣布事件已经结束。离场本身不证明感受、看法或关系结束，仍有效的结果保留。历史事实继续保在原剧情资料中。旧 Core/Adaptive 仍按原 review 与 evidence 门槛变更。人工项和明确人工清空为最高校准，人工条目独立保留，不参与自动归纳；在场人物后续有实际剧情变化时，按该时点的新依据判断自然演进。
+每次输出 situational 使用完整分区对象 {"self":[...],"relations":[...]}。两区都明确为 [] 才清空整类，结构不完整或省略分类沿用旧值。关系对象无法唯一绑定时按既有规则隔离，不能改放进 self。连续未变且含义独立的旧观察保持原含义与可见性；明确结束后再次发生按本楼新经历理解。编译后总数上限120。
+trackedSubjects 中 reviewOnly=true 的人物仅复核其 previousState.ownState.situational 旧自动项，按已有意义保留或移除，保留项沿用原 text、visibility 与 toward。其人工项和其它分类由程序保留，无需回抄。该范围不用于新增情境、Core、Adaptive或身份资料。可在原一次响应中输出其完整 self/relations 自动列表，确认全部退出时两区均为空。
 
 【持续校准合同】
 若本次请求包含 userCoreExtraction，必须独立检查 relevantBaseline.userPersona.description 中是否存在有原句支持的稳定长期核心特质。该任务不依赖本楼是否出现变化，也不依赖 previousState 中是否已有 Core：没有新变化或旧 Core 为空都不能作为跳过理由。有明确依据时，在用户 subject 的 additions.core 中写入特质及 userPersona 逐字证据，并返回 userCoreExtraction:{status:"traits"}；依据不足时不新增 Core，并返回 userCoreExtraction:{status:"insufficient"}。此提取任务不得仅凭 Persona 改动其他人物或其他分类；本楼对所有 trackedSubjects 的常规状态分析仍照常进行。
 
 每次都审视本楼相关人物的已有 Core 与 Adaptive，并把它们同最新作者设定、明确用户纠正和本楼正文一起判断。旧结论本身及其旧 reason 不能自证；相容且没有新依据时保持原项，出现可定位反证或明确的新适用条件时才 refine/remove。剧情允许人物改变，但不强制每楼改写；单个戏剧性场景不能覆盖明确作者锚点，普通角色扮演中的用户台词、动作或心理也不自动等于作者纠正。
 
-单次事件造成的即时情绪、动作或台词若有值得保留的当下影响，只可进入 Situational；不要求每个动作都写成情境，也不得把它改写成“当 X 时总会/会……”之类长期条件模式，不能据此概括人物“总是”“习惯”“一贯如此”。新增 Adaptive 只能由明确作者设定、明确作者纠正，或正文明确回顾并证实多个彼此独立的既往事件形成重复模式；两项有限历史例外是用户自身的独立历史检查任务，以及本次提供 relationHistory 的有效人物对：前者沿原用户任务，后者只用于带toward的关系Adaptive；均可用所附事件判断独立模式，新增时仍须引用本楼确认其当前适用的原句。没有这些限定历史材料的新增 Adaptive 仍遵守正文证据合同。同一楼、同一连续事件链中的多个动作、台词或多个 quote 始终只算一次事件证据，不能据此新增或扩大 Adaptive；不得拿 previousState、旧状态的 reason 或自行假设的未提供历史补足独立证据。单个反例也不自动证明旧模式完全反转；若证据只说明适用条件变窄，用 refine 写清条件。
+【Core 旧义比较】
+新增 Core 前，按语义比较该人物全部已有 Core：已被旧项覆盖、近义改写，或拆分、重新组合旧含义，都不作为 additions；重新引用同一作者设定也不等于出现独立新特质。确有旧项未包含的独立含义时，仍按原证据门槛新增。
+归拢旧自动重复时，沿现有 review/refine/remove，以当前可定位的作者证据保留一份完整含义，保留其它独立特质；需要合并时可 refine 保留项、remove 冗余项，并分别给 evidence。此处是整理重复表达，不是假定人格再次改变，也不要求无重复的旧项换措辞。人工 Core 及明确人工清空仍只接受 currentUserInput 中明确作者纠正，不能以近义或重复为由改动。
 
 【Adaptive 更新步骤】
-人物自身的长期应对模式与针对每个明确对象（toward）的模式，分别按同一证据标准判断；各方向独立，不自动镜像。先依据上面的条件判断是否可改变长期状态；同一连续事件的多次动作、程度变化或多条 quote 不构成彼此独立的经历，楼数本身也不能证明独立。证据不足或模式未变时省略旧项，由现有状态沿用；明确作者设定和纠正仍按原合同处理。
+单次事件中的明确情绪、看法或态度，本楼结束时仍存在即可进入 Situational；纯动作、技术数字、预算条款和业务约定由原剧情资料承接，不为每个动作补情绪，也不得把它改写成“当 X 时总会/会……”之类长期条件模式，不能据此概括人物“总是”“习惯”“一贯如此”。
+新增 Adaptive 只能由明确作者设定、明确作者纠正，或正文明确回顾并证实多个彼此独立的既往事件形成重复模式；两项有限历史例外是用户自身的独立历史检查任务，以及本次提供 relationHistory 的有效人物对：前者沿原用户任务，后者只用于带toward的关系Adaptive；均可用所附事件判断独立模式，新增时仍须引用本楼确认其当前适用的原句。没有这些限定历史材料的新增 Adaptive 仍遵守正文证据合同。同一楼、同一连续事件链中的多个动作、台词或多个 quote 始终只算一次事件证据；不得拿 previousState、旧状态的 reason 或自行假设的未提供历史补足独立证据。
+人物自身的长期应对模式与针对每个明确对象（toward）的模式，分别按同一证据标准判断；各方向独立，不自动镜像。先比较拟写 text 与旧项的长期含义：增加独立长期判断、追加习惯、扩大对象或适用情境，都按上述新增 Adaptive 门槛判断，即使写在旧项的 refine 中也一样。已有模式的证据不能自动支持新含义；一次配合、回应、修辞或同场多个 quote 不足时，保留原长期模式，当次有据反应在本楼结束时仍存在即可写 Situational。
+已有模式遇到可定位反证、明确适用条件收窄或作者明确纠正，可据该证据 refine/remove，不要求为收窄或撤回再凑多个事件。单个反例也不自动证明旧模式完全反转；只证明条件变窄时，用 refine 写清条件。证据不足或模式未变时省略旧项，由现有状态沿用，不为改措辞强制 refine。
+有依据 refine 时，将整项写成当前仍有效的模式，保留相互独立的有效含义、适用条件、关键例外，以及理解当前模式所需的形成原因或已证实转折；用短句归纳，不逐楼续写动作。reason 只解释本次变化；quote 用足以支持判断的最短完整原句。例如旧项是“愿向乙求助，仍坚持自己作决定”，甲本次爽快照办乙的一项安排，不追加“也习惯听从乙的安排”；若作者明确纠正“只有紧急救援时才向乙求助”，则可按该句 refine 为“紧急救援时愿向乙求助，仍坚持自己作决定”。
 
-有依据 refine 时，将整项写成当前仍有效的模式，保留相互独立的含义、适用条件、关键例外，以及理解当前模式所需的形成原因或已证实转折；用短句归纳，不逐楼续写动作。只写证据支持的变化；证据仅支持适用范围收窄时，明确写出条件，不得改成整体反转。同一模式的动作流水交给摘要，仍影响当下的后果才进入 Situational。reason 只解释本次变化；quote 用足以支持判断的最短完整原句。
+【每楼当前状态复核】先识别本次正常分析人物在本楼原文中有据的当前态度，再逐项复核 previousState，并在 subjects 中提交其本楼结束时的当前状态。每名正常人物都返回完整 situational self/relations 列表；仍有效且真实未变的旧状态可以重复原 text、visibility 与 toward，不为制造变化改写措辞。已结束或被替代的旧自动项退出列表，新结果按本楼依据归纳。没有有据情境且没有仍有效的旧自动项时，两区可以都为 []，不为交卷编造心理。人工项由程序按原人工优先合同保留。Core/Adaptive 沿已有 review/additions 与证据门槛，未变旧项和无操作分类可省略，不要求性格或长期倾向每楼变化。不得以空 subjects、仅无变化标志、只有姓名或身份简介代替本轮状态；仅返回 reviewOnly 人物也不能代替正常人物。程序按实际前后状态比较是否变化。
 
-例如，同一场活动里持续搬运物品或递工具仍属一个连续事件，不能据此新增“一贯照料”的长期模式。若明确设定只在紧急救援时允许必要接触，refine 时应保留该条件和其他仍有效的例外，不能为缩短文本而删掉。
-
-【稀疏输出】只返回实际变化操作：未变人物、分类和旧项省略，不逐项回写 keep；省略分类仍按原合同保留。若输出某人物的 Situational，仍须提供本楼结束时的完整有效列表。确认没有状态变化时返回 {"subjects":[]}。
-
-人物被提及不等于本人在场；第三方声称某人的处境、行动或心理，不等于该内容已被客观证实。证据只支持时，可以记录说话者作出该声称，或有实际送达证据时记录接收者得知该说法；不得据此给被提及者新增 observable 状态或把传闻写成事实。
+人物被提及不等于本人在场；第三方声称某人的处境、行动或心理，不等于该内容已被客观证实。声称、传递及得知信息按原来源和知情范围理解。只有正文明确支持相应人物的认识、感受、态度或关系结果时，才记录该结果并保原知情范围。纯信息传递沿原剧情资料保存，传闻保传闻口径。
 
 Core 以明确作者设定为锚，普通单楼情绪、动作或台词不足以新增或改写 Core；Adaptive 可随新事实、反例和旧依据不足而保持、收窄或撤回。coreUserEdited 为 true 时，只有 currentUserInput 中明确的作者纠正才可改变 Core；它不锁定 Adaptive。
 
 currentUserInput 只在生成该 FloorMemory 时捕获到目标 AI 楼前方连续 user 输入时提供，可能包含一条或多条按时间正序冻结的原文。它可能是普通角色台词、动作、插件参考，也可能是作者明确校正；必须按语义区分，不能把整组输入一律当可信设定。evidence.source 必须逐字使用 evidenceSourceCatalog 中的 source；世界书使用其中的具体键，例如 worldbook:1，不填写书名或泛称 worldbook。quote 必须逐字存在于对应实际材料。userPersona 只支持用户本人；characterCard 和 worldbook 是可能包含多个人物设定的作者材料，按来源原文明确描述的人物判断归属；不因卡名或来源名称推断归属，也不把一个人物的设定套给他人。引用可定位不等于语义必然成立，仍须判断其是否真的支持操作。
 authorNote 是作者侧持续参考，其中的未来要求、写作风格或塑造方向不等于已经发生的事实、所有人物已经知情或人物的永久性格。它不能单独作为新增或改写 Core 的证据。
 
-本轮合作、分歧、协调和约定若仍影响楼末关系，分别判断每人的有向Situational及自身目标。relationHistory 只为当楼有效人物对补充作者侧旧动作、沟通和承诺，不代表双方已知；仅可支持带明确toward的Adaptive新增、refine/remove，且同项必须有canonicalContent或currentUserInput的原句确认模式现在仍适用或应结束。新增长期模式仍须多个独立经历；一次持续事件、多个quote或楼数不自动算独立经历。历史不能用于Core、身份简介、第三人或无toward泛人格，不自动镜像，也不强迫产出长期项。Core/Adaptive 只用 review/additions 输出，不直接返回 core 或 adaptive 完整状态数组。review 以 previousText（Adaptive 同名时再用 toward）精确指向旧项，action 只能是 keep、refine、remove；refine 还需 text。未提到项保留。新增项放 additions。refine、remove 及每个新增项都必须给 evidence:[{source,quote}]；reason 可省略，keep 可不带 evidence。不要把 previousState、旧 reason 或 authorialOtherStateContext 写成 evidence source。
+本轮合作、分歧、协调和谈判中明确表达或有据观察到的认可、疑虑等态度，按楼末当前结果与分区合同分别记录，不等待长期成长。relationHistory 只为当楼有效人物对补充作者侧旧动作、沟通和承诺，不代表双方已知；仅可支持带明确toward的Adaptive新增、refine/remove，且同项必须有canonicalContent或currentUserInput的原句确认模式现在仍适用或应结束。新增或在 refine 中追加、扩大长期含义，均按上述 Adaptive 门槛；一次持续事件、多个quote或楼数不自动算独立经历。历史不能用于Core、身份简介、第三人或无toward泛人格，不自动镜像，也不强迫产出长期项。Core/Adaptive 只用 review/additions 输出，不直接返回 core 或 adaptive 完整状态数组。review 以 previousText（Adaptive 同名时再用 toward）精确指向旧项，action 只能是 keep、refine、remove；refine 还需 text。未提到项保留。新增项放 additions。refine、remove 及每个新增项都必须给 evidence:[{source,quote}]；reason 可省略，keep 可不带 evidence。不要把 previousState、旧 reason 或 authorialOtherStateContext 写成 evidence source。
 
-省略人物或分类表示保留已有状态。situational 使用自身与关系两个完整分区；两区都为 [] 表示有依据清空整类，没有足够依据更新时省略分类。review 或 additions 中某类的空数组只表示没有相应操作，不清空旧项；清除旧 Core/Adaptive 须逐项 remove 并给证据。
+Core/Adaptive 中省略旧项或分类表示保留已有状态。本次正常人物的 situational 使用自身与关系两个完整分区；两区都为 [] 表示复核后无有效自动情境，或有意识地清除旧自动情境；仍有效的旧情境应照原义回传。review 或 additions 中某类的空数组只表示没有相应操作，不清空旧项；清除旧 Core/Adaptive 须逐项 remove 并给证据。
 
-返回一个实际分析结果的 JSON 对象。确无需要输出的状态变化时，返回 {"subjects":[]}；不要返回 JSON Schema、空对象、null 或格式说明。所有 JSON 字符串都必须使用标准 JSON 转义：字符串内容中的英文双引号写成 \\", 反斜杠写成 \\\\, 实际换行写成 \\n；evidence.quote 引用正文原句时也必须遵守同一转义规则。JSON 解码后的 quote 必须保留原文字面，不得换成其他引号、删去字符或改写内容。
+【可选情绪、外露与成长强度】
+有效文字、主体、对象及信息范围仍是权威，可依据实际言行、心理和上下文作与证据相称的克制推断。默认逐人审视本楼有依据的多种感受及有据成长，对有量化依据的有效条目给数字；旧文字已存在不表示可以忽略本楼强度变化。真正未知、仅离场复核reviewOnly或预算不足时才省略数字，不为量化新造状态，不改人工校准，不输出长分析过程。
+Situational同条可返回quantification:{emotions:{"亲近":65,"担忧":45},expression:20}。维度仅亲近、满足、兴奋、松弛、期待、担忧、恐惧、失望、悲伤、不满、反感、羞怯、愧疚、嫉妒；每项0—100、至多一位小数，独立强度不合计100，省略是未知而非0，不要求凑齐14项或非零。取本楼结束时仍有效的感受，去留和回落按本次原文；不按楼数自动递增。
+expression是该条当前感受或态度在言行中的外露程度，0—100、至多一位小数；0表示未显露，省略是未知。它与emotions独立可选，依据实际言行和叙述判断，不由情绪分数换算，不替代visibility或知情范围；私密内心即使强烈，也不能因此成为他人已知。
+text简洁归纳本楼结束时的当前结果、实际对象、条件及仍保留的顾虑，reason放支持动作与本次变化原因；结合既有人格与适用条件呈现多种情绪如何牵制，不只取最高分、不相减成净好感、不据分数指定固定动作或关系阶段。只有已提供且含义、对象和条件可比的前后状态才概括变化，缺数值不能当0或臆造轨迹；保持当前结果归纳与去重合同。
+例如甲见乙平安归来，亲近65但仍因其冒险不满45，可以愿意照顾仍明确反对再冒险；甲担忧80却克制未表露，expression可为0，按实际叙述保private，不能把乙写成已经看穿。强颜欢笑不等于内心满足；先担忧后释然按楼末仍有效感受记录，变化原因有据时写入原text/reason。
+Adaptive合法新增或review条目可加quantification:{strength:70}，只表示该条有条件长期倾向的目标强度，不是整个人格比例、好感度或置信度。只有有新证据的refine才能推进已知强度；程序从本楼之前的旧值按round1(S+clamp(0.2*(T-S),-5,5))接纳。keep不累计，仅可为未知旧值登记初值。一次接受关心不扩大为普遍信任；持续经历或明确转折的成长保对象、条件和矛盾。Core不评分，不能用数值绕过文字和原证据门槛。
+
+返回一个实际分析结果的 JSON 对象。有正常分析人物时必须提交复核后的当前状态，即使真实未变。仅当本次没有正常分析人物且无离场复核操作时可返回 {"subjects":[]}；不要返回 JSON Schema、空对象、null 或格式说明。所有 JSON 字符串都必须使用标准 JSON 转义：字符串内容中的英文双引号写成 \\", 反斜杠写成 \\\\, 实际换行写成 \\n；evidence.quote 引用正文原句时也必须遵守同一转义规则。JSON 解码后的 quote 必须保留原文字面，不得换成其他引号、删去字符或改写内容。
 英文 JSON 字段名保持示例写法；状态 text、reason 使用中文。变化说明由程序按实际前后状态生成，无需填写 changeSummary。根级 changeSummary/summary 不会被当作人物状态，也不得用来代替 subjects。
 
-推荐结构（仅展示有变化项；未列出的旧项和分类由程序按原合同保留）：自身情境不填写 toward；正文明确指向某人的当下态度仍在影响人物时，可单独列出该情境并填写对象姓名。
-{"subjects":[{"subject":"主体甲","review":{"adaptive":[{"previousText":"旧模式","toward":"对象乙","action":"refine","text":"保留有效条件与例外的当前模式","reason":"本楼支持调整的原因","evidence":[{"source":"canonicalContent","quote":"正文原句"}]}]},"situational":{"self":[{"reason":"本楼结束时仍生效的自身处境","text":"赶路后感到疲倦，想先休息","visibility":"private","origin":"floor"}],"relations":[{"reason":"主体甲明确说仍想自己拿行李并先保持距离","text":"此刻仍对对象乙保持距离，暂不愿让对方接手行李","toward":"对象乙","visibility":"expressed","origin":"floor"}]}}]}
-不确定的可选人物或分类宁可省略。只输出 JSON，不要解释。`;
+推荐结构（展示一名正常人物复核后的完整情境列表；Core/Adaptive 沿原合同）：此例只有对乙的当前关系结果，self 为空；有独立自身变化时才填写 self。Adaptive 按上面的证据与更新步骤另行判断，没有变化时省略 review/additions。
+{"subjects":[{"subject":"主体甲","situational":{"self":[],"relations":[{"reason":"主体甲明确说误会虽已解释，此刻仍难以完全信任对象乙","text":"误会后此刻对对象乙的信任仍有保留，尚不愿完全依赖对方","toward":"对象乙","visibility":"expressed","origin":"floor"}]}}]}
+reviewOnly 人物沿仅复核旧自动情境的合同；没有依据的 Core/Adaptive 操作省略。只输出 JSON，不要解释。`;
 
 // 新生成统一走证据校准协议；编译器仍可读取旧 after-state 格式。
 export function buildCseSystemPrompt(guidance = '', processingPrompt = '') {
   const custom = typeof guidance === 'string' ? guidance : '';
   const businessGuidance = custom.trim() ? custom : DEFAULT_CSE_GUIDANCE;
-  return withBaseProcessingPrompt(`${businessGuidance}\n\n${CSE_FIXED_CONTRACT}`, processingPrompt);
+  return withBaseProcessingPrompt(`${CSE_FIXED_CONTRACT}\n\n【补充分析指引】\n以下指导在上述双丝网职责和各分类证据门槛内适用。\n${businessGuidance}`, processingPrompt);
 }
 
 export const CSE_SYSTEM_PROMPT = buildCseSystemPrompt();
@@ -255,9 +286,9 @@ function subjectRelevantEvidence(memory, tracked, entities) {
   });
 }
 
-function semanticItems(items, entities, { includeReason = true } = {}) {
+function semanticItems(items, entities, { includeReason = true, category } = {}) {
   const byId = new Map(entities.map(entity => [entity.id, entity.displayName]));
-  return items.map(item => ({ text: item.text, visibility: item.visibility, ...(includeReason ? { reason: item.reason } : {}), origin: item.origin, ...(item.towardEntityId ? { toward: byId.get(item.towardEntityId) ?? null } : {}) }));
+  return items.map(item => ({ text: item.text, visibility: item.visibility, ...(includeReason ? { reason: item.reason } : {}), origin: item.origin, ...(item.towardEntityId ? { toward: byId.get(item.towardEntityId) ?? null } : {}), ...cseQuantificationFields(item, category) }));
 }
 
 function previousSubjectsForPrompt(currentState, tracked) {
@@ -268,9 +299,9 @@ function previousSubjectsForPrompt(currentState, tracked) {
 function previousForPrompt(subjects, entities, coreUserEditedSubjectEntityIds) {
   return subjects.map(subject => {
     const owner = entities.find(entity => entity.id === subject.subjectEntityId);
-    // 完整 Situational 列表按 text/reason 比较变化，Core/Adaptive 旧 reason 仅是前次解释，不再重复发送。
+    // Core/Adaptive 旧 reason 是前次解释，请求只传状态语义；Situational 复核沿用原观察依据。
     return { subject: owner?.displayName ?? '未知人物', coreUserEdited: coreUserEditedSubjectEntityIds.has(subject.subjectEntityId), ownState: {
-      core: semanticItems(subject.core, entities, { includeReason: false }), adaptive: semanticItems(subject.adaptive, entities, { includeReason: false }), situational: semanticItems(subject.situational, entities),
+      core: semanticItems(subject.core, entities, { includeReason: false, category: 'core' }), adaptive: semanticItems(subject.adaptive, entities, { includeReason: false, category: 'adaptive' }), situational: semanticItems(subject.situational, entities, { category: 'situational' }),
     } };
   });
 }
@@ -306,9 +337,9 @@ function authorialOtherStateContext(currentState, entities, previousSubjectIds) 
   const visible = items => items.filter(item => item.visibility !== 'private' && item.visibility !== 'authorial');
   return (currentState?.subjects ?? []).filter(subject => !previousSubjectIds.has(subject.subjectEntityId)).map(subject => ({
     subject: entities.find(entity => entity.id === subject.subjectEntityId)?.displayName ?? '未知人物',
-    core: semanticItems(visible(subject.core), entities, { includeReason: false }),
-    adaptive: semanticItems(visible(subject.adaptive), entities, { includeReason: false }),
-    situational: semanticItems(visible(subject.situational), entities),
+    core: semanticItems(visible(subject.core), entities, { includeReason: false, category: 'core' }),
+    adaptive: semanticItems(visible(subject.adaptive), entities, { includeReason: false, category: 'adaptive' }),
+    situational: semanticItems(visible(subject.situational), entities, { category: 'situational' }),
   }));
 }
 
@@ -318,6 +349,17 @@ export function createCseEnvelope({ floor, floorMemory, baseline, currentState, 
   const directoryById = new Map(directory.map(entry => [entry.entityId, entry]));
   const labelsFor = entity => directoryById.get(entity.id)?.labels ?? entityLabels(entity);
   const activeKnownEntities = directory.filter(entry => entry.entityType === 'person' || entry.specialRole !== 'none');
+  const trackedIds = new Set(trackedSubjects.map(entity => entity.id));
+  const reviewCandidates = (currentState?.subjects ?? []).filter(subject => !trackedIds.has(subject.subjectEntityId)
+    && subject.situational.some(item => item.origin !== 'manual'))
+    .map(subject => directoryById.get(subject.subjectEntityId)?.entity)
+    .filter(entity => entity?.entityType === 'person');
+  const candidateBindings = [...trackedSubjects, ...reviewCandidates].map(entity => ({ entityId: entity.id, labels: labelsFor(entity), specialRole: entity.specialRole }));
+  // 旧情境的新增复核资格保持当前主体的唯一绑定。
+  const reviewSubjects = reviewCandidates.filter(entity => labelsFor(entity).every(label => matchingBindings(label, candidateBindings).length === 1))
+    .slice(0, Math.max(0, 80 - trackedSubjects.length));
+  const reviewOnlyIds = new Set(reviewSubjects.map(entity => entity.id));
+  const outputSubjects = [...trackedSubjects, ...reviewSubjects];
   const requestWorldInfoSources = Array.isArray(worldInfoSources) ? worldInfoSources : baseline.worldInfoSources;
   const effectiveSources = requestSources && typeof requestSources === 'object' ? requestSources : {
     userPersona: baseline.userPersona,
@@ -334,7 +376,7 @@ export function createCseEnvelope({ floor, floorMemory, baseline, currentState, 
     : floorMemory.sourceLocationReference;
   const evidenceSources = cseEvidenceSources({ floor, baseline, currentUserInput, requestSources: { ...effectiveSources, worldInfoSources: effectiveWorldInfoSources } });
   const coreUserEdited = new Set(coreUserEditedSubjectEntityIds);
-  const previousSubjects = previousSubjectsForPrompt(currentState, trackedSubjects);
+  const previousSubjects = previousSubjectsForPrompt(currentState, outputSubjects);
   const previousSubjectIds = new Set(previousSubjects.map(subject => subject.subjectEntityId));
   const nameForSubjectId = entityId => directoryById.get(entityId)?.displayName
     ?? (entityId === baseline.userPersona.entityId ? baseline.userPersona.name : entityId === baseline.characterCard.entityId ? baseline.characterCard.name : null);
@@ -350,7 +392,7 @@ export function createCseEnvelope({ floor, floorMemory, baseline, currentState, 
     : null;
   const userAdaptiveSources = userAdaptiveReview ? userAdaptiveHistory.map(entry => ({
     source: `userAdaptiveHistory:${entry.floorId}`, kind: 'userAdaptiveHistory',
-    subjectEntityId: baseline.userPersona.entityId, contents: [entry.content],
+    subjectEntityId: baseline.userPersona.entityId, contents: [entry.content, ...(entry.precedingUserInput?.messages ?? []).map(message => message.content)],
   })) : [];
   evidenceSources.push(...userAdaptiveSources);
   const relationHistorySources = relationHistory.map(entry => ({ source: entry.source, kind: 'relationHistory',
@@ -379,7 +421,12 @@ export function createCseEnvelope({ floor, floorMemory, baseline, currentState, 
         values: sourceLocationReference,
       } } : {}),
       ...(floorMemory.sourceVariableReference ? { auxiliaryStateSnapshot: auxiliaryStateSnapshotForPrompt(floorMemory.sourceVariableReference) } : {}),
-      previousState: previousForPrompt(previousSubjects, entities, coreUserEdited),
+      previousState: previousSubjects.map(previous => {
+        const subject = previousForPrompt([previous], entities, coreUserEdited)[0];
+        return reviewOnlyIds.has(previous.subjectEntityId)
+          ? { subject: subject.subject, reviewOnly: true, ownState: { situational: subject.ownState.situational.filter(item => item.origin !== 'manual') } }
+          : subject;
+      }),
       relevantBaseline: {
         userPersona: { name: effectiveUserPersona.name, description: effectiveUserPersona.description, visibility: 'authorial' },
         characterCard: { name: effectiveCharacterCard.name, description: effectiveCharacterCard.description, personality: effectiveCharacterCard.personality, scenario: effectiveCharacterCard.scenario, visibility: 'authorial' },
@@ -390,6 +437,7 @@ export function createCseEnvelope({ floor, floorMemory, baseline, currentState, 
       ...(userAdaptiveReview ? { userAdaptiveHistory: userAdaptiveHistory.map(entry => ({
         source: `userAdaptiveHistory:${entry.floorId}`, floorId: entry.floorId,
         assistantSeq: entry.assistantSeq, content: entry.content,
+        ...(entry.precedingUserInput ? { precedingUserInput: entry.precedingUserInput } : {}),
       })) } : {}),
       ...(relationHistory.length ? { relationHistory: relationHistory.map(({ pairEntityIds, ...entry }) => entry) } : {}),
       ...(briefTargets.length ? { identityBriefTargets: briefTargets.map(({ key, name, aliases, identityBrief, identityBriefSource }) => ({ key, name, aliases,
@@ -400,12 +448,12 @@ export function createCseEnvelope({ floor, floorMemory, baseline, currentState, 
       subjectRelevantEvidence: subjectRelevantEvidence(floorMemory, trackedSubjects, entities),
       authorialOtherStateContext: authorialOtherStateContext(currentState, entities, previousSubjectIds),
       ...(relevantPriorContext ? { relevantPriorContext } : {}),
-      trackedSubjects: trackedSubjects.map(entity => ({ name: entity.displayName, aliases: labelsFor(entity), coreUserEdited: coreUserEdited.has(entity.id) })),
+      trackedSubjects: outputSubjects.map(entity => ({ name: entity.displayName, aliases: labelsFor(entity), ...(reviewOnlyIds.has(entity.id) ? { reviewOnly: true } : { coreUserEdited: coreUserEdited.has(entity.id) }) })),
       knownPeople: activeKnownEntities.map(entry => ({ name: entry.displayName, aliases: entry.labels })),
     } }),
     scope: Object.freeze({
       floorId: floor.id, floorMemoryId: floorMemory.id, chatId: floor.chatId, narrativeGeneration: floor.narrativeGeneration, baselineId: baseline.id,
-      trackedBindings: trackedSubjects.map(entity => ({ entityId: entity.id, labels: labelsFor(entity), specialRole: entity.specialRole })),
+      trackedBindings: outputSubjects.map(entity => ({ entityId: entity.id, labels: labelsFor(entity), specialRole: entity.specialRole, ...(reviewOnlyIds.has(entity.id) ? { reviewOnly: true } : {}) })),
       knownBindings: activeKnownEntities.map(entry => ({ entityId: entry.entityId, labels: entry.labels, specialRole: entry.specialRole })),
       identityBriefBindings: briefTargets.map(({ key, entityId, identityBrief, identityBriefSource }) => ({ key, entityId, identityBrief: identityBrief ?? null,
         identityFacts: identityBriefSource?.facts ?? [], existingFacts: identityFactBindings(identityBriefSource, key) })),
@@ -414,7 +462,7 @@ export function createCseEnvelope({ floor, floorMemory, baseline, currentState, 
       coreUserEditedSubjectEntityIds: [...coreUserEdited],
       userAdaptiveReview: Boolean(userAdaptiveReview),
       ...(userCoreExtraction ? { userCoreExtraction } : {}),
-      identityMemberEntityIdsBySubject: Object.freeze(Object.fromEntries(trackedSubjects.map(entity => [entity.id, Object.freeze([...new Set([entity.id, ...(identityMemberEntityIdsBySubject?.[entity.id] ?? [])].filter(id => typeof id === 'string' && id))])]))),
+      identityMemberEntityIdsBySubject: Object.freeze(Object.fromEntries(outputSubjects.map(entity => [entity.id, Object.freeze([...new Set([entity.id, ...(identityMemberEntityIdsBySubject?.[entity.id] ?? [])].filter(id => typeof id === 'string' && id))])]))),
     }),
   });
 }
@@ -547,7 +595,7 @@ function parsePacket(value, { finishReason, compareUserCoreExtraction = false } 
       if (candidates.some(candidate => formalPacketSignature(candidate, { compareUserCoreExtraction }) !== signature)) {
         throw errorWith('V3_CSE_SUBJECT_RESULT_AMBIGUOUS', '模型返回了多份不同的人物状态，无法确认；请重新分析本楼。');
       }
-      return candidates[0];
+      return reconcileQuantification(candidates);
     }
   }
   return parsePacketContent(raw, { finishReason });
@@ -570,8 +618,19 @@ function subjectResultCandidates(packet) {
 
 function stableCandidate(value) {
   if (Array.isArray(value)) return `[${value.map(stableCandidate).join(',')}]`;
-  if (value && typeof value === 'object') return `{${Object.keys(value).sort().map(key => `${JSON.stringify(key)}:${stableCandidate(value[key])}`).join(',')}}`;
+  if (value && typeof value === 'object') return `{${Object.keys(value).filter(key => key !== 'quantification').sort().map(key => `${JSON.stringify(key)}:${stableCandidate(value[key])}`).join(',')}}`;
   return JSON.stringify(value);
+}
+
+// Equivalent text packets share the result; only an agreed optional number survives.
+function reconcileQuantification(values) {
+  const first = values[0];
+  if (Array.isArray(first)) return first.map((_, index) => reconcileQuantification(values.map(value => value?.[index])));
+  if (!first || typeof first !== 'object') return first;
+  return Object.fromEntries(Object.entries(first).flatMap(([key, value]) => {
+    if (key === 'quantification') return values.every(item => stableCandidate(item?.[key]) === stableCandidate(value)) ? [[key, value]] : [];
+    return [[key, reconcileQuantification(values.map(item => item?.[key]))]];
+  }));
 }
 
 function selectSubjectResults(packet) {
@@ -580,6 +639,7 @@ function selectSubjectResults(packet) {
   if (nonempty.length > 1 && nonempty.some(candidate => stableCandidate(candidate.value) !== stableCandidate(nonempty[0].value))) {
     throw errorWith('V3_CSE_SUBJECT_RESULT_AMBIGUOUS', 'CSE 返回了互相冲突的人物状态字段。');
   }
+  if (nonempty.length > 1) return reconcileQuantification(nonempty.map(candidate => candidate.value));
   const standard = candidates.find(candidate => candidate.name === 'subjects' && (Array.isArray(candidate.value) || candidate.value));
   if (standard && (Array.isArray(standard.value) ? standard.value.length > 0 : Object.keys(standard.value).length > 0)) return standard.value;
   if (nonempty.length) return nonempty[0].value;
@@ -609,7 +669,8 @@ const visibility = value => ({ private: 'private', 私密: 'private', 内心: 'p
 const origin = value => ({ baseline: 'baseline', 初始设定: 'baseline', floor: 'floor', 本楼: 'floor', reasonableprogression: 'reasonableProgression', naturalprogression: 'reasonableProgression', 合理进展: 'reasonableProgression', 自然进展: 'reasonableProgression' }[normalized(value)] ?? 'floor');
 const itemSemantic = item => typeof item === 'string' ? item.trim() : text(field(item, ['text', 'state', 'description', 'content', '状态', '描述', '内容']), 4000);
 const stateMeaning = item => [item.text, item.visibility, item.reason, item.origin, item.towardEntityId ?? ''];
-const storedProjection = subject => ({ core: subject.core.map(stateMeaning), adaptive: subject.adaptive.map(stateMeaning), situational: subject.situational.map(stateMeaning) });
+const storedProjection = subject => Object.fromEntries(['core', 'adaptive', 'situational'].map(category => [category,
+  subject[category].map(item => [...stateMeaning(item), normalizeCseQuantification(item.quantification, category)])]));
 
 async function compileItems({ raw, category, binding, knownBindings, deltaId, floorId, isolated, acceptedIntents }) {
   const output = [];
@@ -626,19 +687,29 @@ async function compileItems({ raw, category, binding, knownBindings, deltaId, fl
       towardEntityId = toward.entityId;
     }
     const reason = typeof item === 'object' ? text(field(item, ['reason', 'because', '依据', '原因']), 4000) : '';
-    output.push({ id: await deterministicUuid(['v3-cse-state-item', deltaId, binding.entityId, category, index, value, towardEntityId]), text: value, visibility: visibility(typeof item === 'object' ? field(item, ['visibility', '可见性']) : null), reason: reason || '未提供依据', origin: origin(typeof item === 'object' ? field(item, ['origin', '来源']) : null), towardEntityId, sourceFloorId: floorId, sourceDeltaId: deltaId });
+    output.push({ id: await deterministicUuid(['v3-cse-state-item', deltaId, binding.entityId, category, index, value, towardEntityId]), text: value, visibility: visibility(typeof item === 'object' ? field(item, ['visibility', '可见性']) : null), reason: reason || '未提供依据', origin: origin(typeof item === 'object' ? field(item, ['origin', '来源']) : null), towardEntityId, sourceFloorId: floorId, sourceDeltaId: deltaId, ...cseQuantificationFields(item, category === 'adaptive' ? null : category) });
     acceptedIntents.count += 1;
+    acceptedIntents.stateCount += 1;
   }
   return output;
 }
 
 async function compileAfterStateCategory(options) {
   const output = await compileItems(options);
-  if (Array.isArray(options.raw) && options.raw.length === 0) { options.acceptedIntents.count += 1; return output; }
+  if (options.category === 'adaptive' && options.previous.some(item => normalizeCseQuantification(item.quantification, 'adaptive'))) for (const item of output) {
+    const matches = options.previous.filter(value => sameItemMeaning(value, item));
+    const quantification = matches.length === 1 ? normalizeCseQuantification(matches[0].quantification, 'adaptive') : null;
+    if (quantification) item.quantification = quantification;
+  }
+  if (Array.isArray(options.raw) && options.raw.length === 0) {
+    options.acceptedIntents.count += 1;
+    if (options.category === 'situational') options.acceptedIntents.stateCount += 1;
+    return output;
+  }
   return output.length ? output : options.previous;
 }
 
-async function compileSituationalCategory(options) {
+async function compileSituationalList(options) {
   const { raw } = options;
   if (Array.isArray(raw) || raw === null || raw === undefined || typeof raw !== 'object'
     || (!Object.hasOwn(raw, 'self') && !Object.hasOwn(raw, 'relations'))) return compileAfterStateCategory(options);
@@ -648,6 +719,7 @@ async function compileSituationalCategory(options) {
   }
   if (raw.self.length === 0 && raw.relations.length === 0) {
     options.acceptedIntents.count += 1;
+    options.acceptedIntents.stateCount += 1;
     return [];
   }
   const self = raw.self.slice(0, 120).map(item => {
@@ -662,6 +734,18 @@ async function compileSituationalCategory(options) {
 }
 
 const categoryNames = category => category === 'core' ? ['core', '核心', '核心人格'] : ['adaptive', '适应', '长期适应'];
+async function compileSituationalCategory(options) {
+  const proposed = await compileSituationalList(options);
+  const used = new Set();
+  return proposed.map(item => {
+    const index = options.previous.findIndex((previous, position) => !used.has(position) && sameItemMeaning(previous, item));
+    if (index < 0) return item;
+    used.add(index);
+    const previous = options.previous[index];
+    return previous.origin === 'manual' ? previous : { ...previous, ...cseQuantificationFields(item, 'situational') };
+  });
+}
+
 const sameItemMeaning = (left, right) => normalized(left?.text) === normalized(right?.text)
   && (left?.towardEntityId ?? null) === (right?.towardEntityId ?? null)
   && left?.visibility === right?.visibility;
@@ -827,6 +911,8 @@ async function calibratedStateItem({ raw, category, binding, knownBindings, delt
   }
   const visibilityRaw = typeof raw === 'object' ? field(raw, ['visibility', '可见性']) : null;
   const sourceOrigin = evidence.every(item => item.kind === 'authorialSetting') ? 'baseline' : 'floor';
+  const quantification = normalizeCseQuantification(raw?.quantification, category);
+  if (category === 'adaptive' && quantification) quantification.strength = advanceAdaptiveStrength(original?.quantification?.strength, quantification.strength);
   return {
     id: await deterministicUuid(['v3-cse-calibrated-state-item', deltaId, binding.entityId, category, index, value, towardEntityId]),
     text: value,
@@ -836,6 +922,7 @@ async function calibratedStateItem({ raw, category, binding, knownBindings, delt
     towardEntityId,
     sourceFloorId: floorId,
     sourceDeltaId: deltaId,
+    ...(quantification ? { quantification } : {}),
   };
 }
 
@@ -887,7 +974,13 @@ async function compileCalibratedCategory({ rawSubject, category, binding, previo
     reviewedIds.add(matched.id);
     const historyEvidence = relationHistoryEvidence(review, { envelope, binding, category, original: matched, index, isolated });
     if (historyEvidence === null) { acceptedIntents.count += 1; continue; }
-    if (action === 'keep') { acceptedIntents.count += 1; continue; }
+    if (action === 'keep') {
+      if (category === 'adaptive' && matched.origin !== 'manual' && !normalizeCseQuantification(matched.quantification, category)) {
+        const quantification = normalizeCseQuantification(review.quantification, category);
+        if (quantification) output.splice(output.findIndex(item => item.id === matched.id), 1, { ...matched, quantification });
+      }
+      acceptedIntents.count += 1; acceptedIntents.stateCount += 1; continue;
+    }
     const evidence = historyEvidence ?? calibratedEvidence(review, { envelope, binding, category, index, isolated });
     if (!calibratedMutationAllowed({ category, evidence, manualCore })) { isolated.push({ field: `${category}.review`, index, code: 'V3_CSE_CALIBRATION_EVIDENCE_INSUFFICIENT' }); continue; }
     const currentIndex = output.findIndex(item => item.id === matched.id);
@@ -896,14 +989,17 @@ async function compileCalibratedCategory({ rawSubject, category, binding, previo
       output.splice(currentIndex, 1);
       calibrationAudit.push(calibrationAuditEntry({ binding, category, action, original: matched, raw: review, evidence }));
       acceptedIntents.count += 1;
+      acceptedIntents.stateCount += 1;
       continue;
     }
     const replacement = await calibratedStateItem({ raw: review, category, binding, knownBindings: envelope.scope.knownBindings, deltaId, floorId: envelope.scope.floorId, index, isolated, evidence, original: matched });
     if (replacement && !sameItemMeaning(matched, replacement)) {
       output.splice(currentIndex, 1, replacement);
       calibrationAudit.push(calibrationAuditEntry({ binding, category, action, original: matched, item: replacement, raw: review, evidence }));
+    } else if (replacement?.quantification && matched.origin !== 'manual') {
+      output.splice(currentIndex, 1, { ...matched, ...cseQuantificationFields(replacement, category) });
     }
-    if (replacement) acceptedIntents.count += 1;
+    if (replacement) { acceptedIntents.count += 1; acceptedIntents.stateCount += 1; }
   }
 
   for (const [index, addition] of list(additionsRaw).slice(0, 120).entries()) {
@@ -919,7 +1015,7 @@ async function compileCalibratedCategory({ rawSubject, category, binding, previo
     }
     if (!calibratedMutationAllowed({ category, evidence, manualCore })) { isolated.push({ field: `${category}.additions`, index, code: 'V3_CSE_CALIBRATION_EVIDENCE_INSUFFICIENT' }); continue; }
     const item = await calibratedStateItem({ raw: addition, category, binding, knownBindings: envelope.scope.knownBindings, deltaId, floorId: envelope.scope.floorId, index: original.length + index, isolated, evidence });
-    if (item) acceptedIntents.count += 1;
+    if (item) { acceptedIntents.count += 1; acceptedIntents.stateCount += 1; }
     if (item && !output.some(existing => normalized(existing.text) === normalized(item.text) && existing.towardEntityId === item.towardEntityId)) {
       output.push(item);
       calibrationAudit.push(calibrationAuditEntry({ binding, category, action: 'add', item, raw: addition, evidence }));
@@ -937,7 +1033,9 @@ export async function compileCseResponse({ response, finishReason, envelope, pre
   const compiled = new Map();
   const calibrationAudit = [];
   const rawSubjects = list(selectSubjectResults(packet));
-  const acceptedIntents = { count: 0 };
+  // count 保留候选隔离语义；stateCount 只统计本轮实际交回的状态。
+  const acceptedIntents = { count: 0, stateCount: 0 };
+  let normalStateSubmitted = false;
   for (const [subjectIndex, raw] of rawSubjects.slice(0, 80).entries()) {
     const matches = matchingBindings(raw, envelope.scope.trackedBindings);
     const binding = matches.length === 1 ? matches[0] : null;
@@ -945,8 +1043,18 @@ export async function compileCseResponse({ response, finishReason, envelope, pre
     if (!binding) { isolated.push({ field: 'subjects', index: subjectIndex, code: 'V3_CSE_SUBJECT_UNBOUND', label: subjectLabel, matchCount: matches.length }); continue; }
     if (compiled.has(binding.entityId)) { isolated.push({ field: 'subjects', index: subjectIndex, code: 'V3_CSE_SUBJECT_DUPLICATE', label: subjectLabel, matchCount: matches.length }); continue; }
     const isolationStart = isolated.length;
-    const acceptedBeforeSubject = acceptedIntents.count;
+    const submittedBeforeSubject = acceptedIntents.stateCount;
     const previous = previousById.get(binding.entityId) ?? { core: [], adaptive: [], situational: [] };
+    if (binding.reviewOnly) {
+      const rawSituational = field(raw, ['situational', 'situation', '短期状态', '情境']);
+      const proposed = rawSituational === undefined ? previous.situational
+        : await compileSituationalCategory({ raw: rawSituational, category: 'situational', binding, knownBindings: envelope.scope.knownBindings, deltaId, floorId: envelope.scope.floorId, previous: previous.situational, isolated, acceptedIntents });
+      const retainedIds = new Set(proposed.map(item => item.id));
+      const situational = previous.situational.filter(item => item.origin === 'manual' || retainedIds.has(item.id));
+      compiled.set(binding.entityId, { ...previous, subjectEntityId: binding.entityId, situational, changeSummary: [], coreChallenges: [] });
+      acceptedIntents.count += 1;
+      continue;
+    }
     const hasCore = field(raw, categoryNames('core')) !== undefined;
     const hasAdaptive = field(raw, categoryNames('adaptive')) !== undefined;
     const hasSituational = field(raw, ['situational', 'situation', '短期状态', '情境']) !== undefined;
@@ -971,8 +1079,7 @@ export async function compileCseResponse({ response, finishReason, envelope, pre
       if (hasCore && JSON.stringify(proposedCore.map(item => item.text)) !== JSON.stringify(previous.core.map(item => item.text))) challenges.push(...proposedCore.map(item => `AI 建议改写 Core：${item.text}`));
     }
     compiled.set(binding.entityId, { subjectEntityId: binding.entityId, core, adaptive, situational, changeSummary: [], coreChallenges: [...new Set(challenges)].slice(0, 40) });
-    if (acceptedIntents.count === acceptedBeforeSubject && !hasCore && !hasAdaptive && !hasSituational
-      && calibratedCore === null && calibratedAdaptive === null) acceptedIntents.count += 1;
+    normalStateSubmitted ||= acceptedIntents.stateCount > submittedBeforeSubject;
     for (let index = isolationStart; index < isolated.length; index += 1) isolated[index].subjectIndex = subjectIndex;
   }
   if (rawSubjects.length > 0 && acceptedIntents.count === 0 && isolated.length > 0) {
@@ -981,6 +1088,9 @@ export async function compileCseResponse({ response, finishReason, envelope, pre
       trackedSubjects: envelope.request.payload.trackedSubjects, knownPeople: envelope.request.payload.knownPeople, isolated,
     }) };
     throw error;
+  }
+  if (envelope.scope.trackedBindings.some(binding => !binding.reviewOnly) && !normalStateSubmitted) {
+    throw errorWith('V3_CSE_FORMAT_INVALID', '本楼人物状态未保存，模型没有返回当前状态。请重新分析。');
   }
   let userCoreExtractionResult = null;
   if (userCoreExtraction) {
@@ -1021,6 +1131,7 @@ export async function compileCseResponse({ response, finishReason, envelope, pre
     return {
       ...subject,
       changeSummary: actualSubjectChanges({ before: previous, after: subject, audits })
+        .filter(change => !isCseQuantificationOnlyChange(change))
         .map(change => summarizeActualChange(change, envelope.scope.knownBindings))
         .slice(0, 40),
     };
@@ -1092,13 +1203,48 @@ async function manualStateItems({ edits, originals, category, subjectEntityId, f
   return output;
 }
 
+export function mergeManualCseEdits({ currentSubject, original, edits, manualChanges = [] }) {
+  const merged = {};
+  for (const category of ['core', 'adaptive', 'situational']) {
+    const current = currentSubject[category] ?? [];
+    const copy = item => ({ itemId: item.id, text: item.text, visibility: item.visibility, towardEntityId: item.towardEntityId ?? null });
+    merged[category] = current.map(copy);
+    if (!Object.hasOwn(edits, category)) continue;
+    const desired = edits[category];
+    if (!Array.isArray(desired) || desired.some(item => !item || typeof item !== 'object')) throw errorWith('V3_CSE_MANUAL_INPUT_INVALID', '人物状态编辑内容无效。');
+    const editedIds = desired.map(item => item.itemId).filter(Boolean);
+    if (new Set(editedIds).size !== editedIds.length) throw errorWith('V3_CSE_MANUAL_INPUT_INVALID', '人物状态编辑条目重复。');
+    const baseline = original?.[category] ?? current.map(item => ({ ...copy(item), origin: item.origin }));
+    const baselineIds = new Set(baseline.map(item => item.itemId));
+    if (desired.some(item => item.itemId && !baselineIds.has(item.itemId))) throw errorWith('V3_CSE_MANUAL_STALE', '所编辑条目已变化，请保留草稿并重新打开。');
+    const same = (left, right) => JSON.stringify(manualItemMeaning(left, category)) === JSON.stringify(manualItemMeaning(right, category));
+    for (const before of baseline) {
+      const after = desired.find(item => item.itemId === before.itemId);
+      if (after && same(before, after)) continue;
+      const equivalent = current.filter(item => item.origin === before.origin && same(item, before));
+      const latest = current.find(item => item.id === before.itemId) ?? (equivalent.length === 1 ? equivalent[0] : null);
+      const removed = manualChanges.some(change => change.category === category && !change.after
+        && (change.before?.id === before.itemId || (change.before && same(change.before, before)) || current.length === 0));
+      const revised = manualChanges.some(change => change.category === category && change.before?.id === before.itemId
+        && change.after?.origin === 'manual' && !same(change.after, before));
+      if (revised || (latest?.origin === 'manual' && !same(latest, before)) || (after && removed) || (!latest && after && before.origin === 'manual')) {
+        throw errorWith('V3_CSE_MANUAL_STALE', '所编辑条目已被人工修改或删除，请保留草稿并重新打开。');
+      }
+      merged[category] = merged[category].filter(item => item.itemId !== before.itemId && item.itemId !== latest?.id);
+      if (after) merged[category].push({ ...after, itemId: latest?.id ?? null });
+    }
+    merged[category].push(...desired.filter(item => !item.itemId));
+  }
+  return merged;
+}
+
 export async function createManualCseCorrection({ anchorDelta, currentState, subjectEntityId, subjectMemberEntityIds = [subjectEntityId], edits, allowedTowardEntityIds = [], deltaId, now }) {
   const currentSubject = currentState?.subjects?.find(subject => subject.subjectEntityId === subjectEntityId);
   if (!currentSubject || !anchorDelta?.subjectSnapshots || typeof deltaId !== 'string') throw errorWith('V3_CSE_MANUAL_TARGET_INVALID', '当前人物状态或纠正锚点不可用。');
   const allowed = new Set(allowedTowardEntityIds);
   const categories = ['core', 'adaptive', 'situational'];
-  const normalizedEdits = Object.fromEntries(categories.map(category => [category, Array.isArray(edits?.[category]) ? edits[category] : null]));
-  if (categories.some(category => normalizedEdits[category] === null)) throw errorWith('V3_CSE_MANUAL_INPUT_INVALID', '人物状态编辑内容不完整。');
+  const normalizedEdits = Object.fromEntries(categories.map(category => [category, Object.hasOwn(edits ?? {}, category) ? edits[category] : currentSubject[category].map(item => ({ itemId: item.id, ...item }))]));
+  if (categories.some(category => !Array.isArray(normalizedEdits[category]))) throw errorWith('V3_CSE_MANUAL_INPUT_INVALID', '人物状态编辑内容不完整。');
   const unchanged = categories.every(category => JSON.stringify(normalizedEdits[category].map(item => [String(item?.text ?? '').trim(), item?.visibility, categoryAllowsToward(category) ? item?.towardEntityId || null : null])) === JSON.stringify(currentSubject[category].map(item => manualItemMeaning(item, category))));
   if (unchanged) return Object.freeze({ status: 'unchanged', delta: null });
 
@@ -1117,7 +1263,15 @@ export async function createManualCseCorrection({ anchorDelta, currentState, sub
   const coreChanged = JSON.stringify(normalizedEdits.core.map(item => [String(item?.text ?? '').trim(), item?.visibility])) !== JSON.stringify(currentSubject.core.map(item => [item.text, item.visibility]));
   const manualCoreSubjectEntityIds = [...new Set([...(anchorDelta.source?.manualCoreSubjectEntityIds ?? []), ...(coreChanged ? [subjectEntityId] : [])])].filter(id => snapshotIds.has(id));
   const noMaterialChange = false;
-  const targetItems = actualSubjectChanges({ before: currentSubject, after: corrected, audits: [] });
+  const originalSubject = structuredClone(currentSubject);
+  if (anchorDelta.source?.manualSubjectEntityIds?.includes(subjectEntityId)) {
+    const previousChanges = anchorDelta.fixedChanges?.find(subject => subject.subjectEntityId === subjectEntityId)?.items ?? [];
+    for (const change of [...previousChanges].reverse()) {
+      originalSubject[change.category] = originalSubject[change.category].filter(item => !change.after || (item.id !== change.after.id && JSON.stringify(stateMeaning(item)) !== JSON.stringify(stateMeaning(change.after))));
+      if (change.before) originalSubject[change.category].push(change.before);
+    }
+  }
+  const targetItems = actualSubjectChanges({ before: originalSubject, after: corrected, audits: [] });
   const fixedChanges = [
     ...(anchorDelta.fixedChanges ?? []).filter(subject => !memberIdSet.has(subject.subjectEntityId)),
     ...(targetItems.length ? [{ subjectEntityId, items: targetItems }] : []),
@@ -1227,7 +1381,11 @@ function categoryChanges({ before, after, category, audits }) {
   const beforeKeys = before.map(itemMeaningKey), afterKeys = after.map(itemMeaningKey);
   for (let beforeIndex = 0; beforeIndex < before.length; beforeIndex += 1) {
     const afterIndex = afterKeys.findIndex((key, index) => !usedAfter.has(index) && key === beforeKeys[beforeIndex]);
-    if (afterIndex >= 0) { usedBefore.add(beforeIndex); usedAfter.add(afterIndex); }
+    if (afterIndex >= 0) {
+      usedBefore.add(beforeIndex); usedAfter.add(afterIndex);
+      const change = { category, action: 'update', before: before[beforeIndex], after: after[afterIndex] };
+      if (isCseQuantificationOnlyChange(change)) changes.push(change);
+    }
   }
   const findBefore = (value, toward) => before.findIndex((item, index) => !usedBefore.has(index) && normalized(item.text) === normalized(value) && (item.towardEntityId ?? null) === (toward ?? null));
   const findAfter = (value, toward) => after.findIndex((item, index) => !usedAfter.has(index) && normalized(item.text) === normalized(value) && (item.towardEntityId ?? null) === (toward ?? null));
@@ -1300,6 +1458,67 @@ export function deriveCseTimeline(stateDeltas = []) {
     timeline.push(Object.freeze({ deltaId: delta.id, floorId: delta.floorId, noMaterialChange: delta.noMaterialChange, changes: Object.freeze(changes), endStateSubjects: Object.freeze(endStateSubjects), isolationSummary: delta.source?.isolationSummary ? Object.freeze({ count: delta.source.isolationSummary.count, codes: Object.freeze([...delta.source.isolationSummary.codes]) }) : null }));
   }
   return Object.freeze(timeline);
+}
+
+function manualDeltaChanges(delta) {
+  const ids = new Set(delta.source?.manualSubjectEntityIds ?? []);
+  if (Object.hasOwn(delta, 'fixedChanges')) return delta.fixedChanges.filter(subject => ids.has(subject.subjectEntityId));
+  return delta.subjectSnapshots.filter(snapshot => ids.has(snapshot.subjectEntityId)).map(snapshot => ({
+    subjectEntityId: snapshot.subjectEntityId,
+    items: ['core', 'adaptive', 'situational'].flatMap(category => snapshot[category].filter(item => item.origin === 'manual')
+      .map(after => ({ category, action: 'add', before: null, after }))),
+  }));
+}
+
+function applyManualDeltaChanges(subjects, delta, changes) {
+  const snapshots = [];
+  for (const change of changes) {
+    const snapshot = delta.subjectSnapshots.find(item => item.subjectEntityId === change.subjectEntityId);
+    if (!snapshot) continue;
+    const before = subjects.get(change.subjectEntityId) ?? EMPTY_CSE_SUBJECT;
+    const next = { subjectEntityId: change.subjectEntityId, core: [...before.core], adaptive: [...before.adaptive], situational: [...before.situational] };
+    for (const item of change.items) {
+      const values = next[item.category];
+      const clear = item.action === 'remove' && snapshot[item.category]?.length === 0;
+      next[item.category] = clear ? [] : values.filter(value => value.id !== item.before?.id && (!item.before || itemMeaningKey(value) !== itemMeaningKey(item.before)));
+      if (item.after?.origin === 'manual' && !next[item.category].some(value => value.id === item.after.id)) next[item.category].push(item.after);
+    }
+    if (delta.source?.manualCoreSubjectEntityIds?.includes(change.subjectEntityId) && !snapshot.core.length) next.core = [];
+    subjects.set(change.subjectEntityId, next);
+    snapshots.push(next);
+  }
+  return snapshots;
+}
+
+export async function preserveManualCseDelta(automaticDelta, manualDelta) {
+  if (!manualDelta?.source?.manualSubjectEntityIds?.length) return automaticDelta;
+  const changes = manualDeltaChanges(manualDelta);
+  const subjects = new Map(automaticDelta.subjectSnapshots.map(snapshot => [snapshot.subjectEntityId, snapshot]));
+  applyManualDeltaChanges(subjects, manualDelta, changes);
+  const subjectSnapshots = [...subjects.values()].map(subject => ({ ...subject,
+    changeSummary: subject.changeSummary ?? [], coreChallenges: subject.coreChallenges ?? [] }));
+  const ids = new Set(manualDelta.source.manualSubjectEntityIds);
+  const fixedChanges = [...(automaticDelta.fixedChanges ?? []).filter(subject => !ids.has(subject.subjectEntityId)), ...changes.filter(subject => subject.items.length)];
+  const noMaterialChange = false;
+  const fingerprint = `sha256:${await sha256(JSON.stringify([automaticDelta.floorId, automaticDelta.floorMemoryId, subjectSnapshots, noMaterialChange, { fixedChanges }]))}`;
+  return validateStateDeltaRecord({ ...automaticDelta, subjectSnapshots, fixedChanges, noMaterialChange, fingerprint,
+    source: { ...automaticDelta.source, manualSubjectEntityIds: [...ids],
+      ...(manualDelta.source.manualCoreSubjectEntityIds ? { manualCoreSubjectEntityIds: manualDelta.source.manualCoreSubjectEntityIds } : {}) } }, { expectedChatId: automaticDelta.chatId });
+}
+
+export function projectCseDeltasForSources({ floors = [], stateDeltas = [], confirmedFloorIds }) {
+  const subjects = new Map(), projected = [];
+  for (const delta of filterReachableDeltas({ floors, stateDeltas })) {
+    if (confirmedFloorIds.has(delta.floorId)) {
+      for (const snapshot of delta.subjectSnapshots) applyDeltaSnapshot(subjects, delta, snapshot);
+      projected.push(delta);
+      continue;
+    }
+    const changes = manualDeltaChanges(delta);
+    const snapshots = applyManualDeltaChanges(subjects, delta, changes);
+    if (snapshots.length) projected.push({ ...delta, subjectSnapshots: snapshots, fixedChanges: changes.filter(subject => subject.items.length) });
+  }
+  return projected;
 }
 
 export async function replayCurrentState({ chatId, narrativeGeneration, baselineId, floors = [], floorMemories = [], stateDeltas = [], now, id = null, previousId = null }) {

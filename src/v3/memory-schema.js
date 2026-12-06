@@ -130,7 +130,8 @@ export function validateFloorMemory(input, { expectedChatId } = {}) {
   if (hasSourceSnapshot) text(value.sourceCanonicalContent, 'V3_FLOORMEMORY_INVALID', 'sourceCanonicalContent', { max: 2000000 });
   if (hasSourceUserInputSnapshot) validateUserInputSnapshot(value.sourceUserInputSnapshot);
   if (hasSourceRawFingerprint && (typeof value.sourceRawFingerprint !== 'string' || !HASH.test(value.sourceRawFingerprint))) fail('V3_FLOORMEMORY_INVALID', 'sourceRawFingerprint');
-  if (hasSourceStoryClockSignature && (typeof value.sourceStoryClockSignature !== 'string' || value.sourceStoryClockSignature.length > 500)) fail('V3_FLOORMEMORY_INVALID', 'sourceStoryClockSignature');
+  // 内部签名包含原始时间标记或参考文本，长度随合法来源增长，比较时须保留原值。
+  if (hasSourceStoryClockSignature && typeof value.sourceStoryClockSignature !== 'string') fail('V3_FLOORMEMORY_INVALID', 'sourceStoryClockSignature');
   const validateLocationReference = (reference, path) => {
     if (reference === null) return null;
     const items = boundedArray(reference, 'V3_FLOORMEMORY_INVALID', path, 8);
@@ -156,7 +157,7 @@ export function validateFloorMemory(input, { expectedChatId } = {}) {
       text(snapshot.canonicalContent, 'V3_FLOORMEMORY_INVALID', `${path}.canonicalContent`, { max: 200000 });
       validateUserInputSnapshot(snapshot.sourceUserInputSnapshot);
       if (typeof snapshot.rawFingerprint !== 'string' || !HASH.test(snapshot.rawFingerprint)) fail('V3_FLOORMEMORY_INVALID', `${path}.rawFingerprint`);
-      if (typeof snapshot.storyClockSignature !== 'string' || snapshot.storyClockSignature.length > 500) fail('V3_FLOORMEMORY_INVALID', `${path}.storyClockSignature`);
+      if (typeof snapshot.storyClockSignature !== 'string') fail('V3_FLOORMEMORY_INVALID', `${path}.storyClockSignature`);
       if (hasLocationReference) snapshot.locationReference = validateLocationReference(snapshot.locationReference, `${path}.locationReference`);
     });
   } else if (sourceFloorIds.length > 1) fail('V3_FLOORMEMORY_INVALID', 'sourceFloorSnapshots');
@@ -199,16 +200,18 @@ export function validateFloorMemory(input, { expectedChatId } = {}) {
     const parentBySource = new Map();
     for (const [index, item] of containments.entries()) {
       const path = `spatialFacts.containments[${index}]`;
-      exact(item, ['itemId', 'placeEntityId', 'parentEntityId', 'evidenceRefs'], 'V3_FLOORMEMORY_INVALID', path);
+      exact(item, ['itemId', 'placeEntityId', 'parentEntityId', 'evidenceRefs',...(Object.hasOwn(item,'identityChange')?['identityChange']:[]),...(Object.hasOwn(item,'replacesItemIds')?['replacesItemIds']:[])], 'V3_FLOORMEMORY_INVALID', path);
+      if(Object.hasOwn(item,'identityChange')&&item.identityChange!=='ownershipChanged')fail('V3_FLOORMEMORY_INVALID',`${path}.identityChange`);
+      if(Object.hasOwn(item,'replacesItemIds')&&(item.identityChange!=='ownershipChanged'||!Array.isArray(item.replacesItemIds)||item.replacesItemIds.some(value=>!isUuid(value)||value===item.itemId)||new Set(item.replacesItemIds).size!==item.replacesItemIds.length))fail('V3_FLOORMEMORY_INVALID',`${path}.replacesItemIds`);
       uuid(item.itemId, 'V3_FLOORMEMORY_INVALID', `${path}.itemId`);
       const placeId = uuid(item.placeEntityId, 'V3_FLOORMEMORY_INVALID', `${path}.placeEntityId`);
-      const parentId = uuid(item.parentEntityId, 'V3_FLOORMEMORY_INVALID', `${path}.parentEntityId`);
+      const parentId = item.parentEntityId===null&&item.identityChange==='ownershipChanged'?null:uuid(item.parentEntityId, 'V3_FLOORMEMORY_INVALID', `${path}.parentEntityId`);
       if (placeId === parentId) fail('V3_FLOORMEMORY_INVALID', `${path}.parentEntityId`);
       const refs = evidenceList(item.evidenceRefs, sourceFloorIds, `${path}.evidenceRefs`, { required: true });
       for (const sourceFloorId of new Set(refs.map(ref => ref.floorId))) {
         const parents = parentBySource.get(sourceFloorId) ?? new Map();
         const priorParent = parents.get(placeId);
-        if (priorParent && priorParent !== parentId) fail('V3_FLOORMEMORY_INVALID', `${path}.parentEntityId`);
+        if (parents.has(placeId) && priorParent !== parentId) fail('V3_FLOORMEMORY_INVALID', `${path}.parentEntityId`);
         parents.set(placeId, parentId); parentBySource.set(sourceFloorId, parents);
       }
     }
@@ -351,9 +354,10 @@ export function validateEntityRecord(input, { expectedChatId } = {}) {
   const value = clone(input);
   const hasIdentityBrief = Object.hasOwn(value, 'identityBrief');
   const hasIdentityBriefSource = Object.hasOwn(value, 'identityBriefSource');
-  exact(value, ['schemaVersion', 'recordType', 'id', 'chatId', 'narrativeGeneration', 'entityType', 'displayName', 'aliases', 'specialRole', 'firstSeenFloorId', 'lastSeenFloorId', 'status', 'mergedIntoEntityId', 'mergeEvidenceRefs', 'baselineClaimIds', ...(hasIdentityBrief ? ['identityBrief'] : []), ...(hasIdentityBriefSource ? ['identityBriefSource'] : []), 'createdAt', 'updatedAt', 'recordStatus', 'supersedes'], 'V3_ENTITY_INVALID');
+  exact(value, ['schemaVersion', 'recordType', 'id', 'chatId', 'narrativeGeneration', 'entityType', 'displayName', 'aliases', 'specialRole', 'firstSeenFloorId', 'lastSeenFloorId', 'status', 'mergedIntoEntityId', 'mergeEvidenceRefs', 'baselineClaimIds', ...(hasIdentityBrief ? ['identityBrief'] : []), ...(hasIdentityBriefSource ? ['identityBriefSource'] : []), ...(Object.hasOwn(value, 'nameKind') ? ['nameKind'] : []), 'createdAt', 'updatedAt', 'recordStatus', 'supersedes'], 'V3_ENTITY_INVALID');
   common(value, 'entity', expectedChatId);
   enumValue(value.entityType, [...ENTITY_TYPES], 'V3_ENTITY_INVALID', 'entityType'); text(value.displayName, 'V3_ENTITY_INVALID', 'displayName', { max: 500 }); enumValue(value.specialRole, ['char', 'user', 'none'], 'V3_ENTITY_INVALID', 'specialRole');
+  if (Object.hasOwn(value, 'nameKind')) enumValue(value.nameKind, ['temporary', 'stable', 'named'], 'V3_ENTITY_INVALID', 'nameKind');
   if (hasIdentityBrief) text(value.identityBrief, 'V3_ENTITY_INVALID', 'identityBrief', { max: 400 });
   if (hasIdentityBriefSource) {
     validateIdentityBriefSource(value.identityBriefSource);
@@ -519,7 +523,7 @@ export async function validateMemoryGraph({ root = null, checkpoint, run = null,
       for (const item of memory.spatialFacts.features ?? []) if (entitiesById.get(item.placeEntityId)?.entityType !== 'place') fail('V3_MEMORY_GRAPH_ENTITY_TYPE_INVALID');
       for (const item of memory.spatialFacts.relations ?? []) for (const id of [item.placeEntityId, ...item.referencePlaceEntityIds]) if (entitiesById.get(id)?.entityType !== 'place') fail('V3_MEMORY_GRAPH_ENTITY_TYPE_INVALID');
       for (const item of memory.spatialFacts.containments) {
-        if (entitiesById.get(item.placeEntityId)?.entityType !== 'place' || entitiesById.get(item.parentEntityId)?.entityType !== 'place') fail('V3_MEMORY_GRAPH_ENTITY_TYPE_INVALID');
+        if (entitiesById.get(item.placeEntityId)?.entityType !== 'place' || item.parentEntityId!==null&&entitiesById.get(item.parentEntityId)?.entityType !== 'place') fail('V3_MEMORY_GRAPH_ENTITY_TYPE_INVALID');
       }
       for (const item of memory.spatialFacts.positions) {
         if (!['person', 'group'].includes(entitiesById.get(item.subjectEntityId)?.entityType)

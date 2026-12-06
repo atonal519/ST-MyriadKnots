@@ -1,9 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { classifyStorageRecords, createStorageManagement, STORAGE_AUTO_BYTE_THRESHOLD, STORAGE_AUTO_RECORD_THRESHOLD } from '../src/storage-management.js';
+import { classifyStorageRecords, createStorageManagement, createTauriTrashGcProgressStore, STORAGE_AUTO_BYTE_THRESHOLD, STORAGE_AUTO_RECORD_THRESHOLD } from '../src/storage-management.js';
 import { createFoundationStore } from '../src/v3/foundation-store.js';
 import { buildFoundationIndexes } from '../src/v3/foundation-runtime.js';
+import { createSettingsStore } from '../src/settings.js';
+import { createV3MemoryRuntime } from '../src/v3/memory-runtime.js';
+import { scanAssistantCandidates } from '../src/v3/foundation-domain.js';
 
 const CHAT = '123e4567-e89b-42d3-a456-426614174000';
 const HOST = 'host-chat';
@@ -85,9 +88,15 @@ function recordsWithOld(oldCount = 3) {
 function fixture({ oldCount = 3, busy = false, rootChanged = false, rootChatId = CHAT, removeHook = null, warmCache = false,
   cacheRootChanged = false, scanFailure = null, stableCount = 10, autoEnabled = false, vectorRuntime = null,
   trashGcSupport = undefined, pluginEnabled = true, trashGcCompletedAt = '', trashGcPages = null, streamRecords = false,
-  extraRecords = [], reachableOverride = null, rootHeadCheckpointId = null } = {}) {
-  let items = [...recordsWithOld(oldCount), ...extraRecords], memoryState = { chatId: CHAT, stableCount }, isBusy = busy;
+  extraRecords = [], reachableOverride = null, rootHeadCheckpointId = null, settingsStore = null, memoryRuntimeOverride = null,
+  trashGcProgressStore = null, foregroundBusy = false } = {}) {
+  let items = [...recordsWithOld(oldCount), ...extraRecords], memoryState = { chatId: CHAT, stableCount, memorySnapshotStatus: 'ready', memorySyncStatus: 'idle' }, isBusy = busy;
   const removes = [], ordinaryRemoves = [], listeners = new Set(), sessionCalls = [];
+  const trashGcRequests = [], foregroundListeners = new Set();
+  let foreground = foregroundBusy;
+  const foregroundActivity = {
+    subscribeActivity(listener) { foregroundListeners.add(listener); return () => foregroundListeners.delete(listener); },
+  };
   let listCalls = 0, rootReads = 0, fullReads = 0, listFailure = null, rootReadFailure = null, maintenanceRootFailure = null;
   let streamedRecords = 0;
   let cacheRootMismatch = cacheRootChanged;
@@ -105,8 +114,8 @@ function fixture({ oldCount = 3, busy = false, rootChanged = false, rootChatId =
     async prepare() { sessionCalls.push('prepare'); sessionState = { status: 'ready', identity }; return sessionState; },
     getState: () => sessionState,
   };
-  const settingsValue = { storageAutoCleanupEnabled: autoEnabled, storageAutoCleanupProgress: autoEnabled ? { [CHAT]: stableCount - 10 } : {}, storageTrashGcLastCompletedAt: trashGcCompletedAt };
-  const settings = { get: () => settingsValue, update(patch) { Object.assign(settingsValue, structuredClone(patch)); } };
+  const settingsValue = settingsStore?.get() ?? { storageAutoCleanupEnabled: autoEnabled, storageAutoCleanupProgress: autoEnabled ? { [CHAT]: stableCount - 10 } : {}, storageTrashGcLastCompletedAt: trashGcCompletedAt };
+  const settings = settingsStore ?? { get: () => settingsValue, update(patch) { Object.assign(settingsValue, structuredClone(patch)); } };
   let trashHealthCalls = 0, trashCollectCalls = 0, trashPageIndex = 0, trashGcOnCall = null;
   const client = {
     async list() { listCalls += 1; if (listFailure) { const failure = listFailure; listFailure = null; throw failure; } return structuredClone(items); },
@@ -136,9 +145,10 @@ function fixture({ oldCount = 3, busy = false, rootChanged = false, rootChatId =
         if (trashGcSupport === '500') throw Object.assign(new Error('temporary health failure'), { status: 500 });
         return { capabilities: { trashGc: trashGcSupport } };
       },
-      async collectExpiredTrash() {
+      async collectExpiredTrash(_namespace, request) {
         trashCollectCalls += 1;
-        trashGcOnCall?.(trashCollectCalls);
+        trashGcRequests.push(structuredClone(request));
+        await trashGcOnCall?.(trashCollectCalls);
         if (trashGcPages) return structuredClone(trashGcPages[Math.min(trashPageIndex++, trashGcPages.length - 1)]);
         return { scanned: 0, deleted: 0, failed: 0, complete: true };
       },
@@ -168,18 +178,23 @@ function fixture({ oldCount = 3, busy = false, rootChanged = false, rootChatId =
   let enabled = pluginEnabled;
   const hostAdapter = { snapshot: () => ({ chatId: HOST, context: { chatMetadata: { qianqianjie: { chatId: CHAT } } } }) };
   const manager = createStorageManagement({
-    client, store, settings, memoryRuntime, foundationRuntime: { getReachable: () => warmCache ? reachable() : null },
+    client, store, settings, memoryRuntime: memoryRuntimeOverride ?? memoryRuntime, foundationRuntime: { getReachable: () => warmCache ? reachable() : null },
     vectorRuntime,
     session,
     hostAdapter,
     isBusy: () => isBusy,
     isEnabled: () => enabled,
+    activitySources: [foregroundActivity],
+    isTrashGcForegroundBusy: () => foreground,
+    trashGcProgressStore,
     logger: { warn() {} },
   });
   return {
     manager, removes, ordinaryRemoves, settingsValue, session, sessionCalls, store, client, hostAdapter,
     counts: () => ({ listCalls, rootReads, fullReads, streamedRecords }),
     trashGcCalls: () => ({ health: trashHealthCalls, collect: trashCollectCalls }),
+    trashGcRequests,
+    setForegroundBusy(value) { foreground = value; for (const listener of foregroundListeners) listener(); },
     failNextScan(error) { pendingScanFailure = error; },
     failNextList(error) { listFailure = error; },
     failNextRootRead(error) { rootReadFailure = error; },
@@ -190,6 +205,7 @@ function fixture({ oldCount = 3, busy = false, rootChanged = false, rootChatId =
     setPluginEnabled(value) { enabled = value; },
     setTrashGcOnCall(callback) { trashGcOnCall = callback; },
     setStableCount(value) { memoryState = { ...memoryState, stableCount: value }; for (const listener of listeners) listener(memoryState); },
+    setMemoryActivity(patch) { memoryState = { ...memoryState, ...patch }; for (const listener of listeners) listener(memoryState); },
     records: () => items,
 };
 }
@@ -394,6 +410,191 @@ test('存储忙碌时到期维护让出，既有activity恢复后继续', async 
   assert.equal(f.manager.getState().trashGc.deleted, 3);
   f.manager.dispose();
 });
+
+function createNativeProgressFixture(value = null) {
+  const writes = [], reads = [], locks = [];
+  let lockTail = Promise.resolve(), beforeSave = null;
+  const globalRef = {
+    __TAURITAVERN__: { api: { extension: { store: {
+      async tryGetJson(options) {
+        reads.push(options);
+        return value ? { found: true, value: structuredClone(value) } : { found: false };
+      },
+      async setJson(options) {
+        await beforeSave?.(options.value);
+        value = structuredClone(options.value);
+        writes.push(structuredClone(options));
+      },
+    } } } },
+    navigator: { locks: { request(name, task) {
+      locks.push(name);
+      const pending = lockTail.then(task);
+      lockTail = pending.catch(() => {});
+      return pending;
+    } } },
+  };
+  return { adapter: () => createTauriTrashGcProgressStore({ globalRef }), writes, reads, locks,
+    readValue: () => structuredClone(value), setBeforeSave(task) { beforeSave = task; } };
+}
+
+function gate() {
+  let release;
+  const promise = new Promise(resolve => { release = resolve; });
+  return { promise, release };
+}
+
+const TT_TRASH_AFTER_FIRST = { table: 'table-a', key: 'key-032' };
+const TT_TRASH_FIRST = { scanned: 32, deleted: 1, failed: 0, complete: false, nextCursor: TT_TRASH_AFTER_FIRST };
+const TT_TRASH_LAST = { scanned: 8, deleted: 2, failed: 0, complete: true, nextCursor: null };
+
+test('TT 前台占用初次及页间让行，已确认页存档，回收站活动不阻塞 Studio', async () => {
+  const tt = createNativeProgressFixture(), page = gate(), save = gate();
+  const f = fixture({ trashGcSupport: true, trashGcPages: [TT_TRASH_FIRST, TT_TRASH_LAST],
+    trashGcProgressStore: tt.adapter(), foregroundBusy: true });
+  tt.setBeforeSave(progress => progress.progress ? save.promise : undefined);
+  f.setTrashGcOnCall(call => call === 1 ? page.promise : undefined);
+  try {
+    await tick();
+    assert.deepEqual(f.trashGcCalls(), { health: 0, collect: 0 });
+    assert.equal(f.manager.getState().trashGc.status, 'pending');
+    assert.equal(f.manager.getActivityState().busy, false);
+
+    f.setForegroundBusy(false);
+    await tick();
+    assert.deepEqual(f.manager.getActivityState(), { busy: true, phase: 'trashGc', scanned: 0, deleted: 0 });
+    assert.equal(f.manager.hasStudioBlockingActivity(), false);
+    assert.equal(f.trashGcRequests[0].cursor, null);
+    assert.match(f.trashGcRequests[0].scanId, /^[\da-f-]{36}$/i);
+
+    f.setForegroundBusy(true);
+    page.release();
+    await tick();
+    assert.equal(tt.writes.length, 0);
+    assert.equal(f.trashGcCalls().collect, 1);
+    assert.equal(f.manager.getActivityState().busy, true);
+    save.release();
+    await tick();
+    const stored = tt.readValue();
+    assert.deepEqual(stored.progress.cursor, TT_TRASH_AFTER_FIRST);
+    assert.equal(stored.progress.scanned, 32);
+    assert.equal(f.manager.getState().trashGc.status, 'pending');
+    assert.deepEqual(f.manager.getActivityState(), { busy: false, phase: null });
+
+    f.setForegroundBusy(false);
+    await tick();
+    assert.deepEqual(f.trashGcRequests[1], { limit: 32, cursor: TT_TRASH_AFTER_FIRST, scanId: stored.progress.scanId });
+    assert.equal(f.manager.getState().trashGc.status, 'completed');
+    assert.equal(f.manager.getState().trashGc.scanned, 40);
+    assert.equal(f.manager.getState().trashGc.deleted, 3);
+    assert.equal(tt.readValue().progress, null);
+    assert.equal(tt.writes.length, 2);
+  } finally { page.release(); save.release(); f.manager.dispose(); }
+});
+
+test('TT 锁内完成在途页，重建管理器从存档续扫，完成记录阻止下次重复扫描', async () => {
+  const tt = createNativeProgressFixture(), page = gate();
+  const first = fixture({ trashGcSupport: true, trashGcPages: [TT_TRASH_FIRST], trashGcProgressStore: tt.adapter() });
+  first.setTrashGcOnCall(() => page.promise);
+  let second, third;
+  try {
+    await tick();
+    assert.equal(first.trashGcCalls().collect, 1);
+    first.manager.dispose();
+    second = fixture({ trashGcSupport: true, trashGcPages: [TT_TRASH_LAST], trashGcProgressStore: tt.adapter() });
+    await tick();
+    assert.equal(tt.locks.length, 2);
+    assert.equal(tt.locks[0], tt.locks[1]);
+    assert.equal(second.manager.getActivityState().busy, false);
+    assert.equal(second.trashGcCalls().collect, 0);
+
+    page.release();
+    await tick();
+    assert.equal(first.trashGcCalls().collect, 1);
+    assert.equal(first.manager.getState().trashGc.status, 'pending');
+    assert.deepEqual(second.trashGcRequests, [{ limit: 32, cursor: TT_TRASH_AFTER_FIRST, scanId: first.trashGcRequests[0].scanId }]);
+    assert.equal(second.manager.getState().trashGc.scanned, 40);
+    assert.equal(second.manager.getState().trashGc.status, 'completed');
+    assert.equal(tt.writes.length, 2);
+    assert.equal(tt.writes[0].namespace, 'qqj-trash-gc-maintenance-v1');
+    assert.equal(tt.writes[0].key, tt.writes[1].key);
+    assert.equal(tt.writes[0].table, tt.writes[1].table);
+    assert.ok(Buffer.byteLength(JSON.stringify(tt.writes[0].value)) < 512);
+    assert.deepEqual(tt.readValue(), { version: 1, completedAt: Date.parse(second.settingsValue.storageTrashGcLastCompletedAt), progress: null });
+
+    third = fixture({ trashGcSupport: true, trashGcProgressStore: tt.adapter() });
+    await tick();
+    third.setStableCount(11);
+    await tick();
+    assert.deepEqual(third.trashGcCalls(), { health: 0, collect: 0 });
+    assert.equal(tt.writes.length, 2);
+    assert.equal(tt.reads.length, 3);
+  } finally { page.release(); first.manager.dispose(); second?.manager.dispose(); third?.manager.dispose(); }
+});
+
+test('TT 更新旧设置完成时间并移除过期断点，非法 TT 游标从头开始', async t => {
+  const before = Date.now() - 1000, prior = '0a30a621-e28c-47a1-8b43-69a4086286b7';
+  const progress = { startedAt: before - 1, scanId: prior, cursor: TT_TRASH_AFTER_FIRST, scanned: 32, deleted: 1, failed: 0 };
+  await t.test('旧设置较新，跳过本次并原子清除落后的断点', async () => {
+    const tt = createNativeProgressFixture({ version: 1, completedAt: 0, progress });
+    const f = fixture({ trashGcSupport: true, trashGcProgressStore: tt.adapter(), trashGcCompletedAt: new Date(before).toISOString() });
+    try {
+      await tick();
+      assert.deepEqual(f.trashGcCalls(), { health: 0, collect: 0 });
+      assert.deepEqual(tt.readValue(), { version: 1, completedAt: before, progress: null });
+      assert.equal(tt.writes.length, 1);
+      f.setStableCount(11);
+      await tick();
+      assert.equal(tt.writes.length, 1);
+      assert.equal(tt.reads.length, 1);
+    } finally { f.manager.dispose(); }
+  });
+  await t.test('完成时间与断点相同仍以成功完成为准', async () => {
+    const tt = createNativeProgressFixture({ version: 1, completedAt: progress.startedAt, progress });
+    const f = fixture({ trashGcSupport: true, trashGcProgressStore: tt.adapter() });
+    try {
+      await tick();
+      assert.deepEqual(f.trashGcCalls(), { health: 0, collect: 0 });
+      assert.equal(tt.readValue().progress, null);
+    } finally { f.manager.dispose(); }
+  });
+  await t.test('路径片段损坏时用新扫描而非反复请求无效页', async () => {
+    const tt = createNativeProgressFixture({ version: 1, completedAt: 0,
+      progress: { ...progress, cursor: { table: 'table-a', key: '..' } } });
+    const f = fixture({ trashGcSupport: true, trashGcPages: [TT_TRASH_LAST], trashGcProgressStore: tt.adapter() });
+    try {
+      await tick();
+      assert.equal(f.trashGcRequests[0].cursor, null);
+      assert.notEqual(f.trashGcRequests[0].scanId, prior);
+      assert.equal(f.manager.getState().trashGc.scanned, 8);
+      assert.equal(tt.readValue().progress, null);
+    } finally { f.manager.dispose(); }
+  });
+});
+
+test('TT 回收站页存档失败时仅保留最后存档游标，手动重试从该页续扫', async () => {
+  const tt = createNativeProgressFixture(), error = new Error('store unavailable');
+  const secondPage = { ...TT_TRASH_FIRST, nextCursor: { table: 'table-a', key: 'key-064' } };
+  const f = fixture({ trashGcSupport: true, trashGcPages: [TT_TRASH_FIRST, secondPage, secondPage, TT_TRASH_LAST],
+    trashGcProgressStore: tt.adapter() });
+  tt.setBeforeSave(value => { if (value.progress?.scanned === 64) throw error; });
+  try {
+    await tick();
+    assert.equal(f.manager.getState().trashGc.status, 'error');
+    assert.equal(f.manager.getState().trashGc.error, error);
+    assert.equal(f.manager.getActivityState().busy, false);
+    assert.deepEqual(tt.readValue().progress.cursor, TT_TRASH_AFTER_FIRST);
+    assert.equal(tt.writes.length, 1);
+
+    tt.setBeforeSave(null);
+    const result = await f.manager.collectExpiredTrash();
+    assert.equal(result.status, 'completed');
+    assert.equal(result.scanned, 72);
+    assert.deepEqual(f.trashGcRequests[1], f.trashGcRequests[2]);
+    assert.equal(tt.writes.length, 3);
+    assert.equal(tt.readValue().progress, null);
+  } finally { f.manager.dispose(); }
+});
+
 function waitForOperationSettled(manager, timeoutMs = 5000) {
   return new Promise(resolve => {
     let sawOperation = false, idleNotifications = 0, timer = null;
@@ -655,12 +856,101 @@ test('旧后端对永久路径全量 404 时零删除并明确要求更新白鳥
   assert.equal(result.convergedCount, 0);
   assert.equal(result.remainingCount, 3);
   assert.equal(result.error.code, 'QQJ_STORAGE_PERMANENT_DELETE_UNAVAILABLE');
-  assert.match(result.error.message, /永久清理需要更新白鳥后端/u);
+  assert.match(result.error.message, /未确认永久删除.*刷新统计/u);
   assert.equal(legacy.removes.length, 3);
   assert.deepEqual(legacy.ordinaryRemoves, []);
 });
 
-test('自动清理默认关闭；显式开启后每新增10个稳定楼检查，忙碌顺延且达到100条才删', async () => {
+test('真实memory启动0→513不覆盖已确认基线，也不额外整档扫描', async () => {
+  const chat = [];
+  for (let seq = 1; seq <= 513; seq += 1) chat.push(
+    { is_user: false, is_system: false, mes: `记录第${seq}楼。` },
+    { is_user: true, is_system: false, mes: `继续第${seq}楼。` });
+  const candidates = await scanAssistantCandidates(chat, { chatId: CHAT });
+  const source = { ...reachable(), baseline: null, run: null, entities: [], floorMemories: [], stateDeltas: [], currentStates: [], indexes: [],
+    floors: candidates.map((candidate, index) => ({ ...validData('floor', oldId(index + 1)), assistantSeq: index + 1,
+      hostLocator: candidate.hostLocator, content: { ...validData('floor', FLOOR).content,
+        rawFingerprint: candidate.rawFingerprint, canonicalFingerprint: candidate.canonicalFingerprint,
+        canonicalContent: candidate.canonicalContent, sanitizerFingerprint: candidate.sanitizerFingerprint } })) };
+  const context = { chatId: HOST, chatMetadata: { qianqianjie: { chatId: CHAT } }, chat };
+  const foundationState = { status: 'ready', foundationStatus: 'ready', chatId: CHAT, inspectedStableCount: 513 };
+  const foundation = { getState: () => foundationState, getReachable: () => source, bind() {},
+    async start() { return foundationState; }, async inspect() { return foundationState; },
+    async refreshStatus() { return foundationState; }, async confirmLatest() { return foundationState; }, async setEnabled() { return foundationState; } };
+  const runtime = createV3MemoryRuntime({ foundationRuntime: foundation,
+    store: { async readReachable() { return source; }, async readRecord() { return { status: 'missing' }; },
+      async putRecord() { throw new Error('unexpected memory write'); }, async commitRoot() { throw new Error('unexpected root write'); },
+      recordKey: (_type, id) => id, invalidate() {} },
+    hostAdapter: { snapshot: () => ({ chatId: HOST, context, chat }) },
+    generateAnalysisTask: async () => { throw new Error('unexpected analysis'); },
+    generateUtilityTask: async () => { throw new Error('unexpected extraction'); },
+    isEnabled: () => true, automationSettings: () => ({ enabled: false, batchSize: 1 }), persistAnchors: null, failureStorage: null,
+    logger: { warn() {} },
+  });
+  assert.deepEqual([runtime.getActivityState().memorySnapshotStatus, runtime.getActivityState().memorySyncStatus, runtime.getActivityState().stableCount], ['unavailable', 'idle', 0]);
+  const settingsValue = { storageAutoCleanupEnabled: true, storageAutoCleanupProgress: { [CHAT]: 513 } }, writes = [];
+  const settings = { get: () => settingsValue, update(patch) { writes.push(structuredClone(patch)); Object.assign(settingsValue, structuredClone(patch)); } };
+  const f = fixture({ stableCount: 513, settingsStore: settings, memoryRuntimeOverride: { ...runtime,
+    getState() { throw new Error('automatic checks must use lightweight activity state'); } } });
+  try {
+    await tick();
+    const baselineBeforeLoad = settingsValue.storageAutoCleanupProgress[CHAT];
+    await runtime.start();
+    for (let index = 0; index < 200 && runtime.getActivityState().memorySyncStatus === 'syncing'; index += 1) await tick();
+    await tick();
+    assert.deepEqual([runtime.getActivityState().memorySnapshotStatus, runtime.getActivityState().memorySyncStatus, runtime.getActivityState().stableCount], ['ready', 'idle', 513]);
+    assert.equal(baselineBeforeLoad, 513, '未读记忆的临时0不能覆盖已确认基线');
+    assert.equal(settingsValue.storageAutoCleanupProgress[CHAT], 513);
+    assert.deepEqual(writes, [], '0→513期间不重写基线');
+    assert.deepEqual(f.counts(), { listCalls: 0, rootReads: 0, fullReads: 0, streamedRecords: 0 });
+  } finally { f.manager.dispose(); }
+});
+
+test('自动清理只按已同步楼数记基线；正常十楼、确认减楼及待核健康链保持', async () => {
+  const f = fixture({ stableCount: 513, autoEnabled: true, oldCount: 0 });
+  f.settingsValue.storageAutoCleanupProgress[CHAT] = 513;
+  try {
+    await tick();
+    assert.equal(f.counts().listCalls, 0, '513→513不扫描');
+    for (const state of [
+      { stableCount: 0, memorySnapshotStatus: 'unavailable', memorySyncStatus: 'idle' },
+      { stableCount: 0, memorySnapshotStatus: 'syncing', memorySyncStatus: 'syncing' },
+      { stableCount: 0, memorySnapshotStatus: 'ready', memorySyncStatus: 'syncing' },
+      { stableCount: 523, memorySnapshotStatus: 'ready', memorySyncStatus: 'syncing' },
+    ]) {
+      f.setMemoryActivity(state); await tick();
+      assert.equal(f.settingsValue.storageAutoCleanupProgress[CHAT], 513);
+      assert.equal(f.counts().listCalls, 0);
+    }
+    f.setMemoryActivity({ stableCount: 513, memorySnapshotStatus: 'ready', memorySyncStatus: 'idle' }); await tick();
+    assert.equal(f.counts().listCalls, 0);
+    // A readable review state or a single-floor analysis failure does not invalidate the loaded floor count.
+    f.setMemoryActivity({ stableCount: 523, status: 'needsReview', memorySyncStatus: 'needsReview', lastCseError: { floorId: FLOOR, code: 'SINGLE_FLOOR_FAILED' } });
+    for (let index = 0; index < 200 && f.settingsValue.storageAutoCleanupProgress[CHAT] !== 523; index += 1) await tick();
+    assert.equal(f.settingsValue.storageAutoCleanupProgress[CHAT], 523);
+    assert.equal(f.counts().listCalls, 1, '513→523仅扫描一次');
+    f.setMemoryActivity({ stableCount: 523 }); await tick();
+    assert.equal(f.counts().listCalls, 1, '同节点通知不重复扫描');
+    f.setMemoryActivity({ stableCount: 503, memorySyncStatus: 'idle' }); await tick();
+    assert.equal(f.settingsValue.storageAutoCleanupProgress[CHAT], 503, '同步确认后的真实减楼仍重置基线');
+    assert.equal(f.counts().listCalls, 1);
+  } finally { f.manager.dispose(); }
+});
+
+test('记忆未读时手动存储统计仍运行，不将临时楼数写为自动基线', async () => {
+  const f = fixture({ stableCount: 513, autoEnabled: true });
+  f.settingsValue.storageAutoCleanupProgress[CHAT] = 513;
+  f.setMemoryActivity({ stableCount: 0, memorySnapshotStatus: 'unavailable', memorySyncStatus: 'idle' });
+  try {
+    await f.manager.scan();
+    assert.equal(f.manager.getState().status, 'ready');
+    assert.equal(f.counts().listCalls, 1);
+    assert.equal(f.counts().fullReads, 1);
+    assert.equal(f.settingsValue.storageAutoCleanupProgress[CHAT], 513);
+  } finally { f.manager.dispose(); }
+});
+
+test('已显式关闭的自动清理可开启，每新增10个稳定楼检查，忙碌顺延且达到100条才删', async () => {
   const f = fixture({ oldCount: STORAGE_AUTO_RECORD_THRESHOLD });
   assert.equal(f.manager.getState().autoEnabled, false);
   await f.manager.scan();
@@ -673,6 +963,34 @@ test('自动清理默认关闭；显式开启后每新增10个稳定楼检查，
   assert.equal(f.removes.length, STORAGE_AUTO_RECORD_THRESHOLD);
   assert.equal(f.manager.getState().stats.cleanup.count, 0);
   assert.equal(f.settingsValue.storageAutoCleanupProgress[CHAT], 20);
+});
+
+test('真实设置默认开启后无需手动开关，首见只记基线，新增十楼按原阈值清理；显式关闭不清', async t => {
+  for (const [label, extensionSettings] of [
+    ['新建', {}], ['旧缺字段', { qianqianjie: {} }], ['已关闭', { qianqianjie: { storageAutoCleanupEnabled: false } }],
+  ]) await t.test(label, async () => {
+    const enabled = extensionSettings.qianqianjie?.storageAutoCleanupEnabled !== false;
+    const settings = createSettingsStore({ extensionSettings, save() {} });
+    const f = fixture({ oldCount: STORAGE_AUTO_RECORD_THRESHOLD, stableCount: 50, settingsStore: settings });
+    try {
+      await tick();
+      assert.equal(f.manager.getState().autoEnabled, enabled);
+      assert.equal(f.removes.length, 0, '首见不会立即删除');
+      assert.equal(f.counts().fullReads, 0, '首见不会扫描旧版本');
+      assert.equal(settings.get().storageAutoCleanupProgress[CHAT], enabled ? 50 : undefined);
+      f.setStableCount(59); await tick();
+      assert.equal(f.removes.length, 0);
+      const settled = enabled ? waitForOperationSettled(f.manager) : null;
+      f.setStableCount(60);
+      if (enabled) assert.equal(await settled, true, '等待真实清理及进度保存结束');
+      else await tick();
+      assert.equal(f.removes.length, enabled ? STORAGE_AUTO_RECORD_THRESHOLD : 0);
+      assert.equal(settings.get().storageAutoCleanupProgress[CHAT], enabled ? 60 : undefined);
+      const oldRecords = new Set(Array.from({ length: STORAGE_AUTO_RECORD_THRESHOLD }, (_, index) => `v3-run-${oldId(index)}`));
+      assert.ok(f.removes.every(([recordId]) => oldRecords.has(recordId)), '仅删除无引用旧版本');
+      if (!enabled) assert.equal(f.counts().fullReads, 0);
+    } finally { f.manager.dispose(); }
+  });
 });
 
 test('手动扫描结果只在同稳定楼节点经root复核后供自动决策复用', async () => {

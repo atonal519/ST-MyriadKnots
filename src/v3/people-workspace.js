@@ -1,3 +1,4 @@
+import { capturePrecedingUserInputFromSnapshot, memoriesBySourceFloor, storedSourceUserInput } from './user-input-source.js';
 import { identityBriefFields } from './identity-brief.js';
 import { collectPeopleHistory, compactPeopleHistory, createPeopleEvidenceProjection, peopleMaterialSignature as materialSignature, splitProfileSource, yieldProfileWork } from './people-profile-material.js';
 import { isUuid } from '../host-context.js';
@@ -32,7 +33,7 @@ const PROFILE_FIELD_GUIDE = PEOPLE_PROFILE_FIELDS
   .join('\n');
 
 export const PROFILE_FIXED_CONTRACT = `【固定人物资料合同】
-1. 只处理输入 people 中的目标人物。characterCard 是共享的作者侧角色卡材料，按明确归属提取，不默认把卡名或卡主当作目标。history 提供已记录的有效 summary、目标相关 facts 和 sources 原句，不含整楼全文。事实的 evidence 与 participantEvidence 用 sourceIndex 引用当前楼材料 sources（从1开始）；各自的 evidenceMode、sourceEntityId、supports 和 occurrence 保留原意，转述、内心和推断不等于客观设定。sourceFloor 指真实来源楼；precedingUser 及其 sourceSnapshotIndex 表示该楼前置用户原文。manual 原句保留人工载体及已明确知情人；知情不等于作者或内容主体，不得把原文中他人的设定归给知情目标。缺引用不表示事实无效，不猜未提供的原文。recentFloors 是自动粗扫的清洗原文，注明片段时并非完整楼。sourceEntityNames 将实际引用的来源人或知情人 ID 对应到确定姓名，people.entityId 表明目标身份；未知名不猜。summarySource 保留有效摘要的 user/ai 来源。CSE Core 仍为分析，manual 仅表示人工纠正，不自动成为作者静态设定；priorContext 是过去背景，不覆盖新事实；人物卡、许可世界书、旧档案和人工字段各按其来源判断归属。
+1. 只处理输入 people 中的目标人物。characterCard 是共享的作者侧角色卡材料，按明确归属提取，不默认把卡名或卡主当作目标。history 提供已记录的有效 summary、目标相关 facts、sources 原句及该来源冻结的 precedingUserInput；聚合来源按 precedingUserInputBySourceFloor 分别标注。事实的 evidence 与 participantEvidence 用 sourceIndex 引用当前楼材料 sources（从1开始）；各自的 evidenceMode、sourceEntityId、supports 和 occurrence 保留原意，转述、内心和推断不等于客观设定。sourceFloor 指真实来源楼；precedingUser 及其 sourceSnapshotIndex 表示该楼前置用户原文。manual 原句保留人工载体及已明确知情人；知情不等于作者或内容主体，不得把原文中他人的设定归给知情目标。缺引用不表示事实无效，不猜未提供的原文。AI与对应USER共同作为剧情事实来源，按已发生行动、对白、作者修订或未来写作要求分别理解；recentFloors 是自动粗扫的清洗原文，注明片段时并非完整楼。sourceEntityNames 将实际引用的来源人或知情人 ID 对应到确定姓名，people.entityId 表明目标身份；未知名不猜。summarySource 保留有效摘要的 user/ai 来源。CSE Core 仍为分析，manual 仅表示人工纠正，不自动成为作者静态设定；priorContext 是过去背景，不覆盖新事实；人物卡、许可世界书、旧档案和人工字段各按其来源判断归属。
 2. history.auxiliaryStateSnapshot 是首份有来源的只读变量快照；后续 auxiliaryStateChanges 基于 fromSourceFloor 的快照，changes 按字符串数组 path 定位，value 替换、delete:true 删除，数组整值替换，空 changes 表示当楼无变化。缺少快照/变化字段不表示清空；按 history 原顺序延续，不把缺楼视作变化。变量只作人物整理辅助。它可能同时包含多个人物、不完整或过时信息，不能整份归给目标人物，也不能当作人工字段或权威证据；与正文或用户明确事实冲突时以正文和用户明确事实为准。
 3. 只返回一个 JSON 对象，根对象必须包含 profiles 数组；profiles 每个输入人物恰好一项，且每项内部的 personKey 必须逐字使用输入中的键，不得新增、遗漏或合并人物。合法形状示例：{"profiles":[{"personKey":"person-1","name":"示例姓名"}]}。
 4. 每项除 personKey 外只返回需要新增或纠正的字段。existingProfile 是待核旧 AI 资料，不是权威；结合本次证据纠错、补齐和整合，未覆盖字段省略并保留，不因缺少整楼原文而删除旧细节。材料明确否定旧值时可替换，明确应删除且没有替代值时返回空值。完整整理中，非人工 aliases 必须返回经本次全部材料核对的稳定别名全集；旧 aliases 仅为待核候选，不照单保留临时叫法，无稳定别名返回 []。自动粗扫的 aliases 只返回新发现的稳定称谓，空字符串或空数组表示无更新。文本字段最多 20000 字符；aliases 可返回字符串或字符串数组，数组每项最多 500 字符、合并后最多 20000 字符。不要返回 null、对象或其他错误类型。
@@ -321,11 +322,18 @@ function activePersonEntities(reachable, workspace) {
 }
 function candidateProjection(reachable, memoryState, workspace) {
   const projection = identityProjection(workspace);
-  const counts = new Map();
+  const appearances = new Map();
   for (const memory of reachable?.floorMemories ?? []) {
     if (memory.recordStatus !== 'active') continue;
-    const seen = new Set((memory.participants ?? []).map(participant => resolveIdentityEntityId(participant.entityId, projection)));
-    for (const entityId of seen) if (!isIdentityDeleted(entityId, projection)) counts.set(entityId, (counts.get(entityId) ?? 0) + 1);
+    for (const participant of memory.participants ?? []) {
+      const entityId = resolveIdentityEntityId(participant.entityId, projection);
+      if (isIdentityDeleted(entityId, projection)) continue;
+      const floors = appearances.get(entityId) ?? new Set();
+      const evidenceFloors = (participant.evidenceRefs ?? []).map(ref => ref.floorId).filter(Boolean);
+      // Aggregated summaries count only this person's own evidence, never every source in the batch.
+      for (const floorId of evidenceFloors.length ? evidenceFloors : (memory.sourceFloorIds?.length > 1 ? [] : [memory.floorId])) if (floorId) floors.add(floorId);
+      appearances.set(entityId, floors);
+    }
   }
   const cseById = new Map();
   for (const subject of memoryState?.cseSubjects ?? []) {
@@ -346,20 +354,28 @@ function candidateProjection(reachable, memoryState, workspace) {
     const entity = entry.entity;
     const cse = cseById.get(entity.id);
     const sourcedCse = [...(cse?.core ?? []), ...(cse?.adaptive ?? []), ...(cse?.situational ?? [])].some(item => item.sourceFloorId || item.origin === 'delta');
-    return Boolean(entity.firstSeenFloorId || counts.get(entity.id) || sourcedCse);
+    return Boolean(entity.firstSeenFloorId || appearances.has(entity.id) || sourcedCse);
   }).map(entry => {
     const entity = entry.entity;
     const storedProfile = workspace?.profilesByEntityId?.[entity.id] ?? null;
-    const profile = storedProfile ? Object.freeze({ ...storedProfile, ...profileWithMacros(storedProfile, macros) }) : null;
+    const projectedProfile = storedProfile ? { ...storedProfile, ...profileWithMacros(storedProfile, macros) } : null;
+    if (projectedProfile && !storedProfile.manualFields?.includes('name')
+      && projectedProfile.name === macroText(entry.originalDisplayName ?? entity.displayName, macros)) {
+      projectedProfile.name = macroText(entry.displayName, macros);
+    }
+    const profile = projectedProfile ? Object.freeze(projectedProfile) : null;
     const cse = cseById.get(entity.id) ?? null;
-    const appearanceCount = counts.get(entity.id) ?? 0;
+    const appearanceFloors = new Set(appearances.get(entity.id) ?? []);
+    for (const item of [...(cse?.core ?? []), ...(cse?.adaptive ?? []), ...(cse?.situational ?? [])]) if (item.sourceFloorId) appearanceFloors.add(item.sourceFloorId);
+    const appearanceCount = appearances.get(entity.id)?.size ?? 0;
     return Object.freeze({
-      entityId: entity.id, displayName: profile?.name || macroText(entity.displayName, macros),
+      entityId: entity.id, displayName: macroText(entry.displayName, macros),
       entityDisplayName: macroText(entry.originalDisplayName ?? entity.displayName, macros), aliases: Object.freeze(entry.aliases.map(alias => macroText(alias, macros)).filter(Boolean)),
       ...identityBriefFields(entry),
-      specialRole: entity.specialRole, selected: selected.has(entity.id), profiled: Boolean(profile), profile, avatar: workspace?.avatarsByEntityId?.[entity.id] ?? null,
+      ...(entry.nameKind ? { nameKind: entry.nameKind } : {}),
+      specialRole: entity.specialRole, mainCharacter: resolveIdentityEntityId(reachable?.baseline?.characterCard?.entityId, projection) === entity.id, selected: selected.has(entity.id), profiled: Boolean(profile), profile, avatar: workspace?.avatarsByEntityId?.[entity.id] ?? null,
       ...(workspace?.avatarSourcesByEntityId?.[entity.id] ? { avatarSource: workspace.avatarSourcesByEntityId[entity.id] } : {}),
-      appearanceCount, cse,
+      appearanceCount, evidenceFloorCount: appearanceFloors.size, cse,
     });
   }).sort((left, right) => Number(right.selected) - Number(left.selected)
     || right.appearanceCount - left.appearanceCount || left.displayName.localeCompare(right.displayName, 'zh-Hans-CN')));
@@ -459,6 +475,9 @@ function* targetHistoryEntries(reachable, entityId, macros, projection = {}, onE
     yield Object.freeze({
       sourceFloor: floorSequence.get(memory.floorId) ?? (Number.isSafeInteger(memory.assistantSeq) ? memory.assistantSeq : index + 1),
       ...(summary ? { summary, summarySource: memory.summary?.effectiveSource } : {}),
+      ...(memory.sourceFloorSnapshots?.length > 1 ? { precedingUserInputBySourceFloor: memory.sourceFloorSnapshots.filter(source => floorSequence.has(source.floorId) && source.sourceUserInputSnapshot)
+        .map(source => ({ sourceFloor: floorSequence.get(source.floorId), precedingUserInput: source.sourceUserInputSnapshot })) }
+        : floorSequence.has(memory.floorId) && storedSourceUserInput(memory) ? { precedingUserInput: storedSourceUserInput(memory) } : {}),
       ...(Object.keys(facts).length ? { facts: Object.freeze(facts) } : {}),
       ...(references.sources.length ? { sources: Object.freeze(references.sources) } : {}),
       ...(participantEvidence.length ? { participantEvidence } : {}),
@@ -531,6 +550,21 @@ async function longProfileBatches(request, maximumCharacters = PEOPLE_PROFILE_IN
   return Object.freeze(batches.map((batch, index) => Object.freeze({ ...batch, overallIndex: index + 1, overallTotal: batches.length })));
 }
 
+async function firstProfileRequests(request) {
+  if (request.people.length === 1) return [await completeProfileRequest(request)];
+  const groups = [];
+  let people = [];
+  for (const person of request.people) {
+    const proposed = [...people, person];
+    // The existing full per-person plan stays one request even when its material is long.
+    if (people.length && (JSON.stringify({ ...request, people: proposed }).length > PEOPLE_PROFILE_INPUT_CHAR_BUDGET || 500 + proposed.length * 6000 > 30000)) {
+      groups.push({ ...request, people }); people = [person];
+    } else people = proposed;
+  }
+  if (people.length) groups.push({ ...request, people });
+  return Promise.all(groups.map(group => group.people.length === 1 ? completeProfileRequest(group) : group));
+}
+
 export async function completeProfileRequest(request, maximumCharacters = PEOPLE_PROFILE_INPUT_CHAR_BUDGET) {
   const people = [];
   for (const person of request.people) {
@@ -599,7 +633,7 @@ function incompleteProfileResult(result) {
 }
 
 export function createPeopleWorkspaceRuntime({
-  store, session, foundationRuntime, foundationStore, hostAdapter, memoryRuntime, generateUtilityTask, sourcePermissions,
+  store, session, foundationRuntime, foundationStore, hostAdapter, sanitizerOptions = () => ({}), memoryRuntime, generateUtilityTask, sourcePermissions,
   contextProvider, scanner = scanWorldInfo, isMainGenerationActive = () => false,
   sourceCandidateFactory = createWorldInfoSourceCandidates, profilePromptGuidance = () => '', processingPrompt = () => '', avatarGenerator = null, avatarPrompt = () => '', avatarImageStore = null, isEnabled = true, now = () => new Date(), logger = console,
 } = {}) {
@@ -833,13 +867,14 @@ export function createPeopleWorkspaceRuntime({
     if (destroyed || (!pendingInitialProfiles.size && !pendingAutomaticScan) || !workspace || !viewIsCurrent() || currentOperation() || memoryIsBusy()
       || (() => { try { return isMainGenerationActive() === true; } catch { return true; } })()) return;
     if (pendingInitialProfiles.size) {
-      const entityId = pendingInitialProfiles.values().next().value;
-      pendingInitialProfiles.delete(entityId);
+      const entityIds = new Set(pendingInitialProfiles);
+      for (const id of entityIds) pendingInitialProfiles.delete(id);
       try {
-        const candidate = candidateProjection(foundationRuntime.getReachable?.(), memoryRuntime.getState(), workspace).find(person => person.entityId === entityId);
-        if (candidate?.selected && !workspace.profileMaterialProgressByEntityId?.[entityId]
-          && !hasProfileMaterial(candidate.profile)) {
-          await generateProfiles(items => items.filter(person => person.entityId === entityId && person.selected), {
+        const candidates = candidateProjection(foundationRuntime.getReachable?.(), memoryRuntime.getState(), workspace).filter(person => entityIds.has(person.entityId) && person.selected
+          && !workspace.profileMaterialProgressByEntityId?.[person.entityId] && !hasProfileMaterial(person.profile));
+        if (candidates.length) {
+          const targets = new Set(candidates.map(person => person.entityId));
+          await generateProfiles(items => items.filter(person => targets.has(person.entityId) && person.selected), {
             replaceExisting: true, firstInitialization: true,
           });
         }
@@ -1032,7 +1067,7 @@ export function createPeopleWorkspaceRuntime({
         for (const id of [...pendingInitialProfiles]) if (!selectedNow.has(id)) pendingInitialProfiles.delete(id);
       }
       for (const pending of operations()) if (sameIdentity(pending.identity, operation.identity)
-        && pending.firstInitializationEntityId && !selectedNow.has(pending.firstInitializationEntityId)) pending.controller.abort();
+        && pending.firstInitializationEntityIds?.length && !pending.firstInitializationEntityIds.some(id => selectedNow.has(id))) pending.controller.abort();
       scheduleAutomaticMaintenance();
       return result.state;
     });
@@ -1052,7 +1087,7 @@ export function createPeopleWorkspaceRuntime({
       if (isCurrent(operation)) lastError = null; return result.state;
     });
   }
-  async function saveProfile(entityId, fields, { manualFields: requestedManualFields = null } = {}) {
+  async function saveProfile(entityId, fields, { manualFields: requestedManualFields = null, original = null } = {}) {
     const operation = begin('savingProfile');
     return settle(operation, async () => {
       const startingProfile = operation.workspace?.profilesByEntityId?.[entityId] ?? null;
@@ -1067,13 +1102,19 @@ export function createPeopleWorkspaceRuntime({
           throw errorWith('QQJ_PEOPLE_PROFILE_ENTITY_INVALID', '这个人物已删除或归属变化，本次资料没有写入。');
         }
         const existing = current.profilesByEntityId[entityId];
-        if (JSON.stringify(existing ?? null) !== JSON.stringify(startingProfile)) throw errorWith('QQJ_PEOPLE_PROFILE_CONFLICT', '这个人物资料已在其他页面更新，本次没有覆盖新内容，请重试。');
         const declaredInput = requestedManualFields === null ? null : [...new Set(requestedManualFields)].filter(field => PEOPLE_PROFILE_FIELD_SET.has(field));
+        const baseline = original ?? startingProfile;
+        const editedFields = declaredInput ?? PEOPLE_PROFILE_FIELDS;
+        if (editedFields.some(field => existing?.manualFields?.includes(field)
+          && String(existing?.[field] ?? '') !== String(baseline?.[field] ?? '')
+          && String(existing?.[field] ?? '') !== requested[field])) {
+          throw errorWith('QQJ_PEOPLE_PROFILE_CONFLICT', '本次修改的人工字段已在其他页面更新，请保留草稿并确认当前值。');
+        }
         const desired = existing && declaredInput ? { ...profileFields(existing), ...Object.fromEntries(declaredInput.map(field => [field, requested[field]])) } : requested;
-        const confirmingAliases = declaredInput?.includes('aliases') && !existing?.manualFields?.includes('aliases');
-        if (existing && sameFields(existing, desired) && !confirmingAliases) return null;
+        const confirmingFields = declaredInput?.some(field => !existing?.manualFields?.includes(field));
+        if (existing && sameFields(existing, desired) && !confirmingFields) return null;
         const changedFields = PEOPLE_PROFILE_FIELDS.filter(field => String(existing?.[field] ?? '') !== String(desired[field] ?? ''));
-        const declared = requestedManualFields === null ? changedFields : [...new Set(requestedManualFields)].filter(field => PEOPLE_PROFILE_FIELD_SET.has(field) && (changedFields.includes(field) || field === 'aliases'));
+        const declared = requestedManualFields === null ? changedFields : [...new Set(requestedManualFields)].filter(field => PEOPLE_PROFILE_FIELD_SET.has(field));
         const manual = [...new Set([...(existing?.manualFields ?? []), ...declared])];
         const timestamp = nowIso(now);
         return { ...clone(current), profilesByEntityId: { ...clone(current.profilesByEntityId), [entityId]: {
@@ -1301,15 +1342,23 @@ export function createPeopleWorkspaceRuntime({
     })).slice(-10);
     let remaining = 19000;
     const recentFloors = [];
+    const memoryByFloor = memoriesBySourceFloor(reachable?.floorMemories);
+    const host = hostAdapter?.snapshot?.();
     for (const floor of [...floors].reverse()) {
-      const content = String(floor?.content?.canonicalContent ?? '');
+      const memory = memoryByFloor.get(floor.id);
+      const source = memory?.sourceFloorSnapshots?.find(source => source.floorId === floor.id);
+      const content = String(source?.canonicalContent ?? ((memory?.sourceFloorIds ?? [memory?.floorId]).length === 1 ? memory?.sourceCanonicalContent : null) ?? floor?.content?.canonicalContent ?? '');
+      const precedingUserInput = memory ? storedSourceUserInput(memory, floor.id)
+        : !partition.isFrozenFloor(floor.id) && host ? capturePrecedingUserInputFromSnapshot(host, floor, sanitizerOptions()) : null;
+      const userSize = (precedingUserInput?.messages ?? []).reduce((total, message) => total + message.content.length, 0);
       if (!content.trim()) continue;
-      if (content.length <= remaining) {
-        recentFloors.unshift({ sourceFloor: floor.assistantSeq, floorId: floor.id, content });
-        remaining -= content.length;
+      if (content.length + userSize <= remaining) {
+        recentFloors.unshift({ sourceFloor: floor.assistantSeq, floorId: floor.id, content, ...(precedingUserInput ? { precedingUserInput } : {}) });
+        remaining -= content.length + userSize;
       } else if (recentFloors.length === 0 && remaining > 0) {
+        const material = precedingUserInput ? [...precedingUserInput.messages.map((message, index) => `USER ${index + 1}：${message.content}`), `AI：${content}`].join('\n') : content;
         recentFloors.unshift({ sourceFloor: floor.assistantSeq, floorId: floor.id,
-          excerpt: `仅提供本楼开头 ${remaining} 字符，后文省略`, content: content.slice(0, remaining) });
+          excerpt: `仅提供本楼材料开头 ${remaining} 字符，后文省略`, content: material.slice(0, remaining) });
         remaining = 0;
       }
     }
@@ -1337,11 +1386,11 @@ export function createPeopleWorkspaceRuntime({
       targets,
       sourceSignature: materialSignature(recentFloors),
       selectedSignature: materialSignature([...(workspace?.selectedEntityIds ?? [])].sort()),
-      request: { task: '根据最近稳定AI楼原文粗扫选中人物的长期基础资料；只返回明确新增或重大变化字段，无变化仅返回personKey', recentFloors, people: peopleRequest },
+      request: { task: '根据最近稳定AI楼及其冻结前置USER原文粗扫选中人物的长期基础资料；只返回明确新增或重大变化字段，无变化仅返回personKey', recentFloors, people: peopleRequest },
       keys: new Map(peopleRequest.map((person, index) => [person.personKey, targets[index].entityId])),
     };
   }
-  function parseGenerated(result, keys, macros, { omitEmptyValues = false } = {}) {
+  function parseGenerated(result, keys, macros, { omitEmptyValues = false, trackIncomplete = false } = {}) {
     const raw = result?.jsonData ?? result?.textData ?? result;
     if (!raw || typeof raw !== 'object' || Array.isArray(raw) || !Array.isArray(raw.profiles)) throw errorWith('QQJ_PEOPLE_GENERATION_INVALID', '人物资料回复格式无效，可重新整理。');
     const grouped = new Map([...keys.keys()].map(key => [key, []]));
@@ -1351,7 +1400,7 @@ export function createPeopleWorkspaceRuntime({
       if (!keys.has(key)) { unknown += 1; continue; }
       grouped.get(key).push(item);
     }
-    const generated = new Map();
+    const generated = new Map(), incomplete = new Set();
     let missing = 0, conflicts = 0, invalid = 0;
     for (const [key, items] of grouped) {
       if (items.length === 0) { missing += 1; continue; }
@@ -1361,19 +1410,21 @@ export function createPeopleWorkspaceRuntime({
         const fields = omitEmptyValues
           ? Object.fromEntries(Object.entries(patch.fields).filter(([, value]) => value.trim()))
           : patch.fields;
-        if (Object.keys(fields).length || patch.invalidFields === 0) generated.set(keys.get(key), fields);
-        else invalid += 1;
+        if (Object.keys(fields).length || patch.invalidFields === 0) {
+          generated.set(keys.get(key), fields);
+          if (trackIncomplete && patch.invalidFields > 0) { incomplete.add(keys.get(key)); invalid += 1; }
+        } else invalid += 1;
       }
       catch { invalid += 1; }
     }
-    return Object.freeze({ generated, requested: keys.size, missing, conflicts, invalid, unknown });
+    return Object.freeze({ generated, incomplete, requested: keys.size, missing, conflicts, invalid, unknown });
   }
   async function generateProfiles(targetResolver, { replaceExisting = false, automatic = false, firstInitialization = false, includeWorldInfo = true } = {}) {
     const operation = begin('generating');
     return settle(operation, async () => {
       operation.automatic = automatic;
-      const rebuilding = replaceExisting && !automatic;
-      operation.firstInitializationEntityId = firstInitialization ? null : undefined;
+      const rebuilding = replaceExisting && !automatic && !firstInitialization;
+      operation.firstInitializationEntityIds = firstInitialization ? [] : undefined;
       const initialReachable = operation.reachable;
       operation.macros = macrosFor(initialReachable);
       operation.characterCard = automatic ? null : characterCardContext(initialReachable, operation.macros);
@@ -1386,7 +1437,7 @@ export function createPeopleWorkspaceRuntime({
         if (automatic) return getState();
         throw errorWith('QQJ_PEOPLE_NOTHING_TO_GENERATE', replaceExisting ? '当前人物不可重新整理。' : '选中的人物都已有基础资料。');
       }
-      if (firstInitialization) operation.firstInitializationEntityId = targets[0].entityId;
+      if (firstInitialization) operation.firstInitializationEntityIds = targets.map(target => target.entityId);
       const host = contextProvider();
       const character = host?.characters?.[host.characterId];
       operation.context = { ...host, chatMetadata: { ...host?.chatMetadata },
@@ -1399,7 +1450,7 @@ export function createPeopleWorkspaceRuntime({
       const preparedTargets = targets.map(target => ({ ...target, materialPlan: target.materialPlan ?? plans.get(target.entityId) }));
       const envelope = automatic
         ? automaticGenerationEnvelope(operation, targets)
-        : await generationEnvelope(operation, preparedTargets, { includeWorldInfo, selectRelevantWorldInfo: rebuilding, characterCard: operation.characterCard });
+        : await generationEnvelope(operation, preparedTargets, { includeWorldInfo, selectRelevantWorldInfo: rebuilding || firstInitialization, characterCard: operation.characterCard });
       if (!envelope) return getState();
       if (automatic) {
         targets = envelope.targets;
@@ -1411,7 +1462,9 @@ export function createPeopleWorkspaceRuntime({
       }
       const serializedLength = automatic || rebuilding ? 0 : JSON.stringify(envelope.request).length;
       // A full manual rebuild is one request and is persisted only after that complete response validates.
-      const requests = rebuilding
+      const requests = firstInitialization
+        ? (await firstProfileRequests(envelope.request)).map((batch, index, batches) => Object.freeze({ request: batch, keys: new Map(batch.people.map(person => [person.personKey, envelope.keys.get(person.personKey)])), overallIndex: index + 1, overallTotal: batches.length }))
+        : rebuilding
         ? Object.freeze([{ request: await completeProfileRequest(envelope.request), keys: envelope.keys, overallIndex: 1, overallTotal: 1 }])
         : automatic || serializedLength <= PEOPLE_PROFILE_INPUT_CHAR_BUDGET
           ? Object.freeze([{ request: envelope.request, keys: envelope.keys, overallIndex: 1, overallTotal: 1 }])
@@ -1448,13 +1501,13 @@ export function createPeopleWorkspaceRuntime({
           throw error;
         }
         assertActive(operation);
-        if (rebuilding) incompleteProfileResult(result);
+        if (rebuilding || firstInitialization) incompleteProfileResult(result);
         const completionInputs = automatic ? await targetInputs(operation) : null;
         if (automatic && operation.automaticSourceSignature !== materialSignature(automaticRecentFloors(completionInputs.reachable))) {
           throw errorWith('QQJ_PEOPLE_STALE', '最近稳定楼正文已变化，迟到的人物粗扫结果未写入。');
         }
-        const parsed = parseGenerated(result, batch.keys, operation.macros, { omitEmptyValues: automatic });
-        for (const entityId of parsed.generated.keys()) completedBatches.set(entityId, (completedBatches.get(entityId) ?? 0) + 1);
+        const parsed = parseGenerated(result, batch.keys, operation.macros, { omitEmptyValues: automatic, trackIncomplete: firstInitialization });
+        for (const entityId of parsed.generated.keys()) if (!parsed.incomplete.has(entityId)) completedBatches.set(entityId, (completedBatches.get(entityId) ?? 0) + 1);
         const completedMaterialEntityIds = new Set([...expectedBatches]
           .filter(([entityId, count]) => completedBatches.get(entityId) === count).map(([entityId]) => entityId));
         totals.missing += parsed.missing; totals.conflicts += parsed.conflicts; totals.invalid += parsed.invalid; totals.unknown += parsed.unknown;
@@ -1472,9 +1525,6 @@ export function createPeopleWorkspaceRuntime({
           || operation.automaticSelectedSignature !== materialSignature([...current.selectedEntityIds].sort()))) {
           throw errorWith('QQJ_PEOPLE_STALE', '原文或重要人物选择已变化，迟到的人物粗扫结果未写入。');
         }
-        const firstEntityId = firstInitialization ? envelope.keys.values().next().value : null;
-        // First initialization is conditional on an empty dossier; check the latest CAS value before any patch or completion witness is written.
-        if (firstInitialization && hasProfileMaterial(current.profilesByEntityId?.[firstEntityId])) { skipped = 1; return null; }
         const currentCandidates = new Map(candidateProjection(reachable, memoryState, current).map(item => [item.entityId, item]));
         const profiles = { ...clone(current.profilesByEntityId) };
         const progress = { ...clone(current.profileMaterialProgressByEntityId ?? {}) };
@@ -1500,7 +1550,7 @@ export function createPeopleWorkspaceRuntime({
           const existing = profiles[entityId];
           // Ten-floor scans supplement existing material; only first initialization may create an empty dossier.
           if (automatic && !hasProfileMaterial(existing)) { skipped += 1; continue; }
-          if (firstInitialization && hasProfileMaterial(existing)) { skipped += 1; continue; }
+          if (firstInitialization && (!selected.has(entityId) || hasProfileMaterial(existing) && !saved.has(entityId))) { skipped += 1; continue; }
           if (!automatic && existing && !replaceExisting && !saved.has(entityId)) { skipped += 1; continue; }
           const manual = existing?.manualFields ?? [];
           const fullAliasReview = !automatic && completedMaterialEntityIds.has(entityId) && !manual.includes('aliases');
@@ -1523,7 +1573,7 @@ export function createPeopleWorkspaceRuntime({
           const currentCharacterCard = characterCardContext(reachable, operation.macros);
           for (const entityId of completedMaterialEntityIds) {
             const plan = plans.get(entityId);
-            if (!plan || !selected.has(entityId)) continue;
+            if (!plan || !selected.has(entityId) || firstInitialization) continue;
             const candidate = currentCandidates.get(entityId);
             if (!candidate) continue;
             const history = targetHistory(reachable, entityId, operation.macros, projection);
@@ -1535,14 +1585,16 @@ export function createPeopleWorkspaceRuntime({
           }
         }
         if (firstInitialization) {
-          const entityId = firstEntityId;
-          const plan = plans.get(entityId);
-          if (!plan) throw errorWith('QQJ_PEOPLE_MATERIAL_PLAN_INVALID', '首次人物整理材料计划无效，本次未保存。');
-          // Keep the completed request's own source window as its witness even if new floors arrived while it ran.
-          const previous = progress[entityId];
-          const next = { processedHistoryCount: plan.processedHistoryCount, materialSignature: plan.materialSignature,
-            contextSignature: plan.contextSignature, updatedAt: timestamp };
-          if (JSON.stringify(previous ?? null) !== JSON.stringify(next)) { progress[entityId] = next; changed = true; }
+          for (const entityId of parsed.generated.keys()) {
+            if (!selected.has(entityId) || !completedMaterialEntityIds.has(entityId) || hasProfileMaterial(current.profilesByEntityId?.[entityId]) && !saved.has(entityId)) continue;
+            const plan = plans.get(entityId);
+            if (!plan) throw errorWith('QQJ_PEOPLE_MATERIAL_PLAN_INVALID', '首次人物整理材料计划无效，本次未保存。');
+            // Keep the completed request's own source window as its witness even if new floors arrived while it ran.
+            const previous = progress[entityId];
+            const next = { processedHistoryCount: plan.processedHistoryCount, materialSignature: plan.materialSignature,
+              contextSignature: plan.contextSignature, updatedAt: timestamp };
+            if (JSON.stringify(previous ?? null) !== JSON.stringify(next)) { progress[entityId] = next; changed = true; }
+          }
         }
         return changed ? { ...clone(current), profilesByEntityId: profiles, profileMaterialProgressByEntityId: progress, updatedAt: timestamp } : null;
         });
@@ -1582,7 +1634,7 @@ export function createPeopleWorkspaceRuntime({
   const unsubscribeFoundation = typeof foundationRuntime.subscribe === 'function' ? foundationRuntime.subscribe(() => observeStableFloors()) : null;
   return Object.freeze({ refresh, start: () => enabled() ? refresh() : Promise.resolve(getState()), setSelectedEntityIds, setPersonOrderEntityIds, saveProfile, saveAvatar, prepareAvatarGeneration, generateAvatar, mergePeople, deletePerson, generateMissingProfiles, regenerateProfile, readArchivedProfileHistory, invalidate, abortAll: invalidate, setEnabled,
     getIdentityProjection: () => identityProjection(viewIsCurrent() ? workspace : null),
-    getActivityState: () => ({ busy: Boolean(active || concurrentWrites.size), phase: active?.kind ?? concurrentWrites.values().next().value?.kind ?? null }),
+    getActivityState: () => { const phase = active?.kind ?? concurrentWrites.values().next().value?.kind ?? null; return { busy: Boolean(active || concurrentWrites.size), phase: phase === 'deleting' ? 'deletingPerson' : phase }; },
     getState, getPeopleAvatars, subscribe(listener) { if (typeof listener !== 'function') throw new TypeError('人物工作区 listener 无效'); subscribers.add(listener); return () => subscribers.delete(listener); },
     wakeAutomaticMaintenance: scheduleAutomaticMaintenance,
     destroy() { destroyed = true; unsubscribeMemory?.(); unsubscribeFoundation?.(); invalidate(); },

@@ -1,3 +1,4 @@
+import { createChatMemoryManagement } from '../src/chat-memory-management.js';
 import { createFoundationRuntime } from '../src/v3/foundation-runtime.js';
 import { createFoundationStore } from '../src/v3/foundation-store.js';
 import { createHostAdapter } from '../src/v3/host-adapter.js';
@@ -74,6 +75,28 @@ const editorContent = () => activeEditorDialog?.content ?? null;
 const submitEditor = () => activeEditorDialog?.submit() ?? Promise.resolve(null);
 const cancelEditor = () => activeEditorDialog?.cancel() ?? false;
 
+test('切页快照激活入口和异步准备完成后均取最新状态', async () => {
+  let reads = 0, state = { status: 'ready', pluginEnabled: true, chatId: 'snapshot-chat', foundationStatus: 'ready', rootRevision: 1,
+    memorySnapshotStatus: 'ready', memorySyncStatus: 'idle', stableCount: 0, rememberedCount: 0, floors: [], cseReady: true };
+  const runtime = { getState() { reads++; return state; }, subscribe: () => () => {}, confirmLatest: async () => state,
+    async prepareCurrent() { state = { ...state, rootRevision: 2 }; return { status: 'ready' }; }, refreshStatus: async () => state };
+  const view = createV3FoundationView({ runtime, documentRef });
+  reads = 0;
+  view.mount(new Node('section'), { page: 'memories' });
+  const result = await view.activate();
+  assert.equal(reads, 3);
+  assert.equal(result.rootRevision, 2);
+  view.deactivate();
+  let finish;
+  runtime.prepareCurrent = () => new Promise(resolve => { finish = resolve; });
+  state = { ...state, rootRevision: 3, memoryWorkBusy: true };
+  const before = reads, reopening = view.activate();
+  assert.equal(reads, before + 1, '关闭后重开在异步准备之前读取最新忙态');
+  finish({ status: 'ready' });
+  assert.equal((await reopening).rootRevision, 3);
+  view.deactivate();
+});
+
 test('千结正常等待只在本楼提示，闲置反馈隐藏且真实处理与失败保留', async () => {
   let state = { status: 'ready', pluginEnabled: true, chatId: 'notice-chat', foundationStatus: 'ready',
     memorySnapshotStatus: 'ready', memorySyncStatus: 'idle', stableCount: 71, rememberedCount: 71,
@@ -89,7 +112,7 @@ test('千结正常等待只在本楼提示，闲置反馈隐藏且真实处理�
   assert.match(flatten(container).map(node => node.textContent).join('|'), /等待下一条用户消息/);
   state = { ...state, unprocessedCount: 2, unregisteredCandidates: [{ messageIndex: 140, reason: 'waitingEarlierFloor' }] }; view.render(state);
   health = flatten(container).find(node => node.className.includes('qqj-page-health'));
-  assert.match(health.textContent, /待摘要 2 楼.*1 楼待确认/); assert.ok(health.className.includes('checking'));
+  assert.match(health.textContent, /待摘要 2 楼.*1 楼待登记/); assert.ok(health.className.includes('checking'));
   state = { ...state, memoryWorkBusy: true, activeMemoryWork: { kind: 'manual', phase: 'extracting' } }; view.render(state);
   assert.match(flatten(container).find(node => node.className.includes('qqj-page-health')).textContent, /正在处理摘要/);
   state = { ...state, memoryWorkBusy: false, activeMemoryWork: null, lastExtractorError: { floorId: 'floor', message: '请求超时，请重试。' } }; view.render(state);
@@ -1338,7 +1361,7 @@ test('无 chat 与无状态 provider 仍提供状态诊断，复制不会抢占�
   state = { ...state, status: 'ready', foundationStatus: 'ready' }; release(state);
   const result = await activation;
   assert.equal(result.status, 'ready', '只读复制不得递增业务 epoch 使激活结果变 stale');
-  assert.match(flatten(container).map(node => node.textContent).join('|'), /记忆状态已刷新/);
+  assert.doesNotMatch(flatten(container).map(node => node.textContent).join('|'), /记忆状态已刷新/);
 });
 
 test('四项破坏性记忆操作等待异步确认，取消时零业务动作', async () => {
@@ -1359,6 +1382,46 @@ test('四项破坏性记忆操作等待异步确认，取消时零业务动作',
   openDetails(flatten(container).find(node => node.className.includes('qqj-floor-diagnostics')));
   flatten(container).find(node => node.textContent === '复制完整诊断').click(); await new Promise(resolve => setImmediate(resolve));
   assert.deepEqual(calls, []);
+});
+
+test('记忆管理在原重提确认前捕获目标，取消不写，确认后传原见证', async () => {
+  const state = { status: 'ready', pluginEnabled: true, chatId: CHAT, foundationStatus: 'ready', stableCount: 1,
+    rememberedCount: 1, memoryWorkBusy: false, floors: [{ floorId: 'floor', assistantSeq: 1, messageIndex: 2,
+      status: 'ready', memoryId: 'memory', summary: '摘要', counts: {}, memory: { exactAnchors: [] } }] };
+  const calls = [], captured = { message: { mes: '点击时正文' } };
+  let confirm;
+  const runtime = { getState: () => state, refreshStatus: async () => state, confirmLatest: async () => state,
+    captureExtractionTarget(id) { calls.push(['capture', id]); return captured; },
+    async extractFloor(...args) { calls.push(['extract', ...args]); return state; } };
+  const container = new Node('main');
+  const view = createV3FoundationView({ runtime, documentRef, confirmImpl: () => {
+    calls.push(['confirm']); return new Promise(resolve => { confirm = resolve; });
+  } });
+  view.mount(container); view.setPage('memories');
+  const click = () => { openDetails(flatten(container).find(node => String(node.className).split(' ').includes('qqj-memory-card')));
+    flatten(container).find(node => node.textContent === '重新提取').click(); };
+  click(); assert.deepEqual(calls, [['capture', 'floor'], ['confirm']]);
+  confirm(false); await new Promise(resolve => setImmediate(resolve));
+  assert.equal(calls.some(call => call[0] === 'extract'), false);
+  calls.splice(0); click(); confirm(true); await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(calls, [['capture', 'floor'], ['confirm'], ['extract', 'floor', { extractionTarget: captured }]]);
+});
+
+test('重提解析为当前B后反馈使用本次B结果，不按旧A误报未完成', async () => {
+  let state = { status: 'ready', pluginEnabled: true, chatId: CHAT, foundationStatus: 'ready', stableCount: 2,
+    rememberedCount: 2, memoryWorkBusy: false, floors: ['A', 'B'].map((id, index) => ({ floorId: id,
+      assistantSeq: index + 1, messageIndex: index * 2, status: 'ready', memoryId: `old-${id}`, summary: id,
+      counts: {}, memory: { exactAnchors: [] }, cse: { status: 'ready', deltaId: `delta-${id}` } })) };
+  const runtime = { getState: () => state, refreshStatus: async () => state, confirmLatest: async () => state,
+    captureExtractionTarget: () => ({}), async extractFloor() {
+      state = { ...state, floors: state.floors.map(floor => floor.floorId === 'B' ? { ...floor, memoryId: 'new-B' } : floor) };
+      return { ...state, extractionFloorId: 'B' };
+    } };
+  const container = new Node('main'), view = createV3FoundationView({ runtime, documentRef, confirmImpl: async () => true });
+  view.mount(container); view.setPage('memories');
+  openDetails(flatten(container).find(node => String(node.className).split(' ').includes('qqj-memory-card')));
+  flatten(container).find(node => node.textContent === '重新提取').click(); await new Promise(resolve => setImmediate(resolve));
+  assert.match(flatten(container).map(node => node.textContent).join('|'), /重新提取完成：第 2 楼摘要和人物状态均已保存/);
 });
 
 test('已有旧摘要或旧 CSE 时，本次重新提取/分析失败不会被旧记录误报为完成', async () => {
@@ -1567,8 +1630,8 @@ test('摘要页列出全部尚未摘要候选并显示真实等待原因，无 f
   const container = new Node('main'); const view = createV3FoundationView({ runtime, documentRef, confirmImpl: options => { confirmation = options; return true; } }); view.setPage('memories'); view.mount(container);
   openDetails(flatten(container).find(node => node.attributes['data-qqj-floor-id'] === 'floor-42'));
   let copy = flatten(container).map(node => node.textContent).join('|');
-  assert.match(copy, /已记忆 42\/42 楼.*2 楼待确认/);
-  assert.match(copy, /本次确认 2 个连续 AI 回复.*第 84 楼.*连续 AI，尚待确认/);
+  assert.match(copy, /已记忆 42\/42 楼.*2 楼待登记/);
+  assert.match(copy, /有 1 个 AI 楼需要确认.*本次登记范围共 2 楼.*确认后继续补齐当前聊天的历史摘要和人物状态.*第 84 楼.*连续 AI，尚待确认/);
   assert.match(copy, /第 85 楼.*等待前面楼层处理.*先确认前面的 AI 楼/);
   assert.match(copy, /第 87 楼.*等待下一条用户消息.*发送下一条用户消息后检查/);
   assert.match(copy, /旧摘要仍然可见/);
@@ -1576,7 +1639,7 @@ test('摘要页列出全部尚未摘要候选并显示真实等待原因，无 f
   assert.ok(confirmConsecutive); confirmConsecutive.click(); await new Promise(resolve => setImmediate(resolve));
   assert.equal(consecutiveCalls, 1);
   assert.equal(receivedScope, state.consecutiveAssistantConfirmation, '弹窗必须把渲染时冻结的精确范围原样传入');
-  assert.deepEqual(confirmation, { title: '确认连续 AI 回复', body: '第 84–85 楼，共 2 个 AI 回复，将按顺序分别摘要；正文不删除或合并。最新 AI 楼等待下一条用户消息，不在本次范围内。', confirmText: '确认并分别记录', cancelText: '取消' });
+  assert.deepEqual(confirmation, { title: '确认连续 AI 回复', body: '第 84 楼需要确认，共 1 楼。本次登记范围共 2 楼，确认后继续补齐当前聊天的历史摘要和人物状态。最新 AI 楼等待下一条用户消息。', confirmText: '确认并分别记录', cancelText: '取消' });
   assert.equal(flatten(container).filter(node => node.textContent === '提取摘要').length, 0);
   assert.equal(extractCalls, 0);
 
@@ -1584,7 +1647,7 @@ test('摘要页列出全部尚未摘要候选并显示真实等待原因，无 f
   view.render(state);
   flatten(container).find(node => node.textContent === '确认连续 AI 并分别记录').click();
   await new Promise(resolve => setImmediate(resolve));
-  assert.equal(confirmation.body, '第 84–85 楼，共 2 个 AI 回复，将按顺序分别摘要；正文不删除或合并。');
+  assert.equal(confirmation.body, '第 84 楼需要确认，共 1 楼。本次登记范围共 2 楼，确认后继续补齐当前聊天的历史摘要和人物状态。');
 
   runtime.confirmConsecutiveAssistants = async () => { throw Object.assign(new Error('连续 AI 确认范围已经变化，请重新查看后再确认。'), { code: 'V3_MEMORY_STALE' }); };
   flatten(container).find(node => node.textContent === '确认连续 AI 并分别记录').click();
@@ -1625,7 +1688,7 @@ test('CSE 失败数、本楼错误与最近错误在 V3 面板可见，并保留
   const runtime = { getState: () => state, refreshStatus: async () => state, confirmLatest: async () => state, extractFloor: async () => state, editSummary: async () => state, restoreAi: async () => state, markError: async () => state, analyzeNextState: async () => state, retryStateAnalysis: async () => { retries += 1; return state; } };
   const container = new Node('main'); const view = createV3FoundationView({ runtime, documentRef }); view.setPage('people'); view.mount(container); flatten(container).find(node => node.textContent === '分析记录').click(); openDetails(flatten(container).find(node => node.className === 'qqj-cse-history-row'));
   const copy = flatten(container).map(node => node.textContent).join('|');
-  assert.match(copy, /0 待分析 · 1 失败/);
+  assert.match(copy, /0 待分析 · 1 待重试/);
   assert.match(copy, /安全 CSE 错误/);
   assert.match(copy, /网络连接失败，请检查网络或 API 地址/);
   assert.doesNotMatch(copy, /Failed to fetch/);
@@ -1636,6 +1699,71 @@ test('CSE 失败数、本楼错误与最近错误在 V3 面板可见，并保留
   const managementCopy = flatten(container).map(node => node.textContent).join('|');
   assert.match(managementCopy, /最近自动任务错误/);
   assert.match(managementCopy, /跨刷新自动任务错误/);
+});
+
+test('管理页健康条与两条提示使用相同共享圆角，字体缩放保留圆角token', async () => {
+  const css = await readFile(new URL('../src/ui/panel.css', import.meta.url), 'utf8');
+  for (const styles of [css, scaleCssFontSizes(css, '--qqj-ui-fixed-scale', true)]) {
+    const health = styles.match(/\.qqj-page-health\{([^}]*)\}/u)?.[1];
+    const notice = styles.match(/\.qqj-management-notice\{([^}]*)\}/u)?.[1];
+    const feedback = styles.match(/\.qqj-management-feedback\.error\{([^}]*)\}/u)?.[1];
+    assert.ok(health); assert.ok(notice); assert.ok(feedback);
+    const radii = [health, notice, feedback].map(rule => rule.match(/(?:^|;)border-radius:([^;]+)/u)?.[1]);
+    const expected = '0 var(--qqj-radius-card) var(--qqj-radius-card) 0';
+    assert.deepEqual(radii, [expected, expected, expected]);
+  }
+});
+
+test('74楼登记范围仅2楼需确认，取消零动作，确认传入原scope并说明完整历史补齐', async () => {
+  const candidates = Array.from({ length: 74 }, (_, index) => Object.freeze({ assistantSeq: 26 + index,
+    messageIndex: index === 0 ? 50 : index === 73 ? 195 : 51 + (index - 1) * 2,
+    confirmationRequired: index === 0 || index === 73 }));
+  const scope = Object.freeze({ chatId: CHAT, candidates: Object.freeze(candidates) });
+  const state = { status: 'ready', pluginEnabled: true, chatId: CHAT, foundationStatus: 'ready', memorySnapshotStatus: 'ready', memorySyncStatus: 'idle',
+    stableCount: 25, rememberedCount: 25, unprocessedCount: 0, memoryWorkBusy: false, floors: [], consecutiveAssistantConfirmation: scope,
+    unregisteredCandidates: [...candidates.map(candidate => ({ ...candidate, reason: candidate.confirmationRequired ? 'consecutiveAssistant' : 'waitingEarlierFloor' })),
+      { assistantSeq: 100, messageIndex: 196, reason: 'waitingNextUser' }] };
+  let accepted = false, confirmation = null, calls = 0, receivedScope = null, extractCalls = 0;
+  const runtime = { getState: () => state, refreshStatus: async () => state, confirmLatest: async () => state,
+    confirmConsecutiveAssistants: async value => { calls += 1; receivedScope = value; return state; }, extractFloor: async () => { extractCalls += 1; return state; } };
+  const container = new Node('main');
+  const view = createV3FoundationView({ runtime, documentRef, confirmImpl: options => { confirmation = options; return accepted; } });
+  view.setPage('memories'); view.mount(container);
+  let copy = flatten(container).map(node => node.textContent).join('|');
+  assert.match(copy, /74 楼待登记/);
+  assert.doesNotMatch(copy, /74 楼待确认|74 个连续 AI/);
+  assert.match(copy, /有 2 个 AI 楼需要确认.*本次登记范围共 74 楼.*确认后继续补齐当前聊天的历史摘要和人物状态/);
+  assert.match(copy, /最新 AI 楼等待下一条用户消息/);
+  flatten(container).find(node => node.textContent === '确认连续 AI 并分别记录').click();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(calls, 0); assert.equal(extractCalls, 0);
+  assert.equal(confirmation.body, '第 50、195 楼需要确认，共 2 楼。本次登记范围共 74 楼，确认后继续补齐当前聊天的历史摘要和人物状态。最新 AI 楼等待下一条用户消息。');
+  assert.doesNotMatch(confirmation.body, /50–195|正文不删除或合并|[；：]/);
+  accepted = true;
+  flatten(container).find(node => node.textContent === '确认连续 AI 并分别记录').click();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(calls, 1); assert.equal(receivedScope, scope); assert.equal(extractCalls, 0);
+  assert.equal(scope.candidates.length, 74);
+  view.deactivate();
+});
+
+for (const indexes of [[12], [12, 13]]) test(`登记范围全部需确认时按实际${indexes.length}楼展示`, async () => {
+  const candidates = indexes.map((messageIndex, index) => ({ assistantSeq: index + 1, messageIndex, confirmationRequired: true }));
+  const scope = { chatId: CHAT, candidates };
+  const state = { status: 'ready', pluginEnabled: true, chatId: CHAT, foundationStatus: 'ready', memorySnapshotStatus: 'ready', memorySyncStatus: 'idle',
+    stableCount: 0, rememberedCount: 0, unprocessedCount: 0, memoryWorkBusy: false, floors: [], consecutiveAssistantConfirmation: scope,
+    unregisteredCandidates: candidates.map(candidate => ({ ...candidate, reason: 'consecutiveAssistant' })) };
+  let confirmation = null;
+  const runtime = { getState: () => state, refreshStatus: async () => state, confirmLatest: async () => state, confirmConsecutiveAssistants: async () => state };
+  const container = new Node('main');
+  const view = createV3FoundationView({ runtime, documentRef, confirmImpl: options => { confirmation = options; return false; } });
+  view.setPage('memories'); view.mount(container);
+  const copy = flatten(container).map(node => node.textContent).join('|');
+  assert.ok(copy.includes(`有 ${indexes.length} 个 AI 楼需要确认。本次登记范围共 ${indexes.length} 楼`));
+  flatten(container).find(node => node.textContent === '确认连续 AI 并分别记录').click();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(confirmation.body, `第 ${indexes.join('、')} 楼需要确认，共 ${indexes.length} 楼。本次登记范围共 ${indexes.length} 楼，确认后继续补齐当前聊天的历史摘要和人物状态。`);
+  view.deactivate();
 });
 
 test('千结与双丝网健康提示只显示各自进度和错误', () => {
@@ -1856,7 +1984,7 @@ test('历史欠账与人物状态重构按钮各自开始暂停继续，CSE 进�
   await flatten(container).find(node => node.textContent === '刷新状态').click();
   await new Promise(resolve => setImmediate(resolve));
   let failure = flatten(container).find(node => node.className.includes('qqj-management-feedback'));
-  assert.match(failure.textContent, /当前聊天已读取完成/);
+  assert.equal(failure.textContent, ''); assert.equal(failure.hidden, true, '健康读取不重复占位，原CSE失败仍由专属提示承接');
   const oldFailure = flatten(container).find(node => node.textContent.includes('上次人物状态分析失败'));
   assert.match(oldFailure.textContent, /第 4 楼返回的人物状态 JSON 不完整.*可继续人物状态重构/);
   assert.match(flatten(container).find(node => node.className === 'qqj-management-notice').textContent, /人物状态重构未完成.*请点击“继续人物状态重构”/);
@@ -1887,9 +2015,9 @@ test('历史欠账与人物状态重构按钮各自开始暂停继续，CSE 进�
 test('完全重构进度与暂停/续跑控制从管理页转发到同一目标任务', async () => {
   const state = { status: 'ready', pluginEnabled: true, compatibilityMode: 'standard', chatId: CHAT, foundationStatus: 'ready', stableCount: 4, rememberedCount: 4, unprocessedCount: 0, failedCount: 0, reviewCount: 0, pending: null, headCheckpointId: 'head', activeRun: null, activeExtraction: null, activeCse: null, memoryWorkBusy: false, activeAutoMemory: null, lastRun: null, lastError: null, lastExtractorError: null, lastCseError: null, unreachableCount: 0, metrics: {}, autoMemoryEnabled: true, autoMemoryBatchSize: 1, rebuildStatus: 'caughtUp', rebuildCompletedCount: 4, rebuildTotalCount: 4, rebuildHasActionableWork: false, cseRebuildStatus: 'idle', cseRebuildCompletedCount: 0, cseRebuildTotalCount: 0, cseReady: true, csePendingCount: 0, cseFailedCount: 0, baselineId: null, cseSubjects: [], floors: [] };
   let taskState = { ...state, rebuildStatus: 'rebuilding', rebuildCompletedCount: 2, rebuildTotalCount: 4, activeAutoMemory: { mode: 'historical', phase: 'extracting', floorIds: ['floor-a'] } };
-  let listener, paused = 0, resumed = 0;
+  let listener, paused = 0, resumed = 0, externalBusy = false;
   const management = {
-    getState: () => ({ rebuildState: taskState, pauseHistoricalRebuild: async () => { paused += 1; taskState = { ...taskState, rebuildStatus: 'paused', activeAutoMemory: null }; listener?.(management.getState()); } }),
+    getState: () => ({ workBusy: externalBusy, rebuildState: taskState, pauseHistoricalRebuild: async () => { paused += 1; taskState = { ...taskState, rebuildStatus: 'paused', activeAutoMemory: null }; listener?.(management.getState()); } }),
     subscribe(callback) { listener = callback; return () => { listener = null; }; },
     deleteCurrent: async () => ({}),
     fullRebuild: async chatId => { assert.equal(chatId, CHAT); resumed += 1; taskState = { ...taskState, rebuildStatus: 'caughtUp' }; return taskState; },
@@ -1904,8 +2032,60 @@ test('完全重构进度与暂停/续跑控制从管理页转发到同一目标�
   assert.equal(paused, 1);
   assert.equal(flatten(container).some(node => node.textContent === '继续完全重构'), true);
   assert.equal(flatten(container).some(node => node.textContent === '继续补齐'), false);
+  externalBusy = true; view.render(state);
+  assert.equal(flatten(container).find(node => node.textContent === '继续完全重构').disabled, true, '真实外部任务忙时不能开始原任务续跑');
+  externalBusy = false; view.render(state);
   flatten(container).find(node => node.textContent === '继续完全重构').click(); await new Promise(resolve => setImmediate(resolve));
   assert.equal(resumed, 1);
+});
+
+for (const settledSource of ['control', 'main']) test(`管理页刷新读取真实manager的${settledSource}当前状态，旧partial缓存不盖当前完整记忆`, async () => {
+  const ready = { status: 'ready', pluginEnabled: true, chatId: CHAT, foundationStatus: 'ready',
+    memorySnapshotStatus: 'ready', memorySyncStatus: 'idle', stableCount: 5, rememberedCount: 5,
+    unprocessedCount: 0, csePendingCount: 0, cseReady: true, cseRebuildStatus: 'idle',
+    rebuildStatus: 'caughtUp', rebuildCompletedCount: 5, rebuildTotalCount: 5,
+    rebuildHasActionableWork: false, memoryWorkBusy: false, activeAutoMemory: null, floors: [] };
+  let taskState = { ...ready, rememberedCount: 4, unprocessedCount: 1, csePendingCount: 2,
+    rebuildStatus: 'partial', rebuildCompletedCount: 2, rebuildHasActionableWork: true };
+  let liveState = taskState;
+  const identity = { chatId: CHAT, hostChatId: 'host-chat', characterLocator: 'char.png' };
+  const context = { chatId: 'host-chat', characterId: 0, characters: [{ name: '角色', avatar: 'char.png' }],
+    chatMetadata: { qianqianjie: { schemaVersion: 2, chatId: CHAT } }, chat: [], getRequestHeaders: () => ({}) };
+  let factories = 0;
+  const manager = createChatMemoryManagement({
+    client: { list() {}, get() {}, remove() {} },
+    session: { identity: () => identity, suspend() {}, resume() {}, prepare: async () => ({ status: 'ready', identity }) },
+    hostAdapter: { snapshot: () => ({ context, chatId: context.chatId, chat: context.chat }) },
+    foundationRuntime: { getState: () => ready, getReachable: () => ({ root: { chatId: CHAT }, migrationDescriptor: { id: 'archive' } }) },
+    memoryRuntime: { getState: () => liveState, getActivityState: () => ({ mainGenerationActive: false }) },
+    autoHideController: { stop() {} },
+    fetchImpl: async url => { assert.equal(url, '/api/chats/get'); return { ok: true, json: async () => [{ chat_metadata: context.chatMetadata }] }; },
+    createHistoricalRebuild: async options => {
+      factories += 1;
+      options.onTaskControl({ getState: () => taskState, subscribe: () => () => {} });
+      return taskState;
+    },
+  });
+  await manager.fullRebuild(CHAT);
+  const runtime = { getState: () => liveState, refreshStatus: async () => {
+    liveState = ready;
+    if (settledSource === 'control') taskState = ready;
+    return ready;
+  }, confirmLatest: async () => liveState };
+  const container = new Node('main');
+  const view = createV3FoundationView({ runtime, memoryManagement: manager, documentRef });
+  view.mount(container, { page: 'management' });
+  assert.match(flatten(container).map(node => node.textContent).join('|'), /摘要待补 1 楼 · CSE 待分析 2 楼/);
+  flatten(container).find(node => node.textContent === '刷新状态').click();
+  await new Promise(resolve => setImmediate(resolve));
+  const text = flatten(container).map(node => node.textContent).join('|');
+  assert.doesNotMatch(text, /摘要待补 1 楼|CSE 待分析 2 楼|记忆尚未完整/);
+  assert.match(text, /历史重建\|已追平 · 5\/5/);
+  assert.equal(flatten(container).some(node => node.textContent === '继续完全重构'), false);
+  assert.equal(manager.getState().rebuildState, null, '刷新确认任务已完成后释放旧partial操作');
+  await manager.fullRebuild(CHAT);
+  assert.equal(factories, 2, '刷新后的完全重构按钮可开始新一轮任务');
+  view.deactivate();
 });
 
 test('合并聊天完全重构确认说明归档历史保留且只重做当前部分', async () => {
@@ -1990,7 +2170,7 @@ test('activate 初始 stale 使用中性暂态文案，订阅 ready 后原地恢
   view.mount(container);
   await view.activate();
   let copy = flatten(container).map(node => node.textContent).join('|');
-  assert.match(copy, /正在等待最新结果/);
+  assert.match(copy, /状态待刷新/);
   assert.doesNotMatch(copy, /聊天已切换|聊天身份/);
 
   state = { ...base, status: 'ready', stableCount: 2, pending: { assistantSeq: 3, messageIndex: 3 }, headCheckpointId: 'checkpoint-2' };
@@ -2144,7 +2324,7 @@ test('召回常用摘要区分向量候选与实际原文段，诊断默认折�
   for (const listener of listeners) listener(state);
   assert.match(text(), /候选材料（本轮未注入）/u);
   assert.match(text(), /候选原文段 1/u, '未提交材料只标为候选');
-  assert.match(text(), /记忆来源正在更新，本轮已安全跳过召回注入/u);
+  assert.match(text(), /本次读取的记忆来源已失效，本轮已跳过普通记忆注入/u);
 
   record = { ...record, status: 'error', skipReasons: ['error'], error: null, selectorDiagnostic: { ...record.selectorDiagnostic, semantic: { status: 'VECTOR_TIMEOUT', candidateCount: 12 } } };
   state = { ...state, recallStatus: 'error', lastRecallError: { code: 'V3_RECALL_SOURCE_UNAVAILABLE' }, lastRecall: record };
@@ -2177,7 +2357,7 @@ test('召回常用摘要区分向量候选与实际原文段，诊断默认折�
   assert.match(text(), /候选材料（本轮未注入）/u);
   assert.match(text(), /终止时步骤 模型选材/u);
   assert.match(text(), /本轮未注入/u);
-  assert.doesNotMatch(text(), /正在等待最新结果/u);
+  assert.doesNotMatch(text(), /状态待刷新/u);
   await flatten(container).find(node => node.textContent === '复制回执').click();
   assert.match(copied.at(-1), /召回回执：生成已结束，召回未完成/u);
   assert.match(copied.at(-1), /实际注入：无/u);
@@ -2196,12 +2376,13 @@ test('召回区分无可靠命中与来源更新/不可用的安全跳过', () =
   const view = createV3FoundationView({ runtime, recallRuntime, documentRef });
   view.mount(container);
   assert.match(flatten(container).map(node => node.textContent).join('|'), /完成 · 无需注入.*本轮没有需要注入的记忆/);
-  for (const [reasons, copy] of [[['sourceStale'], '记忆来源正在更新'], [['sourceUnavailable'], '记忆来源暂不可用'], [['memoryRebuilding'], '历史记忆正在后台重建'], [['memoryNotReady', 'historicalRebuildRequired'], '当前存在历史记忆缺口']]) {
+  for (const [reasons, copy] of [[['sourceStale'], '本次读取的记忆来源已失效'], [['sourceUnavailable'], '记忆来源暂不可用'], [['memoryRebuilding'], '历史记忆正在后台重建'], [['memoryNotReady', 'historicalRebuildRequired'], '当前存在历史记忆缺口']]) {
     recall = { recallStatus: 'skipped', activeRecall: null, lastRecallError: null, lastRecall: { ...recall.lastRecall, status: 'skipped', skipReasons: reasons } };
     for (const listener of listeners) listener(recall);
     const text = flatten(container).map(node => node.textContent).join('|');
     assert.match(text, new RegExp(copy));
     assert.doesNotMatch(text, /聊天身份/);
+    assert.doesNotMatch(text, /正文生成已停止|sourceStale|sourceUnavailable|memoryRebuilding|historicalRebuildRequired/);
   }
   recall = { recallStatus: 'ready', activeRecall: null, lastRecallError: null,
     lastRecall: { ...recall.lastRecall, status: 'ready', skipReasons: ['partialAggregateBodyOverlap'] } };
@@ -2228,7 +2409,7 @@ test('真实uninitialized召回记录在设置页显示待记录且正文继续�
   const view = createV3FoundationView({ runtime, recallRuntime, documentRef });
   view.mount(container);
   const text = flatten(container).map(node => node.textContent).join('|');
-  assert.match(text, /尚未开始记录，本轮不注入记忆，正文继续生成/u);
+  assert.match(text, /尚未开始记录，本轮不注入普通记忆，正文继续生成/u);
   assert.doesNotMatch(text, /召回失败，正文生成已停止/u);
   view.deactivate();
 });
@@ -2378,7 +2559,7 @@ test('activate 请求恢复聊天记录回执，并明确标注历史展示、�
   const copy = flatten(container).map(node => node.textContent).join('|');
   assert.equal(restores, 1);
   assert.match(copy, /最近一次召回结果|聊天记录中的回执 · 恢复显示/);
-  assert.match(copy, /从聊天记录读取 · 仅恢复历史展示，不会再次注入|历史回执不重新读取来源|历史实际注入/);
+  assert.match(copy, /从聊天记录读取 · 本次仅恢复显示|历史回执不重新读取来源|历史实际注入/);
   assert.match(copy, /历史耗时 3\.6 秒/u, '恢复回执明确标注历史耗时');
   assert.match(copy, /历史选入原文段 1/u, '历史段落不标成本轮候选或注入');
 });
@@ -2423,11 +2604,11 @@ test('三页职责分离，千结只保留摘要编辑/重提，双丝网归位�
 });
 
 test('管理页刷新状态按钮发起 fresh 读取并显式核对 foundation', async () => {
-  const state = { status: 'ready', memorySnapshotStatus: 'ready', pluginEnabled: true, chatId: CHAT, foundationStatus: 'ready', stableCount: 0, rememberedCount: 0, unprocessedCount: 0, pending: null, headCheckpointId: 'head', lastError: null, lastExtractorError: null, lastCseError: null, floors: [], memoryWorkBusy: false };
+  let state = { status: 'ready', memorySnapshotStatus: 'ready', pluginEnabled: true, chatId: CHAT, foundationStatus: 'ready', stableCount: 0, rememberedCount: 0, unprocessedCount: 0, pending: null, headCheckpointId: 'head', lastError: null, lastExtractorError: null, lastCseError: null, floors: [], memoryWorkBusy: false };
   const calls = [];
-  let releaseRefresh;
-  const pendingRefresh = new Promise(resolve => { releaseRefresh = () => resolve(state); });
-  const runtime = { getState: () => state, refreshStatus: options => { calls.push(options); return pendingRefresh; }, confirmLatest: async () => state };
+  let releaseRefresh, listener;
+  const pendingRefresh = new Promise(resolve => { releaseRefresh = () => { state = { ...state, memorySyncStatus: 'idle' }; resolve(state); }; });
+  const runtime = { getState: () => state, refreshStatus: options => { calls.push(options); return pendingRefresh; }, confirmLatest: async () => state, subscribe(callback) { listener = callback; return () => { listener = null; }; } };
   const container = new Node('main');
   const view = createV3FoundationView({ runtime, documentRef });
   view.setPage('management'); view.mount(container);
@@ -2435,20 +2616,22 @@ test('管理页刷新状态按钮发起 fresh 读取并显式核对 foundation',
   assert.ok(button);
   const replaceCount = container.replaceCount;
   button.click();
+  assert.equal(container.replaceCount, replaceCount, '动作尚未收到新runtime数据时不整页重绘');
+  state = { ...state, memorySyncStatus: 'syncing' }; listener(state);
   const pendingFeedback = flatten(container).find(node => node.className.includes('qqj-management-feedback'));
   assert.equal(pendingFeedback.textContent, '正在刷新状态…', '未决刷新必须立即显示在实际反馈节点');
   assert.equal(pendingFeedback.className.includes('error'), false);
-  assert.equal(container.replaceCount, replaceCount, '显示刷新进度不得整页重绘');
   releaseRefresh();
   await new Promise(resolve => setImmediate(resolve));
   assert.deepEqual(calls, [{ preferCached: false, recoverTailDeletion: true, reconcileFoundation: true }]);
-  assert.equal(flatten(container).find(node => node.className.includes('qqj-management-feedback')).textContent, '当前聊天已读取完成。');
+  const feedback = flatten(container).find(node => node.className.includes('qqj-management-feedback'));
+  assert.equal(feedback.textContent, ''); assert.equal(feedback.hidden, true, '读取完成后健康反馈退出占位');
 });
 
 test('管理页刷新反馈跟随真实终态并保留后续操作反馈', async () => {
   const initial = { status: 'ready', foundationStatus: 'ready', memorySnapshotStatus: 'ready', memorySyncStatus: 'ready', pluginEnabled: true,
     chatId: CHAT, stableCount: 247, rememberedCount: 247, unprocessedCount: 0, floors: [], memoryWorkBusy: false,
-    lastError: null, lastExtractorError: null, lastCseError: null };
+    lastError: null, lastExtractorError: null, lastCseError: null, rebuildStatus: 'caughtUp', rebuildHasActionableWork: false, cseRebuildStatus: 'idle' };
   const mixed = { ...initial, memorySyncStatus: 'syncing' };
   const reviewed = { ...initial, status: 'needsReview', foundationStatus: 'ready', memorySnapshotStatus: 'ready', memorySyncStatus: 'needsReview',
     reviewReason: { code: 'markerMismatch', messageIndex: 495, expectedCount: 247, actualCount: 248, markerStatus: 'valid', bindingIssue: 'markerConflict' },
@@ -2461,6 +2644,11 @@ test('管理页刷新反馈跟随真实终态并保留后续操作反馈', async
   const container = new Node('main'), view = createV3FoundationView({ runtime, documentRef,
     navigatorRef: { clipboard: { writeText: async value => { copied = value; } } } });
   view.setPage('management'); view.mount(container);
+  const idleFeedback = flatten(container).find(node => node.className.includes('qqj-management-feedback'));
+  assert.equal(idleFeedback.hidden, true); assert.equal(idleFeedback.textContent, '');
+  const idleProgress = flatten(container).find(node => node.className === 'qqj-management-progress');
+  assert.ok(idleProgress.children.every(node => node.hidden), '无任务的进度区没有可见子节点，沿现有CSS退出占位');
+  assert.doesNotMatch(flatten(container).map(node => node.textContent).join('|'), /当前没有需要补齐的稳定楼/u);
   flatten(container).find(node => node.textContent === '刷新状态').click();
   view.setActivity({ busy: true, phase: 'inspecting', copy: '正在核验记忆' });
   view.setActivity({ busy: false, phase: null, copy: '' });
@@ -2479,6 +2667,9 @@ test('管理页刷新反馈跟随真实终态并保留后续操作反馈', async
   assert.doesNotMatch(feedback.textContent, /正在同步与核验/u);
   assert.deepEqual(calls, [{ preferCached: false, recoverTailDeletion: true, reconcileFoundation: true }]);
 
+  state = { ...initial, memorySyncStatus: 'idle' }; listener(state);
+  const recoveredFeedback = flatten(container).find(node => node.className.includes('qqj-management-feedback'));
+  assert.equal(recoveredFeedback.hidden, true); assert.equal(recoveredFeedback.textContent, '', '正常订阅恢复后常规旧提示也退出');
   flatten(container).find(node => node.textContent === '复制状态诊断').click();
   await new Promise(resolve => setImmediate(resolve));
   assert.ok(copied);
@@ -2683,7 +2874,8 @@ test('摘要地点只按来源楼的明确关系显示父级，搜索与编辑�
   summary.value = '用户改过的摘要'; summary.fire('input');
   await submitEditor(); await new Promise(resolve => setImmediate(resolve));
   assert.equal(saved[0], 'floor-20');
-  assert.deepEqual(saved[1].locations, [{ itemId: 'summary-20:location:0', name: '主卧' }], '保存载荷仍只含原地点名与原itemId');
+  assert.equal(saved[1].locations, undefined, '地点未编辑不提交，避免原位覆盖当前人工内容');
+  assert.equal(locationInput.value, '主卧', '派生父级仍不写入人工输入');
   view.deactivate();
 });
 
@@ -2864,7 +3056,7 @@ test('人工原文知情人物按实体ID搜索多选，默认不含user或原�
 test('记忆阶段通知保留楼层节点并原位更新状态；离屏编辑草稿不冻结搜索结果，时间通知复用传入快照', async () => {
   let state = { status: 'ready', pluginEnabled: true, chatId: CHAT, foundationStatus: 'ready', memorySnapshotStatus: 'ready', memorySyncStatus: 'idle',
     memoryWorkBusy: false, stableCount: 2, rememberedCount: 2, unprocessedCount: 0,
-    unregisteredCandidates: [{ messageIndex: 0, reason: 'consecutiveAssistant' }], consecutiveAssistantConfirmation: { candidates: [{ messageIndex: 0 }] }, floors: [
+    unregisteredCandidates: [{ messageIndex: 0, reason: 'consecutiveAssistant' }], consecutiveAssistantConfirmation: { candidates: [{ messageIndex: 0, confirmationRequired: true }] }, floors: [
       { floorId: 'floor-a', assistantSeq: 2, messageIndex: 3, status: 'ready', memoryId: 'memory-a', summary: '可以搜索的摘要甲', memory: { chronology: {}, locations: [], participants: [] } },
       { floorId: 'floor-b', assistantSeq: 1, messageIndex: 1, status: 'ready', memoryId: 'memory-b', summary: '可以搜索的摘要乙', memory: { chronology: {}, locations: [], participants: [] } },
     ] };
@@ -2972,7 +3164,7 @@ test('摘要楼默认折叠，折叠条显示楼号/时间/真实状态，展开
   const time = flatten(editorContent()).find(node => node.placeholder === '日期、时间范围或相对时间'); time.value = '次日'; time.fire('input'); time.value = '10月4日 周二 15:30'; time.fire('input');
   await submitEditor(); await new Promise(resolve => setImmediate(resolve));
   assert.equal(saved[0], 'floor'); assert.equal(saved[1].summary, '修订后摘要');
-  assert.equal(saved[1].timeText, '10月4日 周二 15:30'); assert.equal(saved[1].originalTimeText, '10月4日 周二 15:30'); assert.equal(saved[1].timeChanged, false); assert.equal(saved[1].locations[0].itemId, 'place-1');
+  for (const field of ['timeText', 'originalTimeText', 'timeChanged', 'locations']) assert.equal(Object.hasOwn(saved[1], field), false, '改回原值和未编辑字段不提交：' + field);
   assert.equal(saved[1].participantNames, undefined, '人物输入未改时保留原引用，不按姓名重选');
   assert.equal(flatten(container).find(node => String(node.className).includes('qqj-memory-card')).open, true);
   view.deactivate(); assert.equal(menuDocument.clickListenerCount(), 0, '页面停用时清理外部点击监听');
@@ -3176,9 +3368,10 @@ test('CSE 旧记录直接展示本楼快照且不伪造成新增或重复变更�
   assert.doesNotMatch(resultCopy, /本楼新增与调整|新增核心特质|新增长期倾向|新增当前情境/);
 });
 
-test('CSE 新固定空变化仍显示无变化与可折叠本楼快照', () => {
+test('CSE 沿用前态楼及重分析在途都直接显示已保存状态', () => {
+ for (const status of ['noChange', 'running']) {
   const memory = { summaryEvidenceRefs: [] };
-  const floor = { floorId: 'fixed-empty', messageIndex: 8, memoryId: 'memory', status: 'ready', summary: '摘要', memory, cse: { status: 'noChange', deltaId: 'delta', record: {
+  const floor = { floorId: 'fixed-empty', messageIndex: 8, memoryId: 'memory', status: 'ready', summary: '摘要', memory, cse: { status, deltaId: 'delta', record: {
     fixedChangesAvailable: true,
     noMaterialChange: true,
     isolationSummary: null,
@@ -3191,11 +3384,35 @@ test('CSE 新固定空变化仍显示无变化与可折叠本楼快照', () => {
   flatten(container).find(node => node.textContent === '分析记录').click();
   const rowNode = flatten(container).find(node => node.className === 'qqj-cse-history-row'); rowNode.open = true; rowNode.fire('toggle');
   const copy = flatten(rowNode).map(node => node.textContent).join('|');
-  assert.match(copy, /本楼新增与调整.*本楼没有新增或调整的人物状态.*变更详情 · 0 项.*本楼无实质人物状态变化/);
-  assert.match(copy, /查看本楼已保存状态.*裴晚生.*核心特质.*保持警惕/);
-  assert.ok(flatten(rowNode).find(node => node.className === 'qqj-cse-floor-changes'));
-  assert.ok(flatten(rowNode).find(node => node.className === 'qqj-cse-floor-state'));
+  assert.match(copy, status === 'noChange' ? /沿用前态.*本楼已保存状态.*裴晚生.*核心特质.*保持警惕/
+    : /正在处理.*本楼已保存状态.*裴晚生.*核心特质.*保持警惕/);
+  const result = flatten(rowNode).find(node => node.className === 'qqj-cse-floor-result');
+  assert.match(flatten(result).map(node => node.textContent).join('|'), /本楼已保存状态.*保持警惕/);
+  assert.equal(flatten(rowNode).some(node => node.className === 'qqj-cse-floor-state'), false, '已保存状态直接呈现，不增加第二层展开');
+  assert.doesNotMatch(copy, /无实质变化|无实质人物状态变化|本楼新增与调整/);
   assert.doesNotMatch(copy, /旧记录未保存|旧记录没有固定/);
+ }
+});
+
+test('正文未识别保留源楼警告，已存摘要同一行可读且诊断变化触发刷新', () => {
+  let state = { status: 'ready', pluginEnabled: true, chatId: CHAT, stableCount: 1, rememberedCount: 1,
+    contentIssues: [{ messageIndex: 0, reason: 'emptyAfterSanitizing' }, { messageIndex: 2, reason: 'emptyAfterSanitizing' }],
+    floors: [{ floorId: 'saved', assistantSeq: 1, messageIndex: 2, memoryId: 'm', status: 'ready', summary: '已保存的健康摘要', memory: { summaryEvidenceRefs: [] } }],
+    unregisteredCandidates: [{ messageIndex: 0, reason: 'waitingEarlierFloor' }] };
+  const runtime = { getState: () => state, refreshStatus: async () => state, confirmLatest: async () => state };
+  const container = new Node('main'), view = createV3FoundationView({ runtime, documentRef }); view.mount(container); view.setPage('memories');
+  let rows = flatten(container).filter(node => String(node.className).split(' ').includes('qqj-memory-card'));
+  assert.equal(rows.length, 2, '已登记楼和未登记楼各一行，不重复等待行');
+  for (const row of rows) { row.open = true; row.fire('toggle'); }
+  const copy = flatten(container).map(node => node.textContent).join('|');
+  assert.match(copy, /第 2 楼.*正文未识别.*已保存的健康摘要/);
+  assert.match(copy, /第 0 楼.*正文未识别/);
+  assert.match(copy, /保留包裹符.*清洗包裹符/);
+  state = { ...state, activeExtraction: { floorId: 'saved', phase: 'extracting' } }; view.render(state);
+  const savedRow = flatten(container).find(node => node.attributes?.['data-qqj-floor-id'] === 'saved');
+  assert.match(flatten(savedRow.children[0]).map(node => node.textContent).join('|'), /正文未识别/, '仅更新工作状态也保留源楼警告');
+  state = { ...state, contentIssues: [] }; view.render(state);
+  assert.doesNotMatch(flatten(container).map(node => node.textContent).join('|'), /正文未识别/);
 });
 
 test('摘要搜索遍历全部已存楼，清空恢复列表且切聊天不保留查询', () => {
@@ -3442,8 +3659,10 @@ test('CSE 完整隔离不伪造成功，旧楼缺诊断字段不冒充零隔离'
   flatten(container).find(node => node.textContent === '分析记录').click();
   for (const row of flatten(container).filter(node => node.className === 'qqj-cse-history-row')) { row.open = true; row.fire('toggle'); }
   const copy = flatten(container).map(node => node.textContent).join('|');
-  assert.match(copy, /有内容未通过校验；本楼未产生人物状态变化（1 项校验记录）/);
+  assert.match(copy, /有内容未通过校验；本楼沿用前态（1 项校验记录）/);
   assert.equal((copy.match(/校验记录/g) ?? []).length, 1, '旧楼缺诊断字段应保持未知，不显示为零');
+  assert.equal((copy.match(/本楼没有已保存的人物状态快照/g) ?? []).length, 2, '旧空记录如实显示缺少快照');
+  assert.doesNotMatch(copy, /完整复核|逐人复核|无实质变化/);
 });
 
 test('摘要编辑时后台通知不替换独立弹窗草稿；取消后阅读区显示最新内容', () => {
@@ -3515,7 +3734,7 @@ test('重要人物缺少 CSE 时显示常显空态，更多人物同行入口与
   const runtime = { getState: () => state, refreshStatus: async () => state, confirmLatest: async () => state };
   const sharedPeople = peopleRuntime([{ entityId: 'character', displayName: '裴晚生', entityDisplayName: '裴晚生' }, { entityId: 'npc', displayName: '旁人', entityDisplayName: '旁人' }], ['character']);
   const container = new Node('main'); const view = createV3FoundationView({ runtime, peopleRuntime: sharedPeople, documentRef }); view.setPage('people'); view.mount(container);
-  assert.match(flatten(container).map(node => node.textContent).join('|'), /裴晚生.*还没有已保存的状态分析/);
+  assert.match(flatten(container).map(node => node.textContent).join('|'), /裴晚生.*暂无已保存状态/);
   const own = flatten(container).find(node => node.className === 'qqj-relation-note');
   assert.equal(own.tag, 'section'); assert.equal(flatten(own).some(node => node.tag === 'summary'), false, '选中人物自身状态常显且没有无用箭头');
   const switchRow = flatten(container).find(node => node.className === 'qqj-relation-switch-row');
@@ -3592,6 +3811,10 @@ test('双丝网精确区分双方关系、自身状态与选中 NPC 的其他关
   const pair = flatten(container).find(node => node.className === 'qqj-relation-card'), pairCopy = flatten(pair).map(node => node.textContent).join('|');
   assert.match(pairCopy, /你 → 左佐.*当前态度.*此刻担心左佐.*长期相处方式.*会长期信任左佐.*左佐 → 你.*当前态度.*此刻等你回应.*长期相处方式.*会保护你.*会偿还你的恩情/, '下方关系栏仍保留同一条有对象长期倾向');
   assert.deepEqual(flatten(pair).filter(node => node.className === 'qqj-current-situation-visibility').map(node => node.textContent), ['共享', '可观察', '私密'], '双方当前态度与人物自身当前情境都显示已保存的信息范围');
+  for (const line of flatten(container).filter(node => node.className === 'qqj-current-situation-line')) {
+    assert.equal(line.children[0].className, 'v3-cse-item-text', '当前情境与当前态度先读正文，正文起点保持一致');
+    assert.equal(line.children.at(-1).className, 'qqj-current-situation-visibility', '信息范围标签紧随本段正文末尾');
+  }
   const pairHead = flatten(pair).find(node => node.className === 'qqj-relation-head'), pairMenu = pairHead.children.at(-1);
   assert.equal(pairMenu.tag, 'details'); assert.equal(pairMenu.className, 'qqj-memory-menu qqj-relation-menu');
   assert.equal(pairMenu.children[0].tag, 'summary'); assert.equal(pairMenu.children[0].textContent, '⋮'); assert.equal(pairMenu.children[0].attributes['aria-label'], '关系操作');
@@ -3830,7 +4053,7 @@ test('回执恢复失败只显示在召回区，不妨碍地基 ready', async ()
   view.mount(container);
   await view.activate();
   const copy = flatten(container).map(node => node.textContent).join('|');
-  assert.match(copy, /记忆状态已刷新/);
+  assert.doesNotMatch(copy, /记忆状态已刷新/);
   assert.match(copy, /历史召回回执恢复失败：模拟回执失败；不影响记忆读取/);
   assert.match(copy, /已记忆 0\/2 楼/);
 });
@@ -3960,7 +4183,7 @@ test('时间补查真实view先计划后确认，取消零整理；摘要CSE忙�
   const runtime={getState:()=>state,refreshStatus:async()=>state,confirmLatest:async()=>state,subscribe:()=>()=>{}};const timeState={status:'completed',active:false,canOrganize:true,trackedItems:[],stoppedItems:[],coverage:{checkedFloors:1,totalFloors:5,startAssistantSeq:5,earlierUnchecked:4,pendingFloors:1},last:{status:'empty'}};
   const timeRuntime={getState:()=>structuredClone(timeState),subscribe:listener=>{listeners.add(listener);return()=>listeners.delete(listener);},refreshStatus:async()=>{},prepareHistoryPlan:async()=>{plans++;return {floorCount:4,bodyBatchCount:2,batchCount:3,apiCalls:3,currentReview:true};},organize:async plan=>{runs++;assert.equal(plan.apiCalls,3);}};
   const container=new Node('main'),view=createV3FoundationView({runtime,timeRuntime,documentRef,confirmImpl:options=>{shown=options;return confirmed;}});view.setPage('memories');view.mount(container);const toggle=flatten(container).find(node=>node.className.includes('qqj-profile-more'));await toggle.click();const body=activeEditorDialog.content,button=flatten(body).find(node=>node.textContent==='补查历史');assert.equal(button.disabled,false);
-  assert.match(flatten(body).map(node=>node.textContent).join('|'),/正文已检查 1\/5 楼；此前 4 楼未检查；1 楼等待稳定/u);await button.click();assert.equal(plans,1);assert.equal(runs,0);assert.match(shown.body,/4 个 AI 楼.*2 批.*摘要 API 3 次.*一次当前事项评估/);confirmed=true;await button.click();assert.equal(runs,1);await toggle.click();assert.equal(body.hidden,true);for(const listener of listeners)listener(timeState);assert.equal(body.hidden,true);view.deactivate();
+  assert.match(flatten(body).map(node=>node.textContent).join('|'),/正文已检查 1\/5 楼；此前 4 楼未检查；1 楼等待稳定/u);await button.click();assert.equal(plans,1);assert.equal(runs,0);assert.match(shown.body,/4 个 AI 楼.*2 批.*召回 API 3 次.*一次当前事项评估/);confirmed=true;await button.click();assert.equal(runs,1);await toggle.click();assert.equal(body.hidden,true);for(const listener of listeners)listener(timeState);assert.equal(body.hidden,true);view.deactivate();
 });
 
 test('停止项复用批量控件永久删除，取消零写，失败后同入口续做',async()=>{
@@ -4068,7 +4291,7 @@ test('前文核对失败只显示一次短提示，内部说明不泄露', () =>
   const view = createV3FoundationView({ runtime: { getState: () => state, refreshStatus: async () => state, confirmLatest: async () => state }, documentRef });
   view.mount(container);
   const text = flatten(container).map(node => node.textContent).join('|');
-  const short='摘要未保存，请重试该楼。';
+  const short='资料依据已变化，本次操作未完成，请刷新状态后重试。';
   const shown=node=>{for(let item=node;item;item=item.parentNode){if(item.hidden||item.parentNode?.tag==='details'&&!item.parentNode.open&&item.tag!=='summary')return false;}return true;};
   assert.equal(flatten(container).filter(node=>shown(node)&&String(node.textContent).includes(short)).length,1);
   assert.doesNotMatch(text,/如果刚修改|复制状态诊断.*反馈|如果没有改动/);
@@ -4430,14 +4653,14 @@ test('记忆管理区分首页与身份已就绪的新聊天，空态各显示�
  state={...state,status:'uninitialized',lastError:null};session={status:'idle'};await view.activate();assert.equal((statusText().match(/请先打开一个聊天。/g)||[]).length,1);assert.doesNotMatch(statusText(),/当前聊天尚未开始记录/);view.deactivate();
 });
 
-test('跨页持久中文存储失败短投影且同源仅占一个可见槽，嵌管理保可见',async t=>{
+test('跨页持久楼层传输失败保待重试数量，嵌管理保可见',async t=>{
  const long='连续失败 1 次；最近：读取记忆失败，无法连接记忆存储服务。请稍后重试；仍失败时，请到“记忆管理”页点击“复制状态诊断”反馈。（2026-10-29T15:32:18.142Z）';
- const shown=node=>{for(let n=node;n;n=n.parentNode){if(n.hidden||n.parentNode?.tag==='details'&&!n.parentNode.open&&n.tag!=='summary')return false;if(n.parentNode?.className?.includes('qqj-view-heading')&&container.className==='qqj-settings-management'&&n.tag==='p')return false;}return true;};let container;
+ const shown=node=>{for(let n=node;n;n=n.parentNode){if(n.hidden||n.parentNode?.tag==='details'&&!n.parentNode.open&&n.tag!=='summary')return false;if(n.parentNode?.className?.includes('qqj-view-heading')&&container.className==='qqj-settings-management'&&n.tag==='p'&&!n.className.split(' ').includes('qqj-page-health'))return false;}return true;};let container;
  for(const page of ['people','memories','management'])for(const embedded of page==='management'?[false,true]:[false])await t.test(page+(embedded?' embedded':''),()=>{
   const error={floorId:'failed-floor',runId:'failed-run',code:'BACKEND_TIMEOUT',phase:'retryableError',count:1,lastFailedAt:'2026-10-29T15:32:18.142Z',message:long};
-  const state={status:'ready',pluginEnabled:true,chatId:CHAT,foundationStatus:'ready',memorySnapshotStatus:'ready',memorySyncStatus:'idle',stableCount:1,rememberedCount:1,floors:[],cseSubjects:[],memoryEntities:[],csePendingCount:0,cseFailedCount:1,...(page==='people'?{lastCseError:error}:{lastExtractorError:error})};
+  const state={status:'ready',pluginEnabled:true,chatId:CHAT,foundationStatus:'ready',memorySnapshotStatus:'ready',memorySyncStatus:'idle',stableCount:1,rememberedCount:1,floors:[],cseSubjects:[],memoryEntities:[],csePendingCount:0,cseFailedCount:1,...(page==='people'?{lastCseError:error}:{lastExtractorError:error,failedCount:1})};
   container=new Node('main');if(embedded)container.className='qqj-settings-management';const view=createV3FoundationView({runtime:{getState:()=>state,refreshStatus:async()=>state,confirmLatest:async()=>state},documentRef});view.mount(container,{page});
-  const visible=flatten(container).filter(shown).map(n=>n.textContent).filter(Boolean);assert.doesNotMatch(visible.join('|'),/连续失败|最近：|15:32:18|复制状态诊断.*反馈/);assert.equal(visible.filter(x=>x.includes(publicErrorMessage({code:'BACKEND_TIMEOUT'}))).length,1,visible.join('|'));view.deactivate();
+  const visible=flatten(container).filter(shown).map(n=>n.textContent).filter(Boolean);assert.doesNotMatch(visible.join('|'),/连续失败|最近：|15:32:18|复制状态诊断.*反馈/);assert.equal(visible.filter(x=>x.includes(publicErrorMessage({code:'BACKEND_TIMEOUT'}))).length,0,visible.join('|'));assert.match(visible.join('|'),/待重试 1 楼/);view.deactivate();
  });
 });
 
@@ -4504,4 +4727,200 @@ test('201近期事项紧凑短名沿原保存，千结不再提供新增待办',
  await flatten(container).find(n=>n.textContent==='近期事项（0）').click();const primary=flatten(editorContent()).find(n=>n.className==='qqj-recent-primary-actions');assert.deepEqual(primary.children.filter(n=>!n.hidden).map(n=>n.textContent),['新增','补查历史','已停止','批量管理']);assert.ok(primary.children.filter(n=>!n.hidden).every(n=>n.className.includes('compact')));await flatten(editorContent()).find(n=>n.textContent==='新增').click();assert.equal(activeEditorDialog.options.title,'新增事项');const identity=flatten(editorContent()).find(n=>n.tag==='section'&&flatten(n).some(c=>c.textContent==='人物归属'));assert.ok(identity);cancelEditor();assert.equal(writes.length,0);
  await flatten(editorContent()).find(n=>n.textContent==='新增').click();choose('人物归属',person);choose('事项类型','deadline');input('事项名称','人工约定');const description=input('观察描述','人工说明');await submitEditor();assert.equal(lastEditorDialogError.message,'模拟保存失败');assert.equal(description.value,'人工说明');await submitEditor();assert.equal(writes.at(-1)[0],'time');assert.equal(writes.at(-1)[1].type,'deadline');assert.equal(writes.at(-1)[1].subjectEntityId,person);
  cancelEditor();assert.equal(flatten(container).some(n=>n.textContent==='新增待办'),false);view.deactivate();
+});
+
+test('读取已恢复时楼层网络失败按任务待重试展示，诊断与补齐入口保留', async t => {
+  for (const task of ['cse', 'extractor']) for (const page of task === 'cse' ? ['people', 'management'] : ['memories', 'management']) await t.test(`${task} ${page}`, async () => {
+    const failure = { floorId: 'floor-106', code: 'BACKEND_NETWORK', phase: 'retryableError', message: '上次任务保存失败', count: 1 };
+    let state = { status: 'ready', foundationStatus: 'ready', pluginEnabled: true, chatId: CHAT,
+      memorySnapshotStatus: 'ready', memorySyncStatus: 'idle', stableCount: 106, rememberedCount: 106,
+      unprocessedCount: 0, failedCount: task === 'extractor' ? 1 : 0, csePendingCount: 0, cseFailedCount: task === 'cse' ? 1 : 0,
+      cseReady: task !== 'cse', cseRebuildStatus: 'idle', rebuildStatus: 'partial', rebuildHasActionableWork: true,
+      floors: [], [task === 'cse' ? 'lastCseError' : 'lastExtractorError']: failure };
+    let copied = '';
+    const runtime = { getState: () => state, refreshStatus: async () => state, confirmLatest: async () => state, startHistoricalRebuild: async () => state };
+    const container = new Node('main'), view = createV3FoundationView({ runtime, documentRef, navigatorRef: { clipboard: { async writeText(value) { copied = value; } } } });
+    view.mount(container, { page });
+    const health = () => flatten(container).find(node => node.className.includes('qqj-page-health'));
+    assert.doesNotMatch(health().textContent, /连接失败/);
+    assert.match(health().textContent, /待重试 1 楼/);
+    assert.match(health().className, /checking/);
+    if (page === 'management') {
+      assert.equal(flatten(container).find(node => node.textContent === '继续补齐').disabled, false);
+      const notice = flatten(container).find(node => node.className === 'qqj-management-notice');
+      if (task === 'cse') assert.equal(notice, undefined, '数量由health呈现，不重复缺口说明');
+      else assert.match(notice.textContent, /记忆尚未完整/);
+      await flatten(container).find(node => node.textContent === '复制状态诊断').click();
+      const diagnostic = JSON.parse(copied);
+      assert.equal((task === 'cse' ? diagnostic.cse.lastError : diagnostic.memory.lastExtractorError).code, 'BACKEND_NETWORK');
+    }
+    assert.equal(state[task === 'cse' ? 'lastCseError' : 'lastExtractorError'], failure);
+    state = { ...state, memorySyncStatus: 'error', memorySyncError: { code: 'BACKEND_TIMEOUT', message: '本次读取超时' } };
+    view.render(state);
+    assert.match(health().textContent, /记忆存储请求超时/);
+    assert.match(health().className, /error/);
+    assert.doesNotMatch(health().textContent, /连接失败/);
+    state = { ...state, memorySyncStatus: 'idle', memorySyncError: null, failedCount: 0, cseFailedCount: 0, cseReady: true,
+      lastCseError: null, lastExtractorError: null, rebuildStatus: 'caughtUp', rebuildHasActionableWork: false };
+    view.render(state);
+    assert.match(health().className, /healthy/);
+    assert.doesNotMatch(health().textContent, /失败|待重试/);
+    view.deactivate();
+  });
+});
+
+test('刚发生的楼层传输失败不冒充当前连接错误，当前读取和其它错误仍明确可见', () => {
+  for (const error of [
+    { floorId: 'floor-1', code: 'BACKEND_NETWORK', phase: 'retryableError' },
+    { floorId: 'floor-1', code: 'BACKEND_TIMEOUT', phase: 'retryableError' },
+    { floorId: null, code: 'BACKEND_NETWORK', phase: 'load' },
+    { floorId: 'floor-1', code: 'BACKEND_NETWORK', phase: 'anchor' },
+    { floorId: 'floor-1', code: 'BACKEND_HTTP', httpStatus: 503 },
+    { floorId: 'floor-1', code: 'BACKEND_INVALID_RESPONSE' },
+  ]) {
+    const state = { status: 'ready', foundationStatus: 'ready', pluginEnabled: true, chatId: CHAT,
+      memorySnapshotStatus: 'ready', memorySyncStatus: 'idle', floors: [], stableCount: 1, rememberedCount: 1,
+      failedCount: 1, cseReady: true, lastExtractorError: { ...error, message: '任务未完成' }, rebuildStatus: 'partial', rebuildHasActionableWork: true };
+    const container = new Node('main'), view = createV3FoundationView({ runtime: { getState: () => state, refreshStatus: async () => state, confirmLatest: async () => state, startHistoricalRebuild() {} }, documentRef });
+    view.mount(container, { page: 'management' });
+    const health = flatten(container).find(node => node.className.includes('qqj-page-health'));
+    const taskTransport = error.floorId && error.phase !== 'anchor' && ['BACKEND_NETWORK', 'BACKEND_TIMEOUT'].includes(error.code);
+    assert.match(health.className, taskTransport ? /checking/ : /error/);
+    if (taskTransport) {
+      assert.match(health.textContent, /摘要待重试 1 楼/);
+      assert.equal(flatten(container).find(node => node.textContent === '继续补齐').disabled, false);
+    }
+    view.deactivate();
+  }
+});
+
+
+test('整理尚未建立请求也能复制失败阶段和错误码，诊断不带原因正文', async () => {
+  let copied;
+  const secret = 'PRIVATE_START_FAILURE';
+  const view = createV3FoundationView({ runtime: {
+    getState: () => ({ status: 'ready', pluginEnabled: true, floors: [] }),
+    refreshStatus: async () => {}, confirmLatest: async () => {},
+    getQianshiStatus: () => ({ status: 'ready', history: { status: 'failed', mode: 'rejudge', request: null,
+      commitStatus: 'notAttempted', failure: { stage: 'preparing', code: 'BACKEND_NETWORK', message: secret, url: secret } } }),
+  }, documentRef, navigatorRef: { clipboard: { writeText: async value => { copied = value; } } } });
+  const container = new Node('main'); view.mount(container);
+  await flatten(container).find(node => node.textContent === '复制状态诊断').click();
+  const history = JSON.parse(copied).qianshi.history;
+  assert.equal(history.request, null); assert.equal(history.failure.stage, 'preparing');
+  assert.equal(history.failure.code, 'BACKEND_NETWORK'); assert.doesNotMatch(copied, new RegExp(secret));
+  view.deactivate();
+});
+
+
+test('整理启动TypeError短技术详情可复制，敏感URL和token整句隐藏', async () => {
+  let copied, detail = "Cannot read properties of undefined (reading 'matters')";
+  const view = createV3FoundationView({ runtime: {
+    getState: () => ({ status: 'ready', pluginEnabled: true, floors: [] }),
+    refreshStatus: async () => {}, confirmLatest: async () => {},
+    getQianshiStatus: () => ({ status: 'ready', history: { status: 'failed', mode: 'rejudge', request: null,
+      commitStatus: 'notAttempted', failure: { stage: 'preparing', name: 'TypeError', message: '本次未记录到具体原因。', detail } } }),
+  }, documentRef, navigatorRef: { clipboard: { writeText: async value => { copied = value; } } } });
+  const container = new Node('main'); view.mount(container);
+  const copy = async () => {
+    await flatten(container).find(node => node.textContent === '复制状态诊断').click();
+    return JSON.parse(copied).qianshi.history.failure;
+  };
+  let failure = await copy(); assert.equal(failure.name, 'TypeError'); assert.equal(failure.detail, detail);
+  for (const secret of ['https://private.test', 'sk-private-token']) {
+    detail = `Cannot read properties of undefined ${secret}`;
+    failure = await copy(); assert.equal(failure.detail, '[REDACTED]'); assert.equal(copied.includes(secret), false);
+  }
+  detail = 'x'.repeat(600); assert.equal((await copy()).detail.length, 500);
+  view.deactivate();
+});
+
+test('局部来源待核提示可继续健康楼，复制诊断包含各楼问题且面板不持续忙', async () => {
+  let copied;
+  const state = { status: 'needsReview', foundationStatus: 'ready', pluginEnabled: true, chatId: 'local-review',
+    memorySnapshotStatus: 'ready', memorySyncStatus: 'needsReview', stableCount: 3, rememberedCount: 1,
+    rebuildStatus: 'partial', rebuildHasActionableWork: true, floors: [], cseFloors: [],
+    reviewReason: { code: 'markerMismatch', messageIndex: 1, markerStatus: 'foreign', bindingIssue: 'markerRejected' },
+    bindingIssues: [{ code: 'markerRejected', messageIndex: 1, markerStatus: 'foreign' },
+      { code: 'duplicateMarker', messageIndex: 3, markerStatus: 'valid' }] };
+  const runtime = { getState: () => state, refreshStatus: async () => state, confirmLatest: async () => state,
+    startHistoricalRebuild: async () => state };
+  const view = createV3FoundationView({ runtime, documentRef, navigatorRef: { clipboard: { writeText: async value => { copied = value; } } } });
+  const container = new Node('main'); view.mount(container, { page: 'management' });
+  assert.match(flatten(container).map(node => node.textContent).join('|'), /异常楼已跳过.*其余.*继续/u);
+  assert.equal(flatten(container).find(node => node.textContent === '继续补齐').disabled, false);
+  await flatten(container).find(node => node.textContent === '复制状态诊断').click();
+  const issues = JSON.parse(copied).foundation.bindingIssues;
+  assert.deepEqual(issues.map(issue => [issue.code, issue.messageIndex]), [['markerRejected', 1], ['duplicateMarker', 3]]);
+  view.deactivate();
+});
+
+
+test('双丝网重试期间标明上次错误与处理中，结束后刷新为成功或本次失败', async () => {
+  const oldError = { floorId: 'retry-floor', code: 'V3_CSE_FAILED', message: '已尝试 3 次仍失败：无可用状态。' };
+  let state = { status: 'running', pluginEnabled: true, chatId: CHAT, foundationStatus: 'ready', memorySnapshotStatus: 'ready', memorySyncStatus: 'idle',
+    activeCse: { floorId: 'retry-floor', phase: 'analyzing' }, csePendingCount: 0, cseFailedCount: 0, rememberedCount: 1, stableCount: 1,
+    lastCseError: oldError, floors: [{ floorId: 'retry-floor', messageIndex: 2, memoryId: 'saved-summary', status: 'ready', cse: { status: 'running', error: oldError.message } }] };
+  const listeners = new Set(), runtime = { getState: () => state, refreshStatus: async () => state, confirmLatest: async () => state,
+    subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener); } };
+  const container = new Node('main'), view = createV3FoundationView({ runtime, documentRef });
+  view.mount(container, { page: 'people' }); await view.activate();
+  flatten(container).find(node => node.textContent === '分析记录').click();
+  let row = flatten(container).find(node => node.className === 'qqj-cse-history-row'); row.open = true; row.fire('toggle');
+  const health = () => flatten(container).find(node => node.className.includes('qqj-page-health'));
+  assert.doesNotMatch(health().className, /error/u);
+  assert.match(flatten(container).map(node => node.textContent).join('|'), /1 处理中/u);
+  assert.match(flatten(row).map(node => node.textContent).join('|'), /本次正在分析.*上次分析/u);
+  const runningState = state;
+  state = { ...state, cseFailedCount: 1, floors: [...state.floors, { floorId: 'other-floor', messageIndex: 4, memoryId: 'other-summary', status: 'ready', cse: { status: 'failed', error: '其他楼状态分析失败。' } }] };
+  for (const listener of listeners) listener(state);
+  assert.match(health().textContent, /待重试 1 楼/u, '其他楼真实失败仍保留待重试计数');
+  const otherRow = flatten(container).find(node => node.className === 'qqj-cse-history-row' && flatten(node).some(child => child.textContent === '第 4 楼'));
+  otherRow.open = true; otherRow.fire('toggle');
+  assert.match(flatten(otherRow).map(node => node.textContent).join('|'), /其他楼状态分析失败/u);
+  state = runningState;
+  for (const listener of listeners) listener(state);
+  row = flatten(container).find(node => node.className === 'qqj-cse-history-row');
+  state = { ...state, status: 'ready', activeCse: null, cseReady: true, lastCseError: null,
+    floors: [{ ...state.floors[0], cse: { status: 'noChange', error: null, record: { fixedChangesAvailable: true, noMaterialChange: true, endStateSubjects: [] } } }] };
+  for (const listener of listeners) listener(state);
+  assert.doesNotMatch(flatten(row).map(node => node.textContent).join('|'), /上次分析|本次正在分析/u);
+  assert.doesNotMatch(health().className, /error/u);
+  state = { ...state, cseReady: false, cseFailedCount: 1, lastCseError: { ...oldError, message: '本次分析没有返回有效状态。' },
+    floors: [{ ...state.floors[0], cse: { status: 'failed', error: '本次分析没有返回有效状态。' } }] };
+  for (const listener of listeners) listener(state);
+  assert.match(health().className, /error/u);
+  assert.match(flatten(row).map(node => node.textContent).join('|'), /本次分析没有返回有效状态/u);
+  assert.doesNotMatch(flatten(row).map(node => node.textContent).join('|'), /上次分析|本次正在分析/u);
+  view.deactivate();
+});
+
+
+test('不计入记忆的楼在首次显示与刷新后均显示中文状态', async () => {
+  let state = { status: 'ready', pluginEnabled: true, chatId: CHAT, foundationStatus: 'ready', memorySnapshotStatus: 'ready', memorySyncStatus: 'idle',
+    floors: [{ floorId: 'excluded-floor', messageIndex: 2, status: 'excluded', memoryExcluded: true }], stableCount: 1, rememberedCount: 0 };
+  const runtime = { getState: () => state, refreshStatus: async () => state, confirmLatest: async () => state };
+  const container = new Node('main'), view = createV3FoundationView({ runtime, documentRef });
+  view.mount(container, { page: 'memories' }); await view.activate();
+  const copy = () => flatten(container).map(node => node.textContent).join('|');
+  assert.match(copy(), /不计入记忆/u); assert.doesNotMatch(copy(), /excluded/u);
+  state = { ...state, floors: state.floors.map(floor => ({ ...floor })) }; view.render(state);
+  assert.match(copy(), /不计入记忆/u); assert.doesNotMatch(copy(), /excluded/u); view.deactivate();
+});
+
+test('双丝网临时单楼默认收起，搜索和看全可达并可设为重要', async () => {
+ const state={status:'ready',pluginEnabled:true,chatId:CHAT,foundationStatus:'ready',stableCount:1,rememberedCount:1,cseReady:true,cseSubjects:[],floors:[],memoryEntities:[]};
+ const runtime={getState:()=>state,refreshStatus:async()=>state,confirmLatest:async()=>state};
+ const shared=peopleRuntime([{entityId:'temp',displayName:'戴斗笠的人',nameKind:'temporary'},{entityId:'named',displayName:'青禾',nameKind:'named'}],[]);
+ const container=new Node('main'),view=createV3FoundationView({runtime,peopleRuntime:shared,documentRef});view.setPage('people');view.mount(container);
+ flatten(container).find(n=>n.textContent==='更多人物（2）').click();
+ const list=()=>flatten(container).find(n=>n.className==='qqj-more-people-list');
+ const rows=()=>list().children.filter(n=>n.tag!=='p'&&!n.hidden);
+ assert.equal(rows().length,1);
+ const all=()=>flatten(container).find(n=>n.className.includes('qqj-temporary-people-toggle'));
+ all().click();assert.equal(rows().length,2);all().click();assert.equal(rows().length,1);
+ const search=flatten(container).find(n=>n.className.includes('qqj-profile-picker-search'));search.value='斗笠';search.fire('input');assert.equal(rows().length,1);
+ const choose=flatten(rows()[0]).find(n=>n.textContent==='设为重要');assert.ok(choose);choose.click();await new Promise(resolve=>setImmediate(resolve));
+ assert.deepEqual(shared.getState().selectedEntityIds,['temp']);
+ view.deactivate();
 });

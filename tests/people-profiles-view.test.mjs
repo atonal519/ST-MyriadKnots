@@ -394,6 +394,21 @@ test('更多人物入口固定在顶部并切换为独立选择视图，零选�
   flatten(container).find(node => node.textContent === '返回资料').click(); assert.match(visible(container), /甲.*别名 · 甲别名/);
 });
 
+test('更多人物同行搜索本地匹配显示名原名别名，输入不重建且刷新保查询、换聊清空', async () => {
+  const h=runtimeHarness({selected:[]}),container=new Node('main'),view=createPeopleProfilesView({runtime:h.runtime,documentRef});view.mount(container);
+  flatten(container).find(node=>node.textContent==='更多人物（2）').click();
+  const search=()=>flatten(container).find(node=>node.className.split(' ').includes('qqj-profile-picker-search'));
+  assert.ok(search());const originalSearch=search(),page=container.children[0];originalSearch.focus();originalSearch.value='甲别名';originalSearch.fire('input');
+  const rows=()=>flatten(container).filter(node=>node.className==='qqj-more-person-row'&&!node.hidden);
+  assert.equal(rows().length,1);assert.match(visible(rows()[0]),/甲/u);assert.equal(container.children[0],page);assert.equal(search(),originalSearch);
+  rows()[0].children[1].children[0].click();await new Promise(resolve=>setImmediate(resolve));assert.equal(search().value,'甲别名');assert.deepEqual(h.calls.select.at(-1),[A]);
+  search().value='不匹配';search().fire('input');assert.equal(rows().length,0);assert.ok(flatten(container).find(node=>node.textContent==='没有匹配的人物。'&&!node.hidden));
+  search().value='';search().fire('input');assert.deepEqual(rows().map(row=>row.children[0].children[0].textContent),['甲','乙']);
+  const composing=search();composing.focus();composing.fire('compositionstart');composing.value='乙';composing.fire('input',{isComposing:true});composing.getRootNode=()=>({activeElement:composing});documentRef.activeElement=new Node('shadow-host');h.emitState({...h.state,revision:2,people:[...h.state.people]});assert.equal(search(),composing,'组合输入中不替换输入框');composing.fire('compositionend');assert.equal(search().value,'乙');assert.equal(rows().length,1);
+  h.emitState({...h.state,chatId:CHAT_B,revision:1});flatten(container).find(node=>node.textContent==='更多人物（1）').click();assert.equal(search().value,'');assert.equal(rows().length,2);
+  assert.equal(h.calls.generate,0);assert.equal(h.calls.save.length,0);
+});
+
 test('更多人物排序复用标准弹窗，拖动保存一次且取消不写', async () => {
   const h = runtimeHarness({ selected: [A, B] }), dialogs = dialogHarness(), container = new Node('main');
   createPeopleProfilesView({ runtime: h.runtime, dialog: dialogs.dialog, documentRef }).mount(container);
@@ -434,7 +449,7 @@ test('人物菜单删除继续复用现有确认弹窗并说明历史不会删�
   createPeopleProfilesView({ runtime: h.runtime, dialog: dialogs.dialog, documentRef }).mount(container);
   flatten(container).find(node => node.textContent === '删除人物').click(); await new Promise(resolve => setImmediate(resolve)); await new Promise(resolve => setImmediate(resolve));
   assert.equal(dialogs.confirms.length, 1); assert.equal(dialogs.confirms[0].title, '删除人物 · 甲'); assert.equal(dialogs.confirms[0].confirmText, '删除人物');
-  assert.match(dialogs.confirms[0].body, /删除人物档案、头像和重要人物选择/); assert.match(dialogs.confirms[0].note, /正文、摘要和双丝网保留/);
+  assert.match(dialogs.confirms[0].body, /移除人物档案、头像绑定和重要人物选择/); assert.match(dialogs.confirms[0].note, /正文、摘要与历史人物状态保留/);
   assert.deepEqual(h.calls.delete, [A]);
 });
 
@@ -586,12 +601,12 @@ test('基础资料按紧凑行分组且空值与纯人类隐藏；头像完整�
   dialogs.dialog.cancelTop(); assert.equal(revoked, 1); assert.equal(h.calls.avatar.length, 0);
   file = flatten(container).find(node => node.className === 'qqj-avatar-file'); const originalFile={type:'image/webp',size:2048};file.fire('change', { target: { files: [originalFile], value: 'chosen' } }); await new Promise(resolve => setImmediate(resolve));
   const content=dialogs.active.content, image=flatten(content).find(node=>node.className==='qqj-avatar-preview-image');
-  const download=flatten(content).find(node=>node.tag==='a'&&node.textContent==='保存原图');assert.equal(download.href,'blob:2');assert.equal(download.download,'头像原图.webp');assert.equal(originals[1],originalFile,'下载地址对应输入原文件，未经canvas重编码');
+  const download=flatten(content).find(node=>node.tag==='a'&&node.textContent==='下载原图');assert.equal(download.href,'blob:2');assert.equal(download.download,'头像原图.webp');assert.equal(originals[1],originalFile,'下载地址对应输入原文件，未经canvas重编码');
   assert.equal(canvasDraws.length,0,'预览和原图下载不经过canvas');download.click();assert.equal(canvasDraws.length,0);
   const toggle=flatten(content).find(node=>node.tag==='button'&&node.textContent==='裁剪');toggle.click();assert.ok(flatten(content).some(node=>node.className==='qqj-avatar-crop-frame'));
   const zoom=flatten(content).find(node=>node.type==='range');zoom.value='2';zoom.fire('input');toggle.click();assert.ok(flatten(content).some(node=>node.className==='qqj-avatar-preview-frame'));assert.equal(image.src,'blob:2');
   await dialogs.submit(); await new Promise(resolve => setImmediate(resolve));
-  assert.deepEqual(canvasDraws[0].slice(1),[0,0,512,384],'回完整图后保存原图比例，不沿用裁剪参数');
+  assert.deepEqual(canvasDraws[0].slice(1),[0,0,512,384],'回完整图后下载原图比例，不沿用裁剪参数');
   file = flatten(container).find(node => node.className === 'qqj-avatar-file'); file.fire('change',{target:{files:[{type:'image/png',size:100}],value:'chosen'}}); await new Promise(resolve=>setImmediate(resolve));
   flatten(dialogs.active.content).find(node=>node.tag==='button'&&node.textContent==='裁剪').click();await dialogs.submit();assert.ok(Math.abs(canvasDraws[1][1]+85.33333333333333)<1e-9);assert.equal(canvasDraws[1][2],0);assert.ok(Math.abs(canvasDraws[1][3]-682.6666666666666)<1e-9);assert.equal(canvasDraws[1][4],512);
   assert.equal(avatarOptions[0].generated,false);assert.deepEqual(h.calls.avatar[0], [A, 'data:image/webp;base64,AAAA']); assert.equal(canvasDraws.length, 2); assert.equal(revoked, 3);
@@ -616,11 +631,11 @@ test('人物整理沿用 runtime 总批次进度并随批次推进更新', () =>
   assert.doesNotMatch(visible(container), /第 3\/11 批/);
 });
 
-test('人物整理报告准确显示未更新数量与实际送入世界书条目数，包括零条', async () => {
+test('人物整理报告准确显示未更新数量与实际参考世界书条目条目数，包括零条', async () => {
   const h = runtimeHarness({ profile: { name: '旧档' }, generationReport: { saved: 1, requested: 1, skipped: 1, worldInfoMatched: 2 } }), container = new Node('main');
   createPeopleProfilesView({ runtime: h.runtime, documentRef }).mount(container);
   flatten(container).find(node => node.textContent === '重新整理资料').click();
-  await waitFor(() => visible(container).includes('送入世界书 2 项'));
+  await waitFor(() => visible(container).includes('参考世界书条目 2 项'));
   assert.match(visible(container), /未更新 1 位/u);
   assert.doesNotMatch(visible(container), /并发跳过/u);
   assert.doesNotMatch(visible(container), /命中世界书|未命中相关世界书/u);
@@ -628,7 +643,7 @@ test('人物整理报告准确显示未更新数量与实际送入世界书条�
   const empty = runtimeHarness({ profile: { name: '旧档' }, generationReport: { saved: 1, requested: 1, worldInfoMatched: 0 } }), other = new Node('main');
   createPeopleProfilesView({ runtime: empty.runtime, documentRef }).mount(other);
   flatten(other).find(node => node.textContent === '重新整理资料').click();
-  await waitFor(() => visible(other).includes('送入世界书 0 项'));
+  await waitFor(() => visible(other).includes('参考世界书条目 0 项'));
 });
 
 test('真实 runtime 与 view 完成修改保存、新建档、no-op 与失败就地反馈', async () => {
@@ -920,4 +935,66 @@ test('千人整理按钮同次失败单槽但保操作回执，不与独立旧�
  await flatten(container).find(n=>n.tag==='button'&&n.textContent==='整理当前资料').click();await waitFor(()=>visible(container).includes('失败')||visible(container).includes('未完成'));
  await new Promise(resolve=>setImmediate(resolve));const count=flatten(container).filter(n=>!n.hidden&&String(n.textContent).includes('记忆存储请求超时')).length;assert.equal(count,same?1:2,'相同短句的两次不同原始错误不可互吞');if(same)assert.match(visible(container),/整理.*未完成/);view.deactivate();
  }
+});
+
+
+test('第二批人物编辑窗只提交实际修改，原字段基线保留并发职业与失败草稿', async () => {
+  const h = trueRuntimeHarness(); await h.runtime.refresh(); await h.runtime.setSelectedEntityIds([A]);
+  await h.runtime.saveProfile(A, { name: '甲', notes: '原备注', occupation: '旧职业' }, { manualFields: ['notes'] });
+  const container = new Node('main'), view = createPeopleProfilesView({ runtime: h.runtime, documentRef }); view.mount(container);
+  flatten(container).find(node => node.textContent === '编辑资料').click();
+  let notes = editorField(view, '补充资料'); notes.value = '人工备注'; notes.fire('input');
+  const key = `chat-${CHAT}/${PEOPLE_WORKSPACE_RECORD_ID}`;
+  const update = (field, value) => {
+    const record = structuredClone(h.records.get(key)); record.revision++;
+    record.data.profilesByEntityId[A][field] = value; h.records.set(key, record);
+  };
+  update('occupation', '后台新职业');
+  h.runtime.invalidate(); await h.runtime.refresh(); await saveEditor(view);
+  assert.equal(h.records.get(key).data.profilesByEntityId[A].notes, '人工备注');
+  assert.equal(h.records.get(key).data.profilesByEntityId[A].occupation, '后台新职业');
+  flatten(container).find(node => node.textContent === '编辑资料').click();
+  notes = editorField(view, '补充资料'); notes.value = '未保存旧窗'; notes.fire('input');
+  update('notes', '另一人工备注'); h.runtime.invalidate(); await h.runtime.refresh();
+  await saveEditor(view);
+  assert.equal(editorField(view, '补充资料').value, '未保存旧窗');
+  assert.match(view.testDialogs.active.error?.message ?? '', /人工字段.*更新/u);
+  assert.equal(h.records.get(key).data.profilesByEntityId[A].notes, '另一人工备注');
+});
+
+test('临时单楼人物默认收起，可看全搜索并设为重要，清空搜索恢复分组', async () => {
+  const h = runtimeHarness({ selected: [] });
+  h.emitState({ ...h.state, people: h.state.people.map((p, i) => i ? { ...p, displayName: '戴斗笠的人', entityDisplayName: '戴斗笠的人', aliases: [], nameKind: 'temporary', appearanceCount: 1 } : p) });
+  const container = new Node('main'), view = createPeopleProfilesView({ runtime: h.runtime, documentRef }); view.mount(container);
+  flatten(container).find(n => n.textContent === '更多人物（2）').click();
+  const rows = () => flatten(container).filter(n => n.className === 'qqj-more-person-row' && !n.hidden);
+  assert.equal(rows().length, 1);
+  const all = () => flatten(container).find(n => n.className.includes('qqj-temporary-people-toggle'));
+  assert.match(all().textContent, /1/); all().click(); assert.equal(rows().length, 2); all().click(); assert.equal(rows().length, 1);
+  const search = flatten(container).find(n => n.className.includes('qqj-profile-picker-search')); search.value = '斗笠'; search.fire('input'); assert.equal(rows().length, 1); assert.match(visible(rows()[0]), /戴斗笠/);
+  rows()[0].children[1].children[0].click(); await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(h.calls.select.at(-1), [B]);
+  const nextSearch = flatten(container).find(n => n.className.includes('qqj-profile-picker-search')); nextSearch.value = ''; nextSearch.fire('input'); assert.equal(rows().length, 2);
+  view.deactivate();
+});
+
+test('真实人物投影揭名后人卡名单及姓名资料行一致，旧自动存值不被改写', async () => {
+ const h=trueRuntimeHarness();h.entities[0].nameKind='stable';
+ await h.runtime.refresh();await h.runtime.saveProfile(A,{name:'甲',occupation:'药师'},{manualFields:[]});await h.runtime.setSelectedEntityIds([A]);
+ h.entities.push({...h.entities[0],id:C,displayName:'青禾',nameKind:'named',aliases:[],status:'merged',mergedIntoEntityId:A});h.runtime.invalidate();await h.runtime.refresh({refreshMemory:false});
+ const container=new Node('main'),view=createPeopleProfilesView({runtime:h.runtime,documentRef});view.mount(container);
+ assert.equal(h.runtime.getState().people.find(p=>p.entityId===A).displayName,'青禾');
+ const card=flatten(container).find(n=>n.className==='qqj-profile-card');assert.match(visible(card),/青禾/);assert.doesNotMatch(visible(card),/姓名\|甲/);
+ assert.equal(flatten(card).find(n=>n.tag==='h2').textContent,'青禾');
+ flatten(card).find(n=>n.textContent==='编辑资料').click();assert.equal(editorField(view,'姓名').value,'青禾');cancelEditor(view);
+ flatten(container).find(n=>n.textContent==='更多人物（1）').click();
+ const row=flatten(container).filter(n=>n.className==='qqj-more-person-row').find(n=>visible(n).includes('青禾'));assert.ok(row);
+ assert.equal(h.runtime.getState().profilesByEntityId[A].name,'甲');view.deactivate();
+});
+
+test('尚未建档的揭名人物在人卡和姓名编辑框均使用新名', () => {
+ const h=runtimeHarness();h.emitState({...h.state,people:h.state.people.map(p=>p.entityId===A?{...p,displayName:'青禾',entityDisplayName:'戴斗笠的人',aliases:[]}:p)});
+ const container=new Node('main'),view=createPeopleProfilesView({runtime:h.runtime,documentRef});view.mount(container);
+ assert.equal(flatten(container).find(n=>n.tag==='h2').textContent,'青禾');
+ flatten(container).find(n=>n.textContent==='编辑资料').click();assert.equal(editorField(view,'姓名').value,'青禾');cancelEditor(view);view.deactivate();
 });

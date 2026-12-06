@@ -32,7 +32,7 @@ if (snapshot.status === 'ready') {
   const people = snapshot.people.items;
 }`;
 
-const shellCss = ':host{position:fixed;inset:0;z-index:4000;width:100dvw;height:100dvh;pointer-events:none;background:transparent;text-shadow:none!important;isolation:isolate}:host([hidden]){display:none!important}.panel{position:fixed;top:80px;right:20px;width:360px;height:min(600px,85dvh);max-width:calc(100dvw - 40px);max-height:85dvh;display:grid;grid-template-rows:auto auto minmax(0,1fr) 24px;pointer-events:auto}.body{min-height:0;overflow-y:auto;scrollbar-gutter:stable;touch-action:pan-y}.tabs{overflow-x:auto;flex-wrap:nowrap}.tab{flex:0 0 auto}@media(max-width:640px){.panel{top:calc(20px + env(safe-area-inset-top,0px));left:50%;right:auto;transform:translateX(-50%);width:calc(100dvw - 20px);max-width:calc(100dvw - 20px);height:calc(100dvh - 40px - env(safe-area-inset-top,0px) - env(safe-area-inset-bottom,0px));max-height:none;grid-template-rows:auto auto minmax(0,1fr)}.panel-resize-handle{display:none}.tabs{scrollbar-width:none}.tabs::-webkit-scrollbar{display:none}}';
+const shellCss = ':host{position:fixed;inset:0;z-index:4000;width:100dvw;height:100dvh;pointer-events:none;background:transparent;text-shadow:none!important;isolation:isolate}:host([hidden]){display:none!important}.panel{position:fixed;top:70px;right:20px;width:360px;height:600px;max-width:calc(100dvw - 20px);max-height:calc(100dvh - 20px);display:grid;grid-template-rows:auto auto minmax(0,1fr) 24px;pointer-events:auto}.body{min-height:0;overflow-y:auto;scrollbar-gutter:stable;touch-action:pan-y}.tabs{overflow-x:auto;flex-wrap:nowrap}.tab{flex:0 0 auto}@media(min-width:641px){:host{pointer-events:none}}@media(max-width:640px){.panel{top:calc(var(--qqj-panel-bounds-top,0px) + max(20px,env(safe-area-inset-top,0px)));left:calc(var(--qqj-panel-bounds-left,0px) + var(--qqj-panel-bounds-width,100dvw)/2);right:auto;transform:translateX(-50%);width:max(0px,calc(var(--qqj-panel-bounds-width,100dvw) - 20px));max-width:calc(var(--qqj-panel-bounds-width,100dvw) - 20px);height:max(0px,calc(var(--qqj-panel-bounds-height,100dvh) - max(40px,env(safe-area-inset-top,0px)) - max(40px,env(safe-area-inset-bottom,0px))));max-height:none;grid-template-rows:auto auto minmax(0,1fr)}.panel-resize-handle{display:none}.tabs{scrollbar-width:none}.tabs::-webkit-scrollbar{display:none}}';
 
 export function createPanel({
   settings,
@@ -96,6 +96,7 @@ export function createPanel({
     dragHandle: root.querySelector('.topbar'),
     resizeHandle: root.querySelector('.panel-resize-handle'),
     viewport: documentRef.defaultView ?? globalThis,
+    documentRef,
   });
   let activeTab = 'profiles';
   let screen = 'content';
@@ -114,6 +115,7 @@ export function createPanel({
   const themeButton = root.querySelector('.theme-btn');
   const fabToggleButton = root.querySelector('.fab-toggle-btn');
   let swipeGesture = null;
+  let backdropGesture = null;
   let settingsManagementError = null;
   let documentationFallbackText = '', documentationCopyFeedback = '';
 
@@ -264,7 +266,6 @@ export function createPanel({
     if (focusSources) { settingsDrawerState.open('general'); settingsDrawerState.open('worldbook'); }
 
     const page = element('section', 'settings-page');
-    page.append(element('h2', '', '千千结设置'));
 
     // 总开关：standalone 主控，统管整个插件（含记忆自动提取）。
     const master = element('div', 'master-switch');
@@ -286,7 +287,7 @@ export function createPanel({
         if (applied.stale) return;
         enabled = applied.enabled;
         setEnabled(desired);
-        enabledResult.textContent = desired ? '千千结已开启；酒馆正在后台保存设置。' : '千千结已关闭，后台读取、AI 与召回注入均已停止；已有档案保留，酒馆正在后台保存设置。';
+        enabledResult.textContent = desired ? '千千结已开启；酒馆正在后台保存设置。' : '千千结已关闭，已发出停止后台任务的请求；已有档案保留，酒馆正在后台保存设置。';
         enabledResult.className = 'settings-result success';
       } catch (error) {
         onPluginEnableFailure?.(error, failurePhase);
@@ -294,7 +295,7 @@ export function createPanel({
         enabledInput.checked = previous;
         setEnabled(previous);
         const fallback = failurePhase === 'settingsSave' ? '设置保存失败，请重试。' : `${desired ? '启用' : '关闭'}千千结失败，请复制状态诊断。`;
-        enabledResult.textContent = `${desired ? '启用' : '关闭'}失败，已恢复原状态：${publicErrorMessage(error, { fallback })}`;
+        enabledResult.textContent = `${desired ? '启用' : '关闭'}失败，开关已退回原值：${publicErrorMessage(error, { fallback })}`;
         enabledResult.className = 'settings-result error';
       } finally {
         enabledInput.disabled = false;
@@ -385,7 +386,7 @@ export function createPanel({
       settings.update({ timeEvolutionEnabled: timeInput.checked });
       await onTimeEvolutionChange?.();
     });
-    memoryBody.append(timeToggle, element('p', 'settings-hint', '按剧情时间推算身体状态、周期与期限，直接读 AI 正文，使用摘要 API（每批最多一次）。从当前楼开始追踪；旧楼请到“近期事项”补查。已保存结果可保留并续跑。与构画刻度建议只开一方注入。'));
+    memoryBody.append(timeToggle, element('p', 'settings-hint', '按剧情时间推算身体状态、周期与期限，直接读 AI 正文，使用召回 API 独立后台请求（每批最多一次）。“跟随摘要 API”会沿用摘要配置，要隔离额度请为召回单独选择预设。从当前楼开始追踪；旧楼请到“近期事项”补查。已保存结果可保留并续跑。与构画刻度建议只开一方注入。'));
     const autoHideToggle = element('label', 'setting-switch');
     autoHideToggle.id = 'qqj-settings-auto-hide';
     const autoHideInput = element('input'); autoHideInput.type = 'checkbox'; autoHideInput.checked = settings.get().autoHideEnabled === true;
@@ -397,25 +398,45 @@ export function createPanel({
     const autoHideResult = element('p', 'settings-result');
     const applyAutoHide = async patch => {
       autoHideInput.disabled = true; keepInput.disabled = true; autoHideResult.className = 'settings-result'; autoHideResult.textContent = '正在保存并整理当前聊天…';
+      let settingsApplied = false;
       try {
-        settings.update(patch);
+        settings.update(patch); settingsApplied = true;
         const current = settings.get();
         autoHideInput.checked = current.autoHideEnabled === true; keepInput.value = String(current.autoHideKeepAiCount);
         const applied = await onAutoHideChange?.({ enabled: current.autoHideEnabled, keepAiCount: current.autoHideKeepAiCount });
         if (applied?.status === 'disabled') {
-          autoHideResult.textContent = '设置已保存；重新启用千千结后生效。';
+          autoHideResult.textContent = '设置已应用；重新启用千千结后生效。';
           autoHideResult.className = 'settings-result success';
+          return;
+        }
+        if (!['applied', 'unchanged'].includes(applied?.status)) {
+          const reason = ({ stale: '当前聊天已变化', busy: '当前记忆任务仍在运行', syncing: '记忆仍在读取', unavailable: '当前记忆暂不可用', stopped: '整理已停止', disposed: '自动隐藏任务已结束' })[applied?.status] ?? '本次整理尚未完成';
+          autoHideResult.textContent = `设置已应用；${reason}，${current.autoHideEnabled ? '本次自动隐藏尚未完成' : '本次尚未确认消息已全部恢复'}。`;
           return;
         }
         autoHideResult.textContent = current.autoHideEnabled ? `已开启；后续保留最近 ${current.autoHideKeepAiCount} 个 AI 楼，并另留当前回复供重生成；已隐藏楼保持隐藏。` : '已关闭；由千千结隐藏的消息已恢复。';
         autoHideResult.className = 'settings-result success';
       } catch (error) {
-        autoHideResult.textContent = `设置已保存，自动隐藏未完成：${publicErrorMessage(error, { fallback: '操作失败。' })}`;
+        autoHideResult.textContent = `${settingsApplied ? '设置已应用，' : '设置更新未完成，'}自动隐藏未完成：${publicErrorMessage(error, { fallback: '操作失败。' })}`;
         autoHideResult.className = 'settings-result error';
       } finally { autoHideInput.disabled = false; keepInput.disabled = false; }
     };
     autoHideInput.addEventListener('change', () => { void applyAutoHide({ autoHideEnabled: autoHideInput.checked }); });
     keepInput.addEventListener('change', () => { void applyAutoHide({ autoHideKeepAiCount: Number(keepInput.value) }); });
+    const recallRow = element('label', 'qqj-auto-hide-row'); recallRow.id = 'qqj-settings-recall-limit';
+    recallRow.append(element('span', '', '召回上限（token）'));
+    const recallInput = element('input', 'settings-input settings-num'); recallInput.type = 'number';
+    recallInput.min = '800'; recallInput.max = '32000'; recallInput.step = '1'; recallInput.value = String(settings.get().recallTokenLimit ?? 8000);
+    recallInput.setAttribute('aria-label', '召回上限（token）');
+    const recallResult = element('p', 'settings-result'); recallResult.setAttribute('aria-live', 'polite');
+    recallInput.addEventListener('change', () => {
+      const value = Number(recallInput.value);
+      if (!Number.isInteger(value) || value < 800 || value > 32000) { recallInput.value = String(settings.get().recallTokenLimit ?? 8000); recallResult.className = 'settings-result error'; recallResult.textContent = '请填 800–32000 的整数，已保留上次设置。'; return; }
+      settings.update({ recallTokenLimit: value }); recallInput.value = String(settings.get().recallTokenLimit);
+      recallResult.className = 'settings-result success'; recallResult.textContent = '已保存，下次新计算召回时生效。';
+    });
+    recallRow.append(recallInput);
+    const recallHint = element('p', 'settings-hint', '所有聊天共用，默认 8000，可填 800–32000。下次新计算召回时生效；前情与千事共用估算预算，实际注入量也受上下文限制。已冻结回执继续复用。');
     const calendarContext = calendarContextProvider();
     const calendarRow = element('div', 'qqj-calendar-row'); calendarRow.id = 'qqj-settings-calendar';
     calendarRow.append(element('span', '', '历法选择'));
@@ -488,7 +509,7 @@ export function createPanel({
     memoryTransferView = memoryTransferViewFactory?.({ open: settingsDrawerState.isOpen('memory-transfer', false),
       onToggle: open => settingsDrawerState.set('memory-transfer', open) }) ?? null;
     if (memoryTransferView) storageDrawer.body.append(memoryTransferView.node);
-    memoryBody.append(autoHideToggle, keepRow, autoHideResult, calendarRow, prefixRow,
+    memoryBody.append(autoHideToggle, keepRow, autoHideResult, recallRow, recallHint, recallResult, calendarRow, prefixRow,
       element('p', 'settings-hint', '历法用于推算时间间隔，仅当前聊天生效。特殊年只填年份前的完整纪年名称，不填数字或“年”。'),
       element('p', 'settings-hint', '例：启航387年，填启航。'), calendarResult, storageGroup);
     page.append(memoryGroup);
@@ -542,7 +563,7 @@ export function createPanel({
     return result;
   }
 
-  function close() {
+  function close({ restoreFocus = true } = {}) {
     memoryTransferView?.dispose(); memoryTransferView = null;
     rememberScroll();
     activationEpoch += 1;
@@ -557,12 +578,13 @@ export function createPanel({
     storageManagementView.deactivate();
     geometry.cancelGesture();
     swipeGesture = null;
+    backdropGesture = null;
     dialog?.closeAll?.();
     host.hidden = true;
     host.setAttribute('aria-hidden', 'true');
     const previous = trigger;
     trigger = null;
-    previous?.focus?.();
+    if (restoreFocus) previous?.focus?.();
   }
 
   function openVectorSettings() {
@@ -616,6 +638,52 @@ export function createPanel({
   }, { passive: false });
   body?.addEventListener?.('touchcancel', () => { swipeGesture = null; }, { passive: true });
 
+  const isForeignWindow = event => {
+    const path = event.composedPath?.();
+    if (path?.includes(panel)) return false;
+    return path?.some(node => node?.matches?.('button,input,textarea,select,a[href],label,summary,[contenteditable]:not([contenteditable="false"]),[tabindex]:not([tabindex="-1"]),[role~="button"],[role~="link"],[role~="checkbox"],[role~="radio"],[role~="switch"],[role~="textbox"],dialog,[role~="dialog"],[role~="alertdialog"],[role~="menu"],[role~="listbox"],[role~="combobox"]')
+      || ['true', 'menu', 'listbox', 'tree', 'grid', 'dialog'].includes(node?.getAttribute?.('aria-haspopup'))
+      || typeof node?.popover === 'string' && node.matches?.(':popover-open')
+      || node?.nodeType === 11 && node.host !== host
+      && documentRef.defaultView?.getComputedStyle?.(node.host)?.position === 'fixed');
+  };
+  const isBackdrop = event => {
+    const path = event.composedPath?.();
+    const foreignWindow = path?.some(node => node !== panel && (node?.matches?.('dialog,[role~="dialog"],[role~="alertdialog"],[role~="menu"],[role~="listbox"],[role~="combobox"]')
+      || typeof node?.popover === 'string' && node.matches?.(':popover-open'))
+      || node?.nodeType === 11 && node.host !== host
+      && documentRef.defaultView?.getComputedStyle?.(node.host)?.position === 'fixed');
+    const inside = path?.includes(panel) ?? panel?.contains?.(event.target);
+    const rect = inside ? panel?.getBoundingClientRect?.() : null;
+    const outsidePoint = rect && (event.clientX < rect.left || event.clientX > rect.left + rect.width
+      || event.clientY < rect.top || event.clientY > rect.top + rect.height);
+    return mobile() && !host.hidden && !dialog?.hasActive?.() && !foreignWindow && (!inside || outsidePoint);
+  };
+  const moveBackdrop = event => {
+    if (backdropGesture?.id === event.pointerId && Math.hypot(event.clientX - backdropGesture.x, event.clientY - backdropGesture.y) > 5) backdropGesture.moved = true;
+  };
+  documentRef.addEventListener?.('pointerdown', event => {
+    backdropGesture = event.button === 0 && event.isPrimary !== false && isBackdrop(event)
+      ? { id: event.pointerId, x: event.clientX, y: event.clientY, up: false, moved: false } : null;
+  }, true);
+  documentRef.addEventListener?.('pointermove', moveBackdrop, true);
+  documentRef.addEventListener?.('pointerup', event => {
+    if (backdropGesture?.id !== event.pointerId) { backdropGesture = null; return; }
+    moveBackdrop(event);
+    backdropGesture.up = isBackdrop(event);
+  }, true);
+  documentRef.addEventListener?.('pointercancel', () => { backdropGesture = null; }, true);
+  documentRef.addEventListener?.('click', event => {
+    const outsideClick = backdropGesture?.up && !backdropGesture.moved && mobile() && !host.hidden && !dialog?.hasActive?.();
+    backdropGesture = null;
+    if (outsideClick) {
+      if (event.composedPath?.().includes(panel)) {
+        event.preventDefault?.();
+        event.stopImmediatePropagation?.();
+      }
+      close({ restoreFocus: false });
+    }
+  }, true);
   root.querySelector('.close')?.addEventListener('click', close);
   themeButton?.addEventListener('click', () => {
     const current = settings.get().appearanceTheme ?? 'auto';
@@ -628,7 +696,12 @@ export function createPanel({
     settings.update({ fabShow: showFab }); syncHeader(appearance.getState()); onFabShowChange?.(showFab);
   });
   tabs.forEach(tab => tab.addEventListener('click', () => selectTab(tab.dataset.tab)));
-  documentRef.addEventListener?.('keydown', event => { if (event.key !== 'Escape' || host.hidden) return; if (dialog?.hasActive?.()) { dialog.cancelTop(); event.preventDefault?.(); return; } close(); });
+  documentRef.addEventListener?.('keydown', event => {
+    if (event.key !== 'Escape' || host.hidden || event.defaultPrevented || event.isComposing) return;
+    if (isForeignWindow(event)) return;
+    if (dialog?.hasActive?.()) { dialog.cancelTop(); event.preventDefault?.(); return; }
+    close();
+  });
 
   return Object.freeze({ setActivity,
     host,

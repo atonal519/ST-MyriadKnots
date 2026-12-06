@@ -1568,7 +1568,7 @@ test('自动原文粗扫只在可用图建立计数基线，旧楼恢复不当�
     assert.equal(requests.length, 0, '实际新增九楼仍不派发，刷新也不重置已知基线');
     h.setReachable(graph(knownCount + 10)); h.notifyFoundation(); h.notifyFoundation();
     await waitFor(() => requests.length === 1 && h.runtime.getState().active === null);
-    assert.match(requests[0].task, /最近稳定AI楼原文粗扫/);
+    assert.match(requests[0].task, /最近稳定AI楼及其冻结前置USER原文粗扫/);
     assert.deepEqual(requests[0].recentFloors.map(floor => floor.sourceFloor),
       Array.from({ length: 10 }, (_, index) => knownCount + index + 1));
     await h.runtime.refresh({ refreshMemory: false }); h.notifyFoundation(); h.notifyFoundation(); await quiet();
@@ -1763,7 +1763,7 @@ test('首次自动和手动完整整理仍能从空档建立人物资料', async
   assert.equal(manual.runtime.getState().profilesByEntityId[manualTarget.id].notes, '手动完整整理');
 });
 
-test('多人首次整理排队串行执行，并在 memoryWorkBusy 解除时接续', async () => {
+test('多人首次整理在 memoryWorkBusy 解除时合为一笔', async () => {
   let releaseFirst, active = 0, maximumActive = 0;
   const firstGate = new Promise(resolve => { releaseFirst = resolve; });
   const requests = [];
@@ -1772,7 +1772,7 @@ test('多人首次整理排队串行执行，并在 memoryWorkBusy 解除时接�
     const request = JSON.parse(options.taskMessages[0].content); requests.push(request);
     if (requests.length === 1) await firstGate;
     active--;
-    return { jsonData: { profiles: [{ personKey: request.people[0].personKey, notes: '首档完成' }] } };
+    return { jsonData: { profiles: request.people.map(person => ({ personKey: person.personKey, notes: '首档完成' })) } };
   } });
   const [first, second] = h.peopleEntities;
   h.setMemoryState({ memoryWorkBusy: true }, false); await h.runtime.refresh({ refreshMemory: false });
@@ -1780,13 +1780,32 @@ test('多人首次整理排队串行执行，并在 memoryWorkBusy 解除时接�
   await new Promise(resolve => setTimeout(resolve, 20)); assert.equal(requests.length, 0, '记忆整理忙时保持待办');
   h.setMemoryState({ memoryWorkBusy: false });
   await waitFor(() => requests.length === 1);
-  assert.equal(requests[0].people.length, 1);
+  assert.equal(requests[0].people.length, 2);
   releaseFirst();
-  await waitFor(() => requests.length === 2 && h.runtime.getState().active === null);
-  assert.equal(maximumActive, 1, '多个新人物逐个调用模型');
-  assert.deepEqual(new Set(requests.map(request => request.people[0].currentName)), new Set([first.displayName, second.displayName]));
+  await waitFor(() => h.runtime.getState().active === null);
+  assert.equal(requests.length, 1);
+  assert.equal(maximumActive, 1);
+  assert.deepEqual(new Set(requests[0].people.map(person => person.currentName)), new Set([first.displayName, second.displayName]));
   assert.ok(h.runtime.getState().profileMaterialProgressByEntityId[first.id]);
   assert.ok(h.runtime.getState().profileMaterialProgressByEntityId[second.id]);
+});
+
+test('首次多人回复局部字段类型错保有效文字，失败目标不记为完整且可单人重整', async () => {
+  let calls = 0;
+  const h = harness({ generate: async options => {
+    calls++; const request = JSON.parse(options.taskMessages[0].content);
+    return { jsonData: { profiles: request.people.map((person, index) => ({ personKey: person.personKey, notes: '有效文字', ...(calls === 1 && index === 0 ? { aliases: {} } : { aliases: [] }) })) } };
+  } });
+  const [first, second] = h.peopleEntities; await h.runtime.refresh({ refreshMemory: false });
+  await h.runtime.setSelectedEntityIds([first.id, second.id]); h.setMainGenerationActive(false);
+  await waitFor(() => calls === 1 && h.runtime.getState().active === null);
+  let state = h.runtime.getState();
+  assert.equal(state.profilesByEntityId[first.id].notes, '有效文字');
+  assert.equal(state.profileMaterialProgressByEntityId[first.id], undefined);
+  assert.ok(state.profileMaterialProgressByEntityId[second.id]);
+  assert.equal(state.lastGenerationReport.invalid, 1);
+  await h.runtime.regenerateProfile(first.id);
+  assert.equal(calls, 2); assert.equal(h.runtime.getState().lastGenerationReport.requested, 1);
 });
 
 test('旧聊天已有选择但没有首次整理见证时，刷新与空闲都不补扫', async () => {
@@ -1797,6 +1816,30 @@ test('旧聊天已有选择但没有首次整理见证时，刷新与空闲都�
   await h.runtime.setSelectedEntityIds([target.id]); await h.runtime.refresh({ refreshMemory: false });
   await new Promise(resolve => setTimeout(resolve, 25));
   assert.equal(calls, 0, '仅新增选择触发首次自动整理，旧选择不后台补扫');
+});
+
+test('同批首次人物逐人接卷，漏答可单补，取消关注和在途人工档不被覆盖', async () => {
+  let release, request;
+  const gate = new Promise(resolve => { release = resolve; });
+  const h = harness({ generate: async options => {
+    request = JSON.parse(options.taskMessages[0].content); await gate;
+    return { jsonData: { profiles: request.people.slice(0, 3).map(person => ({ personKey: person.personKey, notes: '模型首档' })) } };
+  } });
+  const targets = h.peopleEntities.slice(0, 4);
+  await h.runtime.refresh({ refreshMemory: false });
+  await h.runtime.setSelectedEntityIds(targets.map(person => person.id)); h.setMainGenerationActive(false);
+  await waitFor(() => Boolean(request));
+  assert.equal(request.people.length, 4);
+  await h.runtime.setSelectedEntityIds(targets.filter((_, index) => index !== 1).map(person => person.id));
+  await h.runtime.saveProfile(targets[2].id, { notes: '在途人工资料' });
+  release(); await waitFor(() => h.runtime.getState().active === null);
+  const state = h.runtime.getState();
+  assert.equal(state.profilesByEntityId[targets[0].id].notes, '模型首档');
+  assert.equal(state.profilesByEntityId[targets[1].id], undefined);
+  assert.equal(state.profilesByEntityId[targets[2].id].notes, '在途人工资料');
+  assert.equal(state.profilesByEntityId[targets[3].id], undefined);
+  assert.equal(state.profileMaterialProgressByEntityId[targets[3].id], undefined);
+  assert.equal(state.lastGenerationReport.missing, 1);
 });
 
 test('首次整理期间正文增长仍保存本次成功见证，取消再选不重复请求', async () => {
@@ -2202,7 +2245,7 @@ test('真实首次建档队列把多人卡公共设定送达目标并保存对�
   await h.runtime.setSelectedEntityIds([target.id]);
   h.setMainGenerationActive(false);
   await waitFor(() => Boolean(request) && h.runtime.getState().active === null && Boolean(h.runtime.getState().profileMaterialProgressByEntityId[target.id]));
-  assert.equal(request.task, '主动重新整理选中人物的静态基础资料');
+  assert.equal(request.task, '整理选中人物的静态基础资料');
   assert.equal(request.people.length, 1);
   const cardFragments = request.people[0].sourceFragments.filter(item => item.kind === 'characterCard');
   assert.equal(cardFragments.filter(item => item.label === 'description').map(item => item.content).join(''), card.description);
@@ -2247,7 +2290,7 @@ test('有效别名：目录和记忆人物保主名、允许删合并旧名，�
     entityId: b.id, memberEntityIds: [a.id, b.id].sort(), displayName: b.displayName, aliases: ['人工旧称'], specialRole: 'none',
   });
   assert.equal(reuseIdentityProjection(projection, h.runtime.getState()), projection);
-  assert.deepEqual(Object.keys(projection).sort(), ['currentNamesByEntityId', 'deletedEntityIds', 'identityRedirectsByEntityId', 'manualAliasesByEntityId']);
+  assert.deepEqual(Object.keys(projection).sort(), ['automaticNameEntityIds', 'currentNamesByEntityId', 'deletedEntityIds', 'identityRedirectsByEntityId', 'manualAliasesByEntityId']);
   assert.deepEqual(projection.manualAliasesByEntityId, { [b.id]: ['人工旧称'] });
   await h.runtime.setSelectedEntityIds([b.id]);
   await h.runtime.regenerateProfile(b.id);
@@ -2485,7 +2528,7 @@ test('固定已开工初建与十楼任务守A目标，未派发旧ID不由B消�
     await h.runtime.refresh({ refreshMemory: false }); release(); await waitFor(() => !h.runtime.getActivityState().busy);
     const a = h.db.records.get(`chat-${CHAT_A}/${PEOPLE_WORKSPACE_RECORD_ID}`).data;
     assert.equal(a.profilesByEntityId[first.id].appearance, 'A固定结果');
-    if (kind === 'initial') { assert.ok(a.profileMaterialProgressByEntityId[first.id]); assert.equal(a.profilesByEntityId[second.id], undefined); }
+    if (kind === 'initial') { assert.ok(a.profileMaterialProgressByEntityId[first.id]); assert.equal(a.profilesByEntityId[second.id].appearance, 'A固定结果'); }
     assert.equal(calls, 1); assert.equal(h.runtime.getState().chatId, CHAT_B);
     assert.equal(h.runtime.getState().lastGenerationReport, null); assert.equal(h.runtime.getState().lastError, null);
     assert.equal(h.db.records.has(`chat-${CHAT_B}/${PEOPLE_WORKSPACE_RECORD_ID}`), false);
@@ -2694,4 +2737,125 @@ test('旧1/2/3资料读取将新字段补为空且不写盘，旧人工六字段
     assert.equal(profile.notes, '独立旧事实'); assert.equal(JSON.stringify(record), before); assert.equal(h.db.calls.filter(call => call[0] === 'put').length, puts);
     assert.deepEqual(profile.manualFields, schemaVersion === 1 ? ['name', 'aliases', 'background', 'appearance', 'personality', 'notes'] : ['notes']);
   }
+});
+
+test('人物手动资料与自动粗扫读取同楼冻结USER，不将最新输入补入旧来源', async () => {
+  const requests = [];
+  const h = harness({ generate: async options => {
+    const request = JSON.parse(options.taskMessages[0].content); requests.push(request);
+    return { jsonData: { profiles: request.people.map(person => ({ personKey: person.personKey, appearance: '褐色眼睛' })) } };
+  } });
+  await h.runtime.refresh({ refreshMemory: false });
+  const person = h.peopleEntities[0];
+  await h.runtime.setSelectedEntityIds([person.id]);
+  const saved = { messages: [{ content: '裴晚生有褐色眼睛。', messageIndex: 0, swipeId: null, selectedSwipeIndex: null }] };
+  const floors = Array.from({ length: 10 }, (_, index) => ({ id: ids[index], assistantSeq: index + 1, content: { canonicalContent: `第${index + 1}楼：他进入院子。` } }));
+  const memories = floors.map((floor, index) => ({ id: `memory-${index}`, floorId: floor.id, recordStatus: 'active',
+    summary: { effectiveSource: 'ai', aiText: '他进入院子。' }, participants: [{ entityId: person.id }],
+    sourceCanonicalContent: floor.content.canonicalContent, ...(index === 9 ? { sourceUserInputSnapshot: saved } : {}) }));
+  h.setReachable({ ...h.reachable, floors, floorMemories: memories });
+  await h.runtime.regenerateProfile(person.id);
+  const manual = requests.at(-1).people[0];
+  const history = manual.history ?? (manual.sourceFragments ?? []).filter(item => item.kind === 'history').map(item => JSON.parse(item.content));
+  assert.equal(history.at(-1).precedingUserInput.messages[0].content, saved.messages[0].content);
+  const auto = harness({ generate: async options => { const request = JSON.parse(options.taskMessages[0].content); requests.push(request);
+    return { jsonData: { profiles: request.people.map(person => ({ personKey: person.personKey })) } }; } });
+  await auto.runtime.refresh({ refreshMemory: false });
+  await auto.runtime.setSelectedEntityIds([person.id]); await auto.markProfileInitialized([person.id]); auto.setMainGenerationActive(false);
+  auto.setReachable({ ...auto.reachable, floors, floorMemories: memories }); auto.notifyFoundation();
+  await waitFor(() => requests.some(item => item.recentFloors));
+  const automatic = requests.find(item => item.recentFloors);
+  assert.equal(automatic.recentFloors.at(-1).precedingUserInput.messages[0].content, saved.messages[0].content);
+  assert.equal(automatic.recentFloors[0].precedingUserInput, undefined, 'legacy缺快照保持缺失');
+});
+
+test('人物自动粗扫在新楼未提取时按AI locator冻结前置USER，后置输入不挂回前楼', async () => {
+  const requests = [], h = harness({ generate: async options => { const request = JSON.parse(options.taskMessages[0].content); requests.push(request);
+    return { jsonData: { profiles: request.people.map(person => ({ personKey: person.personKey })) } }; } });
+  await h.runtime.refresh({ refreshMemory: false }); const person = h.peopleEntities[0];
+  await h.runtime.setSelectedEntityIds([person.id]); await h.markProfileInitialized([person.id]); h.setMainGenerationActive(false);
+  const chat = [], floors = [];
+  for (let i = 0; i < 10; i += 1) {
+    chat.push({ is_user: true, mes: `第${i + 1}次USER说明，裴晚生留着短发。` }, { is_user: false, mes: '他走进房间。' });
+    floors.push({ id: ids[i], chatId: CHAT_A, assistantSeq: i + 1, hostLocator: { messageIndex: i * 2 + 1 }, content: { canonicalContent: '他走进房间。' } });
+  }
+  chat.push({ is_user: true, mes: '新输入不得挂回上一AI。' }); h.setHostChat(chat);
+  h.setReachable({ ...h.reachable, floors, floorMemories: [] }); h.notifyFoundation();
+  await waitFor(() => requests.some(request => request.recentFloors));
+  const recent = requests.find(request => request.recentFloors).recentFloors;
+  assert.equal(recent.length, 10);
+  assert.equal(recent[0].precedingUserInput.messages[0].content, chat[0].mes);
+  assert.equal(recent.at(-1).precedingUserInput.messages[0].content, chat[18].mes);
+  assert.equal(JSON.stringify(recent).includes('新输入不得'), false);
+});
+
+
+test('人工人物按实际字段保存，职业并发不挡备注，人工同字段竞争与清空准确', async () => {
+  const h = harness(); await h.runtime.refresh(); const id = h.peopleEntities[0].id;
+  await h.runtime.saveProfile(id, { name: '人物1', notes: '旧备注', occupation: '旧职业' }, { manualFields: ['notes'] });
+  const key = `chat-${CHAT_A}/${PEOPLE_WORKSPACE_RECORD_ID}`;
+  const original = structuredClone(h.runtime.getState().people.find(person => person.entityId === id).profile);
+  const update = (field, value, manual) => {
+    const envelope = structuredClone(h.db.records.get(key)); envelope.revision++;
+    envelope.data.profilesByEntityId[id][field] = value;
+    if (manual) envelope.data.profilesByEntityId[id].manualFields.push(field);
+    h.db.records.set(key, envelope);
+  };
+  update('occupation', '并发职业', false);
+  await h.runtime.saveProfile(id, { notes: '人工新备注' }, { manualFields: ['notes'], original });
+  let saved = h.db.records.get(key).data.profilesByEntityId[id];
+  assert.equal(saved.notes, '人工新备注'); assert.equal(saved.occupation, '并发职业');
+  await assert.rejects(h.runtime.saveProfile(id, { notes: '旧窗迟到修改' }, { manualFields: ['notes'], original }), error => error.code === 'QQJ_PEOPLE_PROFILE_CONFLICT');
+  await h.runtime.saveProfile(id, { notes: '' }, { manualFields: ['notes'] });
+  saved = h.db.records.get(key).data.profilesByEntityId[id]; assert.equal(saved.notes, '');
+  assert.ok(saved.manualFields.includes('notes'));
+});
+
+
+test('第二批人物保存CAS重基保并发职业，人工可覆盖自动新值且删除目标拒绝', async () => {
+  const h = harness(); await h.runtime.refresh(); const [first, second] = h.peopleEntities;
+  await h.runtime.saveProfile(first.id, { name: '人物1', notes: '原备注', occupation: '旧职业' }, { manualFields: ['notes'] });
+  const key = `chat-${CHAT_A}/${PEOPLE_WORKSPACE_RECORD_ID}`;
+  let race = true;
+  h.db.hooks.beforePut = async () => {
+    if (!race) return;
+    race = false;
+    const value = structuredClone(h.db.records.get(key)); value.revision++;
+    value.data.profilesByEntityId[first.id].occupation = '保存期间新职业'; h.db.records.set(key, value);
+  };
+  await h.runtime.saveProfile(first.id, { notes: '本次人工备注' }, { manualFields: ['notes'] });
+  assert.equal(h.db.records.get(key).data.profilesByEntityId[first.id].occupation, '保存期间新职业');
+  assert.equal(h.db.records.get(key).data.profilesByEntityId[first.id].notes, '本次人工备注');
+  await h.runtime.saveProfile(second.id, { name: '人物2', notes: '自动旧值' }, { manualFields: [] });
+  const original = structuredClone(h.runtime.getState().profilesByEntityId[second.id]);
+  const value = structuredClone(h.db.records.get(key)); value.revision++;
+  value.data.profilesByEntityId[second.id].notes = '后台自动新值'; h.db.records.set(key, value);
+  await h.runtime.saveProfile(second.id, { notes: '人工最高校准' }, { manualFields: ['notes'], original });
+  assert.equal(h.db.records.get(key).data.profilesByEntityId[second.id].notes, '人工最高校准');
+  await h.runtime.deletePerson(second.id);
+  await assert.rejects(h.runtime.saveProfile(second.id, { notes: '已删旧窗' }, { manualFields: ['notes'], original }), error => error.code === 'QQJ_PEOPLE_PROFILE_ENTITY_INVALID');
+});
+
+test('人物出场按自身来源去重，聚合不借别人的楼，基线CHAR保持主角身份', async () => {
+ const h=harness(),first=h.peopleEntities[0],second=h.peopleEntities[1];
+ h.setReachable({...h.reachable,entities:h.reachable.entities.map(e=>[first.id,second.id].includes(e.id)?{...e,nameKind:'temporary',aliases:[]}:e),baseline:{characterCard:{entityId:first.id}},floorMemories:[
+  {recordStatus:'active',floorId:'aggregate',sourceFloorIds:['f1','f2'],participants:[{entityId:first.id,evidenceRefs:[{floorId:'f1'},{floorId:'f1'}]},{entityId:second.id,evidenceRefs:[{floorId:'f1'},{floorId:'f2'}]}]},
+  {recordStatus:'active',floorId:'f1',participants:[{entityId:first.id,evidenceRefs:[]}]}
+ ]});
+ h.setMemoryState({cseSubjects:[]},false);await h.runtime.refresh({refreshMemory:false});
+ const people=h.runtime.getState().people,a=people.find(p=>p.entityId===first.id),b=people.find(p=>p.entityId===second.id);
+ assert.equal(a.appearanceCount,1);assert.equal(a.mainCharacter,true);assert.equal(a.nameKind,'temporary');assert.equal(b.appearanceCount,2);
+});
+
+test('获证真名同步自动旧称呼资料的只读姓名投影，人工及独立资料名保持', async () => {
+ for(const [name,manualFields,expected] of [['师父',[],'青禾'],['师父',['name'],'师父'],['药铺青先生',[],'药铺青先生']]){
+  const h=harness(),original={...h.peopleEntities[0],displayName:'师父',nameKind:'stable',aliases:[]};
+  h.setReachable({...h.reachable,entities:h.reachable.entities.map(e=>e.id===original.id?original:e)});
+  await h.runtime.refresh({refreshMemory:false});await h.runtime.saveProfile(original.id,{name,occupation:'药师'},{manualFields});
+  h.setReachable({...h.reachable,entities:[...h.reachable.entities,{...original,id:ids[10],displayName:'青禾',nameKind:'named',status:'merged',mergedIntoEntityId:original.id}]});
+  await h.runtime.refresh({refreshMemory:false});
+  const state=h.runtime.getState(),person=state.people.find(p=>p.entityId===original.id);
+  assert.equal(person.displayName,expected);assert.equal(person.profile.name,expected);assert.equal(person.profile.occupation,'药师');
+  assert.equal(state.profilesByEntityId[original.id].name,name,'展示投影不重写存档姓名');
+ }
 });

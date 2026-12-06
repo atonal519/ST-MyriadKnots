@@ -1,4 +1,5 @@
 import { replaceCseSourceMacros } from '../cse-source-selection.js';
+import { resolvePlaceParentBatch } from './place-parent.js';
 import { identityBriefSourceForRecord } from './identity-brief.js';
 import { filterPlaceMemory, withCreatedPlaces, placeDeletionIdentityIds } from './place-workspace.js';
 
@@ -65,20 +66,27 @@ function reviewedAliasProjection(value) {
 }
 
 export function normalizeIdentityProjection(value = {}, macros = null) {
-  const redirects = value?.identityRedirectsByEntityId && typeof value.identityRedirectsByEntityId === 'object' && !Array.isArray(value.identityRedirectsByEntityId)
-    ? Object.fromEntries(Object.entries(value.identityRedirectsByEntityId).filter(([source, target]) => typeof source === 'string' && typeof target === 'string' && source && target && source !== target))
-    : {};
+  const identityRedirects = value?.identityRedirectsByEntityId, placeRedirects = value?.placeWorkspace?.identityRedirectsByEntityId;
+  const redirectInput = {
+    ...(identityRedirects && typeof identityRedirects === 'object' && !Array.isArray(identityRedirects) ? identityRedirects : {}),
+    ...(placeRedirects && typeof placeRedirects === 'object' && !Array.isArray(placeRedirects) ? placeRedirects : {}),
+  };
+  const redirects = Object.fromEntries(Object.entries(redirectInput).filter(([source, target]) => typeof source === 'string' && typeof target === 'string' && source && target && source !== target));
   const deleted = [...new Set([...(Array.isArray(value?.deletedEntityIds) ? value.deletedEntityIds.filter(id => typeof id === 'string' && id && !(value?.placeDeletedEntityIds ?? []).includes(id)) : []), ...(value?.placeDeletedEntityIds ?? [])])];
   const manualAliases = manualAliasProjection(value);
   const reviewedAliases = reviewedAliasProjection(value);
   const profileNames = Object.hasOwn(value ?? {}, 'profilesByEntityId')
     ? Object.fromEntries(Object.entries(value.profilesByEntityId ?? {}).map(([id, profile]) => [id, profile?.name])) : value?.currentNamesByEntityId ?? {};
+  const automaticNames = Object.hasOwn(value ?? {}, 'profilesByEntityId')
+    ? Object.keys(value.profilesByEntityId ?? {}).filter(id => !value.profilesByEntityId[id]?.manualFields?.includes('name') && typeof value.profilesByEntityId[id]?.name === 'string' && value.profilesByEntityId[id].name.trim()) : value?.automaticNameEntityIds ?? [];
   const currentNames = Object.fromEntries(Object.entries(profileNames).filter(([id, name]) => id && typeof name === 'string' && name.trim())
     .map(([id, name]) => [id, replaceCseSourceMacros(name.trim(), macros)]));
   return Object.freeze({ identityRedirectsByEntityId: Object.freeze(redirects), deletedEntityIds: Object.freeze(deleted),
+    ...(value?.unavailableSources?.length ? { unavailableSources: [...value.unavailableSources] } : {}),
     ...(Object.hasOwn(value ?? {}, 'userEntityId') ? { userEntityId: typeof value.userEntityId === 'string' && value.userEntityId ? value.userEntityId : null } : {}),
     ...(Object.keys(manualAliases).length ? { manualAliasesByEntityId: Object.freeze(manualAliases) } : {}),
     ...(Object.keys(reviewedAliases).length ? { reviewedAliasesByEntityId: Object.freeze(reviewedAliases) } : {}),
+    ...(automaticNames.length ? { automaticNameEntityIds: Object.freeze([...automaticNames]) } : {}),
     ...(Object.keys(currentNames).length ? { currentNamesByEntityId: Object.freeze(currentNames) } : {}),
     ...(value?.placeWorkspace ? { placeWorkspace: value.placeWorkspace } : {}), ...(value?.placeWorkspaceRevision ? { placeWorkspaceRevision: value.placeWorkspaceRevision } : {}), ...(value?.placeDeletedEntityIds?.length ? { placeDeletedEntityIds: value.placeDeletedEntityIds } : {}) });
 }
@@ -118,6 +126,7 @@ export function reuseIdentityProjection(previous, value) {
   if (!previous) return normalized;
   if ((previous.placeWorkspaceRevision ?? 0) !== (normalized.placeWorkspaceRevision ?? 0) || JSON.stringify(previous.placeWorkspace ?? null) !== JSON.stringify(normalized.placeWorkspace ?? null)) return normalized;
   if (previous.userEntityId !== normalized.userEntityId) return normalized;
+  if (JSON.stringify(previous.unavailableSources ?? []) !== JSON.stringify(normalized.unavailableSources ?? [])) return normalized;
   const previousRedirects = previous.identityRedirectsByEntityId ?? {};
   const nextRedirects = normalized.identityRedirectsByEntityId;
   const previousSources = Object.keys(previousRedirects), nextSources = Object.keys(nextRedirects);
@@ -126,6 +135,7 @@ export function reuseIdentityProjection(previous, value) {
   if (previousDeleted.length !== nextDeleted.length) return normalized;
   const previousDeletedSet = new Set(previousDeleted);
   if (!nextDeleted.every(id => previousDeletedSet.has(id))) return normalized;
+  if (JSON.stringify(previous.automaticNameEntityIds ?? []) !== JSON.stringify(normalized.automaticNameEntityIds ?? [])) return normalized;
   const beforeNames = previous.currentNamesByEntityId ?? {}, afterNames = normalized.currentNamesByEntityId ?? {};
   if (Object.keys(beforeNames).length !== Object.keys(afterNames).length || Object.entries(afterNames).some(([id, name]) => beforeNames[id] !== name)) return normalized;
   for (const key of ['manualAliasesByEntityId', 'reviewedAliasesByEntityId']) {
@@ -177,16 +187,19 @@ const resolvedParticipants = (values, projection) => {
   }));
 };
 
-export function projectFloorMemoryIdentityReferences(memory, projection = {}) {
+export function projectFloorMemoryIdentityReferences(memory, projection = {}, { includeSpatial = true } = {}) {
   const resolve = id => resolveIdentityEntityId(id, projection);
-  memory = filterPlaceMemory(memory, projection.placeWorkspace, resolve);
-  const spatialFacts = memory?.spatialFacts ? (() => {
+  const placesUnavailable = projection.unavailableSources?.includes('places');
+  memory = placesUnavailable ? { ...memory, locations: [], spatialFacts: null } : filterPlaceMemory(memory, projection.placeWorkspace, resolve);
+  let spatialFacts = includeSpatial ? undefined : null;
+  let spatialUnavailable = false;
+  try { spatialFacts = includeSpatial && memory?.spatialFacts ? (() => {
     const edges = (memory.spatialFacts.containments ?? []).flatMap(item => {
       const placeEntityId = resolve(item.placeEntityId), parentEntityId = resolve(item.parentEntityId);
-      return !placeEntityId || !parentEntityId || isIdentityDeleted(placeEntityId, projection) || isIdentityDeleted(parentEntityId, projection)
+      return !placeEntityId || !parentEntityId&&!(item.parentEntityId===null&&item.identityChange==='ownershipChanged') || isIdentityDeleted(placeEntityId, projection) || parentEntityId&&isIdentityDeleted(parentEntityId, projection)
         ? [] : [{ item, placeEntityId, parentEntityId }];
     });
-    const edgesBySource = new Map(), invalidChildrenBySource = new Map();
+    const edgesBySource = new Map(), invalidChildrenBySource = new Map(), selectedParentsBySource = new Map();
     for (const edge of edges) for (const sourceFloorId of new Set((edge.item.evidenceRefs ?? []).map(ref => ref.floorId))) {
       const current = invalidChildrenBySource.get(sourceFloorId) ?? new Set();
       if (edge.placeEntityId === edge.parentEntityId) { current.add(edge.placeEntityId); invalidChildrenBySource.set(sourceFloorId, current); continue; }
@@ -194,25 +207,15 @@ export function projectFloorMemoryIdentityReferences(memory, projection = {}) {
       sourceEdges.push(edge); edgesBySource.set(sourceFloorId, sourceEdges);
     }
     for (const [sourceFloorId, sourceEdges] of edgesBySource) {
-      const parentSets = new Map();
-      for (const edge of sourceEdges) {
-        const parents = parentSets.get(edge.placeEntityId) ?? new Set();
-        parents.add(edge.parentEntityId); parentSets.set(edge.placeEntityId, parents);
-      }
-      const invalidChildren = invalidChildrenBySource.get(sourceFloorId) ?? new Set();
-      for (const [placeId, parents] of parentSets) if (parents.size > 1) invalidChildren.add(placeId);
-      const singleParent = new Map([...parentSets].filter(([placeId, parents]) => parents.size === 1 && !invalidChildren.has(placeId)).map(([placeId, parents]) => [placeId, [...parents][0]]));
-      for (const start of singleParent.keys()) {
-        const path = [], offsetByPlace = new Map(); let current = start;
-        while (singleParent.has(current)) {
-          if (offsetByPlace.has(current)) { for (const placeId of path.slice(offsetByPlace.get(current))) invalidChildren.add(placeId); break; }
-          offsetByPlace.set(current, path.length); path.push(current); current = singleParent.get(current);
-        }
-      }
+      const { rejected, updates } = resolvePlaceParentBatch(sourceEdges.map(edge => ({ ...edge.item,
+        placeEntityId: edge.placeEntityId, parentEntityId: edge.parentEntityId })));
+      selectedParentsBySource.set(sourceFloorId, updates);
+      const invalidChildren = new Set([...(invalidChildrenBySource.get(sourceFloorId) ?? []), ...rejected]);
       if (invalidChildren.size) invalidChildrenBySource.set(sourceFloorId, invalidChildren);
     }
     const containments = edges.flatMap(({ item, placeEntityId, parentEntityId }) => {
-      const evidenceRefs = (item.evidenceRefs ?? []).filter(ref => !invalidChildrenBySource.get(ref.floorId)?.has(placeEntityId));
+      const evidenceRefs = (item.evidenceRefs ?? []).filter(ref => !invalidChildrenBySource.get(ref.floorId)?.has(placeEntityId)
+        && (parentEntityId === null ? selectedParentsBySource.get(ref.floorId)?.get(placeEntityId)?.cleared : selectedParentsBySource.get(ref.floorId)?.get(placeEntityId)?.parents.has(parentEntityId)));
       return evidenceRefs.length ? [Object.freeze({ ...item, placeEntityId, parentEntityId, evidenceRefs: Object.freeze(evidenceRefs) })] : [];
     });
     const positionRows = [];
@@ -246,10 +249,12 @@ export function projectFloorMemoryIdentityReferences(memory, projection = {}) {
       return [Object.freeze({ ...item, placeEntityId, referencePlaceEntityIds: Object.freeze(referencePlaceEntityIds) })];
     });
     return Object.freeze({ ...memory.spatialFacts, containments: Object.freeze(containments), positions: Object.freeze(positions), ...(features ? { features: Object.freeze(features) } : {}), ...(relations ? { relations: Object.freeze(relations) } : {}) });
-  })() : undefined;
+  })() : spatialFacts;
+  } catch { spatialFacts = null; spatialUnavailable = true; }
   return Object.freeze({ ...memory,
+    ...(spatialUnavailable ? { unavailableSources: [...new Set([...(memory.unavailableSources ?? []), 'places'])] } : {}),
     participants: resolvedParticipants(memory?.participants, projection),
-    locations: Object.freeze((memory?.locations ?? []).map(item => Object.freeze({ ...item, entityId: item.entityId ? resolve(item.entityId) : null, participantEntityIds: resolvedIds(item.participantEntityIds, projection) }))),
+    locations: Object.freeze((spatialUnavailable ? [] : memory?.locations ?? []).map(item => Object.freeze({ ...item, entityId: item.entityId ? resolve(item.entityId) : null, participantEntityIds: resolvedIds(item.participantEntityIds, projection) }))),
     actions: Object.freeze((memory?.actions ?? []).map(item => Object.freeze({ ...item, actorEntityId: resolve(item.actorEntityId), targetEntityIds: resolvedIds(item.targetEntityIds, projection) }))),
     observations: Object.freeze((memory?.observations ?? []).map(item => Object.freeze({ ...item, subjectEntityId: item.subjectEntityId ? resolve(item.subjectEntityId) : null }))),
     informationTransfers: Object.freeze((memory?.informationTransfers ?? []).map(item => Object.freeze({ ...item, fromEntityId: item.fromEntityId ? resolve(item.fromEntityId) : null, toEntityIds: resolvedIds(item.toEntityIds, projection) }))),
@@ -261,7 +266,7 @@ export function projectFloorMemoryIdentityReferences(memory, projection = {}) {
       ...(item.manual === true ? { knownEntityIds: Object.freeze(resolvedIds(item.knownEntityIds, projection).filter(id => !isIdentityDeleted(id, projection))) } : {}),
     }))),
     cseSignals: Object.freeze((memory?.cseSignals ?? []).map(item => Object.freeze({ ...item, subjectEntityId: resolve(item.subjectEntityId), objectEntityId: item.objectEntityId ? resolve(item.objectEntityId) : null }))),
-    ...(spatialFacts ? { spatialFacts } : {}),
+    ...(spatialFacts !== undefined ? { spatialFacts } : {}),
   });
 }
 
@@ -284,7 +289,7 @@ export function projectCseStateIdentityReferences(state, projection = {}) {
     core: Object.freeze(subject.core), adaptive: Object.freeze(subject.adaptive), situational: Object.freeze(subject.situational) }))) });
 }
 
-export function buildEntityIdentityDirectory({ entities = [], floorIds = null, floorOrder = null, identityProjection = null, identityRedirectsByEntityId = null, deletedEntityIds = null } = {}) {
+export function buildEntityIdentityDirectory({ entities = [], floorIds = null, floorOrder = null, identityProjection = null, identityRedirectsByEntityId = null, deletedEntityIds = null, includeMemberEntityIds = false } = {}) {
   entities = withCreatedPlaces(entities, identityProjection?.placeWorkspace);
   const supplied = identityProjection ?? { identityRedirectsByEntityId, deletedEntityIds };
   const projection = Object.hasOwn(supplied, 'userEntityId') ? normalizeIdentityProjection(supplied)
@@ -301,19 +306,24 @@ export function buildEntityIdentityDirectory({ entities = [], floorIds = null, f
     userEntityId: projection.userEntityId,
     manualAliasesByEntityId: projection.manualAliasesByEntityId,
     reviewedAliasesByEntityId: projection.reviewedAliasesByEntityId,
-    currentNamesByEntityId: projection.currentNamesByEntityId,
+    currentNamesByEntityId: projection.currentNamesByEntityId, automaticNameEntityIds: projection.automaticNameEntityIds,
   });
   const canonical = scoped.filter(entity => isActive(entity) && entity.status !== 'merged' && entity.status !== 'invalidated'
     && resolveIdentityEntityId(entity.id, combinedProjection) === entity.id && !isIdentityDeleted(entity.id, combinedProjection));
   const canonicalById = new Map(canonical.map(entity => [entity.id, entity]));
   const learned = new Map(canonical.map(entity => [entity.id, []]));
+  const nameRecords = new Map(canonical.filter(entity => entity.nameKind).map(entity => [entity.id, entity]));
+  const nameRank = { temporary: 0, stable: 1, named: 2 };
+  const members = includeMemberEntityIds ? new Map(canonical.map(entity => [entity.id, [entity.id]])) : null;
   const identityBriefRecords = new Map(canonical.filter(entity => typeof entity.identityBrief === 'string').map(entity => [entity.id, entity]));
   for (const aliasEntity of scoped) {
     if (!isActive(aliasEntity) || aliasEntity.status === 'invalidated') continue;
     const target = canonicalById.get(resolveIdentityEntityId(aliasEntity.id, combinedProjection));
     if (!target || target.id === aliasEntity.id || target.entityType !== aliasEntity.entityType
       || target.chatId !== aliasEntity.chatId || target.narrativeGeneration !== aliasEntity.narrativeGeneration) continue;
-    learned.get(target.id).push(...aliasNames(aliasEntity));
+    members?.get(target.id).push(aliasEntity.id);
+    if (aliasEntity.nameKind && nameRank[aliasEntity.nameKind] > (nameRank[nameRecords.get(target.id)?.nameKind] ?? 0)) nameRecords.set(target.id, aliasEntity);
+    learned.get(target.id).push(...aliasNames(aliasEntity), ...(typeof projection.placeWorkspace?.placesByEntityId?.[aliasEntity.id]?.name === 'string' ? [projection.placeWorkspace.placesByEntityId[aliasEntity.id].name] : []));
     if (typeof aliasEntity.identityBrief === 'string' && aliasEntity.identityBrief.trim()) {
       const prior = identityBriefRecords.get(target.id);
       const priorTime = Date.parse(prior?.updatedAt ?? prior?.createdAt ?? '') || 0;
@@ -330,7 +340,11 @@ export function buildEntityIdentityDirectory({ entities = [], floorIds = null, f
     const manual = combinedProjection.manualAliasesByEntityId;
     const reviewed = combinedProjection.reviewedAliasesByEntityId;
     const placeEdit = entity.entityType === 'place' ? combinedProjection.placeWorkspace?.placesByEntityId?.[entity.id] : null;
-    const displayName = placeEdit && Object.hasOwn(placeEdit, 'name') ? placeEdit.name || '未命名地点' : entity.entityType === 'person' ? combinedProjection.currentNamesByEntityId?.[entity.id] || entity.displayName : entity.displayName;
+    const nameRecord = nameRecords.get(entity.id);
+    const semanticName = ['temporary', 'stable'].includes(entity.nameKind) && nameRecord && nameRank[nameRecord.nameKind] > nameRank[entity.nameKind] ? nameRecord.displayName : entity.displayName;
+    const profileName = combinedProjection.currentNamesByEntityId?.[entity.id];
+    const effectiveProfileName = combinedProjection.automaticNameEntityIds?.includes(entity.id) && labelKey(profileName) === labelKey(entity.displayName) ? semanticName : profileName;
+    const displayName = placeEdit && Object.hasOwn(placeEdit, 'name') ? placeEdit.name || '未命名地点' : entity.entityType === 'person' ? effectiveProfileName || semanticName : entity.displayName;
     const names = entity.entityType === 'person' && Object.hasOwn(manual ?? {}, entity.id)
       ? manual[entity.id]
       : entity.entityType === 'person' && Object.hasOwn(reviewed ?? {}, entity.id)
@@ -341,11 +355,13 @@ export function buildEntityIdentityDirectory({ entities = [], floorIds = null, f
       seen.add(key); labels.push(label.trim());
     }
     const aliases = Object.freeze(labels.filter(label => labelKey(label) !== labelKey(displayName)));
-    if (!seen.has(labelKey(entity.displayName))) labels.push(entity.displayName);
+    if (!labels.some(label => labelKey(label) === labelKey(entity.displayName))) labels.push(entity.displayName);
     const specialRole = entity.id === projection.userEntityId ? 'user' : entity.specialRole;
     return Object.freeze({
       entity: displayName !== entity.displayName || specialRole !== entity.specialRole ? Object.freeze({ ...entity, displayName, specialRole }) : entity,
+      ...(nameRecord ? { nameKind: nameRecord.nameKind } : {}),
       entityId: entity.id,
+      ...(members ? { memberEntityIds: Object.freeze(members.get(entity.id).sort()) } : {}),
       entityType: entity.entityType,
       specialRole,
       displayName,
@@ -356,4 +372,42 @@ export function buildEntityIdentityDirectory({ entities = [], floorIds = null, f
         identityBriefSource: Object.freeze(identityBriefSourceForRecord(identityBriefRecords.get(entity.id))) } : {}),
     });
   }));
+}
+
+
+// Compare the identities a result actually uses, allowing independent profile additions.
+export function compatibleIdentityDirectories({ beforeDirectory, afterDirectory, beforeProjection, afterProjection, entityIds = [], bindings = [] }) {
+  const oldDirectory = beforeDirectory, newDirectory = afterDirectory;
+  const oldById = new Map(oldDirectory.map(entry => [entry.entityId, entry]));
+  const newById = new Map(newDirectory.map(entry => [entry.entityId, entry]));
+  const owners = directory => {
+    const map = new Map();
+    for (const entry of directory) for (const label of entry.labels) {
+      const key = `${entry.entityType}:${identityLabelKey(label)}`;
+      const ids = map.get(key) ?? new Set(); ids.add(entry.entityId); map.set(key, ids);
+    }
+    return map;
+  };
+  const oldOwners = owners(oldDirectory), newOwners = owners(newDirectory);
+  const sameOwners = (a = new Set(), b = new Set()) => a.size === b.size && [...a].every(id => b.has(id));
+  const boundIds = new Set([...entityIds, ...bindings.map(binding => binding.entityId)]);
+  for (const id of boundIds) {
+    const oldId = resolveIdentityEntityId(id, beforeProjection), newId = resolveIdentityEntityId(id, afterProjection);
+    if (oldId !== newId || (afterProjection?.deletedEntityIds ?? []).includes(newId)) return false;
+    const prior = oldById.get(oldId);
+    if (!prior) continue; // A genuinely new entity is checked by its response labels below.
+    const current = newById.get(newId);
+    if (!current || prior.displayName !== current.displayName || prior.entityType !== current.entityType || prior.specialRole !== current.specialRole) return false;
+    const currentLabels = new Set(current.labels.map(identityLabelKey));
+    for (const label of prior.labels) {
+      const key = `${prior.entityType}:${identityLabelKey(label)}`;
+      if (!currentLabels.has(identityLabelKey(label)) || !sameOwners(oldOwners.get(key), newOwners.get(key))) return false;
+    }
+  }
+  for (const binding of bindings) for (const label of binding.labels) {
+    const key = `${binding.entityType}:${identityLabelKey(label)}`;
+    const prior = oldOwners.get(key), current = newOwners.get(key);
+    if (!sameOwners(prior, current) && (current?.size !== 1 || !current.has(resolveIdentityEntityId(binding.entityId, afterProjection)))) return false;
+  }
+  return true;
 }

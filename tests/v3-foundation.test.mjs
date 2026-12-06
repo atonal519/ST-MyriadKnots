@@ -1,4 +1,5 @@
 import test from 'node:test';
+import { reviewedCsePacket } from './helpers/reviewed-cse-packet.mjs';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { createBackendClient } from '../src/backend-client.js';
@@ -105,6 +106,25 @@ test('batch foundation confirms each byte-sized package before a later HTTP fail
 const assistant = (mes, extra = {}) => ({ is_user: false, is_system: false, mes, swipes: [mes], swipe_id: 0, extra, ...extra });
 const hiddenAssistant = mes => ({ ...assistant(mes), is_system: true, extra: {} });
 const user = mes => ({ is_user: true, is_system: false, mes, send_date: `test-user:${mes}` });
+
+test('Studio feedback and transaction previews do not become nextUser proof or assistant floors', async () => {
+  for (const kind of [undefined, 'studio-feedback']) {
+    const draft = assistant('original draft');
+    const feedback = { ...user('temporary rewrite instruction'),
+      extra: { auto_rewrite_temporary: { id: 'rewrite-job', sourceIndex: 0, ...(kind !== undefined ? { kind } : {}) } } };
+    const chat = [draft, feedback, assistant('temporary preview'), assistant('temporary continuation')];
+    const candidates = await scanAssistantCandidates(chat);
+    assert.deepEqual(candidates.map(item => [item.hostLocator.messageIndex, item.stabilityProof]), [[0, null]]);
+
+    const resumed = await scanAssistantCandidates([...chat, user('new normal turn'), assistant('normal reply'), user('confirm')]);
+    assert.deepEqual(resumed.map(item => [item.hostLocator.messageIndex, item.stabilityProof?.messageIndex ?? null]), [[0, null], [5, 6]]);
+  }
+
+  const notStudioFeedback = { ...user('ordinary message with unrelated extension data'),
+    extra: { auto_rewrite_temporary: { id: 'rewrite-job', sourceIndex: 99 } } };
+  const candidates = await scanAssistantCandidates([assistant('real reply'), notStudioFeedback]);
+  assert.equal(candidates[0].stabilityProof?.messageIndex, 1);
+});
 const system = (mes, type = 'generic') => ({ is_user: false, is_system: true, mes, extra: { type } });
 const legacyScanner = async (chat, options) => {
   const candidates = await scanAssistantCandidates(chat, options);
@@ -371,6 +391,44 @@ test('HostAdapter 优先 official-only SillyTavern，且增强能力只由真实
   const lukerAdapter = createHostAdapter({ globalRef: { Luker: { getContext: () => fallback } } });
   assert.equal(lukerAdapter.snapshot().source, 'Luker');
   assert.equal(lukerAdapter.snapshot().mode, 'standard');
+});
+
+test('正文清洗为空通过旁路反馈源楼，不改变候选编号且排除空占位与旁白', async () => {
+  const chat = [assistant('<story>不得输出的原文</story>'), user('确认'), assistant('<content>健康正文</content>'), user('确认健康'),
+    assistant('   '), { ...assistant('<story>旁白</story>'), extra: { type: 'narrator' } },
+    assistant('<story>排除</story>', { qianqianjie_memory_excluded: true }), system('<story>工具</story>', 'tool'),
+    hiddenAssistant('<story>自动隐藏的真人正文</story>')];
+  const issues = [];
+  const expected = await scanAssistantCandidates(chat, { chatId: CHAT });
+  const candidates = await scanAssistantCandidates(chat, { chatId: CHAT, onContentIssue: issue => issues.push(issue) });
+  assert.deepEqual(candidates, expected, '默认扫描返回及编号不受诊断回调影响');
+  assert.deepEqual(candidates.map(item => [item.assistantSeq, item.hostLocator.messageIndex]), [[1, 2]]);
+  assert.deepEqual(issues.map(issue => [issue.messageIndex, issue.reason]), [[0, 'emptyAfterSanitizing'], [8, 'emptyAfterSanitizing']]);
+  assert.ok(issues.every(issue => /^sha256:[a-f0-9]{64}$/.test(issue.rawFingerprint) && /^sha256:[a-f0-9]{64}$/.test(issue.sanitizerFingerprint)));
+  assert.doesNotMatch(JSON.stringify(issues), /不得输出|自动隐藏的真人正文/);
+  const h = harness(chat, { modernAnchors: true });
+  const state = await h.runtime.start();
+  assert.deepEqual(state.contentIssues.map(issue => issue.messageIndex), [0, 8]);
+  assert.equal(state.contentIssuesChatId, CHAT);
+  assert.deepEqual(h.runtime.getReachable().floors.map(item => [item.assistantSeq, item.hostLocator.messageIndex]), [[1, 2]]);
+});
+
+test('正文未识别只读无root及身份未就绪fallback不串旧投影或创建身份', async () => {
+  const h = harness([assistant('<story>开局坏正文</story>')], { modernAnchors: true });
+  let state = await h.runtime.inspect('readOnly');
+  assert.equal(state.chatId, null);
+  assert.equal(state.contentIssuesChatId, CHAT);
+  assert.deepEqual(state.contentIssues.map(issue => issue.messageIndex), [0]);
+  const before = h.backend.records.size;
+  delete h.context.chatMetadata.qianqianjie;
+  state = await h.runtime.inspect('identityMissing');
+  assert.equal(state.contentIssuesChatId, null);
+  assert.deepEqual(state.contentIssues.map(issue => issue.messageIndex), [0]);
+  h.context.chatId = 'another-host-without-identity'; h.context.chat = [assistant('健康正文')];
+  state = await h.runtime.inspect('anotherUnpreparedChat');
+  assert.deepEqual(state.contentIssues, []);
+  assert.equal(h.context.chatMetadata.qianqianjie, undefined);
+  assert.equal(h.backend.records.size, before, '识别反馈只读，不创建身份或记录');
 });
 
 test('纯扫描只枚举有效 AI 楼；无 user 锚时确认入口也不能越过 pending', async () => {
@@ -843,7 +901,34 @@ test('健康缓存打开与连续 fresh 刷新只核 root，版本变化才重�
   assert.ok(graphGets().length > 0, 'root 版本变化时必须重新读取受影响的完整图');
 });
 
-test('canonical 相同的未摘要稳定编辑保留楼；标点级变化只替换本楼', async () => {
+test('正文待核且root未变时，连续inspect只核root并保留原待核原因', async t => {
+  const scenarios = [
+    { name: '新增尾楼', change: h => h.context.chat.push(assistant('D')), reason: { code: 'stableCountMismatch', assistantSeq: 3, messageIndex: 2, expectedCount: 2, actualCount: 3 }, stableCount: 3 },
+    { name: '编辑正文', change: h => { h.context.chat[0] = assistant('A 已编辑'); }, reason: { code: 'fingerprintMismatch', assistantSeq: 1, messageIndex: 0, expectedCount: 2, actualCount: 3, markerStatus: 'none', rawFingerprintMatches: false, canonicalFingerprintMatches: false, sanitizerFingerprintMatches: true }, stableCount: 2 },
+    { name: '删除尾楼', change: h => h.context.chat.pop(), reason: { code: 'stableCountMismatch', assistantSeq: 2, messageIndex: 1, expectedCount: 2, actualCount: 1 }, stableCount: 1 },
+  ];
+  for (const scenario of scenarios) for (const allowCached of [false, true]) await t.test(`${scenario.name}, allowCached=${allowCached}`, async () => {
+    const h = harness();
+    await h.runtime.start();
+    const persisted = structuredClone(h.backend.records);
+    scenario.change(h);
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      h.backend.calls.length = 0;
+      const state = await h.runtime.inspect('bodyChanged', { allowCached });
+      assert.equal(state.status, 'needsReview');
+      assert.deepEqual(state.reviewReason, scenario.reason);
+      assert.equal(state.inspectedStableCount, scenario.stableCount);
+      assert.equal(state.lastError, null);
+      assert.deepEqual(h.backend.calls, [['get', `chat-${CHAT}`, 'v3-root']], '同根待核只读取root，不重读图或保存');
+    }
+    assert.deepEqual(h.backend.records, persisted);
+    h.context.chat = [assistant('A'), assistant('B'), assistant('C')];
+    assert.equal((await h.runtime.inspect('bodyRestored', { allowCached: false })).status, 'ready');
+    assert.equal(h.runtime.getState().reviewReason, null);
+  });
+});
+
+test('canonical 相同的未摘要稳定编辑保留楼；无锚正文变化只待核并保留原存档', async () => {
   const h = harness([assistant(' A '), assistant('B'), assistant('C')]);
   await h.runtime.start();
   const firstRoot = h.backend.records.get(`chat-${CHAT}/v3-root`).data;
@@ -858,9 +943,9 @@ test('canonical 相同的未摘要稳定编辑保留楼；标点级变化只替�
   assert.equal(state.status, 'ready');
   h.context.chat[0] = assistant('A！');
   state = await h.runtime.refreshStatus();
-  assert.equal(state.status, 'ready');
-  assert.equal(state.lastRun.mode, 'incremental');
-  assert.equal(state.lastRun.result, 'committed');
+  assert.equal(state.status, 'needsReview');
+  assert.deepEqual(h.runtime.getReachable().floors.map(floor => floor.id), firstCheckpoint.floorRange.floorIds);
+  assert.equal(h.runtime.getReachable().floors[0].content.canonicalContent, 'A', '无锚新对象不猜原楼身份或改写旧正文');
   assert.equal(h.backend.records.get(`chat-${CHAT}/v3-root`).data.narrativeGeneration, generation);
 });
 
@@ -1241,7 +1326,7 @@ test('CSE settled 批读传输失败仍保留已保存摘要与核心记忆', as
   assert.ok(floor, '夹具先建立可用稳定楼');
   const task = async options => JSON.parse(options.taskMessages[0].content).task === 'extractFloorSemantics'
     ? { jsonData: { summary: '本地夹具保存的核心摘要' } }
-    : { jsonData: { noMaterialChange: true } };
+    : { jsonData: reviewedCsePacket(options) };
   const memoryRuntime = createV3MemoryRuntime({ foundationRuntime: h.runtime, store: h.store, hostAdapter: h.hostAdapter,
     generateAnalysisTask: task, generateUtilityTask: task, now: () => new Date('2026-09-02T00:00:00.000Z'),
     newUuid: uuidFactory(40000), logger: { warn() {} } });
@@ -1308,7 +1393,7 @@ test('旧索引图的首次实际 CSE 提交重建 floorOrder，后续提交复�
   await h.runtime.start();
   const task = async options => JSON.parse(options.taskMessages[0].content).task === 'extractFloorSemantics'
     ? { jsonData: { summary: '旧图 CSE 回归摘要' } }
-    : { jsonData: { noMaterialChange: true } };
+    : { jsonData: reviewedCsePacket(options) };
   const memoryRuntime = createV3MemoryRuntime({ foundationRuntime: h.runtime, store: h.store, hostAdapter: h.hostAdapter,
     generateAnalysisTask: task, generateUtilityTask: task, now: () => new Date('2026-09-02T00:00:00.000Z'),
     newUuid: uuidFactory(12000), logger: { warn() {} } });
@@ -1586,7 +1671,7 @@ test('同 chat 两个并发 run 只有一个 root CAS 合法提交', async () =>
   assert.equal(checkpoint.floorRange.toAssistantSeq, 2);
 });
 
-test('swipe 删除：未选项不回退，未摘要当前选中项按本楼替换', async () => {
+test('swipe 删除未选项不回退，无锚当前正文替换保留原楼待核', async () => {
   const swiped = (values, selected) => ({ is_user: false, is_system: false, mes: values[selected], swipes: values, swipe_id: selected });
   const h = harness([swiped(['A0', 'A1'], 0), assistant('B'), assistant('C')]);
   await h.runtime.start();
@@ -1598,8 +1683,9 @@ test('swipe 删除：未选项不回退，未摘要当前选中项按本楼替�
   assert.equal(state.headCheckpointId, rootBefore.headCheckpointId);
   h.context.chat[0] = swiped(['A2'], 0);
   state = await h.runtime.refreshStatus();
-  assert.equal(state.lastRun.result, 'committed');
-  assert.notEqual(h.runtime.getReachable().floors[0].id, floorIdsBefore[0]);
+  assert.equal(state.status, 'needsReview');
+  assert.equal(h.runtime.getReachable().floors[0].id, floorIdsBefore[0]);
+  assert.equal(h.runtime.getReachable().floors[0].content.canonicalContent, 'A0');
   assert.equal(state.stableBoundary.floorId, rootBefore.stableBoundary.floorId);
 });
 
@@ -1790,7 +1876,7 @@ test('513 楼新布局只写 floorOrder 分页，冷恢复可读', async () => {
   assert.equal(recovered.floors.length, 513);
 });
 
-test('A-old/B/C 与 A-new/B/C 交错 CAS 后自动收敛，新快照 run 安全重基', async () => {
+test('A-old与无锚A-new交错CAS保赢方存档，身份待核不猜楼自动重基', async () => {
   const h = harness([assistant('A-old'), assistant('B'), assistant('C')]);
   const secondStore = createFoundationStore({
     client: h.backend.client,
@@ -1828,16 +1914,21 @@ test('A-old/B/C 与 A-new/B/C 交错 CAS 后自动收敛，新快照 run 安全�
   h.backend.setBeforePut(null);
   const reachable = await secondStore.readReachable();
   assert.equal(reachable.status, 'ready');
-  assert.equal(reachable.floors[0].content.canonicalContent, 'A-new');
+  assert.equal(reachable.floors[0].content.canonicalContent, 'A-old');
+  assert.equal(second.getState().status, 'error');
+  assert.equal(second.getState().activeRun, null);
+  assert.equal(second.getState().lastRun.phase, 'retryableError');
+  assert.match(second.getState().lastError, /记录发生冲突/u);
   assert.equal(reachable.root.sourceSnapshotFingerprint, reachable.checkpoint.sourceSnapshotFingerprint);
   const oldFloors = [...h.backend.records.values()].filter(item => item.data.recordType === 'floor' && item.data.content.canonicalContent === 'A-old');
   assert.ok(oldFloors.length > 0);
   const oldRunIds = new Set(oldFloors.map(item => item.data.processing.runId));
   const oldRuns = [...h.backend.records.values()].filter(item => item.data.recordType === 'run' && oldRunIds.has(item.data.id));
-  assert.ok(oldRuns.every(item => item.data.phase !== 'completed'), '旧输入 run 不得最终 completed');
+  assert.ok(oldRuns.length > 0, '原输入运行记录保留供诊断');
+  assert.equal(h.backend.records.get(`chat-${CHAT}/v3-run-${reachable.checkpoint.runId}`)?.data.phase, 'completed', '赢方checkpoint所引用的正式run已完成');
 });
 
-test('mutation 恰好发生在 CAS 请求在途时自动二次收敛且无未处理拒绝', async () => {
+test('CAS在途出现无锚新正文时保正式存档待核，且无未处理拒绝', async () => {
   const h = harness([assistant('A-old'), assistant('B'), assistant('C')]);
   let mutated = false;
   h.backend.setBeforePut(async ({ key }) => {
@@ -1850,14 +1941,15 @@ test('mutation 恰好发生在 CAS 请求在途时自动二次收敛且无未处
   process.on('unhandledRejection', onUnhandled);
   try {
     const state = await h.runtime.start();
-    assert.equal(state.status, 'ready');
+    assert.equal(state.status, 'needsReview');
   } finally {
     process.off('unhandledRejection', onUnhandled);
     h.backend.setBeforePut(null);
   }
   const store = createFoundationStore({ client: h.backend.client, contextProvider: () => ({ hostChatId: h.context.chatId, chatId: CHAT, characterLocator: 'character.png', personaLocator: 'persona.png' }) });
   const reachable = await store.readReachable();
-  assert.equal(reachable.floors[0].content.canonicalContent, 'A-new');
+  assert.equal(reachable.floors[0].content.canonicalContent, 'A-old');
+  assert.equal(reachable.root.sourceSnapshotFingerprint, reachable.checkpoint.sourceSnapshotFingerprint);
   assert.deepEqual(unhandled, []);
 });
 
@@ -2514,7 +2606,7 @@ test('memory 实际打开路径只清完整247楼前缀后的首个孤儿锚并�
   const originalFloorIds = h.runtime.getReachable().floors.map(floor => floor.id);
   const task = async options => JSON.parse(options.taskMessages[0].content).task === 'extractFloorSemantics'
     ? { jsonData: { summary: '必须保留的既有摘要' } }
-    : { jsonData: { noMaterialChange: true } };
+    : { jsonData: reviewedCsePacket(options) };
   const seededMemory = createV3MemoryRuntime({ foundationRuntime: h.runtime, store: h.store, hostAdapter: h.hostAdapter,
     generateAnalysisTask: task, generateUtilityTask: task, now: () => new Date('2026-09-02T00:00:00.000Z'), newUuid: uuidFactory(30000), logger: { warn() {} } });
   await seededMemory.start();
@@ -2632,6 +2724,7 @@ test('尾部孤儿修复拒绝无锚编辑、定位或清洗变化、错序、�
         '反例必须真实改变清洗配置指纹');
     }
     const rootBefore = structuredClone(h.backend.records.get(`chat-${CHAT}/v3-root`));
+    const originalRecords = floorIds.map(id => structuredClone(h.backend.records.get(`chat-${CHAT}/v3-floor-${id}`)));
     const markerBefore = structuredClone(mode === 'middle' ? h.context.chat[2].extra.qianqianjie_floor : next.extra.qianqianjie_floor);
     h.runtime.invalidate();
     const rejectModel = async () => { throw new Error('拒绝场景不得调用模型'); };
@@ -2642,7 +2735,12 @@ test('尾部孤儿修复拒绝无锚编辑、定位或清洗变化、错序、�
     assert.equal(saveCalls, 0, mode);
     assert.deepEqual(mode === 'middle' ? h.context.chat[2].extra.qianqianjie_floor : next.extra.qianqianjie_floor, markerBefore, mode);
     if (mode === 'sameOrphan') assert.deepEqual(h.context.chat.at(-1).extra.qianqianjie_floor, markerBefore, mode);
-    assert.deepEqual(h.backend.records.get(`chat-${CHAT}/v3-root`), rootBefore, mode);
+    const reachable = h.runtime.getReachable();
+    assert.ok(reachable.floors.every(floor => floor.id !== orphanFloorId), '坏锚不登记为当前业务楼：' + mode);
+    for (const [index, id] of floorIds.entries()) {
+      assert.ok(reachable.floors.some(floor => floor.id === id), '原存档楼保持：' + mode);
+      assert.deepEqual(h.backend.records.get(`chat-${CHAT}/v3-floor-${id}`), originalRecords[index], '原楼字节不改：' + mode);
+    }
   }
 });
 
@@ -2769,11 +2867,21 @@ test('尾孤儿保存后提交前重新读取原档；正文、标记或消息�
     api.persistLive();
     const rootBefore = structuredClone(h.backend.records.get(`chat-${CHAT}/v3-root`));
     const memory = createV3MemoryRuntime({ foundationRuntime: h.runtime, store: h.store, hostAdapter: h.hostAdapter,
-      generateAnalysisTask: async () => { throw new Error('目标源变化不得调用模型'); },
+      generateAnalysisTask: async options => { throw new Error('目标源变化不得调用模型'); },
       generateUtilityTask: async () => { throw new Error('目标源变化不得调用模型'); }, logger: { warn() {} } });
     await memory.refreshStatus({ preferCached: false, recoverTailDeletion: true, reconcileFoundation: true });
     assert.equal(changed, true, `${change}: mutation must occur at actual-target precommit read`);
-    assert.deepEqual(h.backend.records.get(`chat-${CHAT}/v3-root`), rootBefore, `${change}: outdated staged snapshot must not commit`);
+    const reachable = h.runtime.getReachable();
+    assert.ok(reachable.floors.some(floor => floor.id === floorId && floor.content.canonicalContent === '原有楼'), `${change}: 原楼正文与身份保留`);
+    assert.ok(reachable.floors.every(floor => floor.id !== orphanFloorId), `${change}: 旧孤儿身份不得成为正式楼`);
+    if (change !== 'marker') assert.deepEqual(h.backend.records.get(`chat-${CHAT}/v3-root`), rootBefore, `${change}: 已变化正文或删除不封存旧候选`);
+    if (memory.getState().memorySyncStatus === 'syncing') await new Promise((resolve, reject) => {
+      let unsubscribe = () => {};
+      const timer = setTimeout(() => { unsubscribe(); reject(new Error(`${change}: 已触发的同步未结算`)); }, 5000);
+      const finish = () => { clearTimeout(timer); unsubscribe(); resolve(); };
+      unsubscribe = memory.subscribe(state => { if (state.memorySyncStatus !== 'syncing') finish(); });
+      if (memory.getState().memorySyncStatus !== 'syncing') finish();
+    });
     assert.notEqual(memory.getState().memorySyncStatus, 'syncing', `${change}: source changes must settle to a reviewable state`);
   }
 });
@@ -3002,7 +3110,12 @@ test('没有事件证据、错误长度、中间缺口、正文替换或切聊�
     if (mode !== 'noEvent') h.handlers.get('MESSAGE_DELETED')(mode === 'wrongLength' ? 5 : 4);
     if (mode === 'switched') { h.handlers.get('CHAT_CHANGED')(); h.setEnabled(false); }
     else await h.runtime.refreshStatus();
-    assert.deepEqual(h.backend.records.get(`chat-${CHAT}/v3-root`), root, mode);
+    if (['replaced', 'duplicateMarker', 'foreignMarker'].includes(mode)) {
+      const reachable = h.runtime.getReachable();
+      const original = h.backend.records.get(`chat-${CHAT}/v3-checkpoint-${root.data.headCheckpointId}`).data.floorRange.floorIds;
+      assert.ok(reachable.floors.every(floor => original.includes(floor.id)), mode + ': 不凭变文或坏marker猜新身份');
+      assert.equal(h.backend.records.get(`chat-${CHAT}/v3-floor-${original[0]}`).data.content.canonicalContent, 'A', '旧正文不被原位覆盖');
+    } else assert.deepEqual(h.backend.records.get(`chat-${CHAT}/v3-root`), root, mode);
   }
 });
 
@@ -3303,7 +3416,7 @@ test('部分缓存的TT图读取仅对miss批量回源，保留命中、深校�
   await source.runtime.start();
   const memory = createV3MemoryRuntime({ foundationRuntime: source.runtime, store: source.store, hostAdapter: source.hostAdapter,
     generateUtilityTask: async () => ({ jsonData: { summary: '保留的摘要' } }),
-    generateAnalysisTask: async () => ({ jsonData: { noMaterialChange: true } }), logger: { warn() {} } });
+    generateAnalysisTask: async options => ({ jsonData: reviewedCsePacket(options) }), logger: { warn() {} } });
   await memory.start();
   await memory.extractFloor(memory.getState().floors[0].floorId, { analyzeState: false });
   await memory.analyzeNextState();
@@ -3450,7 +3563,8 @@ test('HTML正文升级保可靠marker空壳身份，普通旧楼指纹不变', a
  const refreshed = await h.runtime.refreshStatus();assert.equal(refreshed.status, 'ready');
  const after = h.runtime.getReachable().floors;assert.deepEqual(after.map(f=>f.id), before.map(f=>f.id));assert.deepEqual(after.map(f=>f.content), before.map(f=>f.content));
  assert.equal((await scanAssistantCandidates([{ ...chat[0], extra: {} }], { chatId: CHAT })).length, 0);
- assert.equal((await scanAssistantCandidates([{ ...chat[0], extra: { qianqianjie_floor: { schemaVersion: 1, chatId: OTHER_CHAT, floorId: before[0].id } } }], { chatId: CHAT })).length, 0);
+ const foreign = await scanAssistantCandidates([{ ...chat[0], extra: { qianqianjie_floor: { schemaVersion: 1, chatId: OTHER_CHAT, floorId: before[0].id } } }], { chatId: CHAT });
+ assert.equal(foreign.length, 1);assert.equal(foreign[0].messageAnchor.status, 'foreign', 'foreign空壳保候选诊断，不当作本chat有效锚');
 });
 
 test('HTML正文空源手动零请求保旧摘要CSE，正常extractNext跳过未摘要空壳', async () => {
@@ -3460,7 +3574,7 @@ test('HTML正文空源手动零请求保旧摘要CSE，正常extractNext跳过�
   const ids = h.runtime.getReachable().floors.map(floor=>floor.id);
   for (const [index,id] of ids.entries()) chat[index*2].extra.qianqianjie_floor = { schemaVersion: 1, chatId: CHAT, floorId: id };
   const requests=[];
-  const task=async options=>{const request=JSON.parse(options.taskMessages[0].content);requests.push(request);return {jsonData: request.task==='extractFloorSemantics'?{summary:'原有有效摘要'}:{noMaterialChange:true}};};
+  const task=async options=>{const request=JSON.parse(options.taskMessages[0].content);requests.push(request);return {jsonData: request.task==='extractFloorSemantics'?{summary:'原有有效摘要'}:reviewedCsePacket(options)};};
   const memory=createV3MemoryRuntime({foundationRuntime:h.runtime,store:h.store,hostAdapter:h.hostAdapter,generateUtilityTask:task,generateAnalysisTask:task,now:()=>new Date('2026-09-02T00:00:00.000Z'),newUuid:uuidFactory(50000),logger:{warn(){}}});
   await memory.start();if(saved)await memory.extractFloor(ids[0]);
   const before=await h.store.readReachable({mode:'runtime'}),old=JSON.stringify({memories:before.floorMemories,deltas:before.stateDeltas});
@@ -3474,4 +3588,88 @@ test('HTML正文空源手动零请求保旧摘要CSE，正常extractNext跳过�
   if(saved)assert.deepEqual(final.floorMemories.find(m=>m.floorId===ids[0]),before.floorMemories.find(m=>m.floorId===ids[0]));
   const done=requests.length;await memory.extractNext();assert.equal(requests.length,done);
  }
+});
+
+test('正文选择兼容宿主可见mes与未就绪swipes，有效明确回复和真实空白保持', async () => {
+  const values = [
+    { message: { ...assistant('可见正文'), swipes: [''] }, expected: '可见正文' },
+    { message: { ...assistant('可见正文'), swipes: [] }, expected: '可见正文' },
+    { message: { ...assistant('可见正文'), swipes: ['旧回复'], swipe_id: 9 }, expected: '可见正文' },
+    { message: { ...assistant('可见正文'), swipes: ['   '] }, expected: '可见正文' },
+    { message: { ...assistant('显示滞后的正文'), swipes: ['旧回复', '明确选中的回复'], swipe_id: 1 }, expected: '明确选中的回复' },
+    { message: { ...assistant('  '), swipes: ['  '], extra: { display_text: '只读派生显示' } }, expected: null },
+  ];
+  for (const { message, expected } of values) {
+    const candidates = await scanAssistantCandidates([message, user('稳定')], { captureRawContent: true });
+    assert.equal(candidates.length, expected ? 1 : 0);
+    if (expected) assert.equal(candidates[0].rawContent, expected);
+  }
+});
+
+test('局部坏楼保留原图并登记健康新尾楼，未确认的旧末楼只限制新尾资格', async () => {
+  for (const badKind of ['foreignMiddle', 'foreignLast', 'unmarkedChangedMiddle', 'unmarkedChangedConsecutive']) {
+    const badLast = badKind === 'foreignLast';
+    const h = harness([assistant('甲'), user('确认甲'), assistant('乙'), user('确认乙'), assistant('丙'), user('确认丙')], { modernAnchors: true });
+    await h.runtime.start(); const original = await h.store.readReachable({ mode: 'runtime' });
+    for (const floor of original.floors) h.context.chat[floor.hostLocator.messageIndex].extra.qianqianjie_floor = { schemaVersion: 1, chatId: CHAT, floorId: floor.id };
+    if (badKind.startsWith('unmarkedChanged')) {
+      delete h.context.chat[2].extra.qianqianjie_floor;
+      h.context.chat[2].mes = h.context.chat[2].swipes[0] = '无法绑定的已改旧正文';
+      if (badKind === 'unmarkedChangedConsecutive') h.context.chat.splice(3, 1);
+    } else {
+      h.context.chat[badLast ? 4 : 2].extra.qianqianjie_floor = { schemaVersion: 1, chatId: OTHER_CHAT, floorId: original.floors[badLast ? 2 : 1].id };
+    }
+    h.context.chat.push(assistant('健康的新尾正文'), user('确认新尾'));
+    const result = await h.runtime.refreshStatus();
+    assert.equal(result.status, 'needsReview'); assert.equal(result.activeRun, null);
+    const saved = await h.store.readReachable({ mode: 'runtime' });
+    assert.deepEqual(saved.floors.slice(0, 3).map(floor => [floor.id, floor.content]), original.floors.map(floor => [floor.id, floor.content]));
+    assert.equal(saved.floors.length, badLast ? 3 : 4);
+    if (!badLast) assert.equal(saved.floors.at(-1).content.canonicalContent, '健康的新尾正文');
+    assert.equal((await h.runtime.confirmLatest()).status, 'needsReview');
+  }
+});
+
+test('局部坏标正文清空仍保旧存档，不能被当成消息已删', async () => {
+  const h = harness([assistant('旧正文'), user('确认')], { modernAnchors: true });
+  await h.runtime.start(); const original = await h.store.readReachable({ mode: 'runtime' });
+  h.context.chatMetadata.integrity = 'complete';
+  h.context.chat[0].mes = ''; h.context.chat[0].swipes[0] = '';
+  h.context.chat[0].extra.qianqianjie_floor = { schemaVersion: 1, chatId: OTHER_CHAT, floorId: original.floors[0].id };
+  const state = await h.runtime.refreshStatus();
+  assert.equal(state.status, 'needsReview');
+  const after = await h.store.readReachable({ mode: 'runtime' });
+  assert.deepEqual(after.floors.map(floor => [floor.id, floor.content]), original.floors.map(floor => [floor.id, floor.content]));
+});
+
+test('局部坏标追加遇CAS冲突仍保原完整root与旧楼，不发布staged结果', async () => {
+  const h = harness([assistant('甲'), user('确认甲'), assistant('乙'), user('确认乙')], { modernAnchors: true });
+  await h.runtime.start(); const original = await h.store.readReachable({ mode: 'runtime' });
+  for (const floor of original.floors) h.context.chat[floor.hostLocator.messageIndex].extra.qianqianjie_floor = { schemaVersion: 1, chatId: CHAT, floorId: floor.id };
+  h.context.chat[0].extra.qianqianjie_floor.chatId = OTHER_CHAT;
+  h.context.chat.push(assistant('待追加的新尾'), user('确认新尾'));
+  h.backend.setConflictRoot(true);
+  const state = await h.runtime.refreshStatus(); assert.equal(state.status, 'conflict'); assert.equal(state.activeRun, null);
+  const saved = await h.store.readReachable({ mode: 'runtime' });
+  assert.equal(saved.rootRevision, original.rootRevision); assert.deepEqual(saved.floors, original.floors);
+});
+
+test('保存期间仅楼标变坏仍保健康提交，终态使用提交后证明待核', async () => {
+  const h = harness([assistant('既有正文'), user('确认既有')], { modernAnchors: true });
+  await h.runtime.start();
+  const original = await h.store.readReachable({ mode: 'runtime' });
+  h.context.chat[0].extra.qianqianjie_floor = { schemaVersion: 1, chatId: CHAT, floorId: original.floors[0].id };
+  h.context.chat.push(assistant('健康新尾'), user('确认新尾'));
+  h.backend.setBeforePut(({ key }) => {
+    if (key === 'v3-root') h.context.chat[0].extra.qianqianjie_floor.chatId = OTHER_CHAT;
+  });
+  const state = await h.runtime.refreshStatus();
+  const saved = await h.store.readReachable({ mode: 'runtime' });
+  assert.equal(saved.floors.length, 2);
+  assert.deepEqual(saved.floors[0].content, original.floors[0].content);
+  assert.equal(saved.floors.at(-1).content.canonicalContent, '健康新尾');
+  assert.equal(state.status, 'needsReview');
+  assert.equal(state.activeRun, null);
+  assert.equal(state.reviewReason.code, 'markerMismatch');
+  assert.equal(state.bindingIssues[0].code, 'markerRejected');
 });

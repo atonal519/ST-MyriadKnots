@@ -45,10 +45,10 @@ export function formatPrequelInjection(fragments = []) {
 
 const within = (text, characterBudget, tokenBudget) => text.length <= characterBudget && estimateRecallTokens(text) <= tokenBudget;
 
-export function selectPrequel({ text = '', queryContext = {}, contextSize = 8192, maxCharacters = null, maxTokens = null, requireMatch = false, fallbackToTail = true } = {}) {
+export function selectPrequel({ text = '', queryContext = {}, contextSize = 8192, recallTokenLimit = 8000, maxCharacters = null, maxTokens = null, requireMatch = false, fallbackToTail = true } = {}) {
   const source = String(text ?? '');
   if (!source.trim()) return Object.freeze({ status: 'empty', injectionText: '', fragmentIndexes: Object.freeze([]), fragments: Object.freeze([]), estimatedCharacters: 0, estimatedTokens: 0, characterBudget: 0, tokenBudget: 0 });
-  const total = recallBudget(contextSize);
+  const total = recallBudget(contextSize, {}, recallTokenLimit);
   const characterBudget = maxCharacters !== null && maxCharacters !== undefined && Number.isFinite(Number(maxCharacters))
     ? Math.max(0, Math.floor(Number(maxCharacters)))
     : Math.floor(total.totalCharacters * PREQUEL_BUDGET_SHARE);

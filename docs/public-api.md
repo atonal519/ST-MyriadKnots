@@ -10,7 +10,7 @@ const bridge = globalThis.qqj_v3_public_bridge_v1;
 
 界面中的调用说明和复制示例位于“设置 → 教程与配置文件 → API 接口”。
 
-## 八个方法
+## 方法
 
 ### `getStatus()`
 
@@ -73,6 +73,34 @@ if (snapshot.status === 'ready') {
 
 每次返回的都是独立深复制。调用方修改其中的数组、人物档案或 CSE 条目，不会修改千千结内部状态。
 
+### `getReadiness({ afterMessageIndex = -1 } = {})`
+
+同步读取当前已加载的正式就绪范围，不读后端、不调用模型、不复制完整记忆、CSE或人物档案。返回当前`identity`、`status`、`readyThroughMessageIndex`和首个尚未就绪的`pendingMessageIndex`；无就绪楼时上界为`null`。楼号均为宿主0基`messageIndex`，不是AI独立序号`assistantSeq`。
+
+`afterMessageIndex`指定调用方已处理的位置，只检查其后已登记的楼。摘要须为正式active记录，其CSE须为有已存deltaId的`ready`或`noChange`；明确排除的楼无须等待，冻结楼沿runtime的`archived`语义处理。聚合摘要按`sourceMessageIndexes`覆盖多楼，不要求每AI各存一条摘要，也不要求assistantSeq连续。较晚楼尚未完成时保留此前可用上界；人物工作区或其他任务忙碌不影响已保存资料。
+
+`status: 'ready'`表示当前范围可以检查，上界仍可能为空。身份未就绪、内存未加载或失败时返回`not-ready`或`error`；插件关闭返回`disabled`。调用方须用`identity.qqjChatId`对齐自己正在处理的聊天，且只读取上界内正文。
+
+### `subscribeReadiness(listener)`
+
+复用memory runtime现有通知，向监听器传入上述不含正文的轻量进度；不轮询，不重新读取或复制完整快照。订阅本身不立即调用监听器，需要当前进度时调用`getReadiness()`。返回unsubscribe函数；各监听器异常隔离，最后一个监听器移除时释放runtime订阅。
+
+```js
+const stop = bridge.subscribeReadiness(progress => {
+  if (progress.status === 'ready') {
+    const current = bridge.getReadiness({ afterMessageIndex: processedIndex });
+    // 对齐current.identity.qqjChatId，再消费current.readyThroughMessageIndex以内的正文。
+  }
+});
+// 消费者卸载时调用stop()；桥晚加载或替换时可沿正常宿主事件重新订阅。
+```
+
+### `getStudioRewriteBlocker({ chat, messageId, message })`
+
+Studio 在 TauriTavern 中准备自动重写或回填成稿前，可以同步调用此方法。传入宿主当前的 `chat` 数组、助手回复的原始索引，以及该位置的消息对象。返回空字符串表示可以继续，非空字符串可用作排队面板的等待说明。
+
+千千结空闲时放行。忙碌时，只有相关任务都在等待已确认旧楼的摘要或人物状态模型响应，且所有输入都在重写目标之前，才允许并行。Studio 收到响应后应在回填前再次检查。此方法只读取当前任务阶段和已捕获的范围，不扫描聊天正文或发起存储请求。
+
 ### `getPeopleSnapshot()`
 
 同步读取当前已经加载的人物工作区投影，不读取完整记忆图，也不触发摘要或人物分析。
@@ -114,23 +142,43 @@ if (result.status === 'ready') {
 
 条目保留原文，并包含稳定的 `uid`、`comment`、`keys`、`content`、`constant` 和 `position` 字段。千千结关闭、身份尚未准备、暂不支持、没有条目和读取失败会分别返回状态；调用方不应把 `empty` 当作读取错误。
 
-### `readContext({ query, entityIds, maxCharacters })`
+### `readContext({ query, focusQuery, entityIds, participantNames, maxCharacters, maxSummaries, summaryCharacters, recentSummaries })`
 
 为指定人物按当前话题挑选档案、CSE 和有效 FloorMemory。完整正式快照已就绪时直接读取；尚未装载时等待一次既有只读 `inspect`（复用正在进行的装载），完成后重核身份与快照归属。它不调用模型、不返回宿主聊天正文、不生成或补齐资料、不写入存档，也不准备摘要或向量索引。
 
 ```js
 const result = await bridge.readContext({
   query: '钟楼、旧地图和守门约定',
+  focusQuery: '守门约定何时到期',
   entityIds: ['稳定人物标识'],
+  participantNames: ['已存人物名或别名'],
   maxCharacters: 12000,
+  maxSummaries: 20,
+  summaryCharacters: 8000,
+  recentSummaries: 3,
 });
 ```
+
+参数均可省略；不传新增参数时沿原有预算和选材方式。
+
+| 参数 | 默认值 | 含义 |
+| --- | --- | --- |
+| `query` | `''` | 本次话题，最多取前8000字符参与本地排序。 |
+| `focusQuery` | `''` | 本次更需关注的重点，最多2000字符，以较高权重参与摘要排序。 |
+| `entityIds` | `[]` | 已知稳定人物标识，沿现有人工合并与删除映射读取。 |
+| `participantNames` | `[]` | 按已存人名和别名解析参与人物，并结合话题及保留的近期摘要补足可明确对应的人物；同名歧义不猜。 |
+| `maxCharacters` | `12000` | 所有输出正文共用的字符预算，最大40000。 |
+| `maxSummaries` | `null` | 作者侧摘要的最多条数；未指定时只受字符预算约束。指定后选中摘要按原楼序输出。 |
+| `summaryCharacters` | `null` | 作者侧摘要预算，计入总预算；默认取总预算的25%且不超过3000字符。 |
+| `recentSummaries` | `0` | 优先纳入最近若干条摘要候选，仍受条数与字符预算约束。 |
+
+摘要按完整条目纳入预算，保留人工摘要原文；不会为凑字符数切断一条摘要。这些选项不会触发摘要重做、向量索引或额外模型调用。
 
 结果包含 `identity`、`anchor`、`routerText`、`actors` 和 `coverage`。`routerText` 是明确标注的作者侧背景，供调度参考，不表示房间人物都已知；每个 actor 的 `profileText`、`stateText` 和 `memoryText` 只包含该人物可归属的资料。私密认知只给本人，信息转移只给明确接收者；承诺和计划保留未履行状态。人物身份沿用现有合并与删除映射，不按显示名猜测。
 
 没有实质档案材料的 NPC 可在原 `profileText` 预算内返回独立轻简介及来源标记，仅修改姓名或别名也保留这项参考；有实质档案材料或其它人工字段（含空）时只用其档案，不用 AI 简介补空。人工字段明确标注，人工空值保留“已明确清空，不补填”的含义。旧无引文简介另标历史来源；这些内容均占原有总预算，不增加额度。
 
-本方法使用千千结已有的轻量 BM25 纯排序挑选本地候选，属于按题筛选，不是完整语义或向量召回。`coverage.partial` 标记输出预算是否省略资料，`coverage.cseStatus` 单独报告人物状态资料是否已就绪；未准备好时返回 `not-ready`，当前没有有效资料时可以返回空文本，不表示调用失败。
+本方法使用千千结已有的轻量 BM25 纯排序挑选本地候选，属于按题筛选，不是完整语义或向量召回。`coverage.partial` 标记预算省略或人物资料、状态读取异常造成的不完整结果，`coverage.cseStatus` 单独报告人物状态资料是否已就绪；未准备好时返回 `not-ready`，当前没有有效资料时可以返回空文本，不表示调用失败。
 
 ## `getSnapshot()` 顶层结构
 
@@ -154,7 +202,7 @@ const result = await bridge.readContext({
 - `characterLocator` 和 `personaLocator` 标识当前角色与 Persona。
 - 顶层 `ready` 只表示当前身份可读。三个业务分区必须分别判断自己的状态。
 - 插件关闭或身份未准备好时，返回与 `getStatus()` 相同的 `disabled` / `not-ready` 结果，不会读取业务运行时。
-- 某个内部读取意外失败时返回 `status: 'error'`、简短 `message` 和当前 `identity`。
+- 某个业务分区读取或投影失败时，顶层仍保留 `ready` 和当前 `identity`，其它健康分区继续返回。失败的摘要或人物档案分区为 `status: 'error'` 并返回空列表；CSE不可用时为 `ready: false` 和空列表。调用方分别判断分区状态。
 
 千千结还会核对各分区的聊天身份。尚未加载、属于其他聊天或当前不可用的分区返回空数组，不会触发后台准备或把上一聊天的数据交给调用方。
 
