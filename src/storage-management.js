@@ -675,7 +675,8 @@ export function createStorageManagement({
     if (trashGcProgressStore && trashGcPaused(automatic, true)) return pendTrashGc(automatic);
     while (true) {
       const page = await client.collectExpiredTrash(NAMESPACE, { limit: 32, cursor: cursor.cursor,
-        ...(cursor.scanId ? { scanId: cursor.scanId } : {}) });
+        ...(cursor.scanId ? { scanId: cursor.scanId } : {}),
+        ...(!automatic && cursor.scanId && !cursor.cursor ? { rebuildExpiryIndex: true } : {}) });
       if (!page || !validCount(page.scanned) || !validCount(page.deleted) || !validCount(page.failed)
         || typeof page.complete !== 'boolean'
         || (!page.complete && (!page.nextCursor || JSON.stringify(page.nextCursor) === JSON.stringify(cursor.cursor)

@@ -303,10 +303,13 @@ export function createBackendClient({ fetchImpl, headers = () => ({}), baseUrl =
     },
     async remove(collection, recordId, expectedRevision, { signal } = {}) { return request(key(collection, recordId), { method: 'DELETE', body: JSON.stringify({ expectedRevision }), signal }, { method: 'DELETE', recordType: recordTypeFromId(recordId) }); },
     async removePermanent(collection, recordId, expectedRevision, { signal } = {}) { return request(`${key(collection, recordId)}/permanent`, { method: 'DELETE', body: JSON.stringify({ expectedRevision }), signal }, { method: 'DELETE', recordType: recordTypeFromId(recordId) }); },
-    async collectExpiredTrash(namespace = NAMESPACE, { limit = 32, cursor = null, scanId = null, signal } = {}) {
+    async collectExpiredTrash(namespace = NAMESPACE, { limit = 32, cursor = null, scanId = null, rebuildExpiryIndex = false, signal } = {}) {
       const path = `/v1/trash/${encodeURIComponent(namespace)}/collect-expired`;
       const body = { limit, cursor };
-      if (useTauri && scanId !== null) body.scanId = scanId;
+      if (useTauri && scanId !== null) {
+        body.scanId = scanId;
+        body.expiryIndex = rebuildExpiryIndex ? 'rebuild' : true;
+      }
       return request(path, { method: 'POST', body: JSON.stringify(body), signal }, null, listTimeoutMs);
     },
     getDiagnosticSnapshot() {
