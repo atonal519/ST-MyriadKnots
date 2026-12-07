@@ -32,6 +32,32 @@ export function studioUsesPreparedRecall(chat, type) {
   catch { return false; }
 }
 
+export function studioDefersAutomaticCse(chat) {
+  return globalThis[STUDIO_RUNTIME]?.defersAutomaticCharacterAnalysis?.(chat) === true;
+}
+
+export function recordStudioKnotsTiming(chat, details) {
+  globalThis[STUDIO_RUNTIME]?.recordKnotsTiming?.(chat, details);
+}
+
+export function timeStudioKnotsStep(chat, operation, task, details = {}) {
+  if (!globalThis[STUDIO_RUNTIME]?.recordKnotsTiming) return task();
+  return (async () => {
+    const startedAt = Date.now();
+    recordStudioKnotsTiming(chat, { ...details, operation, phase: 'started', startedAt });
+    let outcome = 'rejected';
+    try {
+      const value = await task();
+      outcome = 'resolved';
+      return value;
+    } finally {
+      const finishedAt = Date.now();
+      recordStudioKnotsTiming(chat, { ...details, operation, phase: 'finished',
+        startedAt, finishedAt, runMs: finishedAt - startedAt, outcome });
+    }
+  })();
+}
+
 export function isStudioPendingOutput(chat, messageIndex) {
   const message = chat?.[messageIndex];
   if (message?.is_user !== false || message.is_system === true) return false;

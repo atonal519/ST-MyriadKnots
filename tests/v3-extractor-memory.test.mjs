@@ -639,6 +639,60 @@ test('实时自动 CSE 提交后只核验root，不重复读取整图', async ()
   assert.equal(h.readReachableModes.length, readsAtCse, '提交图已采用；后处理只读root并复用匹配图');
 });
 
+test('Studio 占用普通回复时让已开始的摘要保存完成并在成稿后续做自动人物分析', async t => {
+  const studio = Symbol.for('st.auto-rewrite-studio.runtime');
+  const events = new EventTarget();
+  const previousListener = globalThis.addEventListener;
+  const previousStudio = globalThis[studio];
+  globalThis.addEventListener = events.addEventListener.bind(events);
+  t.after(() => {
+    if (previousListener) globalThis.addEventListener = previousListener;
+    else delete globalThis.addEventListener;
+    if (previousStudio) globalThis[studio] = previousStudio;
+    else delete globalThis[studio];
+  });
+  const summaryStarted = Promise.withResolvers();
+  const summaryResult = Promise.withResolvers();
+  let summaryCalls = 0;
+  let cseCalls = 0;
+  let reserved = false;
+  let testRound = false;
+  const h = harness({ initialChat: [user('开始'), assistant('已归档的旧楼。'), assistant('等待下一位用户确认的回复。')],
+    automation: { enabled: true, batchSize: 1 },
+    utility: async options => {
+      if (options.systemPrompt === EXTRACTOR_SYSTEM_PROMPT) {
+        if (testRound) {
+          summaryCalls += 1;
+          summaryStarted.resolve();
+          await summaryResult.promise;
+        }
+        return { jsonData: { summary: '已保存一段中性摘要。' } };
+      }
+      if (testRound) cseCalls += 1;
+      return { jsonData: reviewedCsePacket(options) };
+    } });
+  globalThis[studio] = { defersAutomaticCharacterAnalysis: chat => chat === h.context.chat && reserved };
+  await primeRealtimeTail(h);
+  testRound = true;
+  h.context.chat.push(user('确认上一条回复'));
+  h.emit('MESSAGE_SENT', h.context.chat.length - 1);
+  await waitFor(() => summaryCalls === 1, '实时摘要没有启动');
+  await summaryStarted.promise;
+  reserved = true;
+  events.dispatchEvent(new Event('auto-rewrite-studio:rewrite-activity'));
+  summaryResult.resolve();
+  await waitFor(() => !h.runtime.getState().memoryWorkBusy
+    && h.runtime.getState().floors.at(-1)?.memory, '让行期间摘要应保存并释放忙状态');
+  assert.equal(summaryCalls, 1);
+  assert.equal(cseCalls, 0);
+
+  reserved = false;
+  events.dispatchEvent(new Event('auto-rewrite-studio:rewrite-activity'));
+  await waitFor(() => cseCalls === 1 && !h.runtime.getState().memoryWorkBusy, 'Studio 释放后应立即续做人物分析');
+  assert.equal(h.runtime.getState().floors.at(-1).cse.status, 'noChange');
+  assert.equal(summaryCalls, 1);
+});
+
 test('人物刷新复用等价身份映射，真实合并与删除仍更新CSE和千事投影', async () => {
   const h = harness({ text: '甲和乙在港口相遇。', utility: options => {
     const request = JSON.parse(options.taskMessages[0].content);

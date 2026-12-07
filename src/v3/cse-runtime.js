@@ -21,6 +21,7 @@ import { PREQUEL_METADATA_KEY, selectPrequel } from './recall-prequel.js';
 import { collectStateDeltaEntityIds, memorySourceFloorIds, validateEntityRecord } from './memory-schema.js';
 import { floorProvenanceForReachable, migrationPartition } from './migration-prefix.js';
 import { studioInputBoundary } from './studio-rewrite-blocker.js';
+import { recordStudioKnotsTiming, timeStudioKnotsStep } from './studio-message.js';
 
 const emptyManifest = () => ({ floor: [], entity: [], event: [], claim: [], knowledge: [], episode: [], thread: [], state: [], anchor: [], reverseRef: [] });
 const PHASE_A_PERSIST_CONCURRENCY = 6;
@@ -809,17 +810,20 @@ export function createCseRuntime({ store, hostAdapter, generateAnalysisTask, isE
   }
 
   async function analyzeFloor(floorId, options = {}) {
+    if (options.deferBeforeDispatch?.()) return null;
     const targetIdentity = options.targetIdentity ?? captureTargetIdentity(), targetStore = storeForTarget(targetIdentity);
     analysisInFlight += 1;
     try { return await analyzeFloorWithStore(floorId, { ...options, targetIdentity }, targetStore); }
     finally { analysisInFlight -= 1; targetStore.release?.(); }
   }
 
-  async function analyzeFloorWithStore(floorId, { cseRebuild = null, preserveManual = !cseRebuild, replaceExisting = false, targetIdentity = captureTargetIdentity() } = {}, targetStore) {
+  async function analyzeFloorWithStore(floorId, { cseRebuild = null, preserveManual = !cseRebuild, replaceExisting = false,
+    targetIdentity = captureTargetIdentity(), deferBeforeDispatch } = {}, targetStore) {
     if (!enabled()) return notify();
     if (active) return getState();
     const cachedFloor = reachable?.root?.chatId === targetIdentity?.chatId ? reachable.floors.find(item => item.id === floorId) : null;
     const liveHost = hostAdapter.snapshot();
+    const preparationStartedAt = Date.now();
     const operationHostAdapter = capturedHostAdapter(targetIdentity, cachedFloor, liveHost);
     let value = await readTargetReachable(targetStore, targetIdentity);
     if (!['ready', 'needsReseal'].includes(value.status)) throw errorWith('V3_CSE_LOAD_FAILED', '人物状态读取失败，请刷新状态后重试。');
@@ -973,16 +977,37 @@ export function createCseRuntime({ store, hostAdapter, generateAnalysisTask, isE
       const processingPromptSnapshot = typeof processingPrompt === 'function' ? processingPrompt() : processingPrompt;
       operation.promptGuidanceFingerprint = `sha256:${await sha256(String(promptGuidanceSnapshot ?? ''))}`;
       operation.systemPromptFingerprint = `sha256:${await sha256(buildCseSystemPrompt(promptGuidanceSnapshot, processingPromptSnapshot))}`;
+      const trace = { floor: floor.hostLocator?.messageIndex };
+      const preparationFinishedAt = Date.now();
+      recordStudioKnotsTiming(liveHost.chat, { ...trace, operation: 'cse-prepare', phase: 'finished',
+        startedAt: preparationStartedAt, finishedAt: preparationFinishedAt, runMs: preparationFinishedAt - preparationStartedAt });
+      if (deferBeforeDispatch?.()) {
+        operation.transportBudget = null;
+        return null;
+      }
       // Persona extraction also inspects previously saved deltas beyond the target prefix.
       if (!cseRebuild && (!targetIdentity?.hostChatId || targetIdentity.hostChatId === liveHost.chatId)) {
         operation.studioWait = { chat: liveHost.chat, hostChatId: liveHost.chatId, chatId: value.root.chatId,
           through: studioInputBoundary(value.floors), budget: operation.transportBudget };
       }
-      result = await runCseRequest({ generateAnalysisTask, envelope, previousCurrentState: projectedPreviousCurrentState, now: nowIso(now), deltaId, promptGuidance: promptGuidanceSnapshot, processingPrompt: processingPromptSnapshot, signal: operation.controller.signal, transportBudget: operation.transportBudget });
+      trace.inputThroughFloor = operation.studioWait?.through;
+      const requestTiming = { ...trace };
+      result = await timeStudioKnotsStep(liveHost.chat, 'cse-model', async () => {
+        try {
+          return await runCseRequest({ generateAnalysisTask, envelope, previousCurrentState: projectedPreviousCurrentState,
+            now: nowIso(now), deltaId, promptGuidance: promptGuidanceSnapshot, processingPrompt: processingPromptSnapshot,
+            signal: operation.controller.signal, transportBudget: operation.transportBudget });
+        } finally {
+          const { diagnostic, used } = operation.transportBudget;
+          Object.assign(requestTiming, {
+            attempts: used, attemptStartedAt: diagnostic.attemptStartedAt, attemptEndedAt: diagnostic.attemptEndedAt,
+          });
+        }
+      }, requestTiming);
       if ((!operation.pinnedTarget && operation.epoch !== epoch) || operation.controller.signal.aborted) throw errorWith('V3_CSE_STALE', '人物状态分析已停止。');
       operation.phase = 'committing'; notify();
       Object.assign(operation.transportBudget.diagnostic, { phase: 'saving', phaseStartedAt: Date.now() });
-      await commitDelta(operation, result, roleEntities);
+      await timeStudioKnotsStep(liveHost.chat, 'cse-verify-and-save', () => commitDelta(operation, result, roleEntities), trace);
     } catch (error) {
       const stopped = error?.name === 'AbortError' || operation.controller.signal.aborted;
       Object.assign(operation.transportBudget.diagnostic, { outcome: stopped ? 'cancelled' : 'failed' });

@@ -1183,9 +1183,9 @@ test('manifest 唯一登记主入口，生产分包依赖完整、内容哈希�
   const cacheDate = new Date(Date.UTC(Number(year), Number(month) - 1, Number(day)));
   assert.equal(cacheDate.toISOString().slice(0, 10), `${year}-${month}-${day}`, 'cache key 必须包含合法日期');
   assert.equal(manifest.generate_interceptor, 'qqj_v3_recall_interceptor');
-  assert.equal(manifest.version, '1.3.7-tt-studio.4');
+  assert.equal(manifest.version, '1.3.7-tt-studio.5');
   const notice = await readFile(resolve(dirname(manifestPath), manifest.update_notice), 'utf8');
-  assert.deepEqual([...notice.matchAll(/^## (\S+?)[（ ]/gmu)].map(match => match[1]), [manifest.version, '1.3.7-tt-studio.3']);
+  assert.deepEqual([...notice.matchAll(/^## (\S+?)[（ ]/gmu)].map(match => match[1]), [manifest.version, '1.3.7-tt-studio.4']);
   assert.equal(typeof manifest.author, 'string', 'TT 2.2.0 installer requires author');
   assert.ok(manifest.author.length > 0);
   const bundlePath = resolve(process.env.QQJ_TEST_BUNDLE ?? resolve(root, manifest.js.split('?')[0]));
@@ -1538,6 +1538,7 @@ test('生产入口行为接线：V3 memory 区分分析与摘要 API，session/l
   });
   define('./src/v3/public-memory-bridge.js', { installPublicMemoryBridge: options => { publicMemoryBridgeOptions = options; return { bridge: {}, cleanup() {} }; } });
   define('./src/v3/studio-rewrite-blocker.js', { readStudioRewriteBlocker: (_target, { otherActivity }) => otherActivity() ? 'busy' : '' });
+  define('./src/v3/studio-message.js', { timeStudioKnotsStep: (_chat, _operation, task) => task() });
   define('./src/v3/public-qianshi-bridge.js', { installPublicQianshiBridge: options => { publicQianshiBridgeOptions = options; return { bridge: {}, cleanup() {} }; } });
   define('./src/story-clock.js', { createMyKnotsStoryClockController: () => ({ refresh: () => ({ status: 'closed' }), getState: () => ({ status: 'closed' }), clear() {} }), createStoryClockStatusProjection: ({ controller, labelFor }) => options => ({ ...controller.refresh(options), label: labelFor(controller.getState()) }), extensionStoryClockState: () => ({ active: false, custom: false }) });
 

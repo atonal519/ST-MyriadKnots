@@ -43,7 +43,8 @@ import { markPreparationFailure, preparationFailureDiagnostic, preparationStepFo
 import { floorProvenanceForReachable, migrationPartition, partitionScannedCandidates } from './migration-prefix.js';
 import { mainlineTimeText } from './time-engine.js';
 import { isMemoryExcludedFloor } from './memory-exclusion.js';
-import { hasStudioFeedbackTail, isStudioPendingOutput, isStudioRewriteEvent } from './studio-message.js';
+import { hasStudioFeedbackTail, isStudioPendingOutput, isStudioRewriteEvent,
+  recordStudioKnotsTiming, studioDefersAutomaticCse, timeStudioKnotsStep } from './studio-message.js';
 
 const EVENTS = Object.freeze(['CHAT_CHANGED', 'CHAT_RENAMED', 'MESSAGE_SENT', 'MESSAGE_RECEIVED', 'MESSAGE_EDITED', 'MESSAGE_DELETED', 'MESSAGE_SWIPED', 'MESSAGE_SWIPE_DELETED']);
 const HISTORY_MUTATION_EVENTS = new Set(['MESSAGE_EDITED', 'MESSAGE_DELETED', 'MESSAGE_SWIPED', 'MESSAGE_SWIPE_DELETED']);
@@ -511,6 +512,7 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
   let autoEpoch = 0;
   let autoTriggerReason = null;
   let autoTriggerAuthorization = null;
+  let deferredStudioCse = null;
   let lastAutoRun = null;
   let historicalAuthorization = null;
   let historicalAggregate = false;
@@ -1357,6 +1359,7 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
     autoEpoch += 1;
     autoTriggerReason = null;
     autoTriggerAuthorization = null;
+    if (['automationCancelled', 'memoryInvalidated', 'CHAT_CHANGED'].includes(reason)) deferredStudioCse = null;
     historicalAuthorization = null;
     historicalAggregate = false;
     if (workRun?.kind === 'auto') {
@@ -1623,7 +1626,9 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
 
   async function awaitStudioWork(operation, key, kind, task) {
     operation[key] = kind;
-    try { return await task(); }
+    try {
+      return await (kind === 'summary' ? timeStudioKnotsStep(hostAdapter.snapshot().chat, 'memory-summary', task) : task());
+    }
     finally { operation[key] = null; }
   }
 
@@ -3796,7 +3801,18 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
             if (!allowed()) return getState();
             const before = getState().floors.find(item => item.floorId === floor.id);
             try {
-              if (!['ready', 'noChange'].includes(before?.cse?.status)) await awaitStudioWork(operation, 'studioWait', 'cse', () => cseRuntime.analyzeFloor(floor.id));
+              if (!['ready', 'noChange'].includes(before?.cse?.status)) {
+                const deferBeforeDispatch = reason === 'manualRetry' ? undefined : shouldDeferAutomaticCse;
+                const result = await awaitStudioWork(operation, 'studioWait', 'cse',
+                  () => cseRuntime.analyzeFloor(floor.id, { deferBeforeDispatch }));
+                if (result === null && allowed()) {
+                  const startedAt = Date.now(), targetFloor = floor.hostLocator?.messageIndex;
+                  deferredStudioCse = { chatId: currentHostChatId(), reason, authorization: eventAuthorization, startedAt, floor: targetFloor };
+                  recordStudioKnotsTiming(hostAdapter.snapshot().chat,
+                    { operation: 'auto-cse-deferral', phase: 'deferred', startedAt, floor: targetFloor });
+                  return getState();
+                }
+              }
             } catch (error) {
               if (!allowed()) return getState();
               if (cseBatchBlocked(error)) throw error;
@@ -3900,6 +3916,7 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
         if (manualHistorical && historicalAuthorization === authorizedChatId) historicalAuthorization = null;
         if (workRun === operation) workRun = null;
         notify();
+        resumeDeferredStudioCse();
         const boundaryAdvanced = capturedInputKey !== null && capturedInputKey !== currentInputKey();
         if (!manualHistorical && operation.token === autoEpoch && hasAutomaticCatchupWork()
           && ((lastAutoRun?.status === 'waiting' && lastAutomaticInputKey !== currentInputKey()) || boundaryAdvanced)) {
@@ -3918,8 +3935,32 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
     return automation().enabled && lastAutoRun?.status !== 'paused';
   }
 
+  function shouldDeferAutomaticCse() {
+    return studioDefersAutomaticCse(hostAdapter.snapshot().chat);
+  }
+
+  function resumeDeferredStudioCse() {
+    const deferred = deferredStudioCse;
+    if (!deferred) return;
+    if (deferred.chatId !== currentHostChatId()) {
+      deferredStudioCse = null;
+      return;
+    }
+    if (shouldDeferAutomaticCse()) return;
+    deferredStudioCse = null;
+    const finishedAt = Date.now();
+    recordStudioKnotsTiming(hostAdapter.snapshot().chat, { operation: 'auto-cse-deferral', phase: 'released',
+      floor: deferred.floor, startedAt: deferred.startedAt, finishedAt, runMs: finishedAt - deferred.startedAt });
+    void scheduleAutomation(deferred.reason, deferred.authorization);
+  }
+
   function scheduleAutomation(reason = 'stableAssistant', authorization = null) {
     if (!scheduleAllowed(reason)) return Promise.resolve(getState());
+    if (deferredStudioCse && reason !== MANUAL_HISTORY_REASON && reason !== 'manualRetry'
+      && deferredStudioCse.chatId === currentHostChatId() && shouldDeferAutomaticCse()) {
+      if (authorization) deferredStudioCse.authorization = authorization;
+      return Promise.resolve(getState());
+    }
     autoTriggerReason = reason;
     if (authorization) autoTriggerAuthorization = authorization;
     if (autoScheduled) return autoScheduled;
@@ -3943,6 +3984,7 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
       return Promise.resolve(notify());
     }
     if (!automation().enabled) {
+      deferredStudioCse = null;
       if (autoTriggerReason !== MANUAL_HISTORY_REASON) autoTriggerReason = null;
       if (workRun?.kind === 'auto' && workRun.mode === 'realtime') {
         autoEpoch += 1;
@@ -4147,6 +4189,7 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
       return identityAllowed && !isStoppedGenerationFinal(name, args);
     } });
     if (bound || !eventSource?.on || !eventTypes) return false;
+    globalThis.addEventListener?.('auto-rewrite-studio:rewrite-activity', resumeDeferredStudioCse);
     const drainFoundationReload = () => {
       if (foundationReload) return foundationReload;
       foundationReload = Promise.resolve().then(async () => {

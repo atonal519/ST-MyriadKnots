@@ -56,6 +56,7 @@ import { copyLatestPeople } from './src/v3/chat-branch-inheritance.js';
 import { createChatMemoryMigration } from './src/chat-memory-migration.js';
 import { installPublicMemoryBridge } from './src/v3/public-memory-bridge.js';
 import { readStudioRewriteBlocker } from './src/v3/studio-rewrite-blocker.js';
+import { timeStudioKnotsStep } from './src/v3/studio-message.js';
 import { scanWorldInfo, createWorldInfoSourceCandidates } from './src/world-info-scanner.js';
 import { installPublicQianshiBridge } from './src/v3/public-qianshi-bridge.js';
 import { createMyKnotsStoryClockController, createStoryClockStatusProjection, extensionStoryClockState } from './src/story-clock.js';
@@ -556,8 +557,12 @@ memoryTransfer = createMemoryTransfer({
     await timeRuntime.refreshStatus({ force: true });
   },
 });
-const studioActivitySources = [session, v3RecallRuntime, foundationRuntime, timeRuntime, peopleWorkspaceRuntime,
-  vectorIndex, chatMemoryManagement, storageManagement, memoryTransfer, vectorApi];
+const studioActivitySources = [
+  ['chat-session', session], ['recall', v3RecallRuntime], ['foundation', foundationRuntime],
+  ['story-time', timeRuntime], ['people-workspace', peopleWorkspaceRuntime], ['vector-index', vectorIndex],
+  ['chat-memory-management', chatMemoryManagement], ['storage-management', storageManagement],
+  ['memory-transfer', memoryTransfer], ['vector-api', vectorApi],
+];
 const publicMemoryBridgeMount = installPublicMemoryBridge({
   session,
   store: foundationStore,
@@ -570,7 +575,8 @@ const publicMemoryBridgeMount = installPublicMemoryBridge({
     currentHost: hostAdapter.snapshot(),
     memoryRuntime: v3MemoryRuntime,
     compactClient,
-    otherActivity: () => studioActivitySources.some(source => source.hasStudioBlockingActivity?.() ?? source.getActivityState?.().busy === true),
+    otherActivity: () => studioActivitySources.find(([, source]) => source.hasStudioBlockingActivity?.()
+      ?? source.getActivityState?.().busy === true)?.[0],
   }),
   isEnabled: settings.isEnabled,
   sanitizerOptions,
@@ -599,7 +605,8 @@ globalThis.addEventListener?.('beforeunload', publicQianshiBridgeMount.cleanup, 
 globalThis.addEventListener?.('beforeunload', autoHideController.dispose, { once: true });
 globalThis.addEventListener?.('beforeunload', inlineRenderer.destroy, { once: true });
 globalThis.addEventListener?.('beforeunload', storageManagement.dispose, { once: true });
-globalThis.qqj_v3_recall_interceptor = (coreChat, contextSize, abort, type) => v3RecallRuntime.intercept(coreChat, contextSize, abort, type);
+globalThis.qqj_v3_recall_interceptor = (coreChat, contextSize, abort, type) => timeStudioKnotsStep(contextProvider().chat,
+  'recall', () => v3RecallRuntime.intercept(coreChat, contextSize, abort, type), { generationType: type });
 // Static map preparation stays outside chat/model/storage work.
 const startQianchuangMaps = () => startQianchuangMapCatalog({ genericAssets: QIANCHUANG_MAP_ASSETS, cityAssets: CITY_MAPS,
   sanitizeSvg: svg => DOMPurify.sanitize(svg, { USE_PROFILES: { svg: true, svgFilters: true } }),
