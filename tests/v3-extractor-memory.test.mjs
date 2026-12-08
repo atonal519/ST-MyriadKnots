@@ -9399,7 +9399,7 @@ test('提前触发忽略空正文、非 normal、dry-run、嵌套 token 与停�
 });
 
 test('切聊天及正文结构事件会撤销提前武装，迟到 token 不得写入或调用模型', async () => {
-  for (const mutation of ['CHAT_CHANGED', 'MESSAGE_EDITED', 'MESSAGE_DELETED', 'MESSAGE_SWIPED', 'MESSAGE_SWIPE_DELETED']) {
+  for (const mutation of [null, 'CHAT_CHANGED', 'MESSAGE_EDITED', 'MESSAGE_DELETED', 'MESSAGE_SWIPED', 'MESSAGE_SWIPE_DELETED']) {
     const h = harness({ initialChat: [assistant('已建楼'), assistant('上一楼正文')], automation: { enabled: true, batchSize: 1 } });
     await primeEarlyGenerationTail(h);
     let earlyStabilizationCalls = 0;
@@ -9408,19 +9408,37 @@ test('切聊天及正文结构事件会撤销提前武装，迟到 token 不得�
       earlyStabilizationCalls += 1;
       return stabilizeThrough(...args);
     };
-    h.context.chat.push(user('继续'));
     h.emit('GENERATION_STARTED', 'normal');
     h.context.chat.push(assistant(''));
     if (mutation === 'CHAT_CHANGED') {
       h.context.chatId = 'host-other';
       h.context.chatMetadata = { qianqianjie: { schemaVersion: 1, chatId: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb' } };
     }
-    h.emit(mutation, 0);
+    if (mutation) h.emit(mutation, mutation === 'MESSAGE_SWIPE_DELETED' ? { messageId: 0, swipeId: 0 } : 0);
     h.emit('STREAM_TOKEN_RECEIVED', '迟到正文');
+    if (!mutation) {
+      assert.equal(earlyStabilizationCalls, 1, '对照：没有真实用户确认也能捕获首字证明');
+      h.runtime.invalidate();
+      continue;
+    }
     assert.equal(earlyStabilizationCalls, 0, `${mutation} 后不得把迟到 token 当作新的稳定楼证明`);
-    await new Promise(resolve => setTimeout(resolve, 10));
+    await h.runtime.refreshStatus();
+    await waitFor(() => !h.runtime.getState().memoryWorkBusy && h.runtime.getState().memorySyncStatus !== 'syncing');
     assert.equal(h.calls.length, 0, `${mutation} 后不得触发旧楼任务`);
+    if (mutation !== 'CHAT_CHANGED') assert.equal(h.foundationRuntime.getReachable().floors.length, 1);
   }
+});
+
+test('真实用户确认可补上一楼摘要，不依赖生成片段', async () => {
+  const h = harness({ initialChat: [assistant('已建楼'), assistant('上一楼正文')], automation: { enabled: true, batchSize: 1 } });
+  await primeEarlyGenerationTail(h);
+  const pendingIndex = h.context.chat.push(user('确认上一楼')) - 1;
+  h.emit('MESSAGE_SENT', pendingIndex);
+  await waitFor(() => h.runtime.getState().rememberedCount === 2 && !h.runtime.getState().memoryWorkBusy);
+  const requests = h.calls.filter(call => call.systemPrompt === EXTRACTOR_SYSTEM_PROMPT)
+    .map(call => JSON.parse(call.taskMessages[0].content).payload.canonicalContent);
+  assert.deepEqual(requests, ['上一楼正文']);
+  assert.equal(h.foundationRuntime.getReachable().floors[1].stability.stabilizedBy, 'nextUser');
 });
 
 test('STOPPED 会中止已在 root 提交点等待的提前地基，释放后不新增稳定楼', async () => {
