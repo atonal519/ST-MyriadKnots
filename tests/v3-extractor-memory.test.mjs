@@ -11020,14 +11020,17 @@ test('历史多楼摘要及CSE各自保存，原工作门禁完成后释放', as
 });
 
 test('历史流水真实请求重叠，摘要先/CSE先提交都保全图且各链最多一请求', async t => {
-  for (const winner of ['summary', 'cse']) await t.test(winner, async () => {
+  for (const winner of ['summary', 'cse', 'cse-long']) await t.test(winner, async () => {
+    const longChat = winner === 'cse-long';
     let releaseSummary, releaseCse, summaryStarted, cseStarted;
     const summaryGate = new Promise(resolve => { releaseSummary = resolve; });
     const cseGate = new Promise(resolve => { releaseCse = resolve; });
     const summaryStart = new Promise(resolve => { summaryStarted = resolve; });
     const cseStart = new Promise(resolve => { cseStarted = resolve; });
     const active = { summary: 0, cse: 0 }, max = { summary: 0, cse: 0 }, order = [];
-    const h = harness({ initialChat: [user('开始'), ...['流水一', '流水二', '流水三', '流水四', '流水五'].map(assistant), user('确认')],
+    const dialogue = ['流水一', '流水二', '流水三', '流水四', '流水五'];
+    if (longChat) dialogue.push(...Array.from({ length: 508 }, (_, index) => `长聊天 ${index + 6}`));
+    const h = harness({ initialChat: [user('开始'), ...dialogue.map(assistant), user('确认')],
       utility: async options => {
         const request = JSON.parse(options.taskMessages[0].content);
         const kind = request.task === 'extractFloorSemantics' ? 'summary' : 'cse';
@@ -11058,7 +11061,28 @@ test('历史流水真实请求重叠，摘要先/CSE先提交都保全图且各�
       releaseCse();
       await waitFor(() => ['ready', 'noChange'].includes(h.runtime.getState().floors[1]?.cse?.status));
       assert.equal(h.runtime.getState().rememberedCount, 2);
+      const ui = viewHarness(h.runtime);
+      await ui.view.activate();
+      if (!longChat) assert.ok(ui.container.querySelector('.qqj-page-health')?.textContent.startsWith('正在提取摘要'));
+      const summaryPut = h.backend.holdNextRootPut();
+      const readsBeforeSaving = h.readReachableModes.length;
       releaseSummary();
+      try {
+        await summaryPut.started;
+        assert.equal(h.runtime.getState().activeExtraction.phase, 'committing');
+        assert.ok(ui.container.querySelector('.qqj-page-health')?.textContent.startsWith('正在保存摘要'));
+        assert.deepEqual(h.readReachableModes.slice(readsBeforeSaving), [], 'summary reuses the validated same-runtime CSE commit without reloading the graph');
+      } finally { summaryPut.release(); ui.view.deactivate(); }
+    }
+    if (longChat) {
+      await waitFor(() => h.runtime.getState().rememberedCount >= 3);
+      h.runtime.pauseHistoricalRebuild();
+      await running;
+      const graph = await h.store.readReachable({ mode: 'runtime' });
+      assert.equal(graph.floors.length, 513);
+      assert.ok(graph.stateDeltas.some(delta => delta.floorId === graph.floors[1].id));
+      assert.ok(graph.floorMemories.some(memory => memory.floorId === graph.floors[2].id && memory.summary.aiText === '摘要-流水三'));
+      return;
     }
     await running;
     assert.deepEqual(max, { summary: 1, cse: 1 });
@@ -11067,6 +11091,39 @@ test('历史流水真实请求重叠，摘要先/CSE先提交都保全图且各�
     assert.equal(graph.status, 'ready'); assert.equal(graph.floorMemories.length, 5); assert.equal(graph.stateDeltas.length, 5);
     assert.ok(graph.entities.some(entity => entity.displayName === '后楼客人'), '后摘要实体不丢，早CSE不被未来实体影响');
   });
+});
+
+test('summary reloads a 513-floor graph when a different runtime saves character state', async () => {
+  const seed = await seedContinuousSummaryTail(512);
+  const start = Promise.withResolvers(), response = Promise.withResolvers();
+  const h = harness({ sharedBackend: seed.backend, sharedContext: seed.context,
+    utility: async options => {
+      if (options.systemPrompt !== EXTRACTOR_SYSTEM_PROMPT) return { jsonData: reviewedCsePacket(options) };
+      if (JSON.parse(options.taskMessages[0].content).payload.canonicalContent.endsWith(' 2')) {
+        start.resolve();
+        await response.promise;
+      }
+      return { jsonData: { summary: 'test summary' } };
+    } });
+  await h.runtime.start();
+  const second = h.runtime.getState().floors[1].floorId, third = h.runtime.getState().floors[2].floorId;
+  await h.runtime.extractFloor(second, { analyzeState: false });
+  const other = harness({ sharedBackend: h.backend, sharedContext: h.context });
+  await other.runtime.start();
+  const saving = h.runtime.extractFloor(third, { analyzeState: false });
+  await Promise.race([start.promise, saving.then(() => assert.fail('summary did not dispatch'))]);
+  let readsBeforeSaving;
+  try {
+    await other.runtime.analyzeNextState();
+    assert.ok(other.runtime.getState().floors[1].cse?.record);
+    readsBeforeSaving = h.readReachableModes.length;
+  } finally { response.resolve(); }
+  await saving;
+  assert.deepEqual(h.readReachableModes.slice(readsBeforeSaving), ['runtime']);
+  const graph = await h.store.readReachable({ mode: 'runtime' });
+  assert.equal(graph.floors.length, 513);
+  assert.ok(graph.stateDeltas.some(row => row.floorId === second));
+  assert.ok(graph.floorMemories.some(row => row.floorId === third && row.summary.aiText === 'test summary'));
 });
 
 test('历史流水双在途暂停或切聊，两路迟到结果均不提交', async t => {

@@ -457,6 +457,7 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
   let epoch = 0;
   let active = null;
   let reachable = null;
+  let lastCseCommit = null;
   let lastFailure = null;
   let lastExtractorRequest = null;
   const requestSnapshot = (value, attempts = value?.attempts) => {
@@ -565,6 +566,7 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
   };
   const cseRuntime = createCseRuntime({ store, hostAdapter, generateAnalysisTask, isEnabled, commitGate, promptGuidance: csePromptGuidance, processingPrompt, filterWorldInfoSources, sanitizerOptions,
     captureBusinessIdentity, storeForIdentity, identityProjectionProvider, onGraphCommitted: (value, committedIdentityProjection) => {
+    lastCseCommit = value;
     reachable = value;
     identityProjection = reuseIdentityProjection(identityProjection, committedIdentityProjection);
     foundationRuntime.adoptReachable?.(value);
@@ -1369,7 +1371,7 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
     }
   };
   const cancelEarlyStabilization = reason => { try { foundationRuntime.cancelEarlyStabilization?.(reason); } catch { /* foundation cancellation is best-effort */ } };
-  const invalidate = ({ deletedChatId = null } = {}) => { cancelContentIssueSettlement(); lastContentIssueNoticeKey = null; lastExtractorRequest = null; if (deletedChatId) clearChatFailures(deletedChatId); placeWorkspaceStore?.invalidate?.(deletedChatId); releaseUnstartedQianshiPlans(); cancelEarlyStabilization('memoryInvalidated'); cancelAutomation('memoryInvalidated'); qianshiHistoryRun?.controller.abort('memoryInvalidated'); qianshiHistoryRun = null; qianshiHistoryPlan = null; qianshiRejudgePlan = null; qianshiHistoryState = Object.freeze({ status: 'idle', jobId: null, processedFloors: 0, totalFloors: 0, calls: 0, message: '', request: null }); qianshiCandidateIndex?.invalidate(); epoch += 1; active?.controller.abort('memoryInvalidated'); active = null; workRun?.controller?.abort('memoryInvalidated'); workRun = null; cseRebuildPlan = null; reachable = null; memorySnapshotStatus = 'unavailable'; memorySyncStatus = 'idle'; memorySyncError = null; backgroundSync = null; backgroundSyncKey = null; timeFallbackByFloor = new Map(); failureScope = null; coverage = unknownCoverage(0); emptyRealtimeOrigin = null; pendingExplicitInitializations.clear(); formalGenerationActive = false; generationArm = null; generationLifecycle = null; stoppedGenerationFinal = null; observedHostChatLength = 0; establishedMemoryChatId = null; grantedEventKeys.clear(); suffixGenerationContext = null; lastFailure = null; lastAutoRun = null; lastAutomaticInputKey = null; lastNoticeKey = null; awaitingFoundation = false; historicalAggregate = false; sessionCandidates.clear(); pendingResults.clear(); cseRuntime.invalidate(); notify(); };
+  const invalidate = ({ deletedChatId = null } = {}) => { cancelContentIssueSettlement(); lastContentIssueNoticeKey = null; lastExtractorRequest = null; if (deletedChatId) clearChatFailures(deletedChatId); placeWorkspaceStore?.invalidate?.(deletedChatId); releaseUnstartedQianshiPlans(); cancelEarlyStabilization('memoryInvalidated'); cancelAutomation('memoryInvalidated'); qianshiHistoryRun?.controller.abort('memoryInvalidated'); qianshiHistoryRun = null; qianshiHistoryPlan = null; qianshiRejudgePlan = null; qianshiHistoryState = Object.freeze({ status: 'idle', jobId: null, processedFloors: 0, totalFloors: 0, calls: 0, message: '', request: null }); qianshiCandidateIndex?.invalidate(); epoch += 1; lastCseCommit = null; active?.controller.abort('memoryInvalidated'); active = null; workRun?.controller?.abort('memoryInvalidated'); workRun = null; cseRebuildPlan = null; reachable = null; memorySnapshotStatus = 'unavailable'; memorySyncStatus = 'idle'; memorySyncError = null; backgroundSync = null; backgroundSyncKey = null; timeFallbackByFloor = new Map(); failureScope = null; coverage = unknownCoverage(0); emptyRealtimeOrigin = null; pendingExplicitInitializations.clear(); formalGenerationActive = false; generationArm = null; generationLifecycle = null; stoppedGenerationFinal = null; observedHostChatLength = 0; establishedMemoryChatId = null; grantedEventKeys.clear(); suffixGenerationContext = null; lastFailure = null; lastAutoRun = null; lastAutomaticInputKey = null; lastNoticeKey = null; awaitingFoundation = false; historicalAggregate = false; sessionCandidates.clear(); pendingResults.clear(); cseRuntime.invalidate(); notify(); };
   cseRuntime.subscribe(state => notify(state));
   function runManualWork(reason, task) {
     if (workRun) return ['revising', 'revisingCse'].includes(reason)
@@ -2124,6 +2126,10 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
     if (preparedReachable?.root && typeof operationStore.readRoot === 'function') {
       const rootResult = await operationStore.readRoot();
       if (samePreparedRoot(preparedReachable, rootResult)) current = preparedReachable;
+      // CSE hands back the complete graph validated by commitRoot, not a UI projection.
+      else if (operation.dependencySnapshot && !operation.extractionTarget && !operation.pinnedTarget
+        && operationStore === store && lastCseCommit?.root.chatId === preparedReachable.root.chatId
+        && samePreparedRoot(lastCseCommit, rootResult)) current = lastCseCommit;
     }
     current ??= await operationStore.readReachable({ mode: 'runtime' });
     if (current.status !== 'ready') throw errorWith('V3_MEMORY_PREFIX_CHANGED', '记忆尚未完成核对，请刷新状态后重试。');
@@ -2814,6 +2820,7 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
       ? sameTargetIdentity(captureTargetIdentity(), operation.targetIdentity) : reachable?.root?.chatId === committedReachable.root.chatId)
       && reachable?.root?.chatId === committedReachable.root.chatId;
     if (targetVisible) {
+      lastCseCommit = null;
       reachable = committedReachable;
       setIdentityProjection(identityProjection, committedReachable);
       foundationRuntime.adoptReachable?.(committedReachable);
