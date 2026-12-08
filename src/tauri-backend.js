@@ -188,42 +188,6 @@ export function createTauriBackendFetch({ globalRef = globalThis } = {}) {
       return { deleted: expired.length, failed };
     } catch { return { deleted: 0, failed: failed + expired.length }; }
   }
-  async function sweepExpiryIndex(store, namespace, indexTable, due, start, limit, cutoff, signal) {
-    let deleted = 0, failed = 0, scanned = 0;
-    const checked = new Map();
-    for (const key of due.slice(start, start + limit)) {
-      abort(signal);
-      scanned += 1;
-      let entry;
-      try {
-        if (/^\d{16}-r-[a-f\d]{64}$/u.test(key)) entry = await store.tryGetJson(expiryOptions(indexTable, key));
-      } catch (failure) {
-        if (signal?.aborted || failure?.name === 'AbortError') throw failure;
-      }
-      abort(signal);
-      const { table, key: recordKey } = entry?.value ?? {};
-      if (entry?.found !== true || !/^r-[a-f\d]{64}$/u.test(table) || !/^r-[a-f\d]{64}$/u.test(recordKey)) {
-        // The records still hold the truth. A damaged index must be rebuilt.
-        await store.deleteJson(expiryOptions(indexTable, EXPIRY_COMPLETE));
-        await store.deleteJson(expiryOptions(indexTable, key));
-        return { scanned, deleted, failed: failed + 1, nextCursor: null, complete: true };
-      }
-      const address = `${table}:${recordKey}`;
-      if (!checked.has(address)) {
-        const result = await sweepSlot(store, namespace, table, recordKey, signal, { cutoff });
-        checked.set(address, result);
-        deleted += result.deleted;
-        failed += result.failed;
-      }
-      if (!checked.get(address).failed) {
-        abort(signal);
-        try { await store.deleteJson(expiryOptions(indexTable, key)); }
-        catch { failed += 1; }
-      }
-    }
-    const complete = due.length <= start + limit;
-    return { scanned, deleted, failed, nextCursor: complete ? null : { table: EXPIRY_CURSOR, key: due[start + limit - 1] }, complete };
-  }
   const emptySlot = (namespace, collection, recordId) => ({ format: 'qqj-tt-record-v1', namespace, collection, recordId, current: null, trash: [] });
   const saveSlot = async (store, table, key, slot, body, signal) => {
     const expected = revision(body?.expectedRevision), actual = slot.current?.revision ?? 0;
@@ -342,26 +306,25 @@ export function createTauriBackendFetch({ globalRef = globalThis } = {}) {
       }
       return results;
     }
-    // Native replacement can fall back to copy; reads must still wait for writes.
-    return locked(globalRef, lockName, async () => {
-      abort(signal);
-      const permanent = parts.length === 5 && parts[4] === 'permanent';
-      const collectExpired = parts[0] === 'trash' && parts.length === 3 && parts[2] === 'collect-expired';
-      if (collectExpired) {
-        if (method !== 'POST') throw error(405, 'Unsupported method');
-        let body;
-        try { body = JSON.parse(init.body); } catch { throw error(400, 'Invalid JSON'); }
-        const limit = body?.limit ?? 32;
-        const cursor = body?.cursor ?? null;
-        if (!Number.isSafeInteger(limit) || limit < 1 || limit > 32) throw error(400, 'Invalid collection limit');
-        if (cursor !== null && (!cursor || typeof cursor !== 'object' || Array.isArray(cursor))) throw error(400, 'Invalid collection cursor');
-        let afterTable = cursor === null ? null : segment(cursor.table);
-        let afterKey = cursor === null ? null : segment(cursor.key);
-        const scanId = body?.scanId == null ? null : segment(body.scanId);
-        const rebuildIndex = cursor === null && body?.expiryIndex === 'rebuild';
-        const indexTable = (body?.expiryIndex === true || rebuildIndex) && scanId !== null ? await keyFor(namespace) : null;
-        let buildingIndex = Boolean(indexTable && (cursor === null || cursor.buildingExpiryIndex === true));
-        if (indexTable && (cursor === null || afterTable === EXPIRY_CURSOR)) {
+    const collectExpired = parts[0] === 'trash' && parts.length === 3 && parts[2] === 'collect-expired';
+    if (collectExpired) {
+      if (method !== 'POST') throw error(405, 'Unsupported method');
+      let body;
+      try { body = JSON.parse(init.body); } catch { throw error(400, 'Invalid JSON'); }
+      const limit = body?.limit ?? 32;
+      const cursor = body?.cursor ?? null;
+      if (!Number.isSafeInteger(limit) || limit < 1 || limit > 32) throw error(400, 'Invalid collection limit');
+      if (cursor !== null && (!cursor || typeof cursor !== 'object' || Array.isArray(cursor))) throw error(400, 'Invalid collection cursor');
+      let afterTable = cursor === null ? null : segment(cursor.table);
+      let afterKey = cursor === null ? null : segment(cursor.key);
+      const scanId = body?.scanId == null ? null : segment(body.scanId);
+      const rebuildIndex = cursor === null && body?.expiryIndex === 'rebuild';
+      const indexTable = (body?.expiryIndex === true || rebuildIndex) && scanId !== null ? await keyFor(namespace) : null;
+      let buildingIndex = Boolean(indexTable && (cursor === null || cursor.buildingExpiryIndex === true));
+      if (indexTable && (cursor === null || afterTable === EXPIRY_CURSOR)) {
+        // The cached sweep and the due list are shared state; only touch them under the lock.
+        const cached = await locked(globalRef, lockName, async () => {
+          abort(signal);
           let indexed = expirySweep;
           expirySweep = null;
           if (!indexed || indexed.store !== store || indexed.scanId !== scanId
@@ -380,18 +343,66 @@ export function createTauriBackendFetch({ globalRef = globalThis } = {}) {
               indexed = { store, scanId, table: indexTable, cutoff, due, start: 0 };
             }
           }
-          if (indexed) {
-            const { due, start, cutoff } = indexed;
-            const result = await sweepExpiryIndex(store, namespace, indexTable, due, start, limit, cutoff, signal);
-            if (!result.complete) expirySweep = { ...indexed, afterKey: result.nextCursor.key, start: start + limit };
-            return result;
+          return indexed;
+        });
+        if (cached) {
+          const { due, start, cutoff } = cached;
+          const checked = new Map();
+          let scanned = 0, deleted = 0, failed = 0;
+          // Each due entry gets its own lock window so foreground writes can interleave.
+          for (const key of due.slice(start, start + limit)) {
+            const outcome = await locked(globalRef, lockName, async () => {
+              abort(signal);
+              scanned += 1;
+              let entry;
+              try {
+                if (/^\d{16}-r-[a-f\d]{64}$/u.test(key)) entry = await store.tryGetJson(expiryOptions(indexTable, key));
+              } catch (failure) {
+                if (signal?.aborted || failure?.name === 'AbortError') throw failure;
+              }
+              abort(signal);
+              const { table, key: recordKey } = entry?.value ?? {};
+              if (entry?.found !== true || !/^r-[a-f\d]{64}$/u.test(table) || !/^r-[a-f\d]{64}$/u.test(recordKey)) {
+                // The records still hold the truth. A damaged index must be rebuilt.
+                await store.deleteJson(expiryOptions(indexTable, EXPIRY_COMPLETE));
+                await store.deleteJson(expiryOptions(indexTable, key));
+                return { damaged: true, result: { scanned, deleted, failed: failed + 1, nextCursor: null, complete: true } };
+              }
+              const address = `${table}:${recordKey}`;
+              if (!checked.has(address)) {
+                const result = await sweepSlot(store, namespace, table, recordKey, signal, { cutoff });
+                checked.set(address, result);
+                deleted += result.deleted;
+                failed += result.failed;
+              }
+              if (!checked.get(address).failed) {
+                abort(signal);
+                try { await store.deleteJson(expiryOptions(indexTable, key)); }
+                catch { failed += 1; }
+              }
+              return null;
+            });
+            if (outcome) return outcome.result;
           }
-          if (afterTable === EXPIRY_CURSOR) {
-            afterTable = null;
-            afterKey = null;
-            buildingIndex = true;
+          const complete = due.length <= start + limit;
+          const nextCursor = complete ? null : { table: EXPIRY_CURSOR, key: due[start + limit - 1] };
+          if (!complete) {
+            await locked(globalRef, lockName, async () => {
+              abort(signal);
+              expirySweep = { ...cached, afterKey: nextCursor.key, start: start + limit };
+            });
           }
+          return { scanned, deleted, failed, nextCursor, complete };
         }
+        if (afterTable === EXPIRY_CURSOR) {
+          afterTable = null;
+          afterKey = null;
+          buildingIndex = true;
+        }
+      }
+      // Enumerate once, then sweep every slot in its own lock window.
+      const scanState = await locked(globalRef, lockName, async () => {
+        abort(signal);
         const version = listingVersions.get(store);
         const previous = trashSweep;
         trashSweep = null;
@@ -409,37 +420,46 @@ export function createTauriBackendFetch({ globalRef = globalThis } = {}) {
           if (!Array.isArray(listedTables)) throw error(500, 'Invalid storage listing');
           tables = [...listedTables].map(segment).sort(compareText);
         }
-        let scanned = 0, deleted = 0, failed = 0, nextCursor = null, hasMore = false, continuation = null;
-        outer: for (let tableIndex = startTable; tableIndex < tables.length; tableIndex += 1) {
-          const table = tables[tableIndex];
-          if (afterTable !== null && compareText(table, afterTable) < 0) continue;
-          let keys;
-          if (resumed && tableIndex === startTable) {
-            keys = previous.keys;
-          } else {
+        return { version, previous, resumed, tables, startTable, startKey };
+      });
+      const { version, previous, resumed, tables, startTable, startKey } = scanState;
+      let scanned = 0, deleted = 0, failed = 0, nextCursor = null, hasMore = false, continuation = null;
+      outer: for (let tableIndex = startTable; tableIndex < tables.length; tableIndex += 1) {
+        const table = tables[tableIndex];
+        if (afterTable !== null && compareText(table, afterTable) < 0) continue;
+        let keys;
+        if (resumed && tableIndex === startTable) {
+          keys = previous.keys;
+        } else {
+          keys = await locked(globalRef, lockName, async () => {
+            abort(signal);
             const listedKeys = await store.listKeys({ namespace: STORAGE_NAMESPACE, table });
             abort(signal);
             if (!Array.isArray(listedKeys)) throw error(500, 'Invalid storage listing');
-            keys = [...listedKeys].map(segment).sort(compareText);
-          }
-          for (let keyIndex = tableIndex === startTable ? startKey : 0; keyIndex < keys.length; keyIndex += 1) {
-            const key = keys[keyIndex];
-            if (!resumed && table === afterTable && compareText(key, afterKey) <= 0) continue;
-            if (scanned >= limit) {
-              hasMore = true;
-              if (scanId !== null) continuation = {
-                scanId, store, namespace, version, cursor: nextCursor, tables, tableIndex, keys, keyIndex,
-              };
-              break outer;
-            }
-            abort(signal);
-            const result = await sweepSlot(store, namespace, table, key, signal, { buildTable: buildingIndex ? indexTable : null });
-            scanned += 1;
-            nextCursor = { table, key };
-            deleted += result.deleted;
-            failed += result.failed;
-          }
+            return [...listedKeys].map(segment).sort(compareText);
+          });
         }
+        for (let keyIndex = tableIndex === startTable ? startKey : 0; keyIndex < keys.length; keyIndex += 1) {
+          const key = keys[keyIndex];
+          if (!resumed && table === afterTable && compareText(key, afterKey) <= 0) continue;
+          if (scanned >= limit) {
+            hasMore = true;
+            if (scanId !== null) continuation = {
+              scanId, store, namespace, version, cursor: nextCursor, tables, tableIndex, keys, keyIndex,
+            };
+            break outer;
+          }
+          const result = await locked(globalRef, lockName, async () => {
+            abort(signal);
+            return sweepSlot(store, namespace, table, key, signal, { buildTable: buildingIndex ? indexTable : null });
+          });
+          scanned += 1;
+          nextCursor = { table, key };
+          deleted += result.deleted;
+          failed += result.failed;
+        }
+      }
+      return locked(globalRef, lockName, async () => {
         abort(signal);
         if (buildingIndex) {
           const indexFailed = failed > 0 || cursor?.indexFailed === true;
@@ -449,7 +469,12 @@ export function createTauriBackendFetch({ globalRef = globalThis } = {}) {
         // Only enumerate once per sweep; every slot is still read under the lock.
         trashSweep = continuation;
         return { scanned, deleted, failed, nextCursor: hasMore ? nextCursor : null, complete: !hasMore };
-      }
+      });
+    }
+    // Native replacement can fall back to copy; reads must still wait for writes.
+    return locked(globalRef, lockName, async () => {
+      abort(signal);
+      const permanent = parts.length === 5 && parts[4] === 'permanent';
       if (parts[0] === 'records' && ([3, 4].includes(parts.length) || permanent)) {
         if (permanent && method !== 'DELETE') throw error(405, 'Unsupported method');
         const collection = segment(parts[2]);

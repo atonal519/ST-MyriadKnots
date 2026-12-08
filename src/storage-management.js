@@ -265,7 +265,11 @@ export function createStorageManagement({
     try { return Boolean(isTrashGcForegroundBusy()); }
     catch { return true; }
   };
-  const automaticCleanupBusy = () => workBusy() || foregroundStorageBusy() || isStudioRewriteBusy();
+  const studioRewriteBusy = () => {
+    try { return Boolean(isStudioRewriteBusy()); }
+    catch { return true; }
+  };
+  const automaticCleanupBusy = () => workBusy() || foregroundStorageBusy() || studioRewriteBusy();
   const operationPhase = () => operation?.refreshing ? 'scanning' : operation?.kind ?? null;
   const scopedState = () => {
     let identity = null;
@@ -497,7 +501,7 @@ export function createStorageManagement({
       if (inCurrentHost(identity)) { session.suspend(identity.chatId); suspended = true; }
       const before = await readRootUnderMaintenance(identity);
       if (!rootMatches(before, snapshot.anchor)) throw errorWith('QQJ_STORAGE_ROOT_CHANGED', '当前版本已在扫描后变化，本次没有删除；请刷新统计后重试。');
-      if (automatic && inCurrentHost(identity) && isStudioRewriteBusy()) {
+      if (automatic && inCurrentHost(identity) && studioRewriteBusy()) {
         throw errorWith('QQJ_STORAGE_BUSY', '等待 Studio 重写完成后再清理。');
       }
       removed = await removeCandidates(identity, snapshot.candidates);
@@ -603,7 +607,7 @@ export function createStorageManagement({
     trashGcProgressStore?.save({ version: 1, completedAt, progress });
   const trashGcPaused = (automatic, starting = false) => {
     if (disposed || workBusy() || ((!starting || automatic) && !isEnabled?.())) return true;
-    return automatic && foregroundStorageBusy();
+    return automatic && (foregroundStorageBusy() || studioRewriteBusy());
   };
 
   function pendTrashGc(automatic) {
@@ -819,7 +823,7 @@ export function createStorageManagement({
     if (operation?.kind === 'scanning' && operation.controller) {
       if (!hostMatches(operation.identity)) {
         operation.controller.abort(errorWith('QQJ_STORAGE_CHAT_CHANGED', '当前聊天已经变化，已停止旧聊天的存储统计。'));
-      } else if (operation.automatic && isStudioRewriteBusy()) {
+      } else if (operation.automatic && studioRewriteBusy()) {
         operation.controller.abort(errorWith('QQJ_STORAGE_BUSY', '等待 Studio 重写完成后再清理。'));
       }
     }

@@ -606,6 +606,90 @@ test('TT 前台占用初次及页间让行，已确认页存档，回收站活�
   } finally { page.release(); save.release(); f.manager.dispose(); }
 });
 
+test('TT Studio 重写占用初次及页间让行，重写结束自动续扫，手动清理仍可越过并续扫', async () => {
+  const tt = createNativeProgressFixture(), page1 = gate(), page2 = gate(), save1 = gate(), save2 = gate();
+  const secondCursor = { table: 'table-a', key: 'key-064' };
+  const secondPage = { scanned: 32, deleted: 0, failed: 0, complete: false, nextCursor: secondCursor };
+  const f = fixture({ trashGcSupport: true, trashGcPages: [TT_TRASH_FIRST, secondPage, TT_TRASH_LAST],
+    trashGcProgressStore: tt.adapter(), studioRewriteBusy: true });
+  tt.setBeforeSave(progress => progress.progress?.scanned === 32 ? save1.promise
+    : progress.progress?.scanned === 64 ? save2.promise : undefined);
+  f.setTrashGcOnCall(call => call === 1 ? page1.promise : call === 2 ? page2.promise : undefined);
+  try {
+    await tick();
+    assert.deepEqual(f.trashGcCalls(), { health: 0, collect: 0 });
+    assert.equal(f.manager.getState().trashGc.status, 'pending');
+    assert.equal(f.manager.getActivityState().busy, false);
+
+    f.setStudioRewriteBusy(false);
+    await tick();
+    assert.deepEqual(f.manager.getActivityState(), { busy: true, phase: 'trashGc', scanned: 0, deleted: 0 });
+    assert.equal(f.manager.hasStudioBlockingActivity(), false);
+    assert.equal(f.trashGcRequests[0].cursor, null);
+
+    f.setStudioRewriteBusy(true);
+    page1.release();
+    await tick();
+    assert.equal(tt.writes.length, 0);
+    assert.equal(f.trashGcCalls().collect, 1);
+    assert.equal(f.manager.getActivityState().busy, true);
+    save1.release();
+    await tick();
+    const stored1 = tt.readValue();
+    assert.deepEqual(stored1.progress.cursor, TT_TRASH_AFTER_FIRST);
+    assert.equal(stored1.progress.scanned, 32);
+    assert.equal(f.manager.getState().trashGc.status, 'pending');
+    assert.deepEqual(f.manager.getActivityState(), { busy: false, phase: null });
+    assert.equal(f.trashGcCalls().collect, 1);
+
+    // Automatic resume when Studio rewrite finishes:
+    f.setStudioRewriteBusy(false);
+    await tick();
+    assert.equal(f.trashGcCalls().collect, 2);
+    assert.deepEqual(f.trashGcRequests[1], { limit: 32, cursor: TT_TRASH_AFTER_FIRST, scanId: stored1.progress.scanId });
+
+    // Pause again after page 2, then verify manual override while Studio rewrite is still busy:
+    f.setStudioRewriteBusy(true);
+    page2.release();
+    save2.release();
+    await tick();
+    assert.deepEqual(tt.readValue().progress.cursor, secondCursor);
+    assert.equal(f.manager.getState().trashGc.status, 'pending');
+    assert.equal(f.trashGcCalls().collect, 2);
+
+    await f.manager.collectExpiredTrash();
+    const manual = f.trashGcRequests.at(-1);
+    assert.deepEqual(manual.cursor, secondCursor);
+    assert.equal(manual.scanId, stored1.progress.scanId);
+    assert.equal(f.trashGcCalls().collect, 3);
+    assert.equal(tt.readValue().progress, null);
+
+    const callsBefore = f.trashGcCalls().collect;
+    f.setStudioRewriteBusy(false);
+    await tick();
+    assert.equal(f.trashGcCalls().collect, callsBefore);
+    assert.equal(f.manager.getState().trashGc.status, 'completed');
+    assert.equal(f.manager.getState().trashGc.scanned, 72);
+    assert.equal(f.manager.getState().trashGc.deleted, 3);
+  } finally { page1.release(); page2.release(); save1.release(); save2.release(); f.manager.dispose(); }
+
+  // Safe fallback when isStudioRewriteBusy throws:
+  const base = fixture({ trashGcSupport: true, trashGcPages: [TT_TRASH_LAST] });
+  base.manager.dispose();
+  const throwingManager = createStorageManagement({
+    client: base.client, store: base.store, session: base.session, hostAdapter: base.hostAdapter,
+    settings: { get: () => base.settingsValue, update: patch => Object.assign(base.settingsValue, patch) },
+    memoryRuntime: { getState: () => ({ chatId: CHAT, stableCount: 10, memorySnapshotStatus: 'ready', memorySyncStatus: 'idle' }),
+      getActivityState: () => ({ chatId: CHAT, stableCount: 10, memorySnapshotStatus: 'ready', memorySyncStatus: 'idle' }), subscribe: () => () => {} },
+    isStudioRewriteBusy: () => { throw new Error('studio runtime unavailable'); },
+    logger: { warn() {} },
+  });
+  try {
+    await tick();
+    assert.equal(throwingManager.getState().trashGc.status, 'pending');
+  } finally { throwingManager.dispose(); }
+});
+
 test('TT 锁内完成在途页，重建管理器从存档续扫，完成记录阻止下次重复扫描', async () => {
   const tt = createNativeProgressFixture(), page = gate();
   const first = fixture({ trashGcSupport: true, trashGcPages: [TT_TRASH_FIRST], trashGcProgressStore: tt.adapter() });

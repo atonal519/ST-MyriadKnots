@@ -1361,3 +1361,115 @@ test('HTTP GC requests retain their original body when given a local scan ID', a
   });
   assert.deepEqual(await client.collectExpiredTrash('qianqianjie', { ...expected, scanId: 'local-only' }), { complete: true });
 });
+
+test('TT GC releases the namespace lock between full-scan slots so a queued writer runs before slot 2', { timeout: 5000 }, async t => {
+  const f = await fixture(t);
+  const collection = 'gc-slot-relock', namespace = 'qianqianjie';
+  const ids = ['alpha', 'bravo', 'charlie', 'delta'].sort((a, b) => nativeKey(a) < nativeKey(b) ? -1 : 1);
+  for (const id of ids) await f.client.put(collection, id, { id }, 0);
+  for (const id of ids) await f.client.remove(collection, id, 1);
+  const table = nativeKey(JSON.stringify([namespace, collection]));
+  for (const id of ids) {
+    const location = { namespace: 'qqj-bainiao-v1', table, key: nativeKey(id) };
+    const slot = JSON.parse((await f.store.tryGetJson(location)).value.serialized);
+    slot.trash[0].expiresAt = '2026-01-01T00:00:00.000Z';
+    await f.store.setJson({ ...location, value: slot });
+  }
+  // The foreground write and slot 2 both need the same namespace lock; the
+  // store-level order proves which one actually held it first.
+  const order = [];
+  let paused = false, release, announce;
+  const blocked = new Promise(resolve => { release = resolve; });
+  const entered = new Promise(resolve => { announce = resolve; });
+  t.after(release);
+  const get = f.store.tryGetJson, set = f.store.setJson;
+  t.after(() => { f.store.tryGetJson = get; f.store.setJson = set; });
+  f.store.setJson = async options => {
+    const result = await set(options);
+    if (options.table === table && options.key === nativeKey('zeta-writer')) order.push('writer');
+    return result;
+  };
+  f.store.tryGetJson = async options => {
+    if (!paused && options.table === table && options.key === nativeKey(ids[0])) {
+      paused = true;
+      announce();
+      await blocked;
+    }
+    if (options.table === table && options.key === nativeKey(ids[1])) order.push('slot2');
+    return get(options);
+  };
+  const sweep = f.fetchImpl(API_BASE + '/v1/trash/' + namespace + '/collect-expired', {
+    method: 'POST', body: JSON.stringify({ limit: 4, scanId: 'slot-relock-gc' }),
+  });
+  await entered;
+  const writer = createBackendClient({ fetchImpl: createTauriBackendFetch({ globalRef: f.globalRef }) });
+  const write = writer.put(collection, 'zeta-writer', { concurrent: true }, 0);
+  await new Promise(resolve => setTimeout(resolve, 20));
+  release();
+  const saved = await write;
+  const response = await sweep;
+  assert.equal(response.status, 200);
+  const result = await response.json();
+  assert.deepEqual(order, ['writer', 'slot2'], 'the queued foreground write owns the lock before slot 2 is swept');
+  assert.deepEqual([result.scanned, result.deleted, result.failed, result.complete], [4, 4, 0, true]);
+  assert.deepEqual(await f.client.get(collection, 'zeta-writer'), saved);
+});
+
+test('TT GC releases the namespace lock between expiry-index entries so a queued writer runs before entry 2', { timeout: 5000 }, async t => {
+  const f = await fixture(t);
+  let now = Date.parse('2026-01-01T00:00:00Z');
+  t.mock.method(Date, 'now', () => now);
+  const collection = 'gc-index-relock', namespace = 'qianqianjie', indexNamespace = 'qqj-bainiao-trash-expiry-v1';
+  const ids = ['alpha', 'bravo', 'charlie', 'delta'].sort((a, b) => nativeKey(a) < nativeKey(b) ? -1 : 1);
+  for (const id of ids) await f.client.put(collection, id, { id }, 0);
+  for (const id of ids) await f.client.remove(collection, id, 1);
+  const page = async body => {
+    const response = await f.fetchImpl(API_BASE + '/v1/trash/' + namespace + '/collect-expired', {
+      method: 'POST', body: JSON.stringify(body),
+    });
+    assert.equal(response.status, 200);
+    return response.json();
+  };
+  // Fresh trash is not due yet, so this pass only archives the expiry index.
+  const built = await page({ limit: 32, scanId: 'index-relock-gc', expiryIndex: true });
+  assert.deepEqual([built.scanned, built.deleted, built.failed, built.complete], [4, 0, 0, true]);
+  const [indexTable] = await f.store.listTables({ namespace: indexNamespace });
+  assert.equal((await f.store.tryGetJson({ namespace: indexNamespace, table: indexTable, key: 'complete' })).found, true);
+  now += 31 * 86400000;
+  const order = [];
+  let indexReads = 0, paused = false, release, announce;
+  const blocked = new Promise(resolve => { release = resolve; });
+  const entered = new Promise(resolve => { announce = resolve; });
+  t.after(release);
+  const get = f.store.tryGetJson, set = f.store.setJson;
+  t.after(() => { f.store.tryGetJson = get; f.store.setJson = set; });
+  f.store.setJson = async options => {
+    const result = await set(options);
+    if (options.key === nativeKey('zeta-writer')) order.push('writer');
+    return result;
+  };
+  f.store.tryGetJson = async options => {
+    if (/^\d{16}-r-[a-f\d]{64}$/u.test(options.key)) {
+      indexReads += 1;
+      if (indexReads === 2) order.push('entry2');
+      if (!paused) {
+        paused = true;
+        announce();
+        await blocked;
+      }
+    }
+    return get(options);
+  };
+  const sweep = page({ limit: 4, scanId: 'index-relock-gc', expiryIndex: true });
+  await entered;
+  const writer = createBackendClient({ fetchImpl: createTauriBackendFetch({ globalRef: f.globalRef }) });
+  const write = writer.put(collection, 'zeta-writer', { concurrent: true }, 0);
+  await new Promise(resolve => setTimeout(resolve, 20));
+  release();
+  const saved = await write;
+  const swept = await sweep;
+  assert.deepEqual(order, ['writer', 'entry2'], 'the queued foreground write owns the lock before due entry 2 is swept');
+  assert.deepEqual([swept.scanned, swept.deleted, swept.failed, swept.complete], [4, 4, 0, true]);
+  assert.equal(indexReads, 4);
+  assert.deepEqual(await f.client.get(collection, 'zeta-writer'), saved);
+});

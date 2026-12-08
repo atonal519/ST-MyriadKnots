@@ -1227,8 +1227,14 @@ export function createFoundationRuntime({
       currentStateId: await deterministicUuid(['v3-cse-current-state', checkpointId]),
       previousCurrentStateId: cache.currentStates?.at(-1)?.id ?? null,
     });
-    const indexes = await buildFoundationIndexes({ chatId: operation.chatId, narrativeGeneration, checkpointId, floors, candidates: floorCandidates, entities, now: nowValue });
+    // Reuse unchanged floorOrder shards only when the cached graph proves the
+    // same layout, a complete index set, and the same chat generation.
+    const existingIndexes = !cache.indexesMissing && cache.checkpoint?.indexLayout === V3_INDEX_LAYOUT_FLOOR_ORDER ? cache.indexes ?? [] : [];
+    const indexes = await buildFoundationIndexes({ chatId: operation.chatId, narrativeGeneration, checkpointId, floors, candidates: floorCandidates, entities, existingIndexes, now: nowValue });
     const indexKeys = indexes.map(index => store.recordKey(index));
+    const existingIndexKeys = new Set(existingIndexes.map(index => store.recordKey(index)));
+    const newIndexes = indexes.filter(index => !existingIndexKeys.has(store.recordKey(index)));
+    const newIndexKeys = newIndexes.map(index => store.recordKey(index));
     const floorIds = floors.map(floor => floor.id);
     const priorRealtimeOrigin = realtimeOriginFromReachable(cache);
     const carriesRealtimeOrigin = operation.reason==='initializePlaces'&&floors.length===0 || ['MESSAGE_SENT', 'MESSAGE_RECEIVED', 'earlyAssistantStarted', 'memoryExclusionChanged'].includes(operation.reason)
@@ -1238,11 +1244,12 @@ export function createFoundationRuntime({
       narrativeGeneration,
       sourceSnapshotFingerprint: snapshot.fingerprint,
     } : null;
+    const newStateDeltas = stateDeltas.filter(delta => !(cache.stateDeltas ?? []).some(prior => prior.id === delta.id));
     operation.runBase = {
       ...commonRecord({ recordType: 'run', id: runId, chatId: operation.chatId, narrativeGeneration, now: nowValue }),
       parentCheckpointId, inputSnapshotFingerprint: snapshot.fingerprint,
       mode, sessionEpoch: operation.epoch, inputFloorIds: newFloors.map(floor => floor.id), completedFloorIds: [], failedItems: [], diagnostics: diagnosticsWithRealtimeOrigin(cache.run?.diagnostics, realtimeOrigin),
-      preparedRecordRefs: [...newFloors.map(floor => `v3-floor-${floor.id}`), ...stateDeltas.filter(delta => !(cache.stateDeltas ?? []).some(prior => prior.id === delta.id)).map(delta => store.recordKey(delta)), ...(currentState ? [store.recordKey(currentState)] : []), ...indexKeys, `v3-checkpoint-${checkpointId}`], startedAt: operation.startedAt,
+      preparedRecordRefs: [...newFloors.map(floor => `v3-floor-${floor.id}`), ...newStateDeltas.map(delta => store.recordKey(delta)), ...(currentState ? [store.recordKey(currentState)] : []), ...newIndexKeys, `v3-checkpoint-${checkpointId}`], startedAt: operation.startedAt,
     };
     let run = await persistRunPhase(operation, 'capturing');
     run = await persistRunPhase(operation, 'validating');
@@ -1262,8 +1269,7 @@ export function createFoundationRuntime({
       validation: { ...actualValidation, stateFingerprint },
     }, { expectedChatId: operation.chatId });
     run = await persistRunPhase(operation, 'sealing');
-    const newStateDeltas = stateDeltas.filter(delta => !(cache.stateDeltas ?? []).some(prior => prior.id === delta.id));
-    await persistPreparedRecords(operation, [...newFloors, ...newStateDeltas, ...(currentState ? [currentState] : []), ...indexes]);
+    await persistPreparedRecords(operation, [...newFloors, ...newStateDeltas, ...(currentState ? [currentState] : []), ...newIndexes]);
     const checkpointResult = await persistPreparedRecord(operation, checkpoint);
     if (checkpointResult.status === 'conflict') throw Object.assign(new Error('待提交的记忆快照发生冲突。'), { code: 'V3_STAGED_CONFLICT' });
     if (!['saved', 'reused'].includes(checkpointResult.status)) throw statusError(checkpointResult.status, '保存聊天记忆失败。请到“记忆管理”页点击“复制状态诊断”反馈。');
@@ -1292,7 +1298,7 @@ export function createFoundationRuntime({
     await validateCseGraph({ root, checkpoint, run, floors, floorMemories, entities, indexes, indexKeys, baseline, stateDeltas, currentStates: currentState ? [currentState] : [] });
     const committed = await store.commitRoot(root, cache.rootRevision ?? 0, { signal: operation.controller.signal });
     if (committed.status === 'conflict') {
-      unreachableCount += newFloors.length + indexes.length + 2;
+      unreachableCount += newFloors.length + newIndexes.length + 2;
       const winner = await store.readReachable();
       const currentInput = await scanCurrentSnapshot(operation, { stableThrough, manualConfirmation });
       const samePreparedWinner = winner.status === 'ready'
