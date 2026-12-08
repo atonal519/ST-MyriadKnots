@@ -2,7 +2,7 @@ import { sha256 } from '../identity.js';
 import { sanitizeMemoryContent } from '../memory-content-sanitizer.js';
 import { inspectMessageFloorAnchor } from './message-floor-anchor.js';
 import { isMemoryExcludedMessage } from './memory-exclusion.js';
-import { isStudioFeedbackMessage } from './studio-message.js';
+import { isStudioFeedbackMessage, isStudioPendingOutput } from './studio-message.js';
 
 export const FOUNDATION_CAPABILITIES = Object.freeze({
   foundationReady: true,
@@ -107,6 +107,16 @@ export function selectUserStabilityAnchor(chat, messageIndex) {
   });
 }
 
+function canUseNextUserAnchor(chat, index, rawContent) {
+  const text = rawContent?.trim();
+  return Boolean(text && text !== '...' && !isStudioPendingOutput(chat, index));
+}
+
+export function sentUserAnchorsAssistant(chat, messageIndex) {
+  const index = messageIndex - 1;
+  return canUseNextUserAnchor(chat, index, selectAssistantMessage(chat?.[index])?.rawContent);
+}
+
 export async function sanitizerFingerprint(options = {}) {
   return prefixedHash(JSON.stringify([
     SANITIZER_VERSION,
@@ -153,7 +163,7 @@ export async function scanAssistantCandidates(chat, {
       prefixedHash(canonicalContent),
     ]);
     const anchor = selectUserStabilityAnchor(source, messageIndex + 1);
-    const stabilityProof = anchor ? Object.freeze({
+    const stabilityProof = anchor && canUseNextUserAnchor(source, messageIndex, selected.rawContent) ? Object.freeze({
       kind: 'nextUser',
       messageIndex: messageIndex + 1,
       fingerprint: await prefixedHash(JSON.stringify(anchor.sentAt

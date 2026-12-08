@@ -10,7 +10,7 @@ import {
   foundationInputSnapshot,
   scanAssistantCandidates,
   selectAssistantMessage,
-  selectUserStabilityAnchor,
+  selectUserStabilityAnchor, sentUserAnchorsAssistant,
 } from './foundation-domain.js';
 import {
   validateFoundationCheckpoint,
@@ -31,7 +31,7 @@ import { matchFloorCandidates, unregisteredTailCandidates } from './floor-bindin
 import { clearExactMessageFloorAnchor, inspectMessageFloorAnchor, messageFloorAnchorCandidateSnapshot, MESSAGE_FLOOR_ANCHOR_KEY, persistMessageMemoryExclusion, readTargetChat } from './message-floor-anchor.js';
 import { captureTargetChatDescriptor } from './host-adapter.js';
 import { migrationPartition, partitionScannedCandidates } from './migration-prefix.js';
-import { isStudioPendingOutput, isStudioRewriteEvent, isStudioSavedRewrite, isStudioStoppedRewrite } from './studio-message.js';
+import { isStudioRewriteEvent, isStudioSavedRewrite, isStudioStoppedRewrite } from './studio-message.js';
 
 const EVENTS = Object.freeze([
   'CHAT_CHANGED', 'CHAT_RENAMED', 'MESSAGE_SENT', 'MESSAGE_RECEIVED', 'MESSAGE_EDITED',
@@ -1521,8 +1521,7 @@ export function createFoundationRuntime({
     if (!Number.isSafeInteger(value)) return false;
     try {
       const chat = hostAdapter.snapshot().chat;
-      return Boolean(selectUserStabilityAnchor(chat, value) && selectAssistantMessage(chat?.[value - 1])
-        && !isStudioPendingOutput(chat, value - 1));
+      return Boolean(selectUserStabilityAnchor(chat, value) && sentUserAnchorsAssistant(chat, value));
     } catch { return false; }
   }
   function bind({ eventSource, eventTypes, allowAutomaticWrite = null } = hostAdapter.snapshot()) {

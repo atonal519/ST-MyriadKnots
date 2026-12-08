@@ -27,7 +27,7 @@ import { studioInputBoundary } from './studio-rewrite-blocker.js';
 import { filterReachableDeltas, replayCurrentState } from './cse-engine.js';
 import { validateCseGraph } from './cse-schema.js';
 import { assessMemoryCoverageFromHost, diagnosticsWithRealtimeOrigin, realtimeOriginFromReachable } from './memory-coverage.js';
-import { isHostNarratorMessage, selectAssistantMessage, selectUserStabilityAnchor } from './foundation-domain.js';
+import { isHostNarratorMessage, selectAssistantMessage, selectUserStabilityAnchor, sentUserAnchorsAssistant } from './foundation-domain.js';
 import { normalizeStoryClockReferenceTags, resolveStoryClock } from '../story-clock.js';
 import { parseJsonOutput } from '../compact-api-client.js';
 import { sanitizeMemoryContent } from '../memory-content-sanitizer.js';
@@ -43,7 +43,7 @@ import { markPreparationFailure, preparationFailureDiagnostic, preparationStepFo
 import { floorProvenanceForReachable, migrationPartition, partitionScannedCandidates } from './migration-prefix.js';
 import { mainlineTimeText } from './time-engine.js';
 import { isMemoryExcludedFloor } from './memory-exclusion.js';
-import { hasStudioFeedbackTail, isStudioPendingOutput, isStudioRewriteEvent,
+import { hasStudioFeedbackTail, isStudioPendingOutput, isStudioRewriteEvent, isStudioSavedRewrite,
   recordStudioKnotsTiming, studioDefersAutomaticCse, timeStudioKnotsStep } from './studio-message.js';
 
 const EVENTS = Object.freeze(['CHAT_CHANGED', 'CHAT_RENAMED', 'MESSAGE_SENT', 'MESSAGE_RECEIVED', 'MESSAGE_EDITED', 'MESSAGE_DELETED', 'MESSAGE_SWIPED', 'MESSAGE_SWIPE_DELETED']);
@@ -1723,6 +1723,7 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
       ? `${nextReachable.root.chatId}:${nextReachable.rootRevision}:${nextReachable.root.headCheckpointId}:${readOnlyReview ? 'review' : 'ready'}:${skipSavedAnchors ? 'skipAnchors' : 'anchors'}:${skipCoverage ? 'skipCoverage' : 'coverage'}`
       : null;
     if (backgroundSync && backgroundSyncKey === syncKey) return getState();
+    const previousInputKey = currentInputKey();
     reachable = nextReachable;
     setIdentityProjection(identityProjection, nextReachable);
     if (nextReachable?.root) readFailureScope(nextReachable);
@@ -1770,8 +1771,11 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
     const source = nextReachable;
     const settlement = Promise.resolve().then(async () => {
       const synchronized = await synchronizeMemoryView(source, expectedEpoch, { readOnlyReview, skipSavedAnchors, skipCoverage });
-      if (synchronized && !readOnlyReview && hasAutomaticCatchupWork() && lastAutoRun?.status === 'caughtUp'
-        && lastAutomaticInputKey !== currentInputKey()) void scheduleAutomation('postBoundaryCatchup');
+      if (synchronized && !readOnlyReview && !workRun && !autoTriggerReason && hasAutomaticCatchupWork()
+        && ['caughtUp', 'completed', 'waiting'].includes(lastAutoRun?.status)
+        && previousInputKey !== currentInputKey() && lastAutomaticInputKey !== currentInputKey()) {
+        void scheduleAutomation('postBoundaryCatchup');
+      }
     }).catch(error => {
       if (expectedEpoch !== epoch || reachable !== source) return;
       memorySyncStatus = 'error';
@@ -2727,8 +2731,12 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
     const checkpointMemoryIdentity = revisionReplacements.length === 1 ? revisionReplacement.id : revisionReplacements.map(value => [value.floorId, value.id]);
     const checkpointId = await deterministicUuid(['v3-memory-checkpoint', current.root.headCheckpointId, current.root.narrativeGeneration, action,
       checkpointMemoryIdentity, entities.map(entity => entity.id), runId]);
-    const indexes = await buildFoundationIndexes({ chatId: current.root.chatId, narrativeGeneration: current.root.narrativeGeneration, checkpointId, floors: current.floors, candidates: current.floors.map(floorItem => ({ hostLocator: floorItem.hostLocator, rawFingerprint: floorItem.content.rawFingerprint, canonicalFingerprint: floorItem.content.canonicalFingerprint })), entities, now: nowValue });
+    const existingIndexes = !current.indexesMissing && current.checkpoint?.indexLayout === V3_INDEX_LAYOUT_FLOOR_ORDER ? (current.indexes ?? []) : [];
+    const indexes = await buildFoundationIndexes({ chatId: current.root.chatId, narrativeGeneration: current.root.narrativeGeneration, checkpointId, floors: current.floors, candidates: current.floors.map(floorItem => ({ hostLocator: floorItem.hostLocator, rawFingerprint: floorItem.content.rawFingerprint, canonicalFingerprint: floorItem.content.canonicalFingerprint })), entities, existingIndexes, now: nowValue });
     const indexKeys = indexes.map(index => operationStore.recordKey(index));
+    const existingIndexKeys = new Set(existingIndexes.map(index => operationStore.recordKey(index)));
+    const newIndexes = indexes.filter((index, offset) => !existingIndexKeys.has(indexKeys[offset]));
+    const newIndexKeys = newIndexes.map(index => operationStore.recordKey(index));
     const provenance = floorProvenance(current);
     for (const value of revisionReplacements) {
       const prior = provenance[value.floorId] ?? {};
@@ -2740,7 +2748,7 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
     if (current.baseline) currentState = await replayCurrentState({ chatId: current.root.chatId, narrativeGeneration: current.root.narrativeGeneration, baselineId: current.baseline.id, floors: current.floors, floorMemories, stateDeltas: provisionalDeltas, now: nowValue, id: await deterministicUuid(['v3-cse-current-state', checkpointId]), previousId: current.currentStates?.at(-1)?.id ?? null });
     const preparedStateRefs = [...provisionalDeltas.map(delta => operationStore.recordKey(delta)), ...(currentState ? [operationStore.recordKey(currentState)] : [])];
     const runFloorIds = operation.floorIds?.length ? operation.floorIds : [revisionReplacement.floorId];
-    const run = validateFoundationRun({ schemaVersion: 3, recordType: 'run', id: runId, chatId: current.root.chatId, narrativeGeneration: current.root.narrativeGeneration, parentCheckpointId: current.root.headCheckpointId, inputSnapshotFingerprint: current.root.sourceSnapshotFingerprint, mode: 'localReextract', sessionEpoch: operation.epoch, inputFloorIds: runFloorIds, phase: 'completed', completedFloorIds: runFloorIds, failedItems: [], preparedRecordRefs: [...revisionReplacements.map(value => operationStore.recordKey(value)), ...newEntities.map(entity => operationStore.recordKey(entity)), ...preparedStateRefs, ...indexKeys, `v3-checkpoint-${checkpointId}`], diagnostics: { ...diagnosticsWithRealtimeOrigin(null, realtimeOriginFromReachable(current)), kind: 'extractor', promptVersion: EXTRACTOR_PROMPT_VERSION, extractorVersion: EXTRACTOR_VERSION, floorProvenance: provenance, validationErrors: validationErrors.slice(-20) }, startedAt: operation.startedAt, createdAt: nowValue, updatedAt: nowValue, recordStatus: 'active', supersedes: null }, { expectedChatId: current.root.chatId });
+    const run = validateFoundationRun({ schemaVersion: 3, recordType: 'run', id: runId, chatId: current.root.chatId, narrativeGeneration: current.root.narrativeGeneration, parentCheckpointId: current.root.headCheckpointId, inputSnapshotFingerprint: current.root.sourceSnapshotFingerprint, mode: 'localReextract', sessionEpoch: operation.epoch, inputFloorIds: runFloorIds, phase: 'completed', completedFloorIds: runFloorIds, failedItems: [], preparedRecordRefs: [...revisionReplacements.map(value => operationStore.recordKey(value)), ...newEntities.map(entity => operationStore.recordKey(entity)), ...preparedStateRefs, ...newIndexKeys, `v3-checkpoint-${checkpointId}`], diagnostics: { ...diagnosticsWithRealtimeOrigin(null, realtimeOriginFromReachable(current)), kind: 'extractor', promptVersion: EXTRACTOR_PROMPT_VERSION, extractorVersion: EXTRACTOR_VERSION, floorProvenance: provenance, validationErrors: validationErrors.slice(-20) }, startedAt: operation.startedAt, createdAt: nowValue, updatedAt: nowValue, recordStatus: 'active', supersedes: null }, { expectedChatId: current.root.chatId });
     const memoryReady = floorMemories.some(memory => memory.recordStatus === 'active');
     const stateFingerprint = await hash([current.root.narrativeGeneration, current.floors.map(item => item.id), current.floors.map(item => item.content.canonicalFingerprint)]);
     const cseReady = memoryReady && floorMemories.filter(memory => memory.recordStatus === 'active').every(memory => provisionalDeltas.some(delta => delta.floorId === memory.floorId));
@@ -2751,7 +2759,7 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
     const root = validateFoundationRoot({ ...current.root, capabilities, headCheckpointId: checkpointId, activeStateRefs: currentState ? [currentState.id] : [], indexManifest: { ...emptyManifest(), floor: indexKeys.filter(key => key.includes('-floorOrder-') || key.includes('-fingerprint-')), entity: indexKeys.filter(key => key.includes('-entity-')), reverseRef: indexKeys.filter(key => key.includes('-reverseRef-')) }, updatedAt: rootUpdatedAt }, { expectedChatId: current.root.chatId });
     await validateCseGraph({ root, checkpoint, run, floors: current.floors, floorMemories, entities, indexes, indexKeys, baseline: current.baseline, stateDeltas: provisionalDeltas, currentStates: currentState ? [currentState] : [] });
     if (operation.qianshiRejudge) operation.qianshiRejudgeCommittedReplacements = revisionReplacements;
-    await persistRecords([...newEntities, ...revisionReplacements, ...(currentState ? [currentState] : []), ...indexes], operation.controller.signal, { targetStore: operationStore });
+    await persistRecords([...newEntities, ...revisionReplacements, ...(currentState ? [currentState] : []), ...newIndexes], operation.controller.signal, { targetStore: operationStore });
     await persistRecords([run, checkpoint], operation.controller.signal, { concurrency: 1, targetStore: operationStore });
     if ((!operation.pinnedTarget && operation.epoch !== epoch) || operation.controller.signal.aborted) throw errorWith('V3_MEMORY_CANCELLED', '操作已取消。');
     if(operation.qianshiCreate){
@@ -4015,9 +4023,14 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
   const isAssistantSlot = message => Boolean(message && typeof message === 'object' && message.is_user === false
     && !isHostNarratorMessage(message) && !(message.is_system === true && message.extra?.type));
   const isValidSentUser = (snapshot, messageIndex) => Boolean(Number.isSafeInteger(messageIndex)
-    && selectUserStabilityAnchor(snapshot?.chat, messageIndex)
-    && isAssistantSlot(snapshot?.chat?.[messageIndex - 1])
-    && !isStudioPendingOutput(snapshot?.chat, messageIndex - 1));
+    && selectUserStabilityAnchor(snapshot?.chat, messageIndex));
+  function resumeSealedRealtimeTail(reason) {
+    if (autoTriggerReason || !hasEstablishedChat() || reachable?.root?.chatId !== currentHostChatId()
+      || foundationRuntime.getState().status !== 'ready' || coverage.summaryStatus !== 'realtimeTail'
+      || !hasAutomaticCatchupWork()) return;
+    // A wake for an already sealed gap does not authorize historical work or seal a draft.
+    void scheduleAutomation(reason);
+  }
   const normalizedGenerationType = value => ['swipe', 'regenerate'].includes(value) ? value
     : [undefined, null, '', 'normal', 'continue'].includes(value) ? 'normal' : null;
   function captureGenerationLifecycle(type) {
@@ -4190,6 +4203,11 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
     } });
     if (bound || !eventSource?.on || !eventTypes) return false;
     globalThis.addEventListener?.('auto-rewrite-studio:rewrite-activity', resumeDeferredStudioCse);
+    eventSource.on('auto-rewrite-studio:rewrite-saved', detail => {
+      let chat;
+      try { chat = hostAdapter.snapshot().chat; } catch { return; }
+      if (isStudioSavedRewrite(chat, detail)) resumeSealedRealtimeTail('studioRewriteSaved');
+    });
     const drainFoundationReload = () => {
       if (foundationReload) return foundationReload;
       foundationReload = Promise.resolve().then(async () => {
@@ -4217,8 +4235,10 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
             notifyConsecutiveAssistantBlock(foundationRuntime.getState());
             if (reloadEpoch === epoch && autoTriggerReason && scheduleAllowed(autoTriggerReason)) {
               const reason = autoTriggerReason;
+              const authorization = autoTriggerAuthorization;
               autoTriggerReason = null;
-              void scheduleAutomation(reason);
+              autoTriggerAuthorization = null;
+              void scheduleAutomation(reason, authorization);
             }
           } catch (error) {
             if (reloadEpoch !== epoch) continue;
@@ -4324,7 +4344,13 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
         let eventSnapshot = null;
         if (['MESSAGE_SENT', 'MESSAGE_RECEIVED', 'MESSAGE_SWIPED', 'MESSAGE_EDITED', 'MESSAGE_DELETED', 'MESSAGE_SWIPE_DELETED'].includes(name)) {
           try { eventSnapshot = hostAdapter.snapshot(); } catch { /* Handle missing context below as before. */ }
-          if (name === 'MESSAGE_SENT' && !isValidSentUser(eventSnapshot, args[0])) return;
+          if (name === 'MESSAGE_SENT') {
+            if (!isValidSentUser(eventSnapshot, args[0])) return;
+            if (!sentUserAnchorsAssistant(eventSnapshot.chat, args[0])) {
+              if (args[0] === eventSnapshot.chat.length - 1) resumeSealedRealtimeTail('newUserWithoutAnchor');
+              return;
+            }
+          }
           if (isStudioRewriteEvent(eventSnapshot?.chat, name, args[0])) return;
         }
         const messageIndex = eventMessageIndex(name, args);

@@ -1227,6 +1227,91 @@ async function primeEarlyGenerationTail(h) {
   h.calls.splice(0);
 }
 
+
+test('sealed realtime gaps resume after refresh, unanchored user input or Studio save', async t => {
+  const studioKey = Symbol.for('st.auto-rewrite-studio.runtime');
+  for (const route of ['refresh', 'Studio absent', 'Studio disabled', 'empty assistant', 'pending Studio output', 'Studio save']) {
+    await t.test(route, async t => {
+      const previous = globalThis[studioKey];
+      t.after(() => {
+        if (previous === undefined) delete globalThis[studioKey];
+        else globalThis[studioKey] = previous;
+      });
+      delete globalThis[studioKey];
+      if (route === 'Studio disabled') globalThis[studioKey] = {
+        usesPreparedKnotsRecall: () => false, defersAutomaticCharacterAnalysis: () => false, isRewriteOutputPending: () => false,
+      };
+      const h = harness({ modernAnchors: true, readOnlyLifecycle: true,
+        initialChat: [assistant('seed'), user('confirm seed'), assistant('previous successful tail')],
+        automation: { enabled: true, batchSize: 1 } });
+      await h.foundationRuntime.reconcile('seed');
+      await primeEarlyGenerationTail(h);
+      const chat = h.context.chat;
+      const sent = text => { chat.push(user(text)); h.emit('MESSAGE_SENT', chat.length - 1); };
+      sent('confirm earlier tail');
+      await waitFor(() => h.runtime.getState().lastAutoMemory?.status === 'completed'
+        && h.runtime.getState().rememberedCount === 2 && !h.runtime.getState().memoryWorkBusy);
+      h.calls.splice(0);
+      chat.push(assistant('sealed but not summarized'));
+      if (route === 'refresh') {
+        h.backend.setBeforePut(({ key }) => {
+          if (key === 'v3-root') throw Object.assign(new Error('test timeout'), { code: 'BACKEND_TIMEOUT' });
+        });
+        sent('confirm the missing floor');
+        await waitFor(() => h.foundationRuntime.getState().status === 'error');
+        h.emit('GENERATION_STOPPED');
+        h.backend.setBeforePut(null);
+        assert.equal(h.runtime.getState().lastAutoMemory?.status, 'completed');
+        assert.equal(h.calls.length, 0);
+        await h.runtime.refreshStatus({ preferCached: false, reconcileFoundation: true, recoverTailDeletion: true });
+      } else {
+        h.setAutomation({ enabled: false, batchSize: 1 });
+        sent('confirm the missing floor');
+        await waitFor(() => h.runtime.getState().stableCount === 3
+          && h.runtime.getState().summaryCoverageStatus === 'realtimeTail');
+        h.setAutomation({ enabled: true, batchSize: 1 });
+        const message = { ...assistant('unconfirmed Studio draft'), swipe_id: 0,
+          extra: { auto_rewrite_revision: { id: 'rewrite-gap', rewrittenSwipe: 0 } } };
+        if (['pending Studio output', 'Studio save'].includes(route)) globalThis[studioKey] = {
+          isRewriteOutputPending: (source, index, selected) => source === chat && selected === message,
+        };
+        if (route === 'Studio save') {
+          chat.push(message);
+          const detail = { chat, messageId: chat.length - 1, message, swipeId: 0, revisionId: 'rewrite-gap' };
+          h.emit('auto-rewrite-studio:rewrite-saved', { ...detail, chat: [...chat] });
+          assert.equal(h.runtime.getState().memoryWorkBusy, false);
+          h.emit('auto-rewrite-studio:rewrite-saved', detail);
+        } else {
+          if (route === 'pending Studio output') chat.push(message);
+          if (route === 'empty assistant') chat.push(assistant('...'));
+          else if (route === 'Studio absent') {
+            chat.push({ ...user('temporary feedback'), is_system: false,
+              extra: { auto_rewrite_temporary: { kind: 'studio-feedback', id: 'rewrite-gap', sourceIndex: 4 } } });
+            h.emit('MESSAGE_SENT', chat.length - 1);
+            assert.equal(h.runtime.getState().memoryWorkBusy, false);
+            chat.pop();
+          }
+          sent('continue for real');
+        }
+      }
+      await waitFor(() => h.runtime.getState().rememberedCount === 3 && !h.runtime.getState().memoryWorkBusy,
+        () => JSON.stringify({ auto: h.runtime.getState().lastAutoMemory, foundation: h.foundationRuntime.getState().status,
+          summary: h.runtime.getState().summaryCoverageStatus, stable: h.runtime.getState().stableCount }));
+      assert.equal(h.foundationRuntime.getReachable().floors.length, 3, 'draft must not be sealed');
+      assert.deepEqual(h.calls.map(call => call.systemPrompt), [EXTRACTOR_SYSTEM_PROMPT, CSE_SYSTEM_PROMPT]);
+      if (['Studio absent', 'Studio disabled'].includes(route)) {
+        chat.push(assistant('ordinary unconfirmed reply'));
+        await h.runtime.refreshStatus({ preferCached: false, reconcileFoundation: true });
+        assert.equal(h.runtime.getState().rememberedCount, 3);
+        assert.equal(h.calls.length, 2, 'an unconfirmed reply still waits for a real user anchor');
+        sent('confirm the ordinary reply');
+        await waitFor(() => h.runtime.getState().rememberedCount === 4 && !h.runtime.getState().memoryWorkBusy);
+        assert.deepEqual(h.calls.slice(2).map(call => call.systemPrompt), [EXTRACTOR_SYSTEM_PROMPT, CSE_SYSTEM_PROMPT]);
+      }
+    });
+  }
+});
+
 test('Studio independent generation and native swipe wait for a real user confirmation', async t => {
   const runtimeKey = Symbol.for('st.auto-rewrite-studio.runtime');
   const previous = globalThis[runtimeKey];
@@ -5676,23 +5761,20 @@ test('单楼摘要提交只做 root 版本复核并复用 commitRoot 真回读�
   assert.equal(gets.filter(call => call[2] === 'v3-root').length, 2,
     '提取前投影确认与模型返回后的 root 版本复核各一次，不再提交后重读整图');
   assert.equal(gets.length, 5, '固定 fixture 同 root 复用后仅保留两次轻 root 核对及 commitRoot 对 checkpoint/run/index 的真读校验');
-  assert.equal(h.backend.calls.filter(call => call[0] === 'put').length, 7,
-    '固定 fixture 新提交只写两个人物、摘要、floorOrder、run、checkpoint 与 root');
-  const indexPuts = h.backend.calls.filter(call => call[0] === 'put' && call[2].startsWith('v3-index-'));
-  assert.equal(indexPuts.length, 1);
-  assert.ok(indexPuts.every(call => call[2].startsWith('v3-index-floorOrder-')));
+  assert.equal(h.backend.calls.filter(call => call[0] === 'put').length, 6);
+  assert.equal(h.backend.calls.filter(call => call[0] === 'put' && call[2].startsWith('v3-index-')).length, 0);
 });
 
-test('有效摘要在 index 保存失败后由手动重试复用，成功后立即清掉待保存结果', async () => {
+test('memory extraction retries a failed checkpoint write without another model call', async () => {
   let clockTick = 0;
   const h = harness({ now: () => new Date(Date.parse(NOW) + clockTick++ * 1000) });
   await h.runtime.start();
   const floorId = h.runtime.getState().floors[0].floorId;
-  let failIndexOnce = true;
+  let failCheckpointOnce = true;
   h.backend.setBeforePut(({ key }) => {
-    if (!failIndexOnce || !key.startsWith('v3-index-')) return;
-    failIndexOnce = false;
-    throw Object.assign(new Error('index timeout'), { status: 504, code: 'BACKEND_TIMEOUT' });
+    if (!failCheckpointOnce || !key.startsWith('v3-checkpoint-')) return;
+    failCheckpointOnce = false;
+    throw Object.assign(new Error('checkpoint timeout'), { status: 504, code: 'BACKEND_TIMEOUT' });
   });
 
   let state = await h.runtime.extractFloor(floorId, { analyzeState: false });
@@ -5708,6 +5790,82 @@ test('有效摘要在 index 保存失败后由手动重试复用，成功后立�
   await h.runtime.extractFloor(floorId, { analyzeState: false });
   assert.equal(h.calls.filter(call => call.systemPrompt === EXTRACTOR_SYSTEM_PROMPT).length, 2,
     '正式提交成功后不得继续复用已经消费的待保存结果');
+});
+
+test('memory extraction and editing reuse both floorOrder shards on a 129-floor archive', async () => {
+  const h = harness({
+    initialChat: Array.from({ length: 130 }, (_, i) => assistant('archive floor ' + (i + 1))),
+    utility: async () => ({ jsonData: { summary: 'Initial floor summary.' } }),
+  });
+  await h.runtime.start();
+  const initial = await h.store.readReachable({ mode: 'runtime' });
+  assert.equal(initial.floors.length, 129);
+  const keys = initial.checkpoint.producedRefs.indexes;
+  assert.equal(keys.length, 2);
+  const floorId = initial.floors.at(-1).id;
+  for (const save of [
+    () => h.runtime.extractFloor(floorId, { analyzeState: false }),
+    () => h.runtime.editSummary(floorId, 'Revised floor summary.'),
+  ]) {
+    h.backend.calls.length = 0;
+    const state = await save();
+    assert.equal(state.floors.find(floor => floor.floorId === floorId).status, 'ready', JSON.stringify(state.lastExtractorError));
+    assert.deepEqual(h.backend.calls.filter(call => call[0] === 'put' && call[2].startsWith('v3-index-')), []);
+    h.store.invalidate();
+    const saved = await h.store.readReachable({ mode: 'runtime' });
+    assert.equal(saved.status, 'ready');
+    assert.deepEqual(saved.checkpoint.producedRefs.indexes, keys);
+    assert.deepEqual(saved.root.indexManifest.floor, keys);
+    assert.ok(keys.every(key => !saved.run.preparedRecordRefs.includes(key)));
+  }
+});
+
+test('memory commit replaces a legacy index layout rather than reusing its floorOrder shard', async () => {
+  const h = harness();
+  await h.runtime.start();
+  const initial = await h.store.readReachable({ mode: 'runtime' });
+  const collection = 'chat-' + CHAT;
+  const floor = initial.floors[0], floorId = floor.id;
+  const legacy = h.backend.records.get(collection + '/v3-checkpoint-' + initial.checkpoint.id);
+  const root = h.backend.records.get(collection + '/v3-root');
+  const template = h.backend.records.get(collection + '/' + legacy.data.producedRefs.indexes[0]).data;
+  const digest = value => createHash('sha256').update(value).digest('hex');
+  const addIndex = async (kind, shard, entries) => {
+    const id = await deterministicUuid(['index', initial.checkpoint.id, kind, shard, entries]);
+    const key = 'v3-index-' + kind + '-' + shard + '-' + id;
+    const data = { ...template, id, kind, shard, entries, entryCount: entries.length,
+      contentFingerprint: 'sha256:' + digest(JSON.stringify([kind, shard, entries])) };
+    h.backend.records.set(collection + '/' + key, { revision: 1, data });
+    return key;
+  };
+  const fingerprints = new Map();
+  for (const [key, itemId] of [[floor.content.canonicalFingerprint, 'canonical'], [floor.content.rawFingerprint, 'raw']]) {
+    const shard = key.slice(7, 9) + '-0';
+    fingerprints.set(shard, [...(fingerprints.get(shard) ?? []), { key, refs: [{ recordType: 'floor', recordId: floorId, itemId }] }]);
+  }
+  const fingerprintKeys = await Promise.all([...fingerprints].map(([shard, entries]) => addIndex('fingerprint', shard, entries)));
+  const reverseKey = await addIndex('reverseRef', digest(floorId).slice(0, 2) + '-0', [
+    { key: floorId, refs: [{ recordType: 'checkpoint', recordId: initial.checkpoint.id, itemId: null }] },
+  ]);
+  delete legacy.data.indexLayout;
+  legacy.data.producedRefs.indexes.push(...fingerprintKeys, reverseKey);
+  root.data.indexManifest.floor.push(...fingerprintKeys);
+  root.data.indexManifest.reverseRef.push(reverseKey);
+  root.revision += 1;
+  h.store.invalidate();
+  const cold = await h.store.readReachable({ mode: 'runtime' });
+  assert.equal(cold.status, 'ready');
+  assert.notEqual(cold.checkpoint.indexLayout, 'floorOrder-v1');
+  h.backend.calls.length = 0;
+  const state = await h.runtime.extractFloor(floorId, { analyzeState: false });
+  assert.equal(state.rememberedCount, 1, JSON.stringify(state.lastExtractorError));
+  const saved = await h.store.readReachable({ mode: 'runtime' });
+  const keys = saved.checkpoint.producedRefs.indexes;
+  assert.equal(saved.checkpoint.indexLayout, 'floorOrder-v1');
+  assert.equal(keys.length, 1);
+  assert.ok(keys.every(key => !cold.checkpoint.producedRefs.indexes.includes(key)));
+  assert.deepEqual(h.backend.calls.filter(call => call[0] === 'put' && call[2].startsWith('v3-index-')).map(call => call[2]), keys);
+  assert.ok(keys.every(key => saved.run.preparedRecordRefs.includes(key)));
 });
 
 test('保存重试按父版本冻结候选与模型准备信息，root推进后刷新提交时间且每次失败审计独立', async () => {
@@ -5855,11 +6013,11 @@ test('待保存期间处理提示变化会重新生成，并按新提示记录�
   const h = harness({ processingPrompt: () => currentProcessingPrompt });
   await h.runtime.start();
   const floorId = h.runtime.getState().floors[0].floorId;
-  let failIndexOnce = true;
+  let failMemoryOnce = true;
   h.backend.setBeforePut(({ key }) => {
-    if (!failIndexOnce || !key.startsWith('v3-index-')) return;
-    failIndexOnce = false;
-    throw Object.assign(new Error('index timeout'), { status: 504, code: 'BACKEND_TIMEOUT' });
+    if (!failMemoryOnce || !key.startsWith('v3-floor-memory-')) return;
+    failMemoryOnce = false;
+    throw Object.assign(new Error('memory record timeout'), { status: 504, code: 'BACKEND_TIMEOUT' });
   });
   await h.runtime.extractFloor(floorId, { analyzeState: false });
 
@@ -6001,31 +6159,32 @@ test('下一楼准备完成后在 active 通知中切聊，旧 prepared 不会�
 });
 
 test('摘要 prepared 记录最多四路并发，run/checkpoint 等独立写完后才开始', async () => {
-  const h = harness();
+  const names = ['Avery', 'Bailey', 'Casey', 'Devon'];
+  const h = harness({ text: 'Avery, Bailey, Casey and Devon meet.', utility: () => ({
+    jsonData: { summary: 'Four visitors met.', people: names.map(name => ({ name })) },
+  }) });
   await h.runtime.start();
   const floorId = h.runtime.getState().floors[0].floorId;
   let active = 0;
   let maximum = 0;
   let started = 0;
   let release;
-  let fourStarted;
   const gate = new Promise(resolve => { release = resolve; });
-  const ready = new Promise(resolve => { fourStarted = resolve; });
   h.backend.setBeforePut(async ({ key }) => {
     if (key === 'v3-root' || key.startsWith('v3-run-') || key.startsWith('v3-checkpoint-')) return;
     started += 1;
     active += 1;
     maximum = Math.max(maximum, active);
-    if (started === 4) fourStarted();
     await gate;
     active -= 1;
   });
   h.backend.calls.splice(0);
   const pending = h.runtime.extractFloor(floorId, { analyzeState: false });
-  await ready;
-  assert.equal(maximum, 4);
-  assert.equal(h.backend.calls.some(call => call[0] === 'put' && (call[2].startsWith('v3-run-') || call[2].startsWith('v3-checkpoint-'))), false);
-  release();
+  try {
+    await waitFor(() => started === 4, 'expected four concurrent new memory record writes');
+    assert.equal(maximum, 4);
+    assert.equal(h.backend.calls.some(call => call[0] === 'put' && (call[2].startsWith('v3-run-') || call[2].startsWith('v3-checkpoint-'))), false);
+  } finally { release(); }
   const state = await pending;
   assert.equal(state.rememberedCount, 1, JSON.stringify(state.lastExtractorError));
   assert.equal(active, 0);
@@ -13745,7 +13904,7 @@ test('实际派发破限指纹让A准备B派发的待存结果在B重用、改�
     let first=true;
     const h=harness({processingPrompt:()=>processing,utility:options=>{if(first){first=false;processing=dispatchedPrompt;}return router.generateUtilityTask(options);}});
     await h.runtime.start();const floorId=h.runtime.getState().floors[0].floorId;
-    let failOnce=true;h.backend.setBeforePut(({key})=>{if(failOnce&&key.startsWith('v3-index-')){failOnce=false;throw Object.assign(new Error('fixture save failure'),{status:504,code:'BACKEND_TIMEOUT'});}});
+    let failOnce=true;h.backend.setBeforePut(({key})=>{if(failOnce&&key.startsWith('v3-floor-memory-')){failOnce=false;throw Object.assign(new Error('fixture save failure'),{status:504,code:'BACKEND_TIMEOUT'});}});
     await h.runtime.extractFloor(floorId,{analyzeState:false});assert.equal(dispatches,1);
     h.backend.setBeforePut(null);processing=retryPrompt;
     const state=await h.runtime.extractFloor(floorId,{analyzeState:false});assert.equal(state.rememberedCount,1,JSON.stringify(state.lastExtractorError));assert.equal(dispatches,expected);
@@ -13960,7 +14119,7 @@ test('已付费pending摘要遇兼容人物资料更新仍复用原结果',async
  const h=harness({modernAnchors:true,readOnlyLifecycle:true,initialChat:[user('开始'),assistant('顾砚在场。'),user('继续'),assistant('顾砚点头。'),user('继续')],identityProjectionProvider:()=>projection,utility:()=>({jsonData:{summary:stage++===0?'顾砚在场。':'顾砚点头。',people:[{name:'顾砚',presence:'present'}]}})});
  await h.foundationRuntime.reconcile('identity-pending');await h.runtime.start();const floors=h.runtime.getState().floors;await h.runtime.extractFloor(floors[0].floorId,{analyzeState:false});
  const person=(await h.store.readReachable({mode:'runtime'})).entities.find(item=>item.displayName==='顾砚');
- let fail=true;h.backend.setBeforePut(({key})=>{if(fail&&key.startsWith('v3-index-')){fail=false;throw Object.assign(new Error('index timeout'),{code:'BACKEND_TIMEOUT'});}});
+ let fail=true;h.backend.setBeforePut(({key})=>{if(fail&&key.startsWith('v3-floor-memory-')){fail=false;throw Object.assign(new Error('memory record timeout'),{code:'BACKEND_TIMEOUT'});}});
  await h.runtime.extractFloor(floors[1].floorId,{analyzeState:false});assert.equal(h.runtime.getState().rememberedCount,1);assert.equal(stage,2);
  projection={currentNamesByEntityId:{[person.id]:'顾砚'},reviewedAliasesByEntityId:{[person.id]:['顾先生']}};h.backend.setBeforePut(null);
  const state=await h.runtime.extractFloor(floors[1].floorId,{analyzeState:false});assert.equal(state.lastExtractorError,null);assert.equal(state.rememberedCount,2);assert.equal(stage,2,'兼容更新不丢已付费pending结果');
@@ -18859,7 +19018,7 @@ test('摘要模型返回后持久化故障回执保本次安全metadata与指纹
  let calls=0;
  const h=harness({utility:()=>{calls++;return{jsonData:calls===1?{invalidPacket:true}:{summary:'有效摘要'},taskMetadata:{source:'shared-utility',sourceLabel:'安全测试',model:'returned-model',finishReason:'stop',transportAttempts:2}};}});
  await h.runtime.start();const floor=h.runtime.getState().floors[0];let failed=false;
- h.backend.setBeforePut(({key})=>{if(!failed&&key.startsWith('v3-index-')){failed=true;throw Object.assign(new Error('safe storage failure'),{code:'TEST_COMMIT_STORAGE'});}});
+ h.backend.setBeforePut(({key})=>{if(!failed&&key.startsWith('v3-floor-memory-')){failed=true;throw Object.assign(new Error('safe storage failure'),{code:'TEST_COMMIT_STORAGE'});}});
  await h.runtime.extractFloor(floor.floorId,{analyzeState:false});const failure=h.runtime.getState().lastExtractorError;
  assert.equal(failure.code,'TEST_COMMIT_STORAGE');assert.equal(failure.api.model,'returned-model');assert.equal(failure.api.finishReason,'stop');assert.equal(failure.attempts,2);assert.equal(failure.transportAttempts,2);
  const audit=[...h.backend.records.values()].map(row=>row.data).find(row=>row.recordType==='run'&&row.diagnostics?.code==='TEST_COMMIT_STORAGE');
@@ -18910,7 +19069,7 @@ test('已付费pending按原绑定基线隔离后来撤销的别名，保摘要�
   {summary:'顾先生接信，周宁还书。',people:[{name:'顾先生'},{name:'周宁'}],actions:[{actor:'顾先生',action:'接信',completion:'completed'},{actor:'周宁',action:'还书',completion:'completed'}]}})});
  await h.foundationRuntime.reconcile('paid-binding');await h.runtime.start();const floors=h.runtime.getState().floors;
  await h.runtime.extractFloor(floors[0].floorId,{analyzeState:false});const person=(await h.store.readReachable({mode:'runtime'})).entities.find(item=>item.displayName==='顾砚');
- let failed=false;h.backend.setBeforePut(({key})=>{if(!failed&&key.startsWith('v3-index-')){failed=true;throw new Error('temporary save failure');}});
+ let failed=false;h.backend.setBeforePut(({key})=>{if(!failed&&key.startsWith('v3-floor-memory-')){failed=true;throw new Error('temporary save failure');}});
  await h.runtime.extractFloor(floors[1].floorId,{analyzeState:false});assert.ok(h.runtime.getState().lastExtractorError);assert.equal(calls,2);
  projection={manualAliasesByEntityId:{[person.id]:[]}};h.backend.setBeforePut(null);
  await h.runtime.extractFloor(floors[1].floorId,{analyzeState:false});const graph=await h.store.readReachable({mode:'full'}),saved=graph.floorMemories.find(item=>item.floorId===floors[1].floorId);
