@@ -2,7 +2,7 @@
 
 `ST-MyriadKnots` 是 SillyTavern 的长期记忆扩展，界面中文名为“千千结”。项目仓库：[github.com/atonal519/ST-MyriadKnots](https://github.com/atonal519/ST-MyriadKnots)。
 
-当前 TT 联用版本为 **1.3.7-tt-studio.6**，基于 1.3.7。改动见[更新说明](CHANGELOG.md)。
+当前 TT 联用版本为 **1.3.7-tt-studio.7**，基于 1.3.7。改动见[更新说明](CHANGELOG.md)。
 
 ## 文档导航
 
@@ -91,7 +91,7 @@
 
 ## 安装
 
-TT 联用试用可在独立数据目录的「安装扩展」中填写仓库 `https://github.com/kaelisvespera/ST-MyriadKnots.git`，新装时分支填 `main`。已安装 `tt-studio-trial` 的用户可继续在原分支检查更新。正文重写 Studio 使用 TT 联用维护仓库 `https://github.com/qiyuebuyuan1993/SillyTavern-Auto-Rewrite-Studio` 的 `main` 分支。
+TT 联用试用可在独立数据目录的「安装扩展」中填写仓库 `https://github.com/kaelisvespera/ST-MyriadKnots.git`，此试用版分支填 `tt-studio-trial`。已安装此分支的用户可直接检查更新。正文重写 Studio 使用 TT 联用维护仓库 `https://github.com/qiyuebuyuan1993/SillyTavern-Auto-Rewrite-Studio` 的 `main` 分支。
 
 ### TauriTavern 2.2.0
 

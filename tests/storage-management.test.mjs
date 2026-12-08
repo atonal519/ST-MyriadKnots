@@ -212,6 +212,10 @@ function fixture({ oldCount = 3, busy = false, rootChanged = false, rootChatId =
 };
 }
 const tick = () => new Promise(resolve => setImmediate(resolve));
+async function waitForState(predicate) {
+  const deadline = performance.now() + 5000;
+  while (!predicate() && performance.now() < deadline) await new Promise(resolve => setTimeout(resolve, 5));
+}
 
 test('Studio 排队时推迟自动清理；重写结束后仍先等千千结前台记忆', async t => {
   const f = fixture({ autoEnabled: true, oldCount: 100, studioRewriteBusy: true });
@@ -224,8 +228,9 @@ test('Studio 排队时推迟自动清理；重写结束后仍先等千千结前�
   await tick();
   assert.equal(f.counts().fullReads, 0);
   assert.equal(f.removes.length, 0);
+  const settled = waitForOperationSettled(f.manager);
   f.setForegroundBusy(false);
-  for (let i = 0; i < 200 && !f.manager.getState().lastResult; i += 1) await tick();
+  assert.equal(await settled, true);
   assert.equal(f.manager.getState().lastResult?.deletedCount, 100);
 });
 
@@ -248,7 +253,7 @@ test('Studio 入队中止在途自动扫描，重写结束后从有效快照重�
   assert.equal(f.removes.length, 0);
   f.setStudioRewriteBusy(false);
   releaseRead();
-  for (let i = 0; i < 200 && !f.manager.getState().lastResult; i += 1) await tick();
+  await waitForState(() => f.manager.getState().lastResult);
   assert.equal(f.manager.getState().lastResult?.deletedCount, 100);
 });
 
@@ -263,12 +268,12 @@ test('Studio 在锁内核验期间入队，释放保护且尚未删除任何记�
     if (!validating) { validating = true; await heldRoot; }
     return get(...args);
   };
-  for (let i = 0; i < 200 && !validating; i += 1) await tick();
+  await waitForState(() => validating);
   assert.equal(validating, true);
   assert.equal(f.session.getState().status, 'suspended');
   f.setStudioRewriteBusy(true);
   releaseRoot();
-  for (let i = 0; i < 200 && !f.manager.getState().autoPending; i += 1) await tick();
+  await waitForState(() => f.manager.getState().autoPending);
   assert.equal(f.session.getState().status, 'ready');
   assert.equal(f.manager.hasStudioBlockingActivity(), false);
   assert.equal(f.removes.length, 0);
@@ -289,19 +294,19 @@ test('Studio 在删除期间等待保护释放，删除后的统计复扫并行'
     if (f.removes.length === 100) { refreshing = true; await heldRefresh; }
     return list(...args);
   };
-  for (let i = 0; i < 200 && !f.removes.length; i += 1) await tick();
+  await waitForState(() => f.removes.length);
   assert.ok(f.removes.length);
   f.setStudioRewriteBusy(true);
   assert.equal(f.manager.hasStudioBlockingActivity(), true);
   assert.equal(f.session.getState().status, 'suspended');
   releaseDelete();
-  for (let i = 0; i < 200 && !refreshing; i += 1) await tick();
+  await waitForState(() => refreshing);
   assert.equal(refreshing, true);
   assert.equal(f.session.getState().status, 'ready');
   assert.equal(f.manager.getActivityState().phase, 'scanning');
   assert.equal(f.manager.hasStudioBlockingActivity(), false);
   releaseRefresh();
-  for (let i = 0; i < 200 && !f.manager.getState().lastResult; i += 1) await tick();
+  await waitForState(() => f.manager.getState().lastResult);
   assert.equal(f.manager.getState().lastResult?.deletedCount, 99);
   assert.equal(f.manager.getState().lastResult?.convergedCount, 1);
 });

@@ -226,7 +226,7 @@ export async function prepareTimeRequest(reachable, batches = [], options = {}) 
 
 export function createTimeRuntime({ store, foundationStore, hostAdapter, session, generateTimeTask, waitForCurrentSummary = async () => false, processingPrompt = () => '', annualSettingsProvider = () => ({ ready: false }), storyCalendarProvider = () => null, sanitizerOptions = () => ({}), storyClockReferenceTags = () => '', newUuid = newIdentityUuid, getReachable = () => null, getMemoryState = () => null, getMemoryActivityState = getMemoryState, isEnabled = () => false, onInvalidate = () => {}, logger = console }) {
   let epoch = 0, active = null, last = null, pendingDeletionCount = 0, projectionCache = null, pendingReceipt = null, statusKey = null, statusRead = null, trackedItems = null, stoppedItems = null, annualItems = null, qianshiReferences = null, itemsKey = null, coverage = null, clockContentChanged = false, historyAuthorization = null, automatic = null, startingController = null;
-  let refreshingStatuses = 0;
+  let refreshingStatuses = 0, summaryWaitController = null;
   const activity = createActivitySignal(() => ({ busy: Boolean(active || startingController || statusRead || refreshingStatuses), phase: active?.phase ?? (startingController || statusRead || refreshingStatuses ? 'loading' : null) }));
   const subscribers = new Set();
   const enabled = () => isEnabled() === true;
@@ -934,7 +934,9 @@ export function createTimeRuntime({ store, foundationStore, hostAdapter, session
       if (extractingFloorId && reachable?.floors?.at(-1)?.id === extractingFloorId
         && !reachable.floorMemories.some(memory => (memory.sourceFloorIds ?? [memory.floorId]).includes(extractingFloorId))) {
         // Reuse only a summary already running for this floor, so new identities and its date fallback arrive before the one time request.
-        await waitForCurrentSummary(extractingFloorId, { signal: controller.signal });
+        summaryWaitController = controller;
+        try { await waitForCurrentSummary(extractingFloorId, { signal: controller.signal }); }
+        finally { if (summaryWaitController === controller) summaryWaitController = null; }
       }
       if (token !== epoch || controller.signal.aborted || !enabled()) return getState();
       const source = await bodySource();
@@ -1102,7 +1104,8 @@ export function createTimeRuntime({ store, foundationStore, hostAdapter, session
       .map(item => ({ id: item.id, qianshiRef: { ...item.qianshiRef } }));
   }
   return Object.freeze({ subscribeActivity: activity.subscribeActivity, runBatch, prepareHistoryPlan, organize, authorizeHistory, createItem, editItem, editItems, deleteItems, refreshStatus, recallProjection, currentStoryContext,
-    hasStudioBlockingActivity: () => activity.getActivityState().busy,
+    // Status reads and waiting for an existing summary do not start time writes.
+    hasStudioBlockingActivity: () => Boolean(active || (startingController && startingController !== summaryWaitController)),
     getQianshiReferences: () => qianshiReferences === null ? null : structuredClone(qianshiReferences), getQianshiReferencesForChat, getState, getActivityState, invalidate, stop, bind,
     subscribe(listener) { subscribers.add(listener); return () => subscribers.delete(listener); } });
 }
