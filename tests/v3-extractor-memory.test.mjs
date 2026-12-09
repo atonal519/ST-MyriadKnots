@@ -7436,6 +7436,12 @@ test('排除连续 AI 楼后正常摘要与 CSE 继续；恢复只补本楼并�
   assert.equal((await h.runtime.setMemoryExcluded(nextIndex, true)).status, 'rejected', '已有摘要的后续楼不能被当成未记录楼排除');
   assert.equal(h.calls.length, callsBeforeReject, '拒绝标记已有记忆楼不调用模型');
 
+  h.context.chat[excludedIndex].mes = '编辑后的番外正文。';
+  h.context.chat[excludedIndex].swipes = ['编辑后的番外正文。'];
+  await h.runtime.refreshStatus({ preferCached: false });
+  assert.equal(h.foundationRuntime.getState().status, 'ready', '番外正文编辑后仍由同楼锚保持就绪');
+  assert.equal(h.calls.length, callsBeforeReject, '编辑番外无需摘要或人物状态请求');
+
   const reloaded = harness({ sharedBackend: h.backend, sharedContext: h.context, captureBusinessIdentity,
     modernAnchors: true, automation: { enabled: false, batchSize: 1 }, utility });
   await reloaded.runtime.start();
@@ -7450,7 +7456,7 @@ test('排除连续 AI 楼后正常摘要与 CSE 继续；恢复只补本楼并�
   await reloaded.runtime.extractNext();
   const restoredSummaryTargets = reloaded.calls.map(call => JSON.parse(call.taskMessages[0].content))
     .filter(request => request.task === 'extractFloorSemantics').map(request => request.payload.canonicalContent);
-  assert.deepEqual(restoredSummaryTargets, ['本楼将被排除。'], '恢复补记的模型输入只包含恢复楼，不重算已保存后楼');
+  assert.deepEqual(restoredSummaryTargets, ['编辑后的番外正文。'], '恢复补记只读取本楼编辑后的正文，不重算已保存后楼');
   const afterRestore = await reloaded.store.readReachable({ mode: 'runtime' });
   assert.ok(afterRestore.floorMemories.some(memory => memory.floorId === excludedFloor.floorId), '恢复后通过现有待补入口写入本楼摘要');
   assert.equal(afterRestore.floorMemories.find(memory => memory.floorId === laterFloor.floorId)?.id, laterMemoryBefore.id,
@@ -7506,6 +7512,8 @@ test('排除后恢复的最新 AI 楼继续等待正常稳定确认', async () =
 
   const inlineState = projectInlineMemoryFloor(h.runtime.getState(), latestIndex);
   const restoredFloor = h.foundationRuntime.getReachable().floors.find(floor => floor.id === excludedFloor.id);
+  assert.equal(restoredFloor?.id, excludedFloor.id, '等待期间保留原结构楼ID与消息锚，不留下孤儿标识');
+  assert.equal(h.context.chat[latestIndex].extra.qianqianjie_floor.floorId, excludedFloor.id);
   const restoredFloorId = restoredFloor?.id ?? excludedFloor.id;
   let extractionError = null;
   if (!extractorTargets.includes('最新待确认楼。')) {
@@ -7568,6 +7576,7 @@ test('首个唯一 AI 楼排除后恢复仍等待用户确认', async () => {
   await h.runtime.start({ explicitEnable: true });
   assert.equal(h.runtime.getState().stableCount, 0);
   assert.equal((await h.runtime.setMemoryExcluded(1, true)).status, 'persisted');
+  const excludedId = h.foundationRuntime.getReachable().floors[0].id;
   assert.equal((await h.runtime.setMemoryExcluded(1, false)).status, 'persisted');
   const state = h.runtime.getState();
   const inline = projectInlineMemoryFloor(state, 1);
@@ -7576,6 +7585,15 @@ test('首个唯一 AI 楼排除后恢复仍等待用户确认', async () => {
   assert.equal(inline.statusText, '等待下一条用户消息');
   await h.runtime.extractNext();
   assert.deepEqual(targets, [], '无前缀且没有后续用户确认时，提取入口不调用模型');
+  const cold = harness({ sharedBackend: h.backend, sharedContext: h.context, modernAnchors: true, readOnlyLifecycle: true,
+    storeIdentityProvider: () => session.identity(), captureBusinessIdentity: () => session.identity(),
+    automation: { enabled: false, batchSize: 1 } });
+  await cold.runtime.start();
+  assert.equal(cold.runtime.getState().stableCount, 0, '重载后仍等待下一条用户消息');
+  assert.equal(projectInlineMemoryFloor(cold.runtime.getState(), 1).status, 'pending');
+  assert.equal(cold.foundationRuntime.getReachable().floors[0].id, excludedId);
+  assert.equal(cold.context.chat[1].extra.qianqianjie_floor.floorId, excludedId);
+  await cold.runtime.extractNext(); assert.equal(cold.calls.length, 0);
 });
 
 test('排除楼保留结构行但不计入记忆待处理总数', async () => {

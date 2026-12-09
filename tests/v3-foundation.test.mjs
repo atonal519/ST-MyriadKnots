@@ -338,7 +338,7 @@ async function installLegacyIndexFixture(h) {
   return { rootEnvelope, checkpointEnvelope, indexes, keys };
 }
 
-function harness(chat = [assistant('A'), assistant('B'), assistant('C')], { enhanced = false, prepareSession = null, modernAnchors = false, fetchImpl = undefined, sanitizerOptions = () => ({}), scanCandidatesOverride = null } = {}) {
+function harness(chat = [assistant('A'), assistant('B'), assistant('C')], { enhanced = false, prepareSession = null, modernAnchors = false, fetchImpl = undefined, sanitizerOptions = () => ({}), scanCandidatesOverride = null, hasTimeFloorReference = null } = {}) {
   let context = hostContext(chat);
   let enabled = true;
   const handlers = new Map();
@@ -354,6 +354,7 @@ function harness(chat = [assistant('A'), assistant('B'), assistant('C')], { enha
     hostAdapter,
     store,
     fetchImpl,
+    hasTimeFloorReference,
     sanitizerOptions,
     contextProvider: () => context,
     prepareSession,
@@ -679,20 +680,20 @@ test('正式foundation入口允许无已保存记忆的楼排除与恢复，保�
   assert.equal(h.runtime.getReachable().root, null, '首个AI待下一条用户消息，仍未登记');
   const result = await h.runtime.setMemoryExcluded(1, true);
   assert.equal(result.status, 'persisted');
-  assert.equal(saves, 1, '点击只沿宿主保存入口写一次，不调用模型或额外存储');
+  assert.equal(saves, 2, '先标排除才登记时，第二次宿主保存补上新生成的楼ID');
   let reachable = h.runtime.getReachable();
   assert.deepEqual(reachable.floors.map(floor => [floor.assistantSeq, floor.hostLocator.messageIndex]), [[1, 1], [2, 2]]);
   assert.deepEqual(reachable.floorMemories, [], '排除楼保留结构序号但不伪造摘要记录');
   const laterMarked = await h.runtime.setMemoryExcluded(2, true);
   assert.equal(laterMarked.status, 'persisted', '已建floor但尚无摘要仍属于未记录楼');
-  assert.equal(saves, 2);
+  assert.equal(saves, 3);
   const restored = await h.runtime.setMemoryExcluded(1, false);
   assert.equal(restored.status, 'persisted');
-  assert.equal(saves, 3);
+  assert.equal(saves, 4);
   reachable = h.runtime.getReachable();
   assert.deepEqual(reachable.floors.map(floor => [floor.assistantSeq, floor.hostLocator.messageIndex]), [[1, 1], [2, 2]]);
   assert.equal((await h.runtime.setMemoryExcluded(2, false)).status, 'persisted');
-  assert.equal(saves, 4);
+  assert.equal(saves, 5);
 });
 
 test('已有foundation楼但尚无记忆时允许排除与恢复', async () => {
@@ -705,12 +706,150 @@ test('已有foundation楼但尚无记忆时允许排除与恢复', async () => {
   const result = await h.runtime.setMemoryExcluded(0, true);
   assert.equal(result.status, 'persisted');
   assert.equal(saves, 1);
+  const floorId = h.runtime.getReachable().floors[0].id;
+  assert.equal(h.context.chat[0].extra.qianqianjie_floor?.floorId, floorId, '排除时同笔保存结构锚');
+  h.context.chat[0].mes = '编辑后的番外';
+  h.context.chat[0].swipes = ['编辑后的番外'];
+  assert.equal((await h.runtime.refreshStatus()).status, 'ready', '排除楼编辑后仍对应同楼');
   assert.deepEqual(h.runtime.getReachable().floors.map(floor => floor.assistantSeq), [1]);
   assert.deepEqual(h.runtime.getReachable().floorMemories, []);
   const restored = await h.runtime.setMemoryExcluded(0, false);
   assert.equal(restored.status, 'persisted');
   assert.equal(saves, 2);
   assert.deepEqual(h.runtime.getReachable().floors.map(floor => floor.assistantSeq), [1]);
+});
+
+test('旧无锚番外主动刷新按唯一前后边界恢复原楼，冷读仍有效', async () => {
+  let h;
+  h = harness([assistant('左界'), user('u1'), assistant('旧番外', { qianqianjie_memory_excluded: true }), user('u2'), assistant('右界'), user('u3')], {
+    modernAnchors: true, fetchImpl: async () => ({ ok: true, json: async () => [{ chat_metadata: structuredClone(h.context.chatMetadata) }, ...structuredClone(h.context.chat)] }),
+  });
+  h.context.saveChat = async () => true;
+  await h.runtime.start();
+  const ids = h.runtime.getReachable().floors.map(floor => floor.id);
+  delete h.context.chat[2].extra.qianqianjie_floor;
+  h.context.chat[2].mes = '改过的番外';
+  h.context.chat[2].swipes = ['改过的番外'];
+  assert.equal((await h.runtime.inspect()).status, 'needsReview');
+  assert.equal(h.context.chat[2].extra.qianqianjie_floor, undefined, '普通检查不写消息');
+  const state = await h.runtime.recoverExcludedFloors();
+  assert.equal(state.status, 'ready');
+  assert.equal(h.context.chat[2].extra.qianqianjie_floor.floorId, ids[1]);
+  assert.deepEqual(h.runtime.getReachable().floors.map(floor => floor.id), ids);
+  h.store.invalidate();
+  assert.equal((await h.runtime.inspect()).status, 'ready');
+});
+
+test('相邻旧番外编辑需逐楼确认，过期与切聊选择不写入', async () => {
+  for (const selectedIndex of [2, 4]) {
+  let h, saves = 0;
+  h = harness([assistant('左'), user('u1'), assistant('旧甲', { qianqianjie_memory_excluded: true }), user('u2'),
+    assistant('旧乙', { qianqianjie_memory_excluded: true }), user('u3'), assistant('右'), user('u4')], {
+    modernAnchors: true, fetchImpl: async () => ({ ok: true, json: async () => [{ chat_metadata: structuredClone(h.context.chatMetadata) }, ...structuredClone(h.context.chat)] }),
+  });
+  h.context.saveChat = async () => { saves++; return true; };
+  await h.runtime.start();
+  const ids = h.runtime.getReachable().floors.map(floor => floor.id);
+  for (const index of [2, 4]) { h.context.chat[index].mes = `改后${index}`; h.context.chat[index].swipes = [`改后${index}`]; }
+  const state = await h.runtime.recoverExcludedFloors();
+  assert.equal(saves, 0);
+  assert.equal(state.excludedFloorRecovery.floors.length, 2);
+  const token = state.excludedFloorRecovery.token;
+  assert.deepEqual(state.excludedFloorRecovery.floors[0].choices.map(choice => choice.messageIndex), [2, 4]);
+  await h.runtime.recoverExcludedFloors({ chatId: OTHER_CHAT, token, floorId: ids[1], messageIndex: 4 });
+  assert.equal(saves, 0, '其他聊天的确认不得写入');
+  await h.runtime.recoverExcludedFloors({ chatId: CHAT, token: 'stale', floorId: ids[1], messageIndex: 4 });
+  assert.equal(saves, 0, '过期见证不得写入');
+  let refreshed = await h.runtime.recoverExcludedFloors();
+  await h.runtime.recoverExcludedFloors({ chatId: CHAT, token: refreshed.excludedFloorRecovery.token, floorId: ids[1], messageIndex: selectedIndex });
+  assert.equal(h.context.chat[selectedIndex].extra.qianqianjie_floor.floorId, ids[1], '明确选择原位或另一条同区间番外均只写一楼');
+  assert.equal(h.context.chat[selectedIndex === 2 ? 4 : 2].extra.qianqianjie_floor, undefined, '确认单楼不擅自配另一楼');
+  assert.equal(h.runtime.getState().excludedFloorRecovery.floors.length, 1, '确认后重新展示剩余单楼');
+  assert.equal(saves, 1);
+  }
+});
+
+test('排除标记保存失败与编辑竞态可重试且不串楼', async () => {
+  const h = harness([assistant('目标'), user('u'), assistant('另楼'), user('v')], { modernAnchors: true });
+  await h.runtime.start();
+  h.context.saveChat = async () => false;
+  await assert.rejects(h.runtime.setMemoryExcluded(0, true));
+  assert.equal(h.context.chat[0].extra.qianqianjie_floor, undefined);
+  assert.equal(h.context.chat[0].extra.qianqianjie_memory_excluded, undefined);
+  h.context.saveChat = async () => { h.context.chat[0].mes = '同期编辑'; h.context.chat[0].swipes = ['同期编辑']; return true; };
+  await assert.rejects(h.runtime.setMemoryExcluded(0, true), { code: 'V3_MESSAGE_EXCLUSION_TARGET_CHANGED' });
+  assert.equal(h.context.chat[0].mes, '同期编辑');
+  assert.equal(h.context.chat[2].extra.qianqianjie_floor, undefined);
+  h.context.chat[0].mes = '目标'; h.context.chat[0].swipes = ['目标']; h.context.saveChat = async () => true;
+  assert.equal((await h.runtime.setMemoryExcluded(0, true)).status, 'persisted');
+});
+
+test('旧番外改成清洗空正文时恢复锚而不删除结构楼', async () => {
+  let h;
+  h = harness([assistant('左'), user('u'), assistant('旧番外', { qianqianjie_memory_excluded: true }), user('v'), assistant('右'), user('w')], {
+    modernAnchors: true, fetchImpl: async () => ({ ok: true, json: async () => [{ chat_metadata: structuredClone(h.context.chatMetadata) }, ...structuredClone(h.context.chat)] }),
+  });
+  h.context.saveChat = async () => true;
+  await h.runtime.start(); const ids = h.runtime.getReachable().floors.map(floor => floor.id);
+  h.context.chat[2].mes = ''; h.context.chat[2].swipes = [''];
+  assert.equal((await h.runtime.refreshStatus('MESSAGE_EDITED')).status, 'needsReview', '旧楼清空的自动事件保结构，等待主动核对');
+  assert.deepEqual(h.runtime.getReachable().floors.map(floor => floor.id), ids);
+  assert.equal((await h.runtime.recoverExcludedFloors()).status, 'ready');
+  assert.deepEqual(h.runtime.getReachable().floors.map(floor => floor.id), ids);
+  assert.equal(h.context.chat[2].extra.qianqianjie_floor.floorId, ids[1]);
+});
+
+test('先排除后登记的补锚失败可原按钮重试，不重建楼ID', async () => {
+  const h = harness([user('u'), assistant('先排除的楼'), assistant('后楼'), user('v')], { modernAnchors: true });
+  await h.runtime.start(); let saves = 0;
+  h.context.saveChat = async () => ++saves !== 2;
+  await assert.rejects(h.runtime.setMemoryExcluded(1, true), { code: 'V3_MESSAGE_EXCLUSION_SAVE_FAILED' });
+  const id = h.runtime.getReachable().floors[0].id;
+  assert.equal(h.context.chat[1].extra.qianqianjie_memory_excluded, true);
+  assert.equal(h.context.chat[1].extra.qianqianjie_floor, undefined);
+  assert.equal((await h.runtime.setMemoryExcluded(1, true)).status, 'persisted');
+  assert.equal(h.context.chat[1].extra.qianqianjie_floor.floorId, id);
+  assert.equal(saves, 3);
+});
+
+test('排除扫描等待中消息移位时不把旧楼ID写入新消息', async () => {
+  let release, wait = false, saves = 0;
+  const h = harness([assistant('目标'), user('稳定')], { modernAnchors: true,
+    scanCandidatesOverride: async (chat, options) => { if (wait) await new Promise(done => { release = done; }); return scanAssistantCandidates(chat, options); } });
+  await h.runtime.start(); h.context.saveChat = async () => { saves++; return true; };
+  wait = true; const pending = h.runtime.setMemoryExcluded(0, true);
+  await new Promise(resolve => setTimeout(resolve, 0));
+  h.context.chat.unshift(assistant('新消息'));
+  wait = false; release();
+  await assert.rejects(pending, { code: 'V3_MESSAGE_EXCLUSION_TARGET_CHANGED' });
+  assert.equal(saves, 0);
+  assert.equal(h.context.chat[0].extra.qianqianjie_floor, undefined);
+  assert.equal(h.context.chat[1].extra.qianqianjie_floor, undefined);
+});
+
+test('旧番外恢复拒绝未保存正文和时间依赖，保存失败后手动重试', async () => {
+  let h, disk, saves = 0, rejectSave = false, timeDependency = false;
+  const checked = [];
+  h = harness([assistant('左'), user('u'), assistant('旧番外', { qianqianjie_memory_excluded: true }), user('v'), assistant('右'), user('w')], {
+    modernAnchors: true,
+    hasTimeFloorReference: async (_chatId, floorId) => { checked.push(floorId); return timeDependency; },
+    fetchImpl: async () => ({ ok: true, json: async () => [{ chat_metadata: structuredClone(h.context.chatMetadata) }, ...structuredClone(disk ?? h.context.chat)] }),
+  });
+  h.context.saveChat = async () => { saves++; if (rejectSave) return false; disk = structuredClone(h.context.chat); return true; };
+  await h.runtime.start(); const id = h.runtime.getReachable().floors[1].id;
+  disk = structuredClone(h.context.chat);
+  h.context.chat[2].mes = '新番外'; h.context.chat[2].swipes = ['新番外'];
+  assert.match((await h.runtime.recoverExcludedFloors()).lastError, /尚未保存/);
+  assert.equal(saves, 0);
+  disk = structuredClone(h.context.chat); timeDependency = true;
+  await h.runtime.recoverExcludedFloors();
+  assert.deepEqual(checked, [id]); assert.equal(saves, 0, '时间依赖楼不能作为无依赖番外恢复');
+  timeDependency = false; rejectSave = true;
+  await h.runtime.recoverExcludedFloors();
+  assert.equal(h.context.chat[2].extra.qianqianjie_floor, undefined, '失败仅回滚本次挂标');
+  rejectSave = false;
+  assert.equal((await h.runtime.recoverExcludedFloors()).status, 'ready');
+  assert.equal(h.context.chat[2].extra.qianqianjie_floor.floorId, id);
 });
 
 test('初始化时 /hide AI 与普通 AI 共用相同 stable／pending 规则', async () => {

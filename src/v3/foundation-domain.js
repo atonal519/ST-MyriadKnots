@@ -130,6 +130,8 @@ export async function scanAssistantCandidates(chat, {
   sanitizerOptions = {},
   chatId = '',
   captureRawContent = false,
+  includeExcludedEmpty = false,
+  excludedEmptyMessageIndexes = null,
   yieldEvery = 50,
   yieldControl = () => new Promise(resolve => setTimeout(resolve, 0)),
   metrics,
@@ -156,7 +158,8 @@ export async function scanAssistantCandidates(chat, {
       issueRawFingerprint = await prefixedHash(selected.rawContent);
       onContentIssue(Object.freeze({ messageIndex, reason: 'emptyAfterSanitizing', rawFingerprint: issueRawFingerprint, sanitizerFingerprint: sanitizerHash }));
     }
-    if (!canonicalContent && (!chatId || messageAnchor.status === 'none')) continue;
+    if (!canonicalContent && (!chatId || messageAnchor.status === 'none')
+      && !((includeExcludedEmpty || excludedEmptyMessageIndexes?.has(messageIndex)) && isMemoryExcludedMessage(source[messageIndex]))) continue;
     assistantSeq += 1;
     const [rawFingerprint, canonicalFingerprint] = await Promise.all([
       issueRawFingerprint ?? prefixedHash(selected.rawContent),

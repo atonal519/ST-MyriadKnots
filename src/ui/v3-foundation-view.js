@@ -556,7 +556,7 @@ export function createV3FoundationView({ runtime, recallRuntime = null, vectorRu
     stableCount: state?.stableCount ?? null, rememberedCount: state?.rememberedCount ?? null,
     unprocessedCount: state?.unprocessedCount ?? null, failedCount: state?.failedCount ?? null,
     pendingAssistantSeq: state?.pending?.assistantSeq ?? null, pendingMessageIndex: state?.pending?.messageIndex ?? null,
-    unregisteredCandidates: state?.unregisteredCandidates, contentIssues: state?.contentIssues, contentIssuesChatId: state?.contentIssuesChatId, consecutiveAssistantConfirmation: state?.consecutiveAssistantConfirmation, bindingIssues: state?.bindingIssues,
+    unregisteredCandidates: state?.unregisteredCandidates, contentIssues: state?.contentIssues, contentIssuesChatId: state?.contentIssuesChatId, consecutiveAssistantConfirmation: state?.consecutiveAssistantConfirmation, bindingIssues: state?.bindingIssues, excludedFloorRecovery: state?.excludedFloorRecovery,
     lastExtractorError: state?.lastExtractorError,
     lastCseError: state?.lastCseError ? `${state.lastCseError.floorId ?? ''}|${state.lastCseError.code ?? ''}|${state.lastCseError.message ?? ''}|${state.lastCseError.lastFailedAt ?? ''}` : '',
     lastError: state?.lastError, lastAutoMemory: state?.lastAutoMemory });
@@ -2538,6 +2538,42 @@ export function createV3FoundationView({ runtime, recallRuntime = null, vectorRu
     const taskState = managementState?.rebuildState;
     if (taskState) state = { ...state, ...taskState };
     const pageNode = element('section', 'qqj-page qqj-management-page'); pageNode.append(heading('记忆管理', '管理当前聊天的现有记忆任务。', state));
+    const recovery = state.excludedFloorRecovery;
+    if (recovery?.floors?.length && recovery.chatId === state.chatId && typeof runtime.confirmExcludedFloor === 'function' && customImpl) {
+      const notice = element('div', 'qqj-inline-panel');
+      notice.append(element('p', 'settings-hint', '番外楼的正文已变化，请逐楼核对当前消息。确认只保存这一楼的对应关系。'));
+      for (const floor of recovery.floors) {
+        const button = element('button', 'secondary-action', `核对番外 · AI ${floor.assistantSeq}`); button.type = 'button'; button.disabled = managementBusy(state);
+        button.addEventListener('click', () => {
+          const content = element('div', 'v3-memory-edit');
+          content.append(element('p', 'settings-hint', '此前登记的正文'), element('pre', 'v3-memory-json', floor.previousContent));
+          let selected = null;
+          const failure = element('p', 'v3-foundation-feedback error'); failure.hidden = true;
+          content.append(element('p', 'settings-hint', '选择与它对应的一条当前番外消息：'));
+          for (const choice of floor.choices) {
+            const label = element('label', 'qqj-inline-panel');
+            const input = element('input'); input.type = 'radio'; input.name = `qqj-excluded-${floor.floorId}`;
+            input.addEventListener('change', () => { if (input.checked) selected = choice.messageIndex; });
+            const preview = element('pre', 'v3-memory-json', choice.currentContent || '（当前正文清洗后为空）');
+            label.append(input, element('span', '', `酒馆消息 #${choice.messageIndex}`), preview); content.append(label);
+          }
+          content.append(failure);
+          void Promise.resolve(customImpl({ title: `核对番外 · AI ${floor.assistantSeq}`, content, confirmText: '确认这一楼', cancelText: '取消',
+            submit: async () => {
+              if (selected === null) { failure.textContent = '请先选择一条当前消息。'; failure.hidden = false; return false; }
+              try {
+                await runtime.confirmExcludedFloor({ chatId: recovery.chatId, token: recovery.token, floorId: floor.floorId, messageIndex: selected });
+                if (active) render(runtime.getState());
+                return true;
+              } catch (error) {
+                failure.textContent = publicErrorMessage(error, { fallback: '对应关系未保存，请刷新后重试。' }); failure.hidden = false; return false;
+              }
+            } })).catch(() => {});
+        });
+        notice.append(button);
+      }
+      pageNode.append(notice);
+    }
     const cseResume = ['paused', 'failed'].includes(state.cseRebuildStatus);
     const onlyCseGap = state.rememberedCount > 0 && state.rememberedCount === state.stableCount
       && !(state.failedCount > 0) && !(state.unprocessedCount > 0) && (state.csePendingCount > 0 || state.cseFailedCount > 0);

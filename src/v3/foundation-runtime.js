@@ -26,9 +26,11 @@ import { publicErrorMessage } from '../public-error.js';
 import { collectFloorMemoryEntityIds, collectStateDeltaEntityIds, memorySourceFloorIds, projectEntityFloorBounds, validateMemoryGraph } from './memory-schema.js';
 import { filterReachableDeltas, replayCurrentState } from './cse-engine.js';
 import { validateCseGraph } from './cse-schema.js';
-import { diagnosticsWithRealtimeOrigin, realtimeOriginFromReachable } from './memory-coverage.js';
+import { diagnosticsWithRealtimeOrigin, realtimeOriginFromReachable, pendingMemoryTailFloorId } from './memory-coverage.js';
 import { matchFloorCandidates, unregisteredTailCandidates } from './floor-binding.js';
-import { clearExactMessageFloorAnchor, inspectMessageFloorAnchor, messageFloorAnchorCandidateSnapshot, MESSAGE_FLOOR_ANCHOR_KEY, persistMessageMemoryExclusion, readTargetChat } from './message-floor-anchor.js';
+import { planExcludedFloorRecovery } from './excluded-floor-recovery.js';
+import { isMemoryExcludedMessage } from './memory-exclusion.js';
+import { clearExactMessageFloorAnchor, inspectMessageFloorAnchor, messageFloorAnchorCandidateSnapshot, MESSAGE_FLOOR_ANCHOR_KEY, persistMessageMemoryExclusion, persistMessageFloorAnchors, readTargetChat, snapshotChatCoreAndQqjData, sameChatCoreAndQqjDataSnapshot } from './message-floor-anchor.js';
 import { captureTargetChatDescriptor } from './host-adapter.js';
 import { migrationPartition, partitionScannedCandidates } from './migration-prefix.js';
 import { isStudioRewriteEvent, isStudioSavedRewrite, isStudioStoppedRewrite } from './studio-message.js';
@@ -290,6 +292,8 @@ export function createFoundationRuntime({
   let lastError = null;
   let reviewReason = null;
   let bindingIssues = Object.freeze([]);
+  let excludedFloorRecovery = null;
+  let exclusionRecoveryPromise = null;
   let unreachableCount = 0;
   let metrics = Object.freeze({});
   let emptyRealtimeObservation = null;
@@ -300,7 +304,11 @@ export function createFoundationRuntime({
 
   async function scanGraphCandidates(chat, chatId, options = {}) {
     const issues = [];
-    const scanned = await scanCandidates(chat, { sanitizerOptions: sanitizerOptions(), chatId, ...options, onContentIssue: issue => issues.push(issue) });
+    const excludedIds = new Set((cache?.checkpoint?.inputFingerprints ?? []).filter(item => item.memoryExcluded === true).map(item => item.floorId));
+    const anchoredIds = new Set(excludedIds.size ? (chat ?? []).map(message => inspectMessageFloorAnchor(message, chatId)).filter(item => item.status === 'valid').map(item => item.anchor.floorId) : []);
+    const excludedEmptyMessageIndexes = new Set((cache?.floors ?? []).filter(floor => excludedIds.has(floor.id) && !anchoredIds.has(floor.id))
+      .map(floor => floor.hostLocator.messageIndex));
+    const scanned = await scanCandidates(chat, { sanitizerOptions: sanitizerOptions(), chatId, excludedEmptyMessageIndexes, ...options, onContentIssue: issue => issues.push(issue) });
     const prepared = partitionScannedCandidates(cache, chat, chatId, scanned);
     candidateContentIssues.set(prepared.all, Object.freeze(issues));
     if (prepared.all !== scanned) migrationInputWitnesses.set(prepared.all, Object.freeze({
@@ -340,7 +348,7 @@ export function createFoundationRuntime({
     unregisteredCandidates,
     contentIssues,
     contentIssuesChatId,
-    consecutiveAssistantConfirmation,
+    consecutiveAssistantConfirmation, excludedFloorRecovery,
     headCheckpointId: cache?.root?.headCheckpointId ?? null,
     activeRun: activeOperation ? { id: activeOperation.id, phase: activeOperation.phase, reason: activeOperation.reason } : null,
     lastRun, lastError, reviewReason: status === 'needsReview' ? reviewReason : null, bindingIssues, unreachableCount, sessionEpoch, metrics,
@@ -426,6 +434,8 @@ export function createFoundationRuntime({
     emptyRealtimeObservation = null;
     reviewReason = null;
     bindingIssues = Object.freeze([]);
+    excludedFloorRecovery = null;
+    exclusionRecoveryPromise = null;
     requestConfirmations.clear();
     store.invalidate();
     publish(enabled() ? 'idle' : 'disabled');
@@ -628,7 +638,7 @@ export function createFoundationRuntime({
       contentIssues = Object.freeze(nextIssues);
     }
     contentIssuesChatId = projectedChatId;
-    pending = candidates[pendingIndex] ?? null;
+    pending = candidates[pendingIndex] ?? (pendingMemoryTailFloorId({ ...cache, floors }, candidates) ? candidates.at(-1) : null);
     const bindings = matchFloorCandidates(floors ?? [], candidates);
     bindingIssues = bindings.issues;
     unregisteredCandidates = Object.freeze(bindings.unmatchedCandidateIndexes.map(index => {
@@ -1152,6 +1162,108 @@ export function createFoundationRuntime({
     return runOrphanTargetRecovery(target);
   }
 
+  async function performExcludedFloorRecovery(selection = null, expectedTarget = null, allowAutomatic = true) {
+    if (activeOperation || !enabled()) return publicState;
+    const recoveryEpoch = sessionEpoch;
+    const captured = captureRecoveryTarget();
+    if (expectedTarget && JSON.stringify(expectedTarget.identity) !== JSON.stringify(captured.identity)
+      || selection && selection.chatId !== captured.identity.chatId) return publicState;
+    const currentTarget = () => { try { return recoveryEpoch === sessionEpoch
+      && JSON.stringify(capture().identity) === JSON.stringify(captured.identity); } catch { return false; } };
+    excludedFloorRecovery = null;
+    try {
+      if (cache?.root?.chatId === captured.identity.chatId && !(cache.checkpoint?.inputFingerprints ?? []).some(item => item.memoryExcluded === true)) return publicState;
+      const inspected = await inspect('excludedFloorRecovery', { allowCached: false });
+      if (inspected.status === 'error' && currentTarget()) {
+        excludedFloorRecovery = Object.freeze({ chatId: captured.identity.chatId, error: inspected.lastError, floors: [] });
+        return publish('error');
+      }
+      if (!currentTarget() || !cache?.root) return publicState;
+      const checkpointId = cache.root.headCheckpointId;
+      const excludedIds = new Set((cache.checkpoint?.inputFingerprints ?? []).filter(item => item.memoryExcluded === true).map(item => item.floorId));
+      if (!excludedIds.size) return publicState;
+      const visible = await scanGraphCandidates(captured.host.chat, captured.identity.chatId, { includeExcludedEmpty: true });
+      const visibleBindings = matchFloorCandidates(cache.floors, visible);
+      if (visibleBindings.issue || !visibleBindings.unmatchedFloorIndexes.some(index => excludedIds.has(cache.floors[index].id))
+        && !visibleBindings.matches.some(item => excludedIds.has(item.floor.id) && item.candidate.memoryExcluded === true && item.candidate.messageAnchor.status === 'none')) return publicState;
+      const before = snapshotChatCoreAndQqjData(captured.host.chat);
+      const persisted = await readTargetChat(captured.target, { fetchImpl, readPhase: 'excludedFloorRecovery' });
+      if (!currentTarget() || cache.root.headCheckpointId !== checkpointId
+        || !sameChatCoreAndQqjDataSnapshot(before, capture().host.chat)
+        || !sameChatCoreAndQqjDataSnapshot(before, persisted.chat)) {
+        throw statusError('stale', '聊天正文尚未保存或已发生变化，请稍后重新刷新状态。');
+      }
+      const candidates = await scanGraphCandidates(persisted.chat, captured.identity.chatId, { includeExcludedEmpty: true });
+      const frozen = new Set(migrationPartition(cache).frozenFloorIds);
+      const dependencies = new Set((cache.floorMemories ?? []).flatMap(memorySourceFloorIds));
+      const collectReferences = value => {
+        if (!value || typeof value !== 'object') return;
+        for (const [key, item] of Object.entries(value)) {
+          if (/floorids?$/i.test(key)) for (const id of Array.isArray(item) ? item : [item]) if (typeof id === 'string') dependencies.add(id);
+          if (item && typeof item === 'object') collectReferences(item);
+        }
+      };
+      for (const key of ['entities', 'events', 'claims', 'knowledge', 'stateDeltas', 'currentStates', 'stateProjections', 'episodes', 'threads', 'baseline']) collectReferences(cache[key]);
+      for (const id of Object.keys(cache.run?.diagnostics?.floorProvenance ?? {})) dependencies.add(id);
+      const eligible = new Set();
+      const witnesses = new Map((cache.checkpoint?.inputFingerprints ?? []).map(item => [item.floorId, item]));
+      const bindings = matchFloorCandidates(cache.floors, candidates);
+      const unanchored = bindings.matches.filter(item => item.candidate.memoryExcluded === true && item.candidate.messageAnchor.status === 'none');
+      const potential = new Set([...bindings.unmatchedFloorIndexes.map(index => cache.floors[index].id), ...unanchored.map(item => item.floor.id)]);
+      for (const floor of cache.floors) {
+        if (!potential.has(floor.id) || frozen.has(floor.id) || witnesses.get(floor.id)?.memoryExcluded !== true || dependencies.has(floor.id)) continue;
+        if (typeof hasTimeFloorReference === 'function' && await hasTimeFloorReference(captured.identity.chatId, floor.id)) continue;
+        eligible.add(floor.id);
+      }
+      if (!currentTarget() || cache.root.headCheckpointId !== checkpointId
+        || !sameChatCoreAndQqjDataSnapshot(before, capture().host.chat)) return publicState;
+      const plans = planExcludedFloorRecovery(cache, candidates, eligible);
+      const token = await deterministicUuid(['excluded-floor-recovery', checkpointId, before, plans]);
+      if (!currentTarget() || activeOperation || cache.root.headCheckpointId !== checkpointId || !sameChatCoreAndQqjDataSnapshot(before, capture().host.chat)) return publicState;
+      let chosen = allowAutomatic ? plans.filter(plan => plan.automatic).map(plan => ({ floorId: plan.floorId, ...plan.choices[0] })) : [];
+      if (allowAutomatic && !selection && !bindings.issue) chosen.push(...unanchored.filter(item => eligible.has(item.floor.id))
+        .map(item => ({ floorId: item.floor.id, messageIndex: item.candidate.hostLocator.messageIndex })));
+      if (selection) {
+        const plan = plans.find(item => item.floorId === selection.floorId);
+        const choice = plan?.choices.find(item => item.messageIndex === selection.messageIndex);
+        if (selection.token !== token || !choice) throw statusError('stale', '核对范围已变化，请重新刷新状态并选择。');
+        chosen = [{ floorId: plan.floorId, ...choice }];
+      }
+      if (chosen.length) {
+        const root = await store.readRoot();
+        if (!currentTarget() || activeOperation || root?.data?.headCheckpointId !== checkpointId
+          || !sameChatCoreAndQqjDataSnapshot(before, capture().host.chat)) throw statusError('stale', '聊天记忆已变化，请重新刷新状态。');
+        const live = capture().host.chat;
+        await persistMessageFloorAnchors({ hostAdapter, chatId: captured.identity.chatId, fetchImpl,
+          bindings: chosen.map(choice => ({ floorId: choice.floorId, messageIndex: choice.messageIndex,
+            expectedMessage: live[choice.messageIndex], expectedCandidateSnapshot: messageFloorAnchorCandidateSnapshot(live[choice.messageIndex]) })) });
+        if (!currentTarget()) return publicState;
+        await reconcile('manualExcludedFloorRecovery', { verifyRoot: true });
+        // Rebuild the remaining comparison from the new saved bindings.
+        return performExcludedFloorRecovery(null, null, selection ? false : allowAutomatic);
+      }
+      excludedFloorRecovery = plans.length ? Object.freeze({ chatId: captured.identity.chatId, token, floors: plans }) : null;
+      return publish(publicState.status);
+    } catch (error) {
+      if (!currentTarget()) return publicState;
+      lastError = publicErrorMessage(error, { fallback: '番外楼对应关系未保存，请重新刷新状态。' });
+      excludedFloorRecovery = Object.freeze({ chatId: captured.identity.chatId, error: lastError, floors: [] });
+      return publish('needsReview');
+    }
+  }
+
+  function recoverExcludedFloors(selection = null, expectedTarget = null) {
+    if (exclusionRecoveryPromise) return exclusionRecoveryPromise;
+    const recoveryActivity = { phase: 'inspecting' };
+    targetRecoveryActivity = recoveryActivity; activity.notifyActivity();
+    const promise = performExcludedFloorRecovery(selection, expectedTarget).finally(() => {
+      if (exclusionRecoveryPromise === promise) exclusionRecoveryPromise = null;
+      if (targetRecoveryActivity === recoveryActivity) { targetRecoveryActivity = null; activity.notifyActivity(); }
+    });
+    exclusionRecoveryPromise = promise;
+    return promise;
+  }
+
   async function seal(operation, { candidates, stableCount, confirmLatest = false, stableThrough = operation?.stableThrough ?? null, manualConfirmation = operation?.manualConfirmation ?? null, sourceSnapshot = null, rebaseAttempt = 0 }) {
     const snapshot = sourceSnapshot ?? await inputSnapshotForCandidates(candidates, stableCount);
     const existing = cache.floors;
@@ -1163,7 +1275,12 @@ export function createFoundationRuntime({
     const unresolvedSource = bindings.unmatchedFloorIndexes.length > 0
       && bindings.unmatchedCandidateIndexes.some(index => index <= lastMatchedIndex
         || bindings.unmatchedFloorIndexes.some(floorIndex => sameLocator(existing[floorIndex].hostLocator, stableCandidates[index].hostLocator)));
-    const localReview = Boolean(bindings.issue) || unresolvedSource;
+    const excludedWitnesses = new Set((cache.checkpoint?.inputFingerprints ?? []).filter(item => item.memoryExcluded === true).map(item => item.floorId));
+    const scannedIndexes = new Set(candidates.filter(candidate => !candidate.archiveCandidate).map(candidate => candidate.hostLocator.messageIndex));
+    const hiddenExcludedSource = bindings.unmatchedFloorIndexes.some(index => excludedWitnesses.has(existing[index].id))
+      && (operation.recoveryTarget?.host.chat ?? []).some((message, index) => !scannedIndexes.has(index) && isMemoryExcludedMessage(message)
+        && inspectMessageFloorAnchor(message, operation.chatId).status === 'none');
+    const localReview = Boolean(bindings.issue) || unresolvedSource || hiddenExcludedSource;
     const tail = localReview ? unregisteredTailCandidates(existing, stableCandidates, bindings) : [];
     const floorCandidates = localReview
       ? [...existing.map((floor, index) => bindings.floorMatches.get(index)?.candidate ?? null), ...tail]
@@ -1667,14 +1784,18 @@ export function createFoundationRuntime({
     if (typeof excluded !== 'boolean' || !Number.isSafeInteger(messageIndex) || messageIndex < 0) {
       throw statusError('conflict', '待标记的消息范围无效。');
     }
-    if (activeOperation) return Object.freeze({ status: 'busy', message: '记忆正在处理，请稍后再试。' });
+    if (activeOperation || exclusionRecoveryPromise) return Object.freeze({ status: 'busy', message: '记忆正在处理，请稍后再试。' });
     const captured = capture();
+    const targetMessage = captured.host.chat[messageIndex];
+    const targetSnapshot = messageFloorAnchorCandidateSnapshot(targetMessage);
     if (!cache || cache.status === 'needsReview' || reviewReason) {
       return Object.freeze({ status: 'unavailable', message: '当前记忆状态尚未核对，暂时不能更改。' });
     }
     const candidates = await scanGraphCandidates(captured.host.chat, captured.identity.chatId);
     const candidateIndex = candidates.findIndex(item => item?.hostLocator?.messageIndex === messageIndex);
     const candidate = candidates[candidateIndex];
+    const binding = matchFloorCandidates(cache.floors ?? [], candidates);
+    const boundFloor = binding.candidateMatches.get(candidateIndex)?.floor;
     if (!candidate) return Object.freeze({ status: 'unavailable', message: '当前 AI 楼尚未进入可处理范围。' });
     if (excluded && candidate.archiveCandidate === true) {
       return Object.freeze({ status: 'rejected', message: '这楼已有记忆，不能标为不记忆；如需移除，请在酒馆删除这条消息。' });
@@ -1702,9 +1823,22 @@ export function createFoundationRuntime({
         }
       }
     }
-    const result = await persistMessageMemoryExclusion({ hostAdapter, chatId: captured.identity.chatId, messageIndex, excluded });
-    if (result.status !== 'persisted') return result;
+    const result = await persistMessageMemoryExclusion({ hostAdapter, chatId: captured.identity.chatId, messageIndex, excluded,
+      floorId: boundFloor?.id ?? null, expectedMessage: targetMessage, expectedCandidateSnapshot: targetSnapshot });
+    if (result.status !== 'persisted' && !excluded) return result;
     const state = await reconcile('memoryExclusionChanged');
+    // Before registration no floor ID exists. Attach the newly committed ID to
+    // the same captured message; a failed save remains retryable from this button.
+    if (excluded && !boundFloor && capture().identity.chatId === captured.identity.chatId) {
+      const latest = await scanGraphCandidates(captured.host.chat, captured.identity.chatId);
+      const matched = matchFloorCandidates(cache?.floors ?? [], latest);
+      const index = latest.findIndex(item => item.hostLocator.messageIndex === messageIndex);
+      const floor = matched.candidateMatches.get(index)?.floor;
+      const markedSnapshot = JSON.parse(targetSnapshot);
+      markedSnapshot.memoryExcluded = true;
+      if (floor) await persistMessageMemoryExclusion({ hostAdapter, chatId: captured.identity.chatId, messageIndex, excluded,
+        floorId: floor.id, expectedMessage: targetMessage, expectedCandidateSnapshot: JSON.stringify(markedSnapshot) });
+    }
     return Object.freeze({ status: 'persisted', state });
   }
   return Object.freeze({ getActivityState: activity.getActivityState, subscribeActivity: activity.subscribeActivity,
@@ -1714,6 +1848,7 @@ export function createFoundationRuntime({
     inspect,
     captureOrphanRecoveryTarget: captureRecoveryTarget,
     recoverOrphanTailAnchor,
+    recoverExcludedFloors,
     recoverTailDeletion,
     reconcile,
     refreshStatus: (reason = 'manualRefresh', { verifyRoot = false } = {}) => reconcile(reason, { verifyRoot }),

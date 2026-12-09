@@ -395,7 +395,7 @@ export async function persistMessageFloorAnchors({ hostAdapter, chatId, bindings
   }
 }
 
-export async function persistMessageMemoryExclusion({ hostAdapter, chatId, messageIndex, excluded } = {}) {
+export async function persistMessageMemoryExclusion({ hostAdapter, chatId, messageIndex, excluded, floorId = null, expectedCandidateSnapshot = null, expectedMessage = null } = {}) {
   if (!hostAdapter || typeof hostAdapter.snapshot !== 'function') throw new TypeError('V3 message exclusion HostAdapter 无效');
   if (!isUuid(chatId) || !Number.isSafeInteger(messageIndex) || messageIndex < 0 || typeof excluded !== 'boolean') {
     throw fail('V3_MESSAGE_EXCLUSION_SCOPE_INVALID', '待标记的消息范围无效。');
@@ -404,8 +404,15 @@ export async function persistMessageMemoryExclusion({ hostAdapter, chatId, messa
   if (chatIdFrom(before) !== chatId || !Array.isArray(before.chat)) throw fail('V3_MESSAGE_EXCLUSION_TARGET_MISSING', '当前聊天消息无法核对。');
   const message = before.chat[messageIndex];
   if (!assistantMessage(message)) throw fail('V3_MESSAGE_EXCLUSION_TARGET_MISSING', '只有 AI 正文楼可以标记。');
+  const capturedCandidate = messageFloorAnchorCandidateSnapshot(message);
+  if (expectedMessage !== null && expectedMessage !== message || expectedCandidateSnapshot !== null && expectedCandidateSnapshot !== capturedCandidate) throw fail('V3_MESSAGE_EXCLUSION_TARGET_CHANGED', '当前消息已经变化，请重新标记。');
+  const marker = inspectMessageFloorAnchor(message, chatId);
+  if (floorId !== null && (!isUuid(floorId) || !['none', 'valid'].includes(marker.status)
+    || marker.status === 'valid' && marker.anchor.floorId !== floorId)) throw fail('V3_MESSAGE_ANCHOR_CONFLICT', '当前消息的记忆归属需要先核对。');
   const previous = message.extra?.[MESSAGE_MEMORY_EXCLUSION_KEY];
-  if ((previous === true) === excluded) return Object.freeze({ status: 'unchanged', persisted: 0 });
+  const previousAnchor = message.extra?.[MESSAGE_FLOOR_ANCHOR_KEY];
+  const anchorChanged = floorId !== null && marker.status === 'none';
+  if ((previous === true) === excluded && !anchorChanged) return Object.freeze({ status: 'unchanged', persisted: 0 });
   const apply = (extra, value) => {
     const next = extra && typeof extra === 'object' && !Array.isArray(extra) ? { ...extra } : {};
     if (value === true) next[MESSAGE_MEMORY_EXCLUSION_KEY] = true;
@@ -413,15 +420,24 @@ export async function persistMessageMemoryExclusion({ hostAdapter, chatId, messa
     return next;
   };
   message.extra = apply(message.extra, excluded);
+  if (anchorChanged) message.extra[MESSAGE_FLOOR_ANCHOR_KEY] = { schemaVersion: MESSAGE_FLOOR_ANCHOR_SCHEMA_VERSION, chatId, floorId };
+  const appliedCandidate = messageFloorAnchorCandidateSnapshot(message);
   const appliedExtra = message.extra;
   const rollback = () => {
     if (message.extra?.[MESSAGE_MEMORY_EXCLUSION_KEY] !== (excluded ? true : undefined)) return;
     message.extra = apply(message.extra, previous === true);
+    if (anchorChanged && inspectMessageFloorAnchor(message, chatId).anchor?.floorId === floorId) {
+      if (previousAnchor === undefined) delete message.extra[MESSAGE_FLOOR_ANCHOR_KEY];
+      else message.extra[MESSAGE_FLOOR_ANCHOR_KEY] = previousAnchor;
+    }
   };
   try {
     if (typeof before.context?.saveChat !== 'function') throw fail('V3_MESSAGE_EXCLUSION_SAVE_UNAVAILABLE', '宿主不支持保存当前聊天。');
     const saved = await before.context.saveChat();
     if (saved === false) throw fail('V3_MESSAGE_EXCLUSION_SAVE_FAILED', '宿主未确认该标记已保存。');
+    const after = hostAdapter.snapshot();
+    if (chatIdFrom(after) !== chatId || after.chat !== before.chat || after.chat[messageIndex] !== message
+      || messageFloorAnchorCandidateSnapshot(message) !== appliedCandidate) throw fail('V3_MESSAGE_EXCLUSION_TARGET_CHANGED', '保存时聊天或当前消息已经变化，请重新标记。');
     if (message.extra?.[MESSAGE_MEMORY_EXCLUSION_KEY] !== (excluded ? true : undefined)) {
       throw fail('V3_MESSAGE_EXCLUSION_SAVE_FAILED', '宿主保存前未保留该消息标记。');
     }

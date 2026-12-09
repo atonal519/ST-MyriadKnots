@@ -103,6 +103,20 @@ function activeMemoriesByFloor(reachable) {
   return new Map([...groups].filter(([, values]) => values.length === 1).map(([floorId, values]) => [floorId, values[0]]));
 }
 
+// An exclusion may register a structural tail before its next user message.
+// Its identity anchor must survive restoration without authorizing a summary.
+export function pendingMemoryTailFloorId(reachable, candidates) {
+  const candidate = candidates?.at(-1);
+  if (!candidate || candidate.memoryExcluded === true || candidate.stabilityProof
+    || candidate.messageAnchor?.status !== 'valid') return null;
+  const floor = reachable?.floors?.find(item => item.id === candidate.messageAnchor.anchor.floorId);
+  if (!floor || floor.stability?.stabilizedBy !== 'manual' || floor.stability.proof
+    || reachable.checkpoint?.inputFingerprints?.find(item => item.floorId === floor.id)?.stabilityFingerprint
+    || activeMemoriesByFloor(reachable).has(floor.id)
+    || reachable.stateDeltas?.some(delta => delta.floorId === floor.id)) return null;
+  return floor.id;
+}
+
 function hostCoverageProof(reachable, snapshot, hostCandidates) {
   if (!reachable?.root?.chatId || currentChatId(snapshot) !== reachable.root.chatId || !Array.isArray(hostCandidates)) return null;
   const bindings = matchFloorCandidates(reachable.floors ?? [], hostCandidates);
@@ -118,7 +132,8 @@ function hostCoverageProof(reachable, snapshot, hostCandidates) {
 export function assessMemoryCoverage({ reachable, snapshot, hostCandidates, realtimeOrigin = false } = {}) {
   const hostProof = reachable?.root && Array.isArray(reachable.floors) ? hostCoverageProof(reachable, snapshot, hostCandidates) : null;
   const partition = migrationPartition(reachable);
-  const floors = partition.liveFloors.filter(floor => (!hostProof || hostProof.candidateByFloorId.has(floor.id)) && hostProof?.candidateByFloorId.get(floor.id)?.canonicalContent !== '' && !isMemoryExcludedFloor(
+  const pendingTailId = pendingMemoryTailFloorId(reachable, hostCandidates);
+  const floors = partition.liveFloors.filter(floor => floor.id !== pendingTailId && (!hostProof || hostProof.candidateByFloorId.has(floor.id)) && hostProof?.candidateByFloorId.get(floor.id)?.canonicalContent !== '' && !isMemoryExcludedFloor(
     hostProof?.candidateByFloorId.has(floor.id) ? { ...floor, hostLocator: hostProof.candidateByFloorId.get(floor.id).hostLocator } : floor,
     snapshot?.chat, reachable?.checkpoint, {
     frozen: partition.isFrozenFloor(floor.id),
