@@ -23,18 +23,20 @@ export function createActivitySignal(read) {
 export function createPluginActivity(sources = []) {
   const listeners = new Set();
   const read = () => {
-    const states = sources.map(source => source.getActivityState?.()).filter(state => state?.busy === true);
+    const active = sources.map(source => source.getActivityState?.()).filter(state => state?.busy === true);
+    const backgroundPhase = active.find(state => state.background === true)?.phase;
+    const states = active.filter(state => state.background !== true);
     const phase = states[0]?.phase ?? null;
     let copy = states.length ? COPIES[phase] ?? '千千结正在处理' : '';
     if (['copyingBranch', 'copyingVectors'].includes(phase) && Number.isSafeInteger(states[0].completed) && Number.isSafeInteger(states[0].total)) copy += `：${states[0].completed}/${states[0].total} ${phase === 'copyingBranch' ? '份资料' : '份'}`;
     const trashGc = phase === 'trashGc' ? { scanned: states[0].scanned ?? 0, deleted: states[0].deleted ?? 0 } : null;
     if (trashGc) copy += ` · 已查 ${trashGc.scanned} 项，清理 ${trashGc.deleted} 项`;
-    return Object.freeze({ busy: states.length > 0, phase, copy, ...(trashGc ? { trashGc: Object.freeze(trashGc) } : {}) });
+    return Object.freeze({ busy: states.length > 0, phase, copy, ...(trashGc ? { trashGc: Object.freeze(trashGc) } : {}), ...(backgroundPhase ? { backgroundPhase } : {}) });
   };
   let state = read();
   const publish = () => {
     const next = read();
-    if (next.busy === state.busy && next.phase === state.phase && next.copy === state.copy) return;
+    if (next.busy === state.busy && next.phase === state.phase && next.copy === state.copy && next.backgroundPhase === state.backgroundPhase) return;
     state = next;
     for (const listener of listeners) try { listener(state); } catch { /* display only */ }
   };

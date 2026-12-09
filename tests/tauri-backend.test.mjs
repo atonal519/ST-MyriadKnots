@@ -1473,3 +1473,30 @@ test('TT GC releases the namespace lock between expiry-index entries so a queued
   assert.equal(indexReads, 4);
   assert.deepEqual(await f.client.get(collection, 'zeta-writer'), saved);
 });
+
+test('TT 存储统计小批读取，保持流顺序、让行和取消', async t => {
+  const f = await fixture(t);
+  for (let i = 0; i < 9; i++) await f.client.put('c', 'record-' + i, i, 0);
+  const readIds = async client => {
+    const records = [];
+    for await (const item of client.iterRecords('c', { batchNativeReads: client !== f.client })) records.push(item);
+    return records;
+  };
+  const expected = await readIds(f.client);
+  const client = createBackendClient({ fetchImpl: f.fetchImpl });
+  f.resetReads();
+  assert.deepEqual(await readIds(client), expected);
+  assert.equal(f.reads(), 9);
+  assert.equal(client.getDiagnosticSnapshot().sinceClientCreatedRequestCounts.get, 4, '三批数据与一次结束确认');
+
+  f.resetReads();
+  const controller = new AbortController();
+  const iterator = client.iterRecords('c', { batchNativeReads: true, signal: controller.signal });
+  const first = await iterator.next();
+  assert.deepEqual(first.value, expected[0]);
+  assert.equal(f.reads(), 4, '只预读一小批');
+  assert.equal((await f.client.get('c', first.value.recordId)).data, first.value.data, 'yield 后前台能取得同一个存储锁');
+  controller.abort();
+  await assert.rejects(iterator.next(), error => error.name === 'AbortError');
+  assert.equal(f.reads(), 5, '取消后既不产出已缓冲记录，也不开始下一批');
+});

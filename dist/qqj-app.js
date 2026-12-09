@@ -8729,40 +8729,49 @@ function ks({ globalRef: e = globalThis } = {}) {
 	return v.iterRecords = (t, n, { signal: r } = {}) => {
 		let a = ws(t), c = ws(n);
 		if (a === "system-trash") throw fs(400, "Reserved namespace");
-		let l = `${os}:${a}`, u, d, f, m = 0, h = !1;
+		let l = `${os}:${a}`, u, d, f, m = 0, h = !1, g = (t, n = r) => Ss(async () => {
+			if (h) return { done: !0 };
+			for (ps(r), ps(n), u ??= await i(), d ??= await o(a, c), f ||= await Ds(e, l, async () => {
+				ps(r), ps(n);
+				let e = await u.listKeys({
+					namespace: os,
+					table: d
+				});
+				if (ps(r), ps(n), !Array.isArray(e)) throw fs(500, "Invalid storage listing");
+				return e;
+			}); m < f.length;) {
+				let i = f.slice(m, m + t);
+				m += i.length;
+				let o = await Ds(e, l, async () => (ps(r), ps(n), (await Promise.allSettled(i.map(async (e) => {
+					let t = await p(u, d, e, a, c);
+					if (ps(r), ps(n), !t || e !== await s(t.recordId)) throw fs(500, "Stored record identity mismatch");
+					return t.current ? {
+						recordId: t.recordId,
+						...t.current
+					} : null;
+				}))).map((e) => {
+					if (e.status === "rejected") throw e.reason;
+					return e.value;
+				}).filter(Boolean)));
+				if (ps(r), ps(n), o.length) return {
+					done: !1,
+					value: o
+				};
+			}
+			return h = !0, f = null, { done: !0 };
+		}, n);
 		return {
 			[Symbol.asyncIterator]() {
 				return this;
 			},
-			async next(t = r) {
-				return Ss(async () => {
-					if (h) return { done: !0 };
-					for (ps(r), ps(t), u ??= await i(), d ??= await o(a, c), f ||= await Ds(e, l, async () => {
-						ps(r), ps(t);
-						let e = await u.listKeys({
-							namespace: os,
-							table: d
-						});
-						if (ps(r), ps(t), !Array.isArray(e)) throw fs(500, "Invalid storage listing");
-						return e;
-					}); m < f.length;) {
-						let n = f[m++], i = await Ds(e, l, async () => {
-							ps(r), ps(t);
-							let e = await p(u, d, n, a, c);
-							if (ps(r), ps(t), !e || n !== await s(e.recordId) || d !== await o(a, e.collection)) throw fs(500, "Stored record identity mismatch");
-							return e.current ? {
-								recordId: e.recordId,
-								...e.current
-							} : null;
-						});
-						if (i) return {
-							done: !1,
-							value: i
-						};
-					}
-					return h = !0, f = null, { done: !0 };
-				}, t);
+			async next(e) {
+				let t = await g(1, e);
+				return t.done ? t : {
+					done: !1,
+					value: t.value[0]
+				};
 			},
+			nextBatch: (e) => g(4, e),
 			async return() {
 				return h = !0, f = null, { done: !0 };
 			}
@@ -8833,21 +8842,22 @@ function js(e) {
 }
 function Ms(e = []) {
 	let t = /* @__PURE__ */ new Set(), n = () => {
-		let t = e.map((e) => e.getActivityState?.()).filter((e) => e?.busy === !0), n = t[0]?.phase ?? null, r = t.length ? As[n] ?? "千千结正在处理" : "";
-		["copyingBranch", "copyingVectors"].includes(n) && Number.isSafeInteger(t[0].completed) && Number.isSafeInteger(t[0].total) && (r += `：${t[0].completed}/${t[0].total} ${n === "copyingBranch" ? "份资料" : "份"}`);
-		let i = n === "trashGc" ? {
-			scanned: t[0].scanned ?? 0,
-			deleted: t[0].deleted ?? 0
+		let t = e.map((e) => e.getActivityState?.()).filter((e) => e?.busy === !0), n = t.find((e) => e.background === !0)?.phase, r = t.filter((e) => e.background !== !0), i = r[0]?.phase ?? null, a = r.length ? As[i] ?? "千千结正在处理" : "";
+		["copyingBranch", "copyingVectors"].includes(i) && Number.isSafeInteger(r[0].completed) && Number.isSafeInteger(r[0].total) && (a += `：${r[0].completed}/${r[0].total} ${i === "copyingBranch" ? "份资料" : "份"}`);
+		let o = i === "trashGc" ? {
+			scanned: r[0].scanned ?? 0,
+			deleted: r[0].deleted ?? 0
 		} : null;
-		return i && (r += ` · 已查 ${i.scanned} 项，清理 ${i.deleted} 项`), Object.freeze({
-			busy: t.length > 0,
-			phase: n,
-			copy: r,
-			...i ? { trashGc: Object.freeze(i) } : {}
+		return o && (a += ` · 已查 ${o.scanned} 项，清理 ${o.deleted} 项`), Object.freeze({
+			busy: r.length > 0,
+			phase: i,
+			copy: a,
+			...o ? { trashGc: Object.freeze(o) } : {},
+			...n ? { backgroundPhase: n } : {}
 		});
 	}, r = n(), i = () => {
 		let e = n();
-		if (e.busy !== r.busy || e.phase !== r.phase || e.copy !== r.copy) {
+		if (e.busy !== r.busy || e.phase !== r.phase || e.copy !== r.copy || e.backgroundPhase !== r.backgroundPhase) {
 			r = e;
 			for (let e of t) try {
 				e(r);
@@ -9440,21 +9450,22 @@ function uc({ fetchImpl: e, headers: t = () => ({}), baseUrl: n = as, timeoutMs:
 			if (n?.aborted) throw n.reason ?? new DOMException("Aborted", "AbortError");
 			return a;
 		},
-		async *iterRecords(t, { signal: n, requireStreaming: a = !1 } = {}) {
+		async *iterRecords(t, { signal: n, requireStreaming: a = !1, batchNativeReads: o = !1 } = {}) {
 			if (typeof e.iterRecords == "function") {
 				let i = e.iterRecords(is, t, { signal: n });
 				try {
+					let e = o && typeof i.nextBatch == "function";
 					for (;;) {
-						let e = await m(h(t), { signal: n }, {
+						let a = await m(h(t), { signal: n }, {
 							method: "GET",
 							recordType: "collection"
-						}, r, async (e, t) => ({
+						}, r, async (t, n) => ({
 							ok: !0,
 							status: 200,
-							json: () => i.next(t.signal)
+							json: () => e ? i.nextBatch(n.signal) : i.next(n.signal)
 						}));
-						if (e.done) return;
-						yield e.value;
+						if (a.done) return;
+						for (let t of e ? a.value : [a.value]) n?.throwIfAborted(), yield t;
 					}
 				} finally {
 					await i.return();
@@ -9468,13 +9479,13 @@ function uc({ fetchImpl: e, headers: t = () => ({}), baseUrl: n = as, timeoutMs:
 				yield* e;
 				return;
 			}
-			let o = await m(_(t), { signal: n }, {
+			let s = await m(_(t), { signal: n }, {
 				method: "GET",
 				recordType: "collection"
 			}, i);
-			if (!Array.isArray(o) || o.some((e) => typeof e != "string")) throw Error("后端没有返回有效的记录 ID 清单");
-			for (let e = 0; e < o.length; e += 64) {
-				let r = await this.getMany(t, o.slice(e, e + 64), { signal: n });
+			if (!Array.isArray(s) || s.some((e) => typeof e != "string")) throw Error("后端没有返回有效的记录 ID 清单");
+			for (let e = 0; e < s.length; e += 64) {
+				let r = await this.getMany(t, s.slice(e, e + 64), { signal: n });
 				for (let e of r) yield x(e);
 			}
 		},
@@ -15191,7 +15202,7 @@ async function Rf({ store: e, targetIdentity: t, cachedReachable: n = null, getR
 }
 //#endregion
 //#region manifest.json
-var zf = "1.3.7-tt-studio.10", Bf = "VERSION-NOTES.md", Vf = /* @__PURE__ */ new Set([
+var zf = "1.3.7-tt-studio.11", Bf = "VERSION-NOTES.md", Vf = /* @__PURE__ */ new Set([
 	"bodyVersion",
 	"replySelection",
 	"timeEvidence",
@@ -41081,6 +41092,7 @@ function vA({ runtime: e, recallRuntime: t = null, vectorRuntime: n = null, onOp
 				pluginActivity: {
 					busy: y.busy === !0,
 					phase: y.busy ? qk(y.phase, Pk) : null,
+					...y.backgroundPhase ? { backgroundPhase: qk(y.backgroundPhase, Pk) } : {},
 					...y.trashGc ? { trashGc: {
 						scanned: Yk(y.trashGc.scanned),
 						deleted: Yk(y.trashGc.deleted)
@@ -50563,7 +50575,10 @@ function XN({ client: e, store: t, session: n, hostAdapter: r, settings: i, memo
 					count: 0,
 					bytes: 0
 				};
-				if (typeof e.iterRecords == "function") for await (let a of e.iterRecords(`chat-${t.chatId}`, { signal: n })) r(), i.count += 1, i.bytes += NN(a);
+				if (typeof e.iterRecords == "function") for await (let a of e.iterRecords(`chat-${t.chatId}`, {
+					signal: n,
+					batchNativeReads: !0
+				})) r(), i.count += 1, i.bytes += NN(a);
 				else {
 					let a = await e.list(`chat-${t.chatId}`, { signal: n });
 					if (r(), !Array.isArray(a)) throw PN("QQJ_STORAGE_LIST_INVALID", "后端没有返回可核对的记录清单。");
@@ -50595,7 +50610,10 @@ function XN({ client: e, store: t, session: n, hostAdapter: r, settings: i, memo
 			let o;
 			if (typeof e.iterRecords == "function") {
 				let i = VN(a, t.chatId), c = [], l = 0;
-				for await (let a of e.iterRecords(`chat-${t.chatId}`, { signal: n })) r(), a?.recordId === "qqj-vector-index" || String(a?.recordId ?? "").startsWith("qqj-vector-shard-") ? c.push({
+				for await (let a of e.iterRecords(`chat-${t.chatId}`, {
+					signal: n,
+					batchNativeReads: !0
+				})) r(), a?.recordId === "qqj-vector-index" || String(a?.recordId ?? "").startsWith("qqj-vector-shard-") ? c.push({
 					record: a,
 					sourceIndex: l
 				}) : await i.add(a, l), l += 1;
@@ -51135,7 +51153,8 @@ function XN({ client: e, store: t, session: n, hostAdapter: r, settings: i, memo
 			deleted: T.deleted
 		} : {
 			busy: !!h,
-			phase: z()
+			phase: z(),
+			...h?.automatic && z() === "scanning" ? { background: !0 } : {}
 		},
 		hasStudioBlockingActivity: () => !!(h && !h.refreshing && (h.kind === "cleaning" || h.kind === "scanning" && !(h.automatic && h.controller.signal.aborted))),
 		getState: B,

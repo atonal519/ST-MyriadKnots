@@ -373,7 +373,7 @@ export function createStorageManagement({
       if (reachable?.status !== 'ready' || !reachable.root || !reachable.root.headCheckpointId) {
         const totals = { count: 0, bytes: 0 };
         if (typeof client.iterRecords === 'function') {
-          for await (const item of client.iterRecords(`chat-${identity.chatId}`, { signal })) { checkCancelled(); totals.count += 1; totals.bytes += textBytes(item); }
+          for await (const item of client.iterRecords(`chat-${identity.chatId}`, { signal, batchNativeReads: true })) { checkCancelled(); totals.count += 1; totals.bytes += textBytes(item); }
         } else {
           const records = await client.list(`chat-${identity.chatId}`, { signal });
           checkCancelled();
@@ -388,7 +388,7 @@ export function createStorageManagement({
         const classifier = createStorageClassifier(reachable, identity.chatId);
         const vectorRecords = [];
         let sourceIndex = 0;
-        for await (const record of client.iterRecords(`chat-${identity.chatId}`, { signal })) {
+        for await (const record of client.iterRecords(`chat-${identity.chatId}`, { signal, batchNativeReads: true })) {
           checkCancelled();
           if (record?.recordId === VECTOR_INDEX_ID || String(record?.recordId ?? '').startsWith('qqj-vector-shard-')) vectorRecords.push({ record, sourceIndex });
           else await classifier.add(record, sourceIndex);
@@ -851,7 +851,8 @@ export function createStorageManagement({
     setAutoEnabled,
     getActivityState: () => operation?.kind === 'trashGc'
       ? { busy: true, phase: 'trashGc', scanned: trashGcState.scanned, deleted: trashGcState.deleted }
-      : { busy: Boolean(operation), phase: operationPhase() },
+      : { busy: Boolean(operation), phase: operationPhase(),
+        ...(operation?.automatic && operationPhase() === 'scanning' ? { background: true } : {}) },
     hasStudioBlockingActivity: () => Boolean(operation && !operation.refreshing
       && (operation.kind === 'cleaning' || (operation.kind === 'scanning'
         && !(operation.automatic && operation.controller.signal.aborted)))),

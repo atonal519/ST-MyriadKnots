@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
+import { createActivitySignal, createPluginActivity } from '../src/plugin-activity.js';
 import { classifyStorageRecords, createStorageManagement, createTauriTrashGcProgressStore, STORAGE_AUTO_BYTE_THRESHOLD, STORAGE_AUTO_RECORD_THRESHOLD } from '../src/storage-management.js';
 import { createFoundationStore } from '../src/v3/foundation-store.js';
 import { buildFoundationIndexes } from '../src/v3/foundation-runtime.js';
@@ -245,8 +246,17 @@ test('Studio 入队中止在途自动扫描，重写结束后从有效快照重�
     if (!scanSignal) { scanSignal = options?.signal; await heldRead; }
     return read(options);
   };
+  let summaryBusy = true;
+  const summary = createActivitySignal(() => ({ busy: summaryBusy, phase: 'extracting' }));
+  const activity = createPluginActivity([f.manager, summary]);
+  t.after(() => activity.dispose());
   await tick();
   assert.ok(scanSignal);
+  assert.equal(f.manager.getState().status, 'scanning', '存储页保留扫描进度');
+  assert.equal(activity.getState().phase, 'extracting', '扫描不会盖住摘要');
+  summaryBusy = false;
+  summary.notifyActivity();
+  assert.deepEqual(activity.getState(), { busy: false, phase: null, copy: '', backgroundPhase: 'scanning' });
   f.setStudioRewriteBusy(true);
   assert.equal(scanSignal.aborted, true);
   assert.equal(f.manager.hasStudioBlockingActivity(), false);
@@ -255,6 +265,8 @@ test('Studio 入队中止在途自动扫描，重写结束后从有效快照重�
   releaseRead();
   await waitForState(() => f.manager.getState().lastResult);
   assert.equal(f.manager.getState().lastResult?.deletedCount, 100);
+  await waitForState(() => !activity.getState().backgroundPhase);
+  assert.equal(activity.getState().busy, false);
 });
 
 test('Studio 在锁内核验期间入队，释放保护且尚未删除任何记录', async t => {

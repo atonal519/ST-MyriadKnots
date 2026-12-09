@@ -583,35 +583,49 @@ export function createTauriBackendFetch({ globalRef = globalThis } = {}) {
     if (namespace === 'system-trash') throw error(400, 'Reserved namespace');
     const lockName = `${STORAGE_NAMESPACE}:${namespace}`;
     let store, table, keys, position = 0, closed = false;
-    return {
-      [Symbol.asyncIterator]() { return this; },
-      async next(signal = outerSignal) {
-        return abortable(async () => {
-          if (closed) return { done: true };
+    // Keep each native read window small so queued foreground writes get the lock between pages.
+    const nextPage = (limit, signal = outerSignal) =>
+      abortable(async () => {
+        if (closed) return { done: true };
+        abort(outerSignal); abort(signal);
+        store ??= await ready(); table ??= await tableFor(namespace, collection);
+        if (!keys) keys = await locked(globalRef, lockName, async () => {
           abort(outerSignal); abort(signal);
-          store ??= await ready(); table ??= await tableFor(namespace, collection);
-          if (!keys) keys = await locked(globalRef, lockName, async () => {
+          const listed = await store.listKeys({ namespace: STORAGE_NAMESPACE, table });
+          abort(outerSignal); abort(signal);
+          if (!Array.isArray(listed)) throw error(500, 'Invalid storage listing');
+          return listed;
+        });
+        while (position < keys.length) {
+          const page = keys.slice(position, position + limit);
+          position += page.length;
+          const records = await locked(globalRef, lockName, async () => {
             abort(outerSignal); abort(signal);
-            const listed = await store.listKeys({ namespace: STORAGE_NAMESPACE, table });
-            abort(outerSignal); abort(signal);
-            if (!Array.isArray(listed)) throw error(500, 'Invalid storage listing');
-            return listed;
-          });
-          while (position < keys.length) {
-            const key = keys[position++];
-            const record = await locked(globalRef, lockName, async () => {
-              abort(outerSignal); abort(signal);
+            const settled = await Promise.allSettled(page.map(async key => {
+              // read validates the exact namespace and collection; the table was derived from both.
               const slot = await read(store, table, key, namespace, collection);
               abort(outerSignal); abort(signal);
-              if (!slot || key !== await keyFor(slot.recordId) || table !== await tableFor(namespace, slot.collection)) throw error(500, 'Stored record identity mismatch');
+              if (!slot || key !== await keyFor(slot.recordId)) throw error(500, 'Stored record identity mismatch');
               return slot.current ? { recordId: slot.recordId, ...slot.current } : null;
-            });
-            if (record) return { done: false, value: record };
-          }
-          closed = true; keys = null;
-          return { done: true };
-        }, signal);
+            }));
+            return settled.map(result => {
+              if (result.status === 'rejected') throw result.reason;
+              return result.value;
+            }).filter(Boolean);
+          });
+          abort(outerSignal); abort(signal);
+          if (records.length) return { done: false, value: records };
+        }
+        closed = true; keys = null;
+        return { done: true };
+      }, signal);
+    return {
+      [Symbol.asyncIterator]() { return this; },
+      async next(signal) {
+        const page = await nextPage(1, signal);
+        return page.done ? page : { done: false, value: page.value[0] };
       },
+      nextBatch: signal => nextPage(4, signal),
       async return() { closed = true; keys = null; return { done: true }; },
     };
   };

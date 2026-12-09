@@ -925,6 +925,7 @@ export function createV3FoundationView({ runtime, recallRuntime = null, vectorRu
         syncingOverlayActive: Boolean(syncingChatId && syncingChatId === foundationState?.chatId),
         workBusy: memoryKnown ? workBusy(memory) : 'unknown',
         pluginActivity: { busy: pluginActivity.busy === true, phase: pluginActivity.busy ? enumDiagnostic(pluginActivity.phase, DIAGNOSTIC_PHASE) : null,
+          ...(pluginActivity.backgroundPhase ? { backgroundPhase: enumDiagnostic(pluginActivity.backgroundPhase, DIAGNOSTIC_PHASE) } : {}),
           ...(pluginActivity.trashGc ? { trashGc: { scanned: countDiagnostic(pluginActivity.trashGc.scanned), deleted: countDiagnostic(pluginActivity.trashGc.deleted) } } : {}) },
         deleting,
         deletePending,

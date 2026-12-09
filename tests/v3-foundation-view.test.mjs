@@ -4416,6 +4416,11 @@ test('手动刷新run跨工作阶段不重复也不残留，needsReview真实错
   await new Promise(done => setImmediate(done));
   assert.deepEqual(JSON.parse(copied).ui.pluginActivity, { busy: true, phase: 'generatingAvatar' });
   assert.equal(JSON.parse(copied).ui.workBusy, false, '插件工作灯独立于管理/宿主忙态');
+  state.status = 'ready'; state.lastExtractorError = null; view.render(state);
+  view.setActivity({ busy: false, phase: null, copy: '', backgroundPhase: 'scanning' });
+  assert.ok(!flatten(container).some(node => node.textContent === '正在读取存储'));
+  await flatten(container).find(node => node.textContent === '复制状态诊断').click();
+  assert.deepEqual(JSON.parse(copied).ui.pluginActivity, { busy: false, phase: null, backgroundPhase: 'scanning' });
   view.deactivate();
 });
 
