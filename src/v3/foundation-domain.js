@@ -107,9 +107,9 @@ export function selectUserStabilityAnchor(chat, messageIndex) {
   });
 }
 
-function canUseNextUserAnchor(chat, index, rawContent) {
+function canUseNextUserAnchor(chat, index, rawContent, allowExcludedEmpty = false) {
   const text = rawContent?.trim();
-  return Boolean(text && text !== '...' && !isStudioPendingOutput(chat, index));
+  return Boolean((text ? text !== '...' : allowExcludedEmpty) && !isStudioPendingOutput(chat, index));
 }
 
 export function sentUserAnchorsAssistant(chat, messageIndex) {
@@ -151,22 +151,23 @@ export async function scanAssistantCandidates(chat, {
     const selected = selectAssistantMessage(message);
     if (!selected) continue;
     const canonicalContent = sanitizeMemoryContent(selected.rawContent, sanitizerOptions);
-    const messageAnchor = inspectMessageFloorAnchor(source[messageIndex], chatId);
+    const messageAnchor = inspectMessageFloorAnchor(message, chatId);
+    const memoryExcluded = isMemoryExcludedMessage(message);
     let issueRawFingerprint = null;
-    if (!canonicalContent && selected.rawContent.trim() && !isMemoryExcludedMessage(source[messageIndex])
+    if (!canonicalContent && selected.rawContent.trim() && !memoryExcluded
       && typeof onContentIssue === 'function') {
       issueRawFingerprint = await prefixedHash(selected.rawContent);
       onContentIssue(Object.freeze({ messageIndex, reason: 'emptyAfterSanitizing', rawFingerprint: issueRawFingerprint, sanitizerFingerprint: sanitizerHash }));
     }
     if (!canonicalContent && (!chatId || messageAnchor.status === 'none')
-      && !((includeExcludedEmpty || excludedEmptyMessageIndexes?.has(messageIndex)) && isMemoryExcludedMessage(source[messageIndex]))) continue;
+      && !((includeExcludedEmpty || excludedEmptyMessageIndexes?.has(messageIndex)) && memoryExcluded)) continue;
     assistantSeq += 1;
     const [rawFingerprint, canonicalFingerprint] = await Promise.all([
       issueRawFingerprint ?? prefixedHash(selected.rawContent),
       prefixedHash(canonicalContent),
     ]);
     const anchor = selectUserStabilityAnchor(source, messageIndex + 1);
-    const stabilityProof = anchor && canUseNextUserAnchor(source, messageIndex, selected.rawContent) ? Object.freeze({
+    const stabilityProof = anchor && canUseNextUserAnchor(source, messageIndex, selected.rawContent, memoryExcluded) ? Object.freeze({
       kind: 'nextUser',
       messageIndex: messageIndex + 1,
       fingerprint: await prefixedHash(JSON.stringify(anchor.sentAt
@@ -186,7 +187,7 @@ export async function scanAssistantCandidates(chat, {
       canonicalFingerprint,
       sanitizerFingerprint: sanitizerHash,
       canonicalContent,
-      memoryExcluded: isMemoryExcludedMessage(source[messageIndex]),
+      memoryExcluded,
       stabilityProof,
     }));
     if (assistantSeq % Math.max(1, yieldEvery) === 0) {

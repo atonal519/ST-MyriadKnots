@@ -3608,9 +3608,9 @@ function $n(e, t) {
 		isSystem: n.is_system === !0
 	});
 }
-function er(e, t, n) {
-	let r = n?.trim();
-	return !!(r && r !== "..." && !Rn(e, t));
+function er(e, t, n, r = !1) {
+	let i = n?.trim();
+	return !!((i ? i !== "..." : r) && !Rn(e, t));
 }
 function tr(e, t) {
 	let n = t - 1;
@@ -3631,22 +3631,22 @@ async function rr(e, { sanitizerOptions: t = {}, chatId: n = "", captureRawConte
 		if (c?.is_user === !0 && (g = jn(u, e)), g) continue;
 		let _ = Qn(c);
 		if (!_) continue;
-		let v = Ue(_.rawContent, t), y = yn(u[e], n), b = null;
-		if (!v && _.rawContent.trim() && !Gt(u[e]) && typeof l == "function" && (b = await Gn(_.rawContent), l(Object.freeze({
+		let v = Ue(_.rawContent, t), y = yn(c, n), b = Gt(c), x = null;
+		if (!v && _.rawContent.trim() && !b && typeof l == "function" && (x = await Gn(_.rawContent), l(Object.freeze({
 			messageIndex: e,
 			reason: "emptyAfterSanitizing",
-			rawFingerprint: b,
+			rawFingerprint: x,
 			sanitizerFingerprint: f
-		}))), !v && (!n || y.status === "none") && !((i || a?.has(e)) && Gt(u[e]))) continue;
+		}))), !v && (!n || y.status === "none") && !((i || a?.has(e)) && b)) continue;
 		p += 1;
-		let [x, S] = await Promise.all([b ?? Gn(_.rawContent), Gn(v)]), C = $n(u, e + 1), w = C && er(u, e, _.rawContent) ? Object.freeze({
+		let [S, C] = await Promise.all([x ?? Gn(_.rawContent), Gn(v)]), w = $n(u, e + 1), T = w && er(u, e, _.rawContent, b) ? Object.freeze({
 			kind: "nextUser",
 			messageIndex: e + 1,
-			fingerprint: await Gn(JSON.stringify(C.sentAt ? ["sendDate", C.sentAt] : [
+			fingerprint: await Gn(JSON.stringify(w.sentAt ? ["sendDate", w.sentAt] : [
 				"position",
 				e + 1,
-				C.name,
-				C.isSystem
+				w.name,
+				w.isSystem
 			]))
 		}) : null;
 		if (d.push(Object.freeze({
@@ -3658,12 +3658,12 @@ async function rr(e, { sanitizerOptions: t = {}, chatId: n = "", captureRawConte
 				selectedSwipeIndex: _.selectedSwipeIndex
 			}),
 			...r ? { rawContent: _.rawContent } : {},
-			rawFingerprint: x,
-			canonicalFingerprint: S,
+			rawFingerprint: S,
+			canonicalFingerprint: C,
 			sanitizerFingerprint: f,
 			canonicalContent: v,
-			memoryExcluded: Gt(u[e]),
-			stabilityProof: w
+			memoryExcluded: b,
+			stabilityProof: T
 		})), p % Math.max(1, o) === 0) {
 			let e = globalThis.performance?.now?.() ?? Date.now();
 			h = Math.max(h, e - m), await s(), m = globalThis.performance?.now?.() ?? Date.now();
