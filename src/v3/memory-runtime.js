@@ -40,10 +40,10 @@ import { publicErrorMessage } from '../public-error.js';
 import { annotateQianshiFollowingReviews, compileQianshiDelta, preserveManualQianshiEvents, createQianshiCandidateIndex, effectiveQianshiDelta, hasUnfinishedQianshiHistory, normalizeQianshiEventLinks, pendingQianshiDelta, prepareQianshiCandidates, prepareQianshiRecallCandidates, projectQianshiCandidateSelection, projectQianshiGraph, projectQianshiRecall, publicQianshiSnapshot, qianshiDeletedEvents, QIANSHI_CANDIDATE_CHARACTER_BUDGET, QIANSHI_HISTORY_INPUT_TOKENS, QIANSHI_HISTORY_OUTPUT_TOKENS, qianshiRecallPendingHeader, QIANSHI_RECALL_PENDING_HEADER, QIANSHI_RECALL_PROJECTION_VERSION } from './qianshi-domain.js';
 import { estimateRecallTokens } from './recall-selector.js';
 import { markPreparationFailure, preparationFailureDiagnostic, preparationStepFor, storedPreparationDiagnostic } from './preparation-diagnostic.js';
-import { floorProvenanceForReachable, migrationPartition, partitionScannedCandidates } from './migration-prefix.js';
+import { floorProvenanceForReachable, migrationPartition, partitionScannedCandidates, MIGRATION_ALIAS_KEY } from './migration-prefix.js';
 import { mainlineTimeText } from './time-engine.js';
-import { isMemoryExcludedFloor } from './memory-exclusion.js';
-import { hasStudioFeedbackTail, isStudioPendingOutput, isStudioRewriteEvent, isStudioSavedRewrite,
+import { isMemoryExcludedFloor, isMemoryExcludedMessage } from './memory-exclusion.js';
+import { hasStudioFeedbackTail, isStudioFeedbackMessage, isStudioPendingOutput, isStudioRewriteEvent, isStudioSavedRewrite,
   recordStudioKnotsTiming, studioDefersAutomaticCse, timeStudioKnotsStep } from './studio-message.js';
 
 const EVENTS = Object.freeze(['CHAT_CHANGED', 'CHAT_RENAMED', 'MESSAGE_SENT', 'MESSAGE_RECEIVED', 'MESSAGE_EDITED', 'MESSAGE_DELETED', 'MESSAGE_SWIPED', 'MESSAGE_SWIPE_DELETED']);
@@ -1141,6 +1141,19 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
     }
     return { snapshot, selected };
   }
+  // Only reuse binding inputs within one manual prepare attempt. Stability
+  // proofs are still recomputed by foundation; the bindings don't consume them.
+  function bindingScanInputs(chat, chatId) {
+    return Array.from(chat, (message, index) => {
+      const selected = selectAssistantMessage(message);
+      const marker = selected ? inspectMessageFloorAnchor(message, chatId) : null;
+      return [message, message?.is_user === true && isStudioFeedbackMessage(chat, index),
+        selected?.rawContent, selected?.swipeId, selected?.selectedSwipeIndex,
+        marker?.status, marker?.anchor?.floorId, marker?.anchor?.chatId,
+        isMemoryExcludedMessage(message), message?.extra?.[MIGRATION_ALIAS_KEY]];
+    });
+  }
+
   async function confirmedExtractionCandidates(value, snapshot) {
     const scanned = await scanAssistantCandidates(snapshot.chat, { chatId: value.root.chatId, sanitizerOptions: sanitizerOptions() });
     const candidates = partitionScannedCandidates(value, snapshot.chat, value.root.chatId, scanned).live;
@@ -1155,7 +1168,7 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
   }
   async function anchorExtractionTarget(target) {
     const { snapshot } = assertExtractionTarget(target);
-    const source = await latestReachableForCommit({ epoch, pinnedTarget: true });
+    const source = await latestReachableForCommit({ epoch, pinnedTarget: true }, reachable?.status === 'ready' ? reachable : null);
     assertExtractionTarget(target);
     if (source.root.chatId !== target.chatId) throw errorWith('V3_MEMORY_EXTRACTION_TARGET_CHANGED', '当前聊天已变化，请重新点击本楼的重新提取。');
     const scanned = await scanAssistantCandidates(snapshot.chat, { chatId: target.chatId, sanitizerOptions: sanitizerOptions() });
@@ -2026,7 +2039,7 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
     ? hostAdapter.getUserIdentity()
     : hostAdapter?.snapshot?.().userIdentity ?? null;
   async function extractorDependencySnapshot(value, floorId, { userIdentity, promptGuidance, identityProjectionSnapshot = null,
-    referenceTags = currentReferenceTags(), hostSnapshot = null, onUnavailable = null, extractionTarget = null } = {}) {
+    referenceTags = currentReferenceTags(), hostSnapshot = null, onUnavailable = null, extractionTarget = null, preparedBindings = null } = {}) {
     const frozenReferenceTags = normalizeStoryClockReferenceTags(referenceTags);
     const targetIndex = value?.floors?.findIndex(floor => floor.id === floorId) ?? -1;
     if (targetIndex < 0 || !value?.root || !value?.checkpoint) { onUnavailable?.({ kind: 'snapshotUnavailable' }); return null; }
@@ -2038,7 +2051,7 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
     if (extractionTarget || localReview) {
       if (extractionTarget) assertExtractionTarget(extractionTarget);
       const snapshot = hostSnapshot ?? hostAdapter.snapshot();
-      confirmed = await confirmedExtractionCandidates(value, snapshot);
+      confirmed = preparedBindings ?? await confirmedExtractionCandidates(value, snapshot);
     }
     if (localReview && !confirmed.has(floorId)) { onUnavailable?.({ kind: 'sourceUnavailable' }); return null; }
     let frozenProvenance = null;
@@ -2921,6 +2934,20 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
       prepareStep = 'sourceSelection';
       const hostSnapshot = hostAdapter.snapshot();
       const localReview = foundation.status === 'needsReview' && !extractionTarget;
+      const scanOptionsKey = () => {
+        const options = sanitizerOptions();
+        return JSON.stringify([String(options.keepTags ?? 'content'), String(options.extraTags ?? '')]);
+      };
+      const bindingInputs = extractionTarget ? bindingScanInputs(hostSnapshot.chat, intent.chatId) : null;
+      const bindingOptions = bindingInputs ? scanOptionsKey() : null;
+      const bindingsStillCurrent = () => {
+        if (!bindingInputs) return true;
+        const latest = hostAdapter.snapshot();
+        if (latest.chat !== hostSnapshot.chat || latest.chat.length !== bindingInputs.length
+          || !extractionIntentCurrent(intent) || scanOptionsKey() !== bindingOptions) return false;
+        return bindingScanInputs(latest.chat, intent.chatId).every((row, index) =>
+          row.every((value, field) => value === bindingInputs[index]?.[field]));
+      };
       const confirmed = extractionTarget || localReview ? await confirmedExtractionCandidates(reachable, hostSnapshot) : null;
       const source = reachable ? { ...reachable, ...(confirmed ? { floors: reachable.floors.map(floor => extractionTarget?.floorId === floor.id
         ? { ...floor, hostLocator: extractionTarget.hostLocator }
@@ -2930,7 +2957,8 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
       const inputMemoryMap = currentMemoryMap(inputSource);
       const memoryMap = currentMemoryMap(source);
       const liveFloors = liveFloorsFor(source);
-      const eligibleFloorIds = new Set(liveFloors.filter(item => {
+      const eligibilityFloors = !selectNext && !floorIds?.length && floorId ? liveFloors.filter(item => item.id === floorId) : liveFloors;
+      const eligibleFloorIds = new Set(eligibilityFloors.filter(item => {
         if (localReview && !confirmed.has(item.id)) return false;
         const selected = rawSelectionFromSnapshot(hostSnapshot, item);
         return !selected || sanitizeMemoryContent(selected.rawContent, sanitizerOptions()).trim();
@@ -3049,8 +3077,10 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
       const processingPromptSnapshot = typeof processingPrompt === 'function' ? processingPrompt() : processingPrompt;
       const verifiedUserIdentity = currentUserIdentity();
       prepareStep = 'dependencySnapshot';
+      if (!bindingsStillCurrent()) continue;
       const dependencySnapshot = await extractorDependencySnapshot(source, floor.id, { userIdentity: verifiedUserIdentity,
-        promptGuidance: promptGuidanceSnapshot, identityProjectionSnapshot, referenceTags: referenceTagsSnapshot, hostSnapshot, extractionTarget });
+        promptGuidance: promptGuidanceSnapshot, identityProjectionSnapshot, referenceTags: referenceTagsSnapshot, hostSnapshot, extractionTarget,
+        preparedBindings: extractionTarget ? confirmed : null });
       if (typeof store.readRoot === 'function') {
         prepareStep = 'rootCheck';
         const rootResult = await store.readRoot();
@@ -3064,6 +3094,7 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
           continue;
         }
       }
+      if (!bindingsStillCurrent()) continue;
       const liveSelectionsCurrent = sourceFloors.every(entry => currentRawSelection(hostAdapter, entry.floor)?.rawContent === entry.selected.rawContent);
       if (!extractionIntentCurrent(intent) || JSON.stringify(userIdentity ?? null) !== JSON.stringify(verifiedUserIdentity ?? null)
         || !liveSelectionsCurrent || !dependencySnapshot) {
@@ -3122,6 +3153,7 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
       fromAssistantSeq: source.floors.find(item => item.id === prepared.sourceFloorIds[0])?.assistantSeq,
       toAssistantSeq: floor.assistantSeq, lastAttemptError: null } };
     const releaseConfirmation = foundationRuntime.holdExtractionConfirmation?.(floor.id, runId) ?? null;
+    if (manualWork?.phase === 'checkingFloor') manualWork.phase = 'extracting';
     active = operation; handedToExtractor = true; notify();
     let result = null;
     let summaryCommitted = false;
@@ -3163,7 +3195,14 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
         operation.phase = 'analyzingCse';
         if (manualWork) manualWork.phase = 'analyzingCse';
         notify();
+        const beforeCse = reachable;
         await cseRuntime.analyzeFloor(floor.id);
+        // The post-summary coverage predates this CSE commit. Settle it
+        // before unlocking the manual action so the panel doesn't offer a rerun.
+        if (manualWork && workRun === manualWork && reachable !== beforeCse
+          && reachable === lastCseCommit && epoch === operation.epoch) {
+          await refreshCoverage(operation.epoch);
+        }
       }
     } catch (error) {
       if (extractionTarget) {
@@ -3430,7 +3469,7 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
     try { extractionTarget = options.extractionTarget ?? (typeof persistAnchors === 'function' && memorySourceFloorIds(currentMemoryMap(reachable).get(floorId)).length <= 1
       ? captureExtractionTarget(floorId) : null); }
     catch (error) { return Promise.reject(error); }
-    return runManualWork('extracting', async manualWork => {
+    return runManualWork(extractionTarget ? 'checkingFloor' : 'extracting', async manualWork => {
       if (extractionTarget) {
         const anchored = await anchorExtractionTarget(extractionTarget);
         floorId = anchored.floorId;

@@ -19918,3 +19918,43 @@ test('清理后补齐已登记的待补楼仍可由新证据再收录同一地�
  assert.equal(h.runtime.getQianchuangSnapshot().places.some(place=>place.displayName==='临时车厢1'),false);
  await h.runtime.extractFloor(floor.floorId,{analyzeState:false});assert.ok(h.runtime.getQianchuangSnapshot().places.some(place=>place.displayName==='临时车厢1'));
 });
+
+test('manual single-floor summary and state commit settle coverage before releasing the action', async () => {
+  const h = harness({ initialChat: [user('开始'), assistant('佩戴新称呼。'), user('下一条')] });
+  await h.runtime.start();
+  const { floorId } = h.runtime.getState().floors[0];
+  await h.runtime.extractFloor(floorId);
+  const state = h.runtime.getState();
+  assert.equal(state.rememberedCount, 1);
+  assert.equal(state.csePendingCount, 0);
+  assert.equal(state.cseFailedCount, 0);
+  assert.equal(state.rebuildStatus, 'caughtUp');
+  assert.equal(state.rebuildHasActionableWork, false);
+  assert.equal(h.calls.length, 2);
+});
+
+test('manual edited floor with missing anchor keeps other summaries and reports coverage caught up', async () => {
+  let h;
+  let saveCount = 0;
+  h = harness({ modernAnchors: true, initialChat: [user('开始'), assistant('称呼改前'), user('下一条')],
+    persistAnchors: options => persistMessageFloorAnchors({ ...options, fetchImpl: async () => ({ ok: true,
+      json: async () => [{ chat_metadata: h.context.chatMetadata }, ...structuredClone(h.context.chat)] }) }),
+  });
+  h.context.saveChat = async () => { saveCount += 1; return true; };
+  await h.runtime.start();
+  const { floorId } = h.runtime.getState().floors[0];
+  const edited = h.context.chat[1];
+  edited.mes = '称呼改后';
+  edited.swipes = [edited.mes];
+  delete edited.extra?.qianqianjie_floor;
+  await h.runtime.refreshStatus();
+  const phases = new Set();
+  const unsubscribe = h.runtime.subscribe(state => phases.add(state.activeMemoryWork?.phase));
+  try { await h.runtime.extractFloor(floorId); } finally { unsubscribe(); }
+  assert.ok(phases.has('checkingFloor') && phases.has('extracting') && phases.has('analyzingCse'));
+  assert.ok(saveCount >= 1);
+  assert.equal(JSON.parse(h.calls[0].taskMessages[0].content).payload.canonicalContent, '称呼改后');
+  assert.equal(h.runtime.getState().rebuildStatus, 'caughtUp');
+  assert.equal(h.runtime.getState().rebuildHasActionableWork, false);
+  assert.equal(h.calls.length, 2);
+});
