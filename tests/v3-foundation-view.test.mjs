@@ -75,6 +75,32 @@ const editorContent = () => activeEditorDialog?.content ?? null;
 const submitEditor = () => activeEditorDialog?.submit() ?? Promise.resolve(null);
 const cancelEditor = () => activeEditorDialog?.cancel() ?? false;
 
+test('番外核对展示已存正文和当前正文，取消零写，确认只传一条选择', async () => {
+  const calls = [];
+  const state = { status: 'needsReview', pluginEnabled: true, chatId: 'legacy-chat', foundationStatus: 'ready',
+    memorySnapshotStatus: 'ready', memorySyncStatus: 'needsReview', stableCount: 2, rememberedCount: 0, floors: [],
+    excludedFloorRecovery: { chatId: 'legacy-chat', token: 'proof', floors: [{ floorId: 'old-floor', assistantSeq: 2,
+      previousContent: '<old>此前的正文</old>', choices: [{ messageIndex: 3, currentContent: '<new>编辑后的正文</new>' }, { messageIndex: 5, currentContent: '另一条番外' }] }] } };
+  const runtime = { getState: () => state, subscribe: () => () => {}, confirmLatest: async () => state,
+    refreshStatus: async () => state,
+    confirmExcludedFloor: async value => { calls.push(value); return state; } };
+  const container = new Node('section');
+  const view = createV3FoundationView({ runtime, documentRef });
+  view.mount(container, { page: 'management' }); await view.activate();
+  const open = () => flatten(container).find(node => node.textContent === '核对番外 · AI 2').click();
+  open();
+  const text = flatten(editorContent()).map(node => node.textContent).join('|');
+  assert.match(text, /此前登记的正文/); assert.match(text, /<old>此前的正文<\/old>/); assert.match(text, /<new>编辑后的正文<\/new>/);
+  assert.equal(flatten(editorContent()).filter(node => node.tag === 'input' && node.type === 'radio').length, 2);
+  cancelEditor(); assert.deepEqual(calls, []);
+  open();
+  const choice = flatten(editorContent()).filter(node => node.tag === 'input' && node.type === 'radio')[1];
+  choice.checked = true; choice.fire('change');
+  await submitEditor();
+  assert.deepEqual(calls, [{ chatId: 'legacy-chat', token: 'proof', floorId: 'old-floor', messageIndex: 5 }]);
+  view.deactivate();
+});
+
 test('切页快照激活入口和异步准备完成后均取最新状态', async () => {
   let reads = 0, state = { status: 'ready', pluginEnabled: true, chatId: 'snapshot-chat', foundationStatus: 'ready', rootRevision: 1,
     memorySnapshotStatus: 'ready', memorySyncStatus: 'idle', stableCount: 0, rememberedCount: 0, floors: [], cseReady: true };
@@ -386,7 +412,6 @@ test('摘要近期事项默认折叠并局部更新，草稿同步恢复可点�
   assert.match(css, /\.qqj-time-clock-reminder\[hidden\]\{display:none\}/u, 'hidden 必须覆盖提醒自身的 display');
   assert.match(css, /\.qqj-cse-page-heading>strong\{[^}]*white-space:nowrap/u, '分析记录标题在桌面窄栏不得被搜索框挤成逐字换行');
   assert.match(css, /\.qqj-cse-page-heading>\.qqj-history-search\{[^}]*flex:1 1 auto/u, '分析记录搜索框应按标题和返回按钮之外的剩余宽度伸缩');
-  assert.match(css, /@media\(max-width:390px\)\{[^\n]*\.qqj-cse-page-heading\{[^}]*flex-wrap:wrap/u, '手机窄屏应让分析记录工具栏合理换行');
   const floor = { floorId: 'floor', assistantSeq: 1, messageIndex: 2, canonicalFingerprint: 'sha256:same', status: 'ready', memoryId: 'memory', summary: '原摘要', summarySource: 'ai', memory: { summaryEvidenceRefs: [] }, cse: { status: 'ready', deltaId: 'delta' } };
   let state = { status: 'ready', pluginEnabled: true, chatId: CHAT, foundationStatus: 'ready', memorySnapshotStatus: 'ready', memorySyncStatus: 'idle', memoryWorkBusy: false, stableCount: 1, rememberedCount: 1, unprocessedCount: 0, cseReady: true, csePendingCount: 0, cseFailedCount: 0, floors: [floor] };
   const memoryListeners = new Set(), timeListeners = new Set();

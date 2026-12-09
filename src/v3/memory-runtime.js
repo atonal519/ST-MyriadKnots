@@ -1093,7 +1093,10 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
     try { browserFailureStorage?.removeItem?.(floorFailureStorageKey(targetChatId)); } catch { /* optional browser failure hints */ }
   };
   const liveFloorsFor = (value, partition = migrationPartition(value)) => {
-    return partition.liveFloors.filter(floor => !isMemoryExcludedFloor(floor, null, value?.checkpoint, {
+    const foundation = foundationRuntime.getState();
+    const pendingIndex = foundation.chatId === value?.root?.chatId ? foundation.pending?.messageIndex : null;
+    const saved = Number.isSafeInteger(pendingIndex) ? currentMemoryMap(value) : null;
+    return partition.liveFloors.filter(floor => !(floor.hostLocator.messageIndex === pendingIndex && !saved?.has(floor.id)) && !isMemoryExcludedFloor(floor, null, value?.checkpoint, {
       frozen: partition.isFrozenFloor(floor.id),
     }));
   };
@@ -1474,19 +1477,20 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
     const floorById = new Map((reachable?.floors ?? []).map(floor => [floor.id, floor]));
     const unconfirmedFloorIds = new Set(coverage.unmatchedFloorIds ?? []);
     const partition = migrationPartition(reachable), liveFloors = liveFloorsFor(reachable, partition);
+    const liveFloorIds = new Set(liveFloors.map(floor => floor.id));
     const inheritedSourcesByFloorId = new Map((reachable?.migrationDescriptor?.summarySources ?? [])
       .filter(item => partition.isFrozenFloor(item.sourceFloorId)).map(item => [item.targetFloorId, item]));
     const migrationAliases = reachable?.migrationDescriptor
       ? Object.freeze(reachable.migrationDescriptor.carriedAliases.map(alias => Object.freeze({ aliasId: alias.aliasId, floorId: alias.floorId, targetMessageIndex: alias.targetMessageIndex })))
       : null;
     const floors = (reachable?.floors ?? [])
+      .filter(floor => partition.isFrozenFloor(floor.id) || liveFloorIds.has(floor.id) || isMemoryExcludedFloor(floor, null, reachable?.checkpoint))
       .filter(floor => !coverageMap.has(floor.id) || coverageMap.get(floor.id)?.floorId === floor.id)
       .map(floor => floorState(floor, memoryMap, provenance, floorById, inheritedSourcesByFloorId, partition, unconfirmedFloorIds));
     const stableCount = liveFloors.length;
     const rememberedCount = liveFloors.filter(floor => coverageMap.has(floor.id)).length;
     const savedCseFailures = failureScopeMatches(reachable?.root) ? failureScope.cseFailures : {};
     const visibleFloorIds = new Set(floors.filter(item => item.memoryExcluded !== true).map(item => item.floorId));
-    const liveFloorIds = new Set(liveFloors.map(floor => floor.id));
     const cseFloors = (rawCse.cseFloors ?? []).filter(item => visibleFloorIds.has(item.floorId)).map(item => {
       const savedFailure = savedCseFailures[item.floorId] ?? null;
       const frozen = !liveFloorIds.has(item.floorId);
@@ -1529,7 +1533,7 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
     const rawCse = cseSnapshot ?? cseRuntime.getState();
     // 只复用图与楼层状态的派生。工作信息、请求耗时和设置在下面逐次读取。
     const inputs = [reachable, identityProjection, timeFallbackByFloor, failureScope, lastFailure, coverage,
-      active?.floorId, active?.phase, rawCse.cseFloors, rawCse.lastCseError];
+      active?.floorId, active?.phase, rawCse.cseFloors, rawCse.lastCseError, foundation.pending?.messageIndex];
     if (!stateProjectionCache || inputs.some((value, index) => value !== stateProjectionCache.inputs[index])) {
       stateProjectionCache = { inputs, value: projectStateFloors(rawCse) };
     }
@@ -1783,7 +1787,11 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
       if (!reachable) memorySnapshotStatus = 'syncing';
     }
     const foundationRead = recoveryRequested
-      ? foundationRuntime.recoverOrphanTailAnchor(recoveryTarget)
+      ? (async () => {
+        const excluded = stillCurrent() ? await foundationRuntime.recoverExcludedFloors?.(null, recoveryTarget) : null;
+        if (excluded?.excludedFloorRecovery) return excluded;
+        return foundationRuntime.recoverOrphanTailAnchor(recoveryTarget);
+      })()
       : !recoverTailDeletion && reconcileFoundation && typeof foundationRuntime.refreshStatus === 'function'
       ? foundationRuntime.refreshStatus('manualRefresh', { verifyRoot: true })
       : typeof foundationRuntime.inspect === 'function'
@@ -1806,7 +1814,7 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
       foundation = await foundationRuntime.recoverOrphanTailAnchor(recoveryTarget);
     }
     let tailRecovered = false;
-    if (recoverTailDeletion && foundation.status === 'needsReview' && typeof foundationRuntime.recoverTailDeletion === 'function') {
+    if (recoverTailDeletion && foundation.status === 'needsReview' && !foundation.excludedFloorRecovery && !foundation.lastError && typeof foundationRuntime.recoverTailDeletion === 'function') {
       const beforeRecovery = foundation;
       foundation = await foundationRuntime.recoverTailDeletion();
       tailRecovered = beforeRecovery.status === 'needsReview' && foundation.status === 'ready';
@@ -1970,6 +1978,18 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
     if (settlement) await settlement;
     if (requestedEpoch !== epoch || requestedChatId !== currentHostChatId()) return getState();
     return startHistoricalRebuild();
+  }
+
+  async function confirmExcludedFloor(selection) {
+    const requestedEpoch = epoch, requestedChatId = currentHostChatId();
+    if (selection?.chatId !== requestedChatId) throw errorWith('V3_MEMORY_STALE', '聊天已切换，请在原聊天重新核对。');
+    await foundationRuntime.recoverExcludedFloors?.(selection);
+    if (requestedEpoch !== epoch || requestedChatId !== currentHostChatId()) return getState();
+    const foundation = foundationRuntime.getState();
+    const source = foundationRuntime.getReachable?.();
+    await load(epoch, source, { readOnlyReview: foundation.status === 'needsReview' });
+    if (foundation.lastError) throw errorWith('V3_EXCLUDED_FLOOR_RECOVERY_FAILED', foundation.lastError);
+    return notify();
   }
   async function persistRecords(records, signal, { concurrency = PREPARED_WRITE_CONCURRENCY, targetStore = store, capturedLibraryPlaceIds = null } = {}) {
     let cursor = 0;
@@ -6417,7 +6437,7 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
     return task;
   }
 
-  return Object.freeze({ subscribeActivity: activity.subscribeActivity, bind, start, setEnabled, refreshAutomation, startHistoricalRebuild, resetLiveMigrationMemoriesForRebuild, pauseHistoricalRebuild, retryAutomation, rebuildCse, resumeCseRebuild, pauseCseRebuild, invalidate, refreshStatus, prepareCurrent, confirmLatest, confirmConsecutiveAssistants, setMemoryExcluded, extractNext, captureExtractionTarget, extractFloor, analyzeNextState, retryStateAnalysis, correctSubjectState, editSummary, editMemory, restoreAi, markError, copySafeDiagnostic, copyFullDiagnostic, shouldBlockMainGeneration, allowsRealtimeTailFromEmpty, setIdentityProjection, captureBusinessIdentity: captureTargetIdentity,
+  return Object.freeze({ subscribeActivity: activity.subscribeActivity, bind, start, setEnabled, refreshAutomation, startHistoricalRebuild, resetLiveMigrationMemoriesForRebuild, pauseHistoricalRebuild, retryAutomation, rebuildCse, resumeCseRebuild, pauseCseRebuild, invalidate, refreshStatus, prepareCurrent, confirmLatest, confirmConsecutiveAssistants, confirmExcludedFloor, setMemoryExcluded, extractNext, captureExtractionTarget, extractFloor, analyzeNextState, retryStateAnalysis, correctSubjectState, editSummary, editMemory, restoreAi, markError, copySafeDiagnostic, copyFullDiagnostic, shouldBlockMainGeneration, allowsRealtimeTailFromEmpty, setIdentityProjection, captureBusinessIdentity: captureTargetIdentity,
     getCurrentSubjectStates: entityIds => cseRuntime.getCurrentSubjectStates(entityIds),
     getQianchuangSnapshot, getPlaceEditContext, savePlace, attachPlaceChildren, createPlace, organizePlaces, deletePlace: (entityId, context) => savePlace(entityId, {}, context, { remove: true }),
     getQianshiSnapshot: () => structuredClone(qianshiSnapshot()), getQianshiStatus: qianshiStatus,
