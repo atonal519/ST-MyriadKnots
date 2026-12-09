@@ -156,7 +156,7 @@ test('已读manifest只服务索引读取，查询回执仍独立保留', async 
   assert.equal(h.index.getState().query, receipt, '单manifest读取不改写已完成的查询回执');
 });
 
-test('显式目标索引状态只读取当前manifest并按真实chunkCount返回', async () => {
+test('无目录能力时只读当前manifest，缺少正式索引保持未核实状态', async () => {
   const chatId = 'direct-count-chat', narrativeGeneration = 'generation-current';
   const route = { ...config }, records = new Map(), gets = [], sourceCalls = [], embeds = [], puts = [];
   let enabled = true, identityReads = 0, readFailure = null;
@@ -167,7 +167,7 @@ test('显式目标索引状态只读取当前manifest并按真实chunkCount返�
     sourceProvider: async () => { sourceCalls.push(true); throw new Error('readIndexStatus must not project source'); },
     identityProvider: () => { identityReads += 1; throw new Error('readIndexStatus must not read session identity'); }, isEnabled: () => enabled,
   });
-  assert.deepEqual(await index.readIndexStatus({ chatId, narrativeGeneration }), { status: 'ready', chunkCount: 0 });
+  assert.deepEqual(await index.readIndexStatus({ chatId, narrativeGeneration }), { status: 'unverified' });
   assert.deepEqual(gets, [{ collection: `chat-${chatId}`, id: VECTOR_INDEX_ID }]);
   assert.equal(identityReads, 0); assert.equal(sourceCalls.length, 0); assert.equal(embeds.length, 0); assert.equal(puts.length, 0);
 
@@ -175,15 +175,15 @@ test('显式目标索引状态只读取当前manifest并按真实chunkCount返�
   const manifest = count => ({ recordId: VECTOR_INDEX_ID, revision: 1, data: { schemaVersion: 1, recordType: 'vectorCache', chatId,
     narrativeGeneration, modelKey, dimensions: 2, shardIds: [], chunkCount: count } });
   records.set(VECTOR_INDEX_ID, manifest(0));
-  assert.deepEqual(await index.readIndexStatus({ chatId, narrativeGeneration }), { status: 'ready', chunkCount: 0 }, '合法空manifest仍是0');
+  assert.deepEqual(await index.readIndexStatus({ chatId, narrativeGeneration }), { status: 'unverified' }, '空manifest不能证明没有已保存分片');
   records.set(VECTOR_INDEX_ID, manifest(7));
   assert.deepEqual(await index.readIndexStatus({ chatId, narrativeGeneration }), { status: 'ready', chunkCount: 7 });
   records.set(VECTOR_INDEX_ID, { ...manifest(7), data: { ...manifest(7).data, chatId: 'other-chat' } });
   await assert.rejects(index.readIndexStatus({ chatId, narrativeGeneration }), { code: 'VECTOR_CACHE_OWNER_MISMATCH' }, 'manifest归属冲突不能误报为零');
   records.set(VECTOR_INDEX_ID, manifest(7));
-  assert.deepEqual(await index.readIndexStatus({ chatId, narrativeGeneration: 'old-generation' }), { status: 'ready', chunkCount: 0 }, '旧代际索引不计入当前聊天');
+  assert.deepEqual(await index.readIndexStatus({ chatId, narrativeGeneration: 'old-generation' }), { status: 'unverified' }, '旧代际索引不能证明当前聊天没有断点');
   route.model = 'changed-model';
-  assert.deepEqual(await index.readIndexStatus({ chatId, narrativeGeneration }), { status: 'ready', chunkCount: 0 }, '旧配置索引不计入当前聊天');
+  assert.deepEqual(await index.readIndexStatus({ chatId, narrativeGeneration }), { status: 'unverified' }, '旧配置索引不能证明新模型没有断点');
   records.set(VECTOR_INDEX_ID, { recordId: VECTOR_INDEX_ID, revision: 2, data: { schemaVersion: 1, recordType: 'unexpected' } });
   await assert.rejects(index.readIndexStatus({ chatId, narrativeGeneration }), { code: 'VECTOR_CACHE_INVALID' }, '损坏manifest不得伪报为0');
   readFailure = Object.assign(new Error('backend failure'), { code: 'BACKEND_UNAVAILABLE' });
@@ -978,7 +978,7 @@ test('保存阶段取消遵循后端 AbortSignal；不提交 manifest，也不�
     identityProvider: () => ({ chatId: source.chatId }), sourceProvider: async () => source,
   });
   const build = index.build(); await started;
-  index.abortAll();
+  index.abortAll({ userInitiated: true });
   await assert.rejects(build, { code: 'VECTOR_ABORTED' });
   assert.equal(index.getState().status, 'idle');
   assert.equal(index.getState().error, '索引建立已取消。');
@@ -1377,7 +1377,7 @@ test('手动建索引：缓存不复制正文/Key；一次批量 API，查询验
   const index = createVectorIndex({ client: h.client, api, configProvider: () => config, identityProvider: () => ({ chatId: 'chat' }), sourceProvider: async () => source });
   await index.query({ source, queryContext: { text: '苹果配方' } });
   const missingQueryReceipt = index.getState().query;
-  assert.equal((await index.readIndexStatus({ chatId: source.chatId, narrativeGeneration: source.narrativeGeneration })).chunkCount, 0);
+  assert.equal((await index.readIndexStatus({ chatId: source.chatId, narrativeGeneration: source.narrativeGeneration })).status, 'unverified');
   await index.build(); assert.equal(calls, 1);
   assert.equal(index.getState().query, missingQueryReceipt, 'build成功隐藏提示不依赖改写旧查询回执');
   assert.ok((await index.readIndexStatus({ chatId: source.chatId, narrativeGeneration: source.narrativeGeneration })).chunkCount > 0, '正式build后manifest反映实际片段数');
@@ -2762,4 +2762,27 @@ test('TT取消代理授权的索引失败保留提示，召回沿既有硬错误
   assert.equal(result.diagnostic.request.httpStatus, 500); assert.equal(requests, before + 1);
   await h.index.query({ source, queryContext: { text: '苹果' }, signal });
   assert.equal(requests, before + 1, '同轮终态沿既有规则不重复请求');
+});
+
+test('管理状态沿正式sourceProvider薄读当前原文，目录与建立时见证确定一致', async () => {
+  const reachable = await vectorReachableFixture(), records = new Map(), gets = [], stages = [];
+  let rootReads = 0, reachableReads = 0, embeds = 0;
+  const store = { readRoot: async () => { rootReads++; return { status: 'ready', data: reachable.root, revision: reachable.rootRevision }; },
+    readReachable: async () => { reachableReads++; throw new Error('已验证图应直接复用'); } };
+  const sourceProvider = task => {
+    stages.push(task.stage);
+    assert.equal(task.targetIdentity.chatId, reachable.root.chatId);
+    return readVectorSource({ store, targetIdentity: task.targetIdentity, getReachable: () => reachable });
+  };
+  const client = { get: async (_collection, id) => { gets.push(id); if (!records.has(id)) throw Object.assign(new Error('missing'), { status: 404 }); return structuredClone(records.get(id)); },
+    put: async (_collection, id, data, revision) => { const record = { revision: revision + 1, data: structuredClone(data) }; records.set(id, record); return record; },
+    listRecordIds: async () => [...records.keys()] };
+  const make = () => createVectorIndex({ client, configProvider: () => config, identityProvider: () => ({ chatId: reachable.root.chatId }), sourceProvider,
+    api: { embed: async (_config, texts) => { embeds++; return vectors(texts); } } });
+  const built = await make().build(); records.delete(VECTOR_INDEX_ID); gets.length = 0;
+  const status = await make().readIndexStatus({ chatId: reachable.root.chatId, narrativeGeneration: reachable.root.narrativeGeneration });
+  assert.deepEqual(status, { status: 'partial', chunkCount: built.chunkCount, totalChunks: built.chunkCount });
+  assert.deepEqual(stages, ['source', 'verification', 'status']);
+  assert.equal(rootReads, 3); assert.equal(reachableReads, 0); assert.equal(embeds, 1);
+  assert.deepEqual(gets, [VECTOR_INDEX_ID], '只读管理无需读取已保存向量');
 });

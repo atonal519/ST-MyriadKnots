@@ -298,7 +298,7 @@ test('真实面板入口按千人/千结/千事/千窗/双丝网/设置映射视
   const initialManagementMount = findManagementMount();
   const indexLink = findIndexLink();
   assert.ok(indexLink); assert.equal(indexLink.hidden, false, '直接打开设置记忆管理后按当前manifest显示零索引文字链接');
-  assert.match(indexLink.textContent, /还没有向量索引/u);
+  assert.match(indexLink.textContent, /索引尚未就绪，去建立或继续/u);
   assert.equal(flatten(view).some(node => node.className.includes('qqj-vector-index-hint')), false, '千结内容页不再显示独立索引提示');
   assert.equal(foundationRefreshes, 1, '只有当前设置管理页读取一次当前状态');
   assert.equal(indexManifestReads, 1); assert.equal(indexShardReads, 0); assert.equal(identityReads, 0);
@@ -330,8 +330,8 @@ test('真实面板入口按千人/千结/千事/千窗/双丝网/设置映射视
   assert.ok(copyStatus, '设置页保留记忆页状态诊断入口');
   copyStatus.fire('click'); await waitFor(() => clipboardWrites.length > 0, '状态诊断复制未完成');
   const copiedStatus = JSON.parse(clipboardWrites.at(-1));
-  assert.equal(copiedStatus.vector.indexCheckStatus, 'ready');
-  assert.equal(copiedStatus.vector.indexChunkCount, 0);
+  assert.equal(copiedStatus.vector.indexCheckStatus, 'unverified');
+  assert.equal(copiedStatus.vector.indexChunkCount, null);
   assert.equal(copiedStatus.vector.indexChatMatchesMemory, true);
   assert.equal(JSON.stringify(copiedStatus).includes('aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'), false, '诊断说明是否匹配，不暴露聊天编号');
   clipboardWrites.length = 0;

@@ -418,7 +418,7 @@ export function createFoundationStore({ client, contextProvider, isEnabled = tru
       return read(current, key, validatorFor(recordType));
     }, identityOverride);
   }
-  function putRecord(record, { signal } = {}, identityOverride = null) {
+  function putRecord(record, { signal, reuseLibraryPlace = false } = {}, identityOverride = null) {
     return execute(async (current, operation) => {
       const validator = validatorFor(record?.recordType);
       const safe = validator(record, { expectedChatId: current.chatId });
@@ -435,7 +435,13 @@ export function createFoundationStore({ client, contextProvider, isEnabled = tru
       } catch (error) {
         if (error?.status !== 409) throw error;
         const winner = await read(current, key, validator);
-        if (winner.status === 'ready' && sameFoundationRecordContent(winner.data, safe)) {
+        // Library identities project only the two floor bounds away. Validate the
+        // backend original before comparing, and keep that original in storage/cache.
+        const sameLibraryPlace = reuseLibraryPlace === true && safe.recordType === 'entity'
+          && safe.entityType === 'place' && safe.firstSeenFloorId === null && safe.lastSeenFloorId === null
+          && winner.status === 'ready' && winner.data.id === safe.id
+          && sameFoundationRecordContent({ ...winner.data, firstSeenFloorId: null, lastSeenFloorId: null }, safe);
+        if (winner.status === 'ready' && (sameFoundationRecordContent(winner.data, safe) || sameLibraryPlace)) {
           stageCoreRecord(current, key, safe.recordType, winner.rawEnvelope, operation.cacheScope);
           return { ...winner, status: 'reused', recordId: key };
         }
@@ -526,7 +532,7 @@ export function createFoundationStore({ client, contextProvider, isEnabled = tru
       }
     }, identityOverride);
   }
-  async function validateCommitGraph(current, root) {
+  async function validateCommitGraph(current, root, operation, onProgress) {
     if (!root.headCheckpointId) fail('V3_STORE_CHECKPOINT_MISSING');
     let migrationDescriptorResult = null;
     if (root.migrationDescriptorId) {
@@ -557,7 +563,19 @@ export function createFoundationStore({ client, contextProvider, isEnabled = tru
     const indexKeys = Object.values(root.indexManifest).flat();
     const settledGroups = await Promise.allSettled([
       readGroup(checkpoint.producedRefs.floors, id => readConfirmed(current, `${RECORD_PREFIX.floor}${id}`, validateFoundationFloor)),
-      readGroup(indexKeys, key => read(current, key, validateFoundationIndex)),
+      (async () => {
+        if (indexKeys.length) onProgress?.({ phase: 'checkingIndexes' });
+        try {
+          return await (indexKeys.length > 1
+            ? readManyBatched(operation, indexKeys, 'index', current, (key, item) => read(current, key, validateFoundationIndex, 'missing', null, item, operation))
+            : readGroup(indexKeys, key => read(current, key, validateFoundationIndex, 'missing', null, null, operation)));
+        } catch (error) {
+          if (error?.code === 'BACKEND_TIMEOUT' || error?.name === 'TimeoutError') {
+            throw Object.assign(new Error('核对楼层索引超时，请稍后重试。'), { code: 'V3_COMMIT_INDEX_TIMEOUT', cause: error });
+          }
+          throw error;
+        }
+      })(),
       read(current, `${RECORD_PREFIX.run}${checkpoint.runId}`, validateFoundationRun),
       readGroup(checkpoint.producedRefs.floorMemories, id => readConfirmed(current, `${RECORD_PREFIX.floorMemory}${id}`, validateFloorMemory)),
       readGroup(checkpoint.producedRefs.entities, id => readConfirmed(current, `${RECORD_PREFIX.entity}${id}`, validateEntityRecord)),
@@ -603,16 +621,25 @@ export function createFoundationStore({ client, contextProvider, isEnabled = tru
       migrationDescriptor: migrationDescriptorResult?.data ?? null,
     };
   }
-  function commitRoot(root, expectedRevision, { signal, awaitCoreCachePublish = false } = {}, identityOverride = null) {
+  function commitRoot(root, expectedRevision, { signal, awaitCoreCachePublish = false, onProgress = null } = {}, identityOverride = null) {
     return execute(async (current, operation) => {
       const safe = validateFoundationRoot(root, { expectedChatId: current.chatId });
       if (!Number.isSafeInteger(expectedRevision) || expectedRevision < 0) fail('V3_STORE_REVISION_INVALID');
       // 根入口提交前先读取并校验图记录，再执行根 CAS；两步没有跨记录事务，后端须保证这段期间图记录不可改写。
       let validatedGraph;
-      try { validatedGraph = await validateCommitGraph(current, safe); }
+      try { validatedGraph = await validateCommitGraph(current, safe, operation, onProgress); }
       catch (error) { clearStagedIdentity(current); throw error; }
       try {
-        const envelope = await client.put(collection(current), V3_ROOT_RECORD_ID, safe, expectedRevision, { signal });
+        onProgress?.({ phase: 'committing' });
+        let envelope;
+        try { envelope = await client.put(collection(current), V3_ROOT_RECORD_ID, safe, expectedRevision, { signal }); }
+        catch (error) {
+          if (error?.status === 409 || !(error?.code === 'BACKEND_TIMEOUT' || error?.code === 'BACKEND_NETWORK' || ['TimeoutError', 'TypeError'].includes(error?.name))) throw error;
+          let confirmed = null;
+          try { confirmed = await client.get(collection(current), V3_ROOT_RECORD_ID, { signal }); } catch { /* keep the original write failure */ }
+          if (!confirmed || confirmed.revision !== expectedRevision + 1 || !sameJson(confirmed.data, safe)) throw error;
+          envelope = confirmed;
+        }
         const saved = validateEnvelope(envelope, validateFoundationRoot, current.chatId);
         if (!sameJson(saved.data, safe)) fail('V3_STORE_RESPONSE_MISMATCH');
         const reachable = await annotateQianshiFollowingReviews(buildReachableResult({

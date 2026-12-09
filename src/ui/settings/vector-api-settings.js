@@ -63,10 +63,17 @@ export function createVectorApiSettings({ settings, vectorApi, vectorIndex, docu
     build.disabled = !enabled.checked || busy || !vectorIndex;
     test.disabled = !enabled.checked || testing || !vectorApi;
     cancel.hidden = !busy;
-    progress.textContent = busy ? state.total > 0 ? `${state.background ? '后台补齐' : '建立中'} ${state.completed}/${state.total}` : state.background ? '正在读取已建索引…' : '正在读取原文…'
-      : state?.error ? state.error
-      : state?.status === 'ready' ? state.total > 0 ? `已索引 ${state.total} 个片段` : '当前没有可索引的原文。'
+    const diagnostic = state?.buildDiagnostic;
+    const counts = diagnostic && Number.isSafeInteger(diagnostic.reusedChunks) && Number.isSafeInteger(diagnostic.newChunks)
+      ? ` · 本轮复用 ${diagnostic.reusedChunks} · 新算 ${diagnostic.newChunks}` : '';
+    const saved = state?.total > 0 && diagnostic?.errorCode !== 'VECTOR_SOURCE_CHANGED' ? `本轮已核对 ${state.completed}/${state.total} 段，可继续` : '';
+    progress.textContent = busy ? state.total > 0
+      ? `${state.background ? '后台补齐，已核对' : counts ? '正在核对并续建' : '建立中'} ${state.completed}/${state.total}${counts}`
+      : state.background ? '正在读取已建索引…' : '正在读取原文…'
+      : state?.error ? `${diagnostic?.status === 'cancelled' ? '已取消。' : state.error}${saved ? ` ${saved}` : ''}${counts}`
+      : state?.status === 'ready' ? `${state.total > 0 ? `已索引 ${state.total} 个片段` : '当前没有可索引的原文。'}${counts}`
       : '';
+
     progress.className = `settings-result qqj-vector-progress${state?.error ? ' error' : state?.status === 'ready' && !busy ? ' success' : ''}`;
     progress.hidden = !progress.textContent;
   }

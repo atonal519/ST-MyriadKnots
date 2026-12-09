@@ -1,3 +1,4 @@
+import { recordPersistenceDiagnostic } from './v3/safe-metadata.js';
 import { safePrefixDifference } from './v3/memory-prefix-diagnostic.js';
 import { storedPreparationDiagnostic } from './v3/preparation-diagnostic.js';
 import { REQUEST_CONNECTION_FIELDS, REQUEST_SIZE_FIELDS, requestProtocol } from './v3/recall-request-diagnostic.js';
@@ -162,7 +163,7 @@ function selector(value) {
 }
 
 const memoryPhase = value => choose(value, ['preparing', 'requesting', 'request', 'fetch', 'responseBody', 'sseBody', 'read', 'load', 'foundation', 'normalize', 'validating', 'saving', 'committing', 'stale', 'anchor', 'extracting', 'reconciling', 'baseline', 'analyzing', 'correcting', 'analyzingCse', 'syncing', 'retryableError', 'failed', 'completed', 'cancelled']);
-const memoryError = value => value ? { code: code(value.code), name: choose(value.name, ['Error', 'TypeError', 'RangeError', 'SyntaxError', 'AbortError', 'TimeoutError']),
+const memoryError = value => value ? { ...recordPersistenceDiagnostic(value), code: code(value.code), name: choose(value.name, ['Error', 'TypeError', 'RangeError', 'SyntaxError', 'AbortError', 'TimeoutError']),
   phase: memoryPhase(value.phase), floorId: uuid(value.floorId), runId: uuid(value.runId), attempts: number(value.attempts), httpStatus: httpStatus(value.httpStatus),
   count: number(value.count), lastFailedAt: stamp(value.lastFailedAt), prefixDifference: safePrefixDifference(value.prefixDifference) } : null;
 const memoryRequest = request => request ? { runId: uuid(request.runId), phase: memoryPhase(request.phase), outcome: choose(request.outcome, ['running', 'completed', 'failed', 'cancelled']),

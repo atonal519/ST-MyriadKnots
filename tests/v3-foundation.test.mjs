@@ -3865,3 +3865,146 @@ test('legacy 布局或 legacy 快照缺索引时重封口不复用旧索引，�
     assert.deepEqual(new Set(upgraded.root.indexManifest.floor), new Set(upgradedKeys));
   }
 });
+
+test('管理刷新同目标等价重入复用完整任务且核对期间持续busy', async () => {
+  const h = harness([assistant('首楼'), user('确认')], { modernAnchors: true });
+  await h.runtime.start();
+  let release, entered; const started = new Promise(resolve => { entered = resolve; });
+  let recoveries = 0;
+  const foundation = { ...h.runtime, async recoverOrphanTailAnchor() {
+    recoveries++; entered(); await new Promise(resolve => { release = resolve; }); return h.runtime.getState();
+  } };
+  const memory = createV3MemoryRuntime({ foundationRuntime: foundation, store: h.store, hostAdapter: h.hostAdapter,
+    generateAnalysisTask: async () => { throw Error('model'); }, generateUtilityTask: async () => { throw Error('model'); }, failureStorage: null });
+  const options = { preferCached: false, recoverTailDeletion: true, reconcileFoundation: true };
+  const first = memory.refreshStatus(options); await started;
+  const second = memory.refreshStatus(options);
+  assert.equal(second, first, '同目标同强度必须共用Promise');
+  assert.equal(memory.getActivityState().busy, true);
+  assert.equal(memory.getState().memoryWorkBusy, true);
+  assert.equal(memory.getState().memorySyncStatus, 'syncing');
+  release(); await first;
+  assert.equal(recoveries, 1);
+  assert.equal(memory.getActivityState().busy, false);
+  assert.notEqual(memory.getState().memorySyncStatus, 'syncing', 'Promise包含后台投影结算');
+});
+
+test('提交前索引超时保留目标楼号和核对原因，根不发布', async () => {
+  const h = harness([assistant('一楼'), user('确认')], { modernAnchors: true });
+  h.backend.setBeforeGet(({ key }) => { if (key.startsWith('v3-index-')) throw Object.assign(new Error('读取记忆超时，请稍后重试。'), { code: 'BACKEND_TIMEOUT', name: 'TimeoutError' }); });
+  const result = await h.runtime.start();
+  assert.equal(result.status, 'error');
+  assert.match(result.lastError, /第 0 楼.*核对楼层索引超时/);
+  assert.equal(h.backend.records.has(`chat-${CHAT}/v3-root`), false);
+});
+
+test('已备run继续保存不重复回写capturing validating sealing', async () => {
+  const h = harness(); h.backend.setFailPutPrefix('v3-checkpoint-');
+  assert.equal((await h.runtime.start()).status, 'error');
+  const offset = h.backend.runPhases.length; h.backend.setFailPutPrefix(null);
+  assert.equal((await h.runtime.refreshStatus()).status, 'ready');
+  assert.deepEqual(h.backend.runPhases.slice(offset), ['committing', 'completed']);
+});
+
+test('root CAS已落盘但应答丢失只核对原根，不重复根写且可靠结算', async () => {
+  const h = harness(); const put = h.backend.client.put; let lost = false;
+  h.backend.client.put = async (...args) => {
+    const result = await put(...args);
+    if (args[1] === 'v3-root' && !lost) { lost = true; throw Object.assign(new Error('保存记忆超时，请稍后重试。'), { code: 'BACKEND_TIMEOUT', name: 'TimeoutError' }); }
+    return result;
+  };
+  const result = await h.runtime.start();
+  assert.equal(result.status, 'ready'); assert.equal(result.lastError, null);
+  assert.equal(h.backend.calls.filter(call => call[0] === 'put' && call[2] === 'v3-root').length, 1);
+  assert.equal((await h.store.readReachable()).run.phase, 'completed');
+});
+
+test('普通稳定未登记楼与真正前楼待确认分开显示', async () => {
+  const h = harness([assistant('首楼'), user('确认'), assistant('尾楼')], { modernAnchors: true });
+  const result = await h.runtime.inspect('fresh', { allowCached: false });
+  assert.deepEqual(result.unregisteredCandidates.map(item => item.reason), ['pendingRegistration', 'waitingNextUser']);
+});
+
+test('索引封口使用独立批读且完整校验，进度只在真实索引读取时发布', async () => {
+  for (const corrupt of [false, true]) {
+    const h = harness(Array.from({ length: 129 }, (_, index) => [assistant(`正文${index}`), user(`确认${index}`)]).flat(), { modernAnchors: true });
+    const groups = [], activity = [];
+    h.runtime.subscribeActivity(value => activity.push(value));
+    h.backend.client.getMany = async (collection, keys) => {
+      groups.push(keys);
+      assert.ok(keys.every(key => key.startsWith('v3-index-')), '该封口批只核索引');
+      assert.ok(activity.some(value => value.phase === 'checkingIndexes' && value.messageIndex === undefined));
+      return Promise.all(keys.map(async recordId => {
+        const envelope = await h.backend.client.get(collection, recordId);
+        if (corrupt) envelope.data.entries[0].key = '99';
+        return { recordId, status: 200, envelope };
+      }));
+    };
+    const result = await h.runtime.start();
+    assert.equal(groups.length, 1);
+    assert.equal(result.status, corrupt ? 'error' : 'ready');
+    assert.equal(h.backend.records.has(`chat-${CHAT}/v3-root`), !corrupt);
+  }
+});
+
+test('已备run提示缺项/重排不阻止正常缺件补写，成功清除旧失败', async () => {
+  for (const mode of ['missingHint', 'reorderedHint', 'missingRecord']) {
+    const h = harness(); h.backend.setFailPutPrefix('v3-checkpoint-');
+    assert.equal((await h.runtime.start()).status, 'error');
+    const run = [...h.backend.records.values()].find(value => value.data.recordType === 'run');
+    if (mode === 'missingHint') run.data.preparedRecordRefs = [];
+    if (mode === 'reorderedHint') run.data.preparedRecordRefs.reverse();
+    if (mode === 'missingRecord') {
+      const key = [...h.backend.records.keys()].find(value => value.includes('/v3-floor-'));
+      h.backend.records.delete(key);
+    }
+    h.backend.setFailPutPrefix(null);
+    assert.equal((await h.runtime.refreshStatus()).status, 'ready', mode);
+    const graph = await h.store.readReachable();
+    assert.equal(graph.status, 'ready'); assert.deepEqual(graph.run.failedItems, []);
+  }
+});
+
+test('固定恢复读原聊天异常准确退出busy并保原错误，手动重试才继续', async () => {
+  const h = harness([assistant('旧楼'), user('确认')], { modernAnchors: true }); await h.runtime.start();
+  const orphanId = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd';
+  h.context.chat.push(assistant('新楼', { qianqianjie_floor: { schemaVersion: 1, chatId: CHAT, floorId: orphanId } }), user('确认新楼'));
+  let reads = 0;
+  const foundation = createFoundationRuntime({ hostAdapter: h.hostAdapter, store: h.store, contextProvider: () => h.context,
+    fetchImpl: async () => { reads++; throw Object.assign(new Error('读取记忆超时，请稍后重试。'), { code: 'BACKEND_TIMEOUT', name: 'TimeoutError' }); }, logger: { warn() {} } });
+  const memory = createV3MemoryRuntime({ foundationRuntime: foundation, store: h.store, hostAdapter: h.hostAdapter,
+    generateAnalysisTask: async () => { throw Error('model'); }, generateUtilityTask: async () => { throw Error('model'); }, failureStorage: null });
+  const result = await memory.refreshStatus({ preferCached: false, recoverTailDeletion: true, reconcileFoundation: true });
+  assert.equal(result.status, 'error'); assert.equal(result.memorySyncStatus, 'error');
+  assert.match(result.memorySyncError.message, /超时/);
+  assert.equal(memory.getActivityState().busy, false); assert.equal(foundation.getActivityState().busy, false);
+  await new Promise(resolve => setImmediate(resolve)); assert.equal(reads, 1);
+});
+
+test('根写失败且核对失败保留原写错误，不发第二次根写', async () => {
+  const h = harness(); let roots = 0, attempted = false;
+  const writeError = Object.assign(new Error('保存记忆超时，请稍后重试。'), { code: 'BACKEND_TIMEOUT', name: 'TimeoutError' });
+  h.backend.setBeforePut(({ key }) => { if (key === 'v3-root') { roots++; attempted = true; throw writeError; } });
+  h.backend.setBeforeGet(({ key }) => { if (attempted && key === 'v3-root') throw Object.assign(new Error('核对读取失败'), { code: 'BACKEND_NETWORK' }); });
+  assert.equal((await h.runtime.start()).status, 'error');
+  assert.match(h.runtime.getState().lastError, /超时/); assert.equal(roots, 1);
+  assert.equal(h.backend.records.has(`chat-${CHAT}/v3-root`), false);
+});
+
+test('弱刷新不捕获恢复目标，强意图只升级一次且不遍历任意聊天extra', async () => {
+  const h = harness([assistant('首楼'), user('确认')], { modernAnchors: true }); await h.runtime.start();
+  let release, entered, captures = 0, recoveries = 0;
+  const started = new Promise(resolve => { entered = resolve; });
+  const foundation = { ...h.runtime, captureOrphanRecoveryTarget() { captures++; return h.runtime.captureOrphanRecoveryTarget(); },
+    async inspect() { entered(); await new Promise(resolve => { release = resolve; }); return h.runtime.getState(); },
+    async recoverOrphanTailAnchor() { recoveries++; return h.runtime.getState(); } };
+  const memory = createV3MemoryRuntime({ foundationRuntime: foundation, store: h.store, hostAdapter: h.hostAdapter,
+    generateAnalysisTask: async () => { throw Error('model'); }, generateUtilityTask: async () => { throw Error('model'); }, failureStorage: null });
+  const weak = memory.refreshStatus({ preferCached: true }); await started; assert.equal(captures, 0);
+  const unrelated = {}; unrelated.self = unrelated; h.context.chat[0].extra.unrelated = unrelated;
+  const options = { preferCached: false, recoverTailDeletion: true, reconcileFoundation: true };
+  const strong = memory.refreshStatus(options), duplicate = memory.refreshStatus(options);
+  assert.notEqual(strong, weak); assert.equal(duplicate, strong); assert.equal(captures, 1); assert.equal(recoveries, 0);
+  release(); await strong;
+  assert.equal(recoveries, 1); assert.equal(memory.getActivityState().busy, false);
+});

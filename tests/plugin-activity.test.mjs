@@ -70,3 +70,11 @@ test('回收站检查公布扫描进度，暂停时清除忙碌提示', () => {
   assert.match(activity.getState().copy, /已查 64 项，清理 2 项/u);
   activity.dispose();
 });
+
+test('真实索引核对阶段显示单目标楼号，多目标只显示核对索引', () => {
+  let value = { busy: true, phase: 'checkingIndexes', messageIndex: 18 };
+  const source = createActivitySignal(() => value), activity = createPluginActivity([source]);
+  assert.equal(activity.getState().copy, '正在核对第 18 楼的楼层索引');
+  value = { busy: true, phase: 'checkingIndexes' }; source.notifyActivity();
+  assert.equal(activity.getState().copy, '正在核对楼层索引'); activity.dispose();
+});

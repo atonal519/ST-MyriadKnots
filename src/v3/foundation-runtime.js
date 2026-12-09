@@ -277,7 +277,10 @@ export function createFoundationRuntime({
   let scheduled = null;
   let inspectionScheduled = null;
   let inspectionController = null;
-  const activity = createActivitySignal(() => ({ busy: Boolean(activeOperation || inspectionScheduled), phase: activeOperation?.phase ?? (inspectionScheduled ? 'inspecting' : null) }));
+  let targetRecoveryActivity = null;
+  const activity = createActivitySignal(() => ({ busy: Boolean(activeOperation || inspectionScheduled || targetRecoveryActivity), phase: activeOperation?.phase ?? targetRecoveryActivity?.phase ?? (inspectionScheduled ? 'inspecting' : null),
+    ...((activeOperation?.phase ?? targetRecoveryActivity?.phase) === 'checkingIndexes' && Number.isSafeInteger(activeOperation?.targetMessageIndex ?? targetRecoveryActivity?.messageIndex)
+      ? { messageIndex: activeOperation?.targetMessageIndex ?? targetRecoveryActivity?.messageIndex } : {}) }));
   let dirtyReason = null;
   let dirtyStableThrough = null;
   let dirtyTailDeletion = null;
@@ -408,6 +411,7 @@ export function createFoundationRuntime({
     activeOperation = null;
     scheduled = null;
     inspectionScheduled = null;
+    targetRecoveryActivity = null;
     dirtyReason = null;
     dirtyStableThrough = null;
     dirtyTailDeletion = null;
@@ -634,7 +638,7 @@ export function createFoundationRuntime({
       const reason = markerStatus !== 'none'
         ? 'registrationNeedsReview'
         : candidate.stabilityProof?.kind === 'nextUser'
-          ? 'waitingEarlierFloor'
+          ? index >= pendingIndex ? 'waitingEarlierFloor' : 'pendingRegistration'
           : index === candidates.length - 1 ? 'waitingNextUser' : 'consecutiveAssistant';
       return Object.freeze({
         assistantSeq: candidate.assistantSeq,
@@ -779,11 +783,13 @@ export function createFoundationRuntime({
     if (!operation.runBase) return null;
     operation.phase = phase;
     publishOperation(operation, 'running');
+    // 已备 run 只更新阶段显示；原输入校验与缺件保存仍在后续路径执行。
+    if (operation.resumePreparedRefs && ['capturing', 'validating', 'sealing'].includes(phase)) return operation.runRecord;
     const record = validateFoundationRun({
       ...operation.runBase,
       phase,
       completedFloorIds: completedFloorIds ?? operation.runRecord?.completedFloorIds ?? [],
-      failedItems: failedItems ?? operation.runRecord?.failedItems ?? [],
+      failedItems: failedItems ?? (phase === 'completed' ? [] : operation.runRecord?.failedItems ?? []),
       updatedAt: timestamp(now()),
     }, { expectedChatId: operation.chatId });
     let result = operation.runRevision
@@ -940,6 +946,10 @@ export function createFoundationRuntime({
     if (!captured?.identity || !captured?.target || typeof store.forIdentity !== 'function') return publicState;
     const targetStoreView = store.forIdentity(captured.identity);
     let release = targetStoreView.release;
+    let releaseActivity = null;
+    const recoveryActivity = { phase: 'inspecting' };
+    const sameTarget = () => { try { return JSON.stringify(capture().identity) === JSON.stringify(captured.identity); } catch { return false; } };
+    if (sameTarget()) { targetRecoveryActivity = recoveryActivity; activity.notifyActivity(); }
     try {
       let targetChat = captured.host.chat;
       let targetHeader = null;
@@ -1054,6 +1064,12 @@ export function createFoundationRuntime({
         if (cache?.root?.chatId === captured.identity.chatId
           && JSON.stringify(capture().identity) === JSON.stringify(captured.identity)) fixedRuntime.adoptReachable(cache);
       } catch { /* a cache from another active target is simply not reusable */ }
+      releaseActivity = fixedRuntime.subscribeActivity(value => {
+        if (targetRecoveryActivity !== recoveryActivity || !sameCapturedTarget()) return;
+        recoveryActivity.phase = value.phase ?? 'reconciling';
+        recoveryActivity.messageIndex = value.messageIndex;
+        activity.notifyActivity();
+      });
       const publishTargetResult = result => {
         if (!sameCapturedTarget()) return result;
         const targetState = fixedRuntime.getState();
@@ -1119,8 +1135,14 @@ export function createFoundationRuntime({
         }
       }
       return publishTargetResult(result);
+    } catch (error) {
+      const message = publicErrorMessage(error, { fallback: '读取原聊天失败，请稍后点击“刷新状态”重试。' });
+      if (sameTarget()) { lastError = message; return publish('error'); }
+      return Object.freeze({ status: 'error', chatId: captured.identity.chatId, lastError: message });
     } finally {
+      releaseActivity?.();
       release?.();
+      if (targetRecoveryActivity === recoveryActivity) { targetRecoveryActivity = null; activity.notifyActivity(); }
     }
   }
 
@@ -1216,6 +1238,7 @@ export function createFoundationRuntime({
         predecessorFloorId: floors.at(-1)?.id ?? null, hostLocator: { ...candidate.hostLocator }, updatedAt: nowValue }, { expectedChatId: operation.chatId });
       floors.push(rebound);
     }
+    operation.targetMessageIndex = newFloors.length === 1 ? newFloors[0].hostLocator.messageIndex : null;
     const excludedFloorIds = new Set(floorCandidates.flatMap((candidate, index) => candidate?.memoryExcluded === true && floors[index] ? [floors[index].id] : []));
     const { floorMemories, stateDeltas, entities, baseline, currentState, capabilities } = await projectFoundationPrefix({
       source: cache,
@@ -1296,7 +1319,8 @@ export function createFoundationRuntime({
       activeStateRefs: currentState ? [currentState.id] : [], activeThreadRefs: [],
     }, { expectedChatId: operation.chatId });
     await validateCseGraph({ root, checkpoint, run, floors, floorMemories, entities, indexes, indexKeys, baseline, stateDeltas, currentStates: currentState ? [currentState] : [] });
-    const committed = await store.commitRoot(root, cache.rootRevision ?? 0, { signal: operation.controller.signal });
+    const committed = await store.commitRoot(root, cache.rootRevision ?? 0, { signal: operation.controller.signal,
+      onProgress: progress => { operation.phase = progress.phase; publishOperation(operation, 'running'); } });
     if (committed.status === 'conflict') {
       unreachableCount += newFloors.length + newIndexes.length + 2;
       const winner = await store.readReachable();
@@ -1438,7 +1462,7 @@ export function createFoundationRuntime({
           }
         }
         const stableCount = stableCountFor(candidates, loaded.floors, stableThrough, operation.manualConfirmation);
-    const sourceSnapshot = await inputSnapshotForCandidates(candidates, stableCount);
+        const sourceSnapshot = await inputSnapshotForCandidates(candidates, stableCount);
         if (!loaded.root && stableCount === 0 && !allowEmptyInitialize) {
           emptyRealtimeObservation = Object.freeze({ chatId: operation.chatId });
           updateCandidateProjection(candidates, [], 0);
@@ -1464,7 +1488,9 @@ export function createFoundationRuntime({
         } else if (!lastRun || lastRun.id !== operation.id) {
           lastRun = Object.freeze({ id: operation.id, mode: reason, phase: 'retryableError', code: error?.code ?? null });
         }
-        lastError = publicErrorMessage(error, { fallback: '处理聊天记忆失败。请到“记忆管理”页点击“复制状态诊断”反馈。' });
+        lastError = error?.code === 'V3_COMMIT_INDEX_TIMEOUT'
+          ? `${Number.isSafeInteger(operation.targetMessageIndex) ? `第 ${operation.targetMessageIndex} 楼：` : ''}核对楼层索引超时，本次登记尚未完成。请稍后点击“刷新状态”重试。`
+          : publicErrorMessage(error, { fallback: '处理聊天记忆失败。请到“记忆管理”页点击“复制状态诊断”反馈。' });
         logger?.warn?.('[qianqianjie] V3 foundation failed', { code: error?.code ?? error?.name ?? 'V3_FOUNDATION_FAILED' });
         return publishOperation(operation, 'error');
       } finally {

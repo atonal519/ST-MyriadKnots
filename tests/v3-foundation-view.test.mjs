@@ -216,7 +216,7 @@ test('fresh向量runtime在真实记忆管理activate读取manifest后显示建�
   await view.activate();
   const link = flatten(container).find(node => node.className.includes('qqj-vector-index-link'));
   assert.ok(link); assert.equal(link.hidden, false, '设置记忆管理按缺失manifest显示链接');
-  assert.match(link.textContent, /还没有向量索引，去建立吧/u);
+  assert.match(link.textContent, /索引尚未就绪，去建立或继续/u);
   assert.equal(flatten(container).some(node => node.className.includes('qqj-vector-index-hint')), false, '不再创建记忆页独立提示');
   assert.equal(manifestGets, 1); assert.equal(shardGets, 0); assert.equal(identityReads, 0);
   assert.equal(sourceReads, 0); assert.equal(embedCalls, 0); assert.equal(puts, 0);
@@ -2701,8 +2701,8 @@ test('管理页刷新订阅对 ready idle 与真实错误显示各自终态', as
       assert.match(flatten(container).filter(node => node.parentNode?.className === 'qqj-management-progress' && node.className === 'settings-hint').at(-1).textContent, /尚未开始记录/u);
       assert.doesNotMatch(feedback.textContent, /校验仍在进行/u);
     } else {
-      assert.match(feedback.textContent, /刷新状态未完成/u);
-      assert.match(feedback.textContent, /记忆数据读取失败/u);
+      assert.equal(feedback.textContent, '', '同源刷新错误在健康条完整显示一次');
+      assert.match(flatten(container).find(node => node.className.includes('qqj-page-health')).textContent, /记忆数据读取失败/u);
       assert.equal(feedback.className.includes('error'), true);
       assert.doesNotMatch(feedback.textContent, /校验仍在进行/u);
     }
@@ -4928,4 +4928,63 @@ test('双丝网临时单楼默认收起，搜索和看全可达并可设为重�
  const choose=flatten(rows()[0]).find(n=>n.textContent==='设为重要');assert.ok(choose);choose.click();await new Promise(resolve=>setImmediate(resolve));
  assert.deepEqual(shared.getState().selectedEntityIds,['temp']);
  view.deactivate();
+});
+
+test('管理页将已存部分和未就绪分别指向既有向量设置，失败后原位刷新112/1049', async () => {
+  const state = { status: 'ready', pluginEnabled: true, chatId: 'partial-view', narrativeGeneration: 'gen', foundationStatus: 'ready', memorySnapshotStatus: 'ready',
+    memorySyncStatus: 'idle', stableCount: 1, rememberedCount: 1, floors: [] };
+  let next = { status: 'partial', chunkCount: 112, totalChunks: 1049 }, listener, opened = 0;
+  const vectorRuntime = { readIndexStatus: async () => next, subscribe: fn => { listener = fn; return () => {}; } };
+  const runtime = { getState: () => state, refreshStatus: async () => state, confirmLatest: async () => state };
+  const container = new Node('main'), view = createV3FoundationView({ runtime, vectorRuntime, documentRef, onOpenVectorSettings: () => { opened++; } });
+  view.setPage('management'); view.mount(container); await view.activate();
+  const link = () => flatten(container).find(node => node.className.includes('qqj-vector-index-link'));
+  assert.equal(link().hidden, false); assert.match(link().textContent, /已保存 112\/1049.*继续/u);
+  link().click(); assert.equal(opened, 1);
+  const replaces = container.replaceCount;
+  listener({ status: 'building', background: false, buildTarget: { chatId: state.chatId, narrativeGeneration: state.narrativeGeneration } });
+  assert.equal(link().hidden, true, '当前聊天正在续建时不建议重复启动');
+  listener({ status: 'building', background: false, buildTarget: { chatId: 'other-chat', narrativeGeneration: state.narrativeGeneration } });
+  assert.equal(link().hidden, false, '不跨聊天隐藏可用入口');
+  next = { status: 'partial', chunkCount: 128, totalChunks: 1049 };
+  listener({ status: 'error', background: false }); await new Promise(resolve => setImmediate(resolve));
+  assert.match(link().textContent, /已保存 128\/1049/u); assert.equal(container.replaceCount, replaces);
+  next = { status: 'unverified' }; await view.activate();
+  assert.equal(link().hidden, false); assert.match(link().textContent, /尚未就绪.*建立或继续/u);
+  view.deactivate();
+});
+
+test('管理页根连续变化合并成一次最新状态重读，目录扫描不叠加', async () => {
+  let state = { status: 'ready', pluginEnabled: true, chatId: 'scan-view', narrativeGeneration: 'gen', rootRevision: 0, foundationStatus: 'ready', memorySnapshotStatus: 'ready', memorySyncStatus: 'idle', floors: [] };
+  let foundationListener, release, reads = 0, activeReads = 0, maxReads = 0;
+  const runtime = { getState: () => state, refreshStatus: async () => state, confirmLatest: async () => state, subscribe: fn => { foundationListener = fn; return () => {}; } };
+  const vectorRuntime = { readIndexStatus: async () => { reads++; activeReads++; maxReads = Math.max(maxReads, activeReads);
+    if (reads === 1) await new Promise(resolve => { release = resolve; });
+    activeReads--; return { status: 'partial', chunkCount: 112 + state.rootRevision, totalChunks: 1049 };
+  } };
+  const container = new Node('main'), view = createV3FoundationView({ runtime, vectorRuntime, documentRef }); view.setPage('management'); view.mount(container);
+  const activation = view.activate(); await new Promise(resolve => setImmediate(resolve));
+  for (let revision = 1; revision <= 3; revision++) { state = { ...state, rootRevision: revision }; foundationListener(state); }
+  assert.equal(reads, 1, '旧扫描未结束时不并发扫描新根');
+  release(); await activation; await new Promise(resolve => setImmediate(resolve));
+  assert.equal(reads, 2); assert.equal(maxReads, 1);
+  assert.match(flatten(container).find(node => node.className.includes('qqj-vector-index-link')).textContent, /115\/1049/u);
+  view.deactivate();
+});
+
+test('稳定未登记与待前楼确认的列表原因分开，待登记总数包含两者', () => {
+  const state = { status: 'ready', foundationStatus: 'ready', memorySnapshotStatus: 'ready', memorySyncStatus: 'idle', pluginEnabled: true,
+    chatId: CHAT, stableCount: 1, rememberedCount: 1, floors: [], unregisteredCandidates: [
+      { assistantSeq: 2, messageIndex: 6, reason: 'pendingRegistration' },
+      { assistantSeq: 3, messageIndex: 8, reason: 'waitingEarlierFloor' },
+      { assistantSeq: 4, messageIndex: 10, reason: 'waitingNextUser' },
+    ] };
+  const runtime = { getState: () => state, refreshStatus: async () => state, confirmLatest: async () => state };
+  const container = new Node('main'), view = createV3FoundationView({ runtime, documentRef });
+  view.setPage('memories'); view.mount(container);
+  const rows = flatten(container).filter(node => node.className.includes('qqj-memory-card'));
+  for (const row of rows) openDetails(row);
+  const text = flatten(container).map(node => node.textContent).join('|');
+  assert.match(text, /2 楼待登记/); assert.match(text, /等待登记楼层/); assert.match(text, /已符合稳定条件/);
+  assert.match(text, /等待前面楼层处理/); view.deactivate();
 });

@@ -120,6 +120,7 @@ const cseActionCopy = value => ({ add: '新增', remove: '移除', update: '更�
 const waitingFloorCopy = value => ({
   waitingNextUser: '等待下一条用户消息',
   waitingEarlierFloor: '等待前面楼层处理',
+  pendingRegistration: '等待登记楼层',
   consecutiveAssistant: '连续 AI，尚待确认',
   registrationNeedsReview: '消息对应关系待核对',
   emptyAfterSanitizing: '正文未识别',
@@ -127,6 +128,7 @@ const waitingFloorCopy = value => ({
 const waitingFloorExplanation = value => ({
   waitingNextUser: '尚未摘要，发送下一条用户消息后检查。',
   waitingEarlierFloor: '尚未摘要，先确认前面的 AI 楼。',
+  pendingRegistration: '本楼已符合稳定条件，点击「记忆管理 → 刷新状态」登记后可继续补齐摘要。',
   consecutiveAssistant: '尚未摘要，请到「千结」页顶部，点击「确认连续 AI 并分别记录」。',
   registrationNeedsReview: '尚未摘要，需核对楼层与记忆的对应关系。',
   emptyAfterSanitizing: '原文经包裹符清洗后没有可提取正文。请检查原文包裹符及「设置 → 通用设置 → 提示词与包裹符 → 包裹符」中的“保留包裹符”和“清洗包裹符”。',
@@ -186,7 +188,7 @@ const workPhaseCopy = state => {
   return ({ checkingFloor: '正在核对本楼', reconciling: '正在同步楼层', syncing: '正在同步记忆状态', extracting: '正在提取摘要', analyzingCse: '正在分析人物状态', revisingCse: '正在保存人物状态', committing: '正在保存结果', resetting: '正在重建后端数据', revising: '正在保存修订' })[phase] ?? '正在处理';
 };
 const DIAGNOSTIC_STATUS = new Set(['idle', 'preparing', 'ready', 'error', 'disabled', 'suspended', 'running', 'uninitialized', 'stale', 'needsReview', 'conflict', 'empty', 'skipped', 'failed', 'partial', 'pending', 'noChange', 'notApplicable', 'unavailable', 'syncing', 'caughtUp', 'waitingRealtime', 'pendingRebuild', 'rebuilding', 'paused', 'completed', 'deleting', 'historicalDebt', 'realtimeTail', 'notReady', 'unknown']);
-const DIAGNOSTIC_PHASE = new Set(['preparing', 'migrating', 'loading', 'inspecting', 'generating', 'generatingAvatar', 'building', 'sealing', 'savingProfile', 'savingSelection', 'savingAvatar', 'deleting', 'deletingPerson', 'qianshiHistory', 'qianshiRejudge', 'organizingPlaces', 'cleaning', 'scanning', 'trashGc', 'checking', 'updating', 'request', 'capturing', 'completed', 'stale', 'retryableError', 'anchor', 'load', 'foundation', 'checkingFloor', 'extracting', 'validating', 'committing', 'resetting', 'reconciling', 'syncing', 'analyzingCse', 'revisingCse', 'revising', 'baseline', 'analyzing', 'correcting', 'pending', 'input', 'source', 'selecting', 'receipt', 'starting', 'deletingRecords', 'deletingBinding', 'clearingHost', 'unknown']);
+const DIAGNOSTIC_PHASE = new Set(['preparing', 'checkingIndexes', 'migrating', 'loading', 'inspecting', 'generating', 'generatingAvatar', 'building', 'sealing', 'savingProfile', 'savingSelection', 'savingAvatar', 'deleting', 'deletingPerson', 'qianshiHistory', 'qianshiRejudge', 'organizingPlaces', 'cleaning', 'scanning', 'trashGc', 'checking', 'updating', 'request', 'capturing', 'completed', 'stale', 'retryableError', 'anchor', 'load', 'foundation', 'checkingFloor', 'extracting', 'validating', 'committing', 'resetting', 'reconciling', 'syncing', 'analyzingCse', 'revisingCse', 'revising', 'baseline', 'analyzing', 'correcting', 'pending', 'input', 'source', 'selecting', 'receipt', 'starting', 'deletingRecords', 'deletingBinding', 'clearingHost', 'unknown']);
 const DIAGNOSTIC_KIND = new Set(['manual', 'auto', 'unknown']);
 const DIAGNOSTIC_REVIEW_REASON = new Set(['missingRoot', 'indexNeedsReseal', 'stableCountMismatch', 'candidateCountMismatch', 'locatorMismatch', 'markerMismatch', 'fingerprintMismatch']);
 const DIAGNOSTIC_MARKER_STATUS = new Set(['none', 'valid', 'foreign', 'invalid']);
@@ -325,6 +327,8 @@ export function createV3FoundationView({ runtime, recallRuntime = null, vectorRu
   let peopleMode = 'current', selectedCsePersonId = null, showMoreCsePeople = false;
   let foundationState = runtime.getState(), recallState = recallRuntime?.getState?.() ?? null, peopleState = peopleRuntime?.getState?.() ?? null, managementState = memoryManagement?.getState?.() ?? null, chatId = foundationState?.chatId ?? null, healthNode = null, pageFeedbackNode = null, managementFeedbackNode = null;
   let vectorIndexLink = null, vectorIndexReadErrorNode = null;
+  let vectorStatusReadSerial = 0, vectorRefreshQueued = false;
+  let vectorBuildState = vectorRuntime?.getState?.() ?? null;
   let vectorReadArmed = false, vectorReadStarted = false, vectorReadPromise = Promise.resolve(), vectorIndexResult = null;
   let syncingChatId = null, ownedDialogActive = false, dialogGeneration = 0;
   const customImpl = typeof rawCustomImpl === 'function' ? options => {
@@ -619,7 +623,7 @@ export function createV3FoundationView({ runtime, recallRuntime = null, vectorRu
     if (routineFeedback() && errorAlreadyInHealth(state)) return '';
     return (['memories', 'people'].includes(page) || pluginActivity.busy && page === 'management') && ['记忆状态已刷新。', '记忆状态已显示。'].includes(copy) ? errorCopy(state) : copy;
   };
-  const ownedFailureFeedback = state => feedbackFailure && feedbackFailure.copy === feedback
+  const ownedFailureFeedback = state => feedback.startsWith('刷新状态未完成：') && feedback === refreshResult(state) && errorAlreadyInHealth(state) ? '' : feedbackFailure && feedbackFailure.copy === feedback
     && sameErrorDetails(feedbackFailure.error, pageFailure(state)?.error) && errorAlreadyInHealth(state)
     ? feedbackFailure.receipt : null;
   const pageStatus = state => {
@@ -635,9 +639,20 @@ export function createV3FoundationView({ runtime, recallRuntime = null, vectorRu
     if (!vectorIndexLink && !vectorIndexReadErrorNode) return;
     const matches = vectorIndexResult?.chatId === state?.chatId && vectorIndexResult?.narrativeGeneration === state?.narrativeGeneration;
     const result = matches ? vectorIndexResult : null;
+    const vectorState = vectorRuntime?.getState?.() ?? vectorBuildState;
+    const building = vectorState?.status === 'building' && vectorState.buildTarget?.chatId === state?.chatId
+      && vectorState.buildTarget?.narrativeGeneration === state?.narrativeGeneration;
     const zero = result?.status === 'ready' && result.chunkCount === 0;
+    const partial = result?.status === 'partial';
+    const unfinished = ['stale', 'unverified'].includes(result?.status);
     const readError = result?.status === 'error';
-    if (vectorIndexLink) vectorIndexLink.hidden = page !== 'management' || !zero;
+    if (vectorIndexLink) {
+      vectorIndexLink.hidden = page !== 'management' || building || !(zero || partial || unfinished);
+      vectorIndexLink.textContent = partial ? `向量索引已保存 ${result.chunkCount}/${result.totalChunks} 个片段，去继续 →`
+        : unfinished ? '向量索引尚未就绪，去建立或继续 →'
+        : result?.totalChunks === 0 ? '当前没有可索引的原文。' : '还没有向量索引，去建立吧 →';
+      if (result?.totalChunks === 0) vectorIndexLink.hidden = true;
+    }
     if (vectorIndexReadErrorNode) {
       vectorIndexReadErrorNode.hidden = page !== 'management' || !readError;
       vectorIndexReadErrorNode.textContent = readError
@@ -650,24 +665,27 @@ export function createV3FoundationView({ runtime, recallRuntime = null, vectorRu
       || state?.memorySnapshotStatus !== 'ready' || typeof state.chatId !== 'string' || !state.chatId
       || typeof state.narrativeGeneration !== 'string' || !state.narrativeGeneration) return Promise.resolve();
     if (refresh) {
-      const mine = epoch;
+      if (vectorRefreshQueued) return vectorReadPromise;
+      vectorRefreshQueued = true;
       vectorReadPromise = Promise.resolve(vectorReadPromise).then(() => {
-        if (!active || mine !== epoch || !vectorReadArmed || page !== 'management') return;
+        vectorRefreshQueued = false;
+        if (!active || !vectorReadArmed || page !== 'management') return;
         vectorReadStarted = false;
-        return readVectorIndexForReadyState(state);
+        return readVectorIndexForReadyState(foundationState);
       });
       return vectorReadPromise;
     }
     if (vectorReadStarted) return vectorReadPromise;
     vectorReadStarted = true;
+    const serial = ++vectorStatusReadSerial;
     const target = { chatId: state.chatId, narrativeGeneration: state.narrativeGeneration };
     const mine = epoch;
     vectorReadPromise = Promise.resolve().then(() => vectorRuntime.readIndexStatus(target)).then(result => {
-      if (!active || mine !== epoch) return;
+      if (!active || mine !== epoch || serial !== vectorStatusReadSerial) return;
       vectorIndexResult = { ...result, ...target };
       updateManagementVectorIndex(foundationState);
     }, error => {
-      if (!active || mine !== epoch) return;
+      if (!active || mine !== epoch || serial !== vectorStatusReadSerial) return;
       vectorIndexResult = { status: 'error', code: typeof error?.code === 'string' ? error.code : null,
         ...target, message: publicErrorMessage(error, { fallback: '索引状态暂时无法读取。' }) };
       updateManagementVectorIndex(foundationState);
@@ -727,11 +745,11 @@ export function createV3FoundationView({ runtime, recallRuntime = null, vectorRu
     const indexMatchesMemory = Boolean(memory && vectorIndexResult
       && vectorIndexResult.chatId === memory.chatId
       && vectorIndexResult.narrativeGeneration === memory.narrativeGeneration);
-    const indexCheckStatus = indexMatchesMemory && ['ready', 'error'].includes(vectorIndexResult.status)
+    const indexCheckStatus = indexMatchesMemory && ['ready', 'partial', 'unverified', 'stale', 'unavailable', 'disabled', 'error'].includes(vectorIndexResult.status)
       ? vectorIndexResult.status : 'notChecked';
     const indexStatusDiagnostic = {
       indexCheckStatus,
-      indexChunkCount: indexCheckStatus === 'ready' && Number.isSafeInteger(vectorIndexResult.chunkCount) && vectorIndexResult.chunkCount >= 0 ? vectorIndexResult.chunkCount : null,
+      indexChunkCount: ['ready', 'partial'].includes(indexCheckStatus) && Number.isSafeInteger(vectorIndexResult.chunkCount) && vectorIndexResult.chunkCount >= 0 ? vectorIndexResult.chunkCount : null,
       indexChatMatchesMemory: indexMatchesMemory,
     };
     const qianshiDiagnostic = (() => {
@@ -2652,6 +2670,9 @@ export function createV3FoundationView({ runtime, recallRuntime = null, vectorRu
     if (syncingChatId && syncingChatId === adopted?.chatId) applySyncingPresentation();
   }
   function receiveFoundation(snapshot) {
+    const vectorSourceChanged = snapshot?.chatId !== foundationState?.chatId || snapshot?.narrativeGeneration !== foundationState?.narrativeGeneration
+      || snapshot?.rootRevision !== foundationState?.rootRevision;
+    if (vectorSourceChanged) { vectorStatusReadSerial++; vectorIndexResult = null; }
     if (snapshot?.chatId !== (foundationState?.chatId ?? null)) {
       epoch += 1;
       recentItemsOpen = false; recentItemsDialogSuspended = false; closeOwnedDialog();
@@ -2681,7 +2702,7 @@ export function createV3FoundationView({ runtime, recallRuntime = null, vectorRu
       updateHealth(state); updatePageFeedback(state); updateMemoryControls(syncingDisplayState(state)); updateMemoryFloorStatuses(state); return;
     }
     renderAdopted(state);
-    readVectorIndexForReadyState(state);
+    readVectorIndexForReadyState(state, { refresh: vectorSourceChanged });
   }
   function subscribe() {
     if (!active || !container || unsubscribe) return;
@@ -2692,12 +2713,20 @@ export function createV3FoundationView({ runtime, recallRuntime = null, vectorRu
     if (typeof timeRuntime?.subscribe === 'function') { const release = timeRuntime.subscribe(snapshot => { if (active && container) { updateHealth(foundationState, snapshot); updateRecentItems(snapshot); } }); if (typeof release === 'function') releases.push(release); }
     if (typeof memoryManagement?.subscribe === 'function') { const release = memoryManagement.subscribe(snapshot => { managementState = snapshot; if (active && container && page === 'management') render(foundationState); }); if (typeof release === 'function') releases.push(release); }
     if (typeof vectorRuntime?.subscribe === 'function') {
-      let manualBuild = false;
+      const initialVector = vectorRuntime.getState?.();
+      let manualBuild = initialVector?.status === 'building' && initialVector.background !== true;
       const release = vectorRuntime.subscribe(snapshot => {
+        vectorBuildState = snapshot; updateManagementVectorIndex(foundationState);
         if (snapshot?.status === 'building' && snapshot.background !== true) { manualBuild = true; return; }
-        if (!manualBuild) return;
+        if (snapshot?.cancelled && !snapshot.userCancelled) {
+          manualBuild = false;
+          vectorStatusReadSerial++; vectorIndexResult = null; updateManagementVectorIndex(foundationState);
+          if (vectorReadArmed && page === 'management') void readVectorIndexForReadyState(foundationState, { refresh: true });
+          return;
+        }
+        if (!manualBuild || snapshot?.buildDiagnostic?.status === 'building') return;
         manualBuild = false;
-        if (snapshot?.status === 'ready' && vectorReadArmed && page === 'management') void readVectorIndexForReadyState(foundationState, { refresh: true });
+        if (['ready', 'error', 'idle'].includes(snapshot?.status) && vectorReadArmed && page === 'management') void readVectorIndexForReadyState(foundationState, { refresh: true });
       });
       if (typeof release === 'function') releases.push(release);
     }

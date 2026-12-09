@@ -58,6 +58,7 @@ export function publicErrorMessage(error, { fallback = '' } = {}) {
   if (error === null || error === undefined || error === '') return clean(fallback);
   const message = clean(typeof error === 'string' ? error : error?.message);
   const code = clean(typeof error === 'object' ? error?.code : '');
+  if (code === 'V3_COMMIT_INDEX_TIMEOUT') return message || '核对楼层索引超时，请稍后重试。';
   if (code.startsWith('V3_MEMORY_EXACT_ANCHOR_') && CODE_COPY[code] && CHINESE_TEXT.test(message)) return message;
   // Older browser failure hints have the backend client's operation text but no
   // transport code. Recognize that producer's formats, without trimming user input.
