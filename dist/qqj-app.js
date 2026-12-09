@@ -15275,7 +15275,7 @@ async function zf({ store: e, targetIdentity: t, cachedReachable: n = null, getR
 }
 //#endregion
 //#region manifest.json
-var Bf = "1.3.9-tt-studio.1", Vf = "VERSION-NOTES.md", Hf = /* @__PURE__ */ new Set([
+var Bf = "1.3.9", Vf = "CHANGELOG.md", Hf = /* @__PURE__ */ new Set([
 	"bodyVersion",
 	"replySelection",
 	"timeEvidence",
@@ -21523,7 +21523,7 @@ function V_({ fetchImpl: e, headers: t = () => ({}), retryWait: n = L_, timeoutM
 	};
 }
 //#endregion
-//#region node_modules/graphology/dist/graphology.mjs
+//#region ../../../.codex/worktrees/qqj-tt-studio-summary/ST-MyriadKnots/node_modules/graphology/dist/graphology.mjs
 var H_ = (/* @__PURE__ */ k(((e, t) => {
 	var n = typeof Reflect == "object" ? Reflect : null, r = n && typeof n.apply == "function" ? n.apply : function(e, t, n) {
 		return Function.prototype.apply.call(e, t, n);
@@ -25171,7 +25171,7 @@ function Fy(e) {
 }
 Fy(ky), Fy(Ay), Fy(jy), Fy(My), Fy(Ny), Fy(Py), ky.Graph = ky, ky.DirectedGraph = Ay, ky.UndirectedGraph = jy, ky.MultiGraph = My, ky.MultiDirectedGraph = Ny, ky.MultiUndirectedGraph = Py, ky.InvalidArgumentsGraphError = tv, ky.NotFoundGraphError = nv, ky.UsageGraphError = rv;
 //#endregion
-//#region node_modules/graphology-utils/is-graph.js
+//#region ../../../.codex/worktrees/qqj-tt-studio-summary/ST-MyriadKnots/node_modules/graphology-utils/is-graph.js
 var Iy = /* @__PURE__ */ k(((e, t) => {
 	/**
 	* Graphology isGraph
