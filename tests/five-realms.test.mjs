@@ -13,6 +13,36 @@ const months = () => names.map(name => ({ name, days: 50 }));
 const axis = (list = months(), title = '星夜纪') => ({ 'sp-store': { data: { 'caldesc-user': { kind: 'custom', title, era: '古历', months: list } } } });
 const seven = readAxisCalendar(axis());
 const read = (raw, calendar = seven) => projectTime(raw, null, { calendar });
+test('千事沿用分年表识别省略月字的旧记录，与完整月名和数字月同日排序', () => {
+  const calendar = normalizeStoryCalendar({ ...seven, prefix:'新历',
+    yearTables:[{year:30020,prefix:'旧历',axis:months().map((m,i)=>i===1?{...m,days:15}:m)}] });
+  const events = ['旧历30020年虹15日 22:30','旧历30020年虹月15日 21:00','旧历30020年2月15日 23:00']
+    .map((storyTime,i)=>({id:String(i),storyTime,timeManuallyEdited:true}));
+  const before = structuredClone(events);
+  const timeline = projectQianshiTimeline({events},calendar);
+  assert.deepEqual(timeline.undatedEventIds,[]);
+  assert.equal(timeline.segments.length,1);
+  assert.deepEqual(timeline.segments[0].groups.map(g=>[g.period,g.day,g.eventIds]),[['旧历30020年虹月','15日',['1','0','2']]]);
+  assert.deepEqual(events,before);
+  assert.equal(read('旧历30020年虹16日',calendar).date,null);
+  assert.equal(parseClockFields('date=旧历30020年虹16日 | weekday=未知 | time=22:30',calendar).complete,false);
+  assert.equal(read('新历30021年虹十六日',calendar).date,'新历30021年虹月16日');
+});
+
+test('月格按当年月名补全并校验天数，完整月名优先，歧义日期不猜',()=>{
+  const fields={year:'19',month:'虹',day:'47'};
+  assert.equal(formatStoryTimeFields(fields,selected),'19年虹月47日');
+  assert.throws(()=>formatStoryTimeFields({...fields,day:'48'},selected),/虹月只有 47 天/u);
+  const exact = readAxisCalendar(axis([{name:'虹',days:30},{name:'虹月',days:45}]));
+  assert.equal(formatStoryTimeFields({...fields,day:'15'},exact),'19年虹15日');
+  assert.equal(read('19年虹15日',exact).month,1);
+  assert.equal(read('19年虹月15日',exact).month,2);
+  const overlap = readAxisCalendar(axis([{name:'虹月',days:30},{name:'虹十月',days:25},{name:'二月',days:30}]));
+  assert.equal(read('星夜纪19年虹十五日',overlap).date,null);
+  assert.equal(read('星夜纪19年二十五日',overlap).date,null);
+  assert.equal(read('星夜纪19年虹十月五日',overlap).month,2);
+});
+
 test('轴历法千事编辑预填不丢数字月第50日，保留实际前缀和时间段', () => {
   assert.deepEqual(storyTimeFields('7年6月50日 09:00',seven),{prefix:'',year:'7',month:'6',day:'50',clock:'09:00'});
   const fields = storyTimeFields('古历七年朔月五十日 09:00~11:00',seven);

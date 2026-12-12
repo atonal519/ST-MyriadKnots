@@ -3,7 +3,7 @@ import { publicErrorMessage } from '../public-error.js';
 import { hasUnfinishedQianshiHistory } from '../v3/qianshi-domain.js';
 import { createOperationMenuController } from './operation-menu-controller.js';
 import { createInlineSelect } from './inline-select.js';
-import { formatStoryTimeFields, storyTimeFields } from '../v3/time-engine.js';
+import { completeStoryMonth, formatStoryTimeFields, storyTimeFields } from '../v3/time-engine.js';
 
 const VALID_STATUS = new Set(['planned', 'inProgress', 'completed', 'cancelled', 'occurred', 'unknown']);
 const STATUS_COPY = Object.freeze({ planned: '已计划 / 尚未记录完成', inProgress: '进行中 / 尚未记录完成', completed: '已完成', cancelled: '已取消', occurred: '已发生', unknown: '状态未明' });
@@ -320,7 +320,15 @@ export function createQianshiTimelineView({ runtime, dialog = null, calendarCont
       const update = () => { try { preview.textContent = dirty() ? `保存后：${formatStoryTimeFields(state[field], state.calendar) || '时间未知'}` : `${titleText}：${raw || '时间未知'}`; } catch (error) { preview.textContent = error.message; } };
       for (const [key, labelText, placeholder] of [['prefix', '前缀', '可留空'], ['year', '年', '2027'], ['month', '月', '3 / 夏月'], ['day', '日', '5'], ['clock', '时间', '07:45 / 卯正一刻']]) {
         const input = element('input', 'settings-input qqj-qianshi-time-input'); input.value = state[field][key]; input.placeholder = placeholder; input.setAttribute('aria-label', `${titleText}${labelText}`);
-        input.addEventListener('input', () => { state[field][key] = input.value; update(); }); fields.append(label(labelText, input)); controls.push(input);
+        input.addEventListener('input', () => { state[field][key] = input.value; update(); });
+        if (key === 'month' && state.calendar?.axis) {
+          input.placeholder = '月名或序号';
+          input.addEventListener('blur', () => {
+            const name = completeStoryMonth(state[field], state.calendar);
+            if (name !== input.value) { input.value = state[field].month = name; update(); }
+          });
+        }
+        fields.append(label(labelText, input)); controls.push(input);
       }
       const clear = element('button', 'secondary-action qqj-qianshi-time-clear', '清空'); clear.type = 'button';
       clear.addEventListener('click', () => { for (const key of Object.keys(state[field])) state[field][key] = ''; state[valueKey === 'storyTime' ? 'clearTime' : 'clearScheduledTime'] = true; for (const input of controls) input.value = ''; update(); });

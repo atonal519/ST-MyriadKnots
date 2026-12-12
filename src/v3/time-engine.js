@@ -6,7 +6,7 @@ import { buildEntityIdentityDirectory, deriveUserIdentityProjection, isIdentityD
 import { projectAnnualSettings } from './time-annual-setting.js';
 import { parseJsonOutput } from '../compact-api-client.js';
 import { calendarDateText, calendarForYear, knownMonthSpan, calendarKey, calendarMonthDays, fixedCalendarDate, normalizeStoryCalendar, shiftCalendarDate,
-  axisDateParts, axisPrefix, cnNumber, CN_DIGITS, CN_NUMBER } from './calendar-rules.js';
+  axisDateParts, axisMonthShortName, axisPrefix, cnNumber, CN_DIGITS, CN_NUMBER } from './calendar-rules.js';
 
 export const TIME_HEAD_ID = 'v3-time-head';
 const MAINLINE_TIME_PROMPT_MIN_VERSION = 33;
@@ -105,6 +105,19 @@ const APPROXIMATE_DATE_PREFIX = new RegExp(`^(?:大约|大約|大概|约莫|约|
 const RELATIVE_DATE_WORDS = new Set(['今天', '当日', '当天', '今日', '昨天', '昨日', '前一天', '前天', '前日', '明天', '明日', '次日', '翌日', '后天', '後天', '去年', '今年', '明年', '前年', '后年', '後年']);
 const normalizeDateDigits = value => value.replace(/[０-９]/gu, char => String(char.charCodeAt(0) - 0xFF10)).replace(/：/gu, ':');
 
+// 预览、失焦补全和直接保存共用当年的月表。完整月名优先，不给四季或其他历法强加“月”。
+export function completeStoryMonth(fields, calendar) {
+  const month = String(fields.month ?? '').normalize('NFKC').trim();
+  if (!calendar?.axis || !month) return month;
+  const year = String(fields.year ?? '').normalize('NFKC').trim().replace(/年$/u, '');
+  const number = year ? cnNumber(year) : null;
+  if (year && !Number.isSafeInteger(number)) return month;
+  const {axis} = calendarForYear(calendar,number);
+  if (axis.some(item => item.name === month)) return month;
+  const matches = axis.filter(item => axisMonthShortName(item.name) === month);
+  return matches.length === 1 ? matches[0].name : month;
+}
+
 // 人工时间五格只负责固定格式；复用中文数字解析，不把具名月或纪年前缀解释成公历规则。
 export function formatStoryTimeFields(fields = {}, calendar = null) {
   const clean = key => String(fields[key] ?? '').normalize('NFKC').trim();
@@ -116,7 +129,7 @@ export function formatStoryTimeFields(fields = {}, calendar = null) {
     return String(number);
   };
   const prefix = clean('prefix'), year = integer(clean('year').replace(/年$/u, ''), '年份');
-  const monthInput = clean('month');
+  const monthInput = completeStoryMonth(fields,calendar);
   let month = monthInput.replace(/月$/u, '').replace(/^閏/u, '闰'), monthSuffix = '';
   const table = calendarForYear(calendar,year ? Number(year) : null);
   const axisIndex = table?.axis?.findIndex(item => item.name === monthInput) ?? -1;
@@ -166,7 +179,8 @@ export function storyTimeFields(raw, calendar = null) {
   if (projected.calendar?.axis) {
     era = axisPrefix(dateText, calendar);
     const name = calendarForYear(calendar,projected.year).axis[projected.month - 1].name;
-    if (dateText.slice(era.length).includes(name)) namedMonth = name;
+    const original = dateText.slice(era.length), short = axisMonthShortName(name);
+    if (original.includes(name) || (short && original.includes(short))) namedMonth = name;
   }
   return { prefix: era ?? normalized.match(/^(公元|公历|公曆|西历|西曆)/u)?.[1] ?? '',
     year: projected.year == null ? '' : String(projected.year), month: namedMonth ?? (projected.month == null ? '' : String(projected.month)),

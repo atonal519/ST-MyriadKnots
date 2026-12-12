@@ -28,6 +28,14 @@ export const calendarDateText = text => text.replace(dateSpaces,'');
 const yearPart = new RegExp(`^(${CN_NUMBER})\\s*年\\s*`, 'u');
 const monthPart = new RegExp(`^(${CN_NUMBER})\\s*月\\s*`, 'u');
 const dayPart = new RegExp(`^(?:第\\s*)?(?:初)?(${CN_NUMBER})(?:日|号|號)?$`, 'u');
+const numericMonth = new RegExp(`^${CN_NUMBER}$`, 'u');
+// 只省略具名月份末尾的“月”。数字月份不能与日期连写，初五等也不能当成月日。
+export function axisMonthShortName(name) {
+  if (!name.endsWith('月')) return '';
+  const short = name.slice(0,-1).trimEnd();
+  return short === '初' || short === '第' || numericMonth.test(short) ? '' : short;
+}
+
 export function axisPrefix(raw, calendar) {
   const labels = [calendar.prefix, calendar.era];
   for (const entry of calendar.yearTables ?? []) {
@@ -60,14 +68,23 @@ export function axisDateParts(raw, calendar) {
   for (const [index, item] of calendar.axis.entries()) {
     if (item.name.length > length && body.startsWith(item.name)) { month = index + 1; length = item.name.length; }
   }
-  if (!month) {
-    const token = body.match(monthPart);
-    if (!token) return undefined;
-    month = cnNumber(token[1]);
-    length = token[0].length;
+  const token = !month && body.match(monthPart);
+  if (token) { month = cnNumber(token[1]); length = token[0].length; }
+  if (length) {
+    const day = body.slice(length).trim().match(dayPart);
+    if (day) return [calendar.prefix,year,month,cnNumber(day[1])];
   }
-  const day = body.slice(length).trim().match(dayPart);
-  return day ? [calendar.prefix, year, month, cnNumber(day[1])] : null;
+  // 完整月名、数字月优先。简称必须能唯一地分出月和日，不靠月长猜测。
+  let matchParts;
+  for (const [index,item] of calendar.axis.entries()) {
+    const short = axisMonthShortName(item.name);
+    if (!short || !body.startsWith(short)) continue;
+    const day = body.slice(short.length).trim().match(dayPart);
+    if (!day) continue;
+    if (matchParts) return null;
+    matchParts = [calendar.prefix,year,index+1,cnNumber(day[1])];
+  }
+  return matchParts ?? (length ? null : undefined);
 }
 
 function normalizeTable(value) {
