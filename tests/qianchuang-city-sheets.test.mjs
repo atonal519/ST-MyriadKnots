@@ -15,10 +15,35 @@ test('scope独立范围最近边界分页，内容叶有页无点，空范围保
 });
 const p=(id,name,parent=null,extra={})=>({entityId:id,displayName:name,aliases:[],parentEntityId:parent,childEntityIds:[],features:[],relations:[],...extra});
 const snapshot=places=>{const by=new Map(places.map(n=>[n.entityId,n]));for(const n of places)if(by.has(n.parentEntityId))by.get(n.parentEntityId).childEntityIds.push(n.entityId);return{places,mapRootIds:places.filter(n=>!n.parentEntityId).map(n=>n.entityId),unassignedPlaceIds:[],userPosition:{placeEntityId:'sh-room'}}};
-test('183未归属不生成地图页，目录保整枝和隐藏国家后的父边，定位默认真实页',()=>{
+test('有上级的城市未单独分页时随最近地图目录展示，不造点，出现下级后独立分页',()=>{
+ const s=snapshot([
+  p('world','世界',null,{mapLevel:'scope',mapRole:'area'}),
+  p('field','平原','world',{mapRole:'area'}),p('pass','山口','field',{mapRole:'site'}),
+  p('edge','北地','field',{mapLevel:'scope',mapRole:'area'}),
+  p('city','边城','edge',{mapLevel:'city',mapRole:'site',features:[{kind:'stable',text:'有城市描述。'}]}),
+  p('other','港城','field',{mapLevel:'city'}),p('pier','码头','other',{mapRole:'site'}),p('loose','孤点')
+ ]);
+ s.userPosition={placeEntityId:'city',isCurrent:true};
+ const before=structuredClone(s),projection=projectQianchuangSheets(s);
+ assert.deepEqual(projection.sheets.map(x=>x.id),['world','other']);
+ assert.equal(projection.placeSheets.get('city'),'world');
+ const world=snapshotForCitySheet(s,projection,'world'),directory=snapshotForCitySheet(s,projection,null);
+ assert.deepEqual(world.places.find(x=>x.entityId==='field').childEntityIds,['pass','edge']);
+ assert.deepEqual(world.places.find(x=>x.entityId==='edge').childEntityIds,['city']);
+ assert.deepEqual(projectQianchuangBrowse(world).pinIds,['pass']);
+ assert.deepEqual(directory.unassignedPlaceIds,['loose']);
+ assert.deepEqual(s,before);
+ const next=snapshot([...s.places.map(n=>({...n,childEntityIds:[]})),p('gate','城门','city',{mapRole:'site'})]);
+ const changed=projectQianchuangSheets(next);
+ assert.equal(changed.placeSheets.get('city'),'city');
+ assert.equal(snapshotForCitySheet(next,changed,'world').places.some(x=>x.entityId==='city'),false);
+ assert.deepEqual(projectQianchuangBrowse(snapshotForCitySheet(next,changed,'city')).pinIds,['gate']);
+});
+
+test('未归属只收孤点，目录保整枝和隐藏国家后的父边，定位默认真实页',()=>{
  const s=snapshot([p('a','独立空间甲',null,{mapLevel:'scope',mapRole:'area'}),p('as','甲场地','a',{mapRole:'site'}),p('b','独立空间乙',null,{mapLevel:'scope',mapRole:'area'}),p('bs','乙场地','b',{mapRole:'site'}),p('branch','未知上级',null,{mapRole:'area'}),p('hidden','隐藏国家','branch',{mapLevel:'country'}),p('child','未定场地','hidden',{mapRole:'site'}),p('loose','旧孤点'),p('empty','空城',null,{mapLevel:'city'})]);s.userPosition.placeEntityId='loose';const before=structuredClone(s),r=projectQianchuangSheets(s);
  assert.deepEqual(r.sheets.map(x=>x.id),['a','b']);assert.equal(r.placeSheets.get('loose'),null);assert.equal(r.defaultSheetId,'a');
- const active=snapshotForCitySheet(s,r,'a'),directory=snapshotForCitySheet(s,r,null);assert.deepEqual(projectQianchuangBrowse(active).pinIds,['as']);assert.deepEqual(directory.mapRootIds,[]);assert.deepEqual(directory.unassignedPlaceIds,['branch','loose','empty']);assert.deepEqual(directory.places.find(n=>n.entityId==='branch').childEntityIds,['child']);assert.equal(directory.places.find(n=>n.entityId==='child').parentEntityId,'branch');assert.deepEqual(projectQianchuangBrowse(directory).pinIds,[]);assert.deepEqual(snapshotForCitySheet(s,r,'other'),directory);assert.deepEqual(s,before);
+ const active=snapshotForCitySheet(s,r,'a'),directory=snapshotForCitySheet(s,r,null);assert.deepEqual(projectQianchuangBrowse(active).pinIds,['as']);assert.deepEqual(directory.mapRootIds,[]);assert.deepEqual(directory.directoryRootIds,['branch']);assert.deepEqual(directory.unassignedPlaceIds,['loose','empty']);assert.deepEqual(directory.places.find(n=>n.entityId==='branch').childEntityIds,['child']);assert.equal(directory.places.find(n=>n.entityId==='child').parentEntityId,'branch');assert.deepEqual(projectQianchuangBrowse(directory).pinIds,[]);assert.deepEqual(snapshotForCitySheet(s,r,'other'),directory);assert.deepEqual(s,before);
 });
 test('183仅国家空城或全未归属只留目录，有正常旧根仍保legacy一图',()=>{
  for(const places of [[p('country','某国',null,{mapLevel:'country'})],[p('empty','空城',null,{mapLevel:'city'})],[p('orphan','孤点')]]){const s=snapshot(places);s.mapRootIds=[];s.unassignedPlaceIds=places.map(n=>n.entityId);const r=projectQianchuangSheets(s),d=snapshotForCitySheet(s,r,null);assert.deepEqual(r.sheets,[]);assert.equal(r.defaultSheetId,null);assert.deepEqual(d.mapRootIds,[]);assert.deepEqual(projectQianchuangBrowse(d).pinIds,[]);}
@@ -27,14 +52,14 @@ test('183仅国家空城或全未归属只留目录，有正常旧根仍保legac
 test('同国跨国与未知city分别成页，国家隐藏且原UUID父链不改',()=>{const s=snapshot([p('cn','中国'),p('bj','北京','cn'),p('bj-site','馆','bj',{mapRole:'site'}),p('sh','上海','cn'),p('sh-room','客房','sh',{mapRole:'interior'}),p('kr','韩国',null,{mapLevel:'country'}),p('su','首尔','kr'),p('su-site','首尔馆','su'),p('fx','云城',null,{mapLevel:'city'}),p('fx-site','云城馆','fx'),p('loose','散点')]);const before=structuredClone(s),r=projectQianchuangSheets(s);assert.deepEqual(r.sheets.map(x=>x.id),['bj','sh','su','fx']);assert.equal(r.defaultSheetId,'sh');assert.equal(r.placeSheets.get('sh-room'),'sh');assert.equal(r.sheets.find(x=>x.id==='fx').assetId,null);const v=snapshotForCitySheet(s,r,'bj');assert.deepEqual(v.places.map(x=>x.entityId),['bj','bj-site']);assert.equal(v.places[0].parentEntityId,null);assert.deepEqual(s,before);});
 test('人工普通null压住旧名推断，室内同名不冒充城市；架空共同父保旧snapshot',()=>{const s=snapshot([p('a','上海',null,{mapLevel:null}),p('b','东京',null,{mapRole:'interior'}),p('c','牵星号',null,{mapRole:'area'}),p('d','长乐区','c',{mapRole:'area'})]);assert.equal(placeMapLevel(s.places[0]),null);assert.equal(placeMapLevel(s.places[1]),null);const r=projectQianchuangSheets(s);assert.equal(r.sheets.length,1);assert.equal(r.sheets[0].id,'legacy');assert.equal(snapshotForCitySheet(s,r,'legacy'),s);});
 
-test('隐藏国家的直属叶子仍在未归属目录可编辑，不改真实parent',()=>{const s=snapshot([p('c','中国',null,{mapLevel:'country'}),p('site','车站','c',{mapRole:'site'})]),r=projectQianchuangSheets(s),v=snapshotForCitySheet(s,r,'other');assert.deepEqual(v.mapRootIds,[]);assert.deepEqual(v.unassignedPlaceIds,['site']);assert.equal(v.places[0].parentEntityId,null);assert.equal(s.places[1].parentEntityId,'c');});
+test('隐藏国家的直属叶子保留在地点目录可编辑，不改真实parent',()=>{const s=snapshot([p('c','中国',null,{mapLevel:'country'}),p('site','车站','c',{mapRole:'site'})]),r=projectQianchuangSheets(s),v=snapshotForCitySheet(s,r,'other');assert.deepEqual(v.mapRootIds,[]);assert.deepEqual(v.directoryRootIds,['site']);assert.deepEqual(v.unassignedPlaceIds,[]);assert.equal(v.places[0].parentEntityId,null);assert.equal(s.places[1].parentEntityId,'c');});
 
-test('跨隐藏国家统一最近可见父边，不重复叶；显式city覆盖旧site容器显示',()=>{let s=snapshot([p('world','世界',null,{mapRole:'area'}),p('country','中国','world',{mapLevel:'country'}),p('site','车站','country',{mapRole:'site'})]),r=projectQianchuangSheets(s),v=snapshotForCitySheet(s,r,'other');assert.deepEqual(v.mapRootIds,[]);assert.deepEqual(v.unassignedPlaceIds,['world']);assert.equal(v.places.find(p=>p.entityId==='site').parentEntityId,'world');assert.deepEqual(v.places.find(p=>p.entityId==='world').childEntityIds,['site']);s=snapshot([p('city','未知城',null,{mapRole:'site',mapLevel:'city'}),p('site','车站','city',{mapRole:'site'})]);r=projectQianchuangSheets(s);v=snapshotForCitySheet(s,r,'city');assert.deepEqual(projectQianchuangBrowse(v,'city').pinIds,['site']);assert.equal(s.places[0].mapRole,'site');});
+test('跨隐藏国家统一最近可见父边，不重复叶；显式city覆盖旧site容器显示',()=>{let s=snapshot([p('world','世界',null,{mapRole:'area'}),p('country','中国','world',{mapLevel:'country'}),p('site','车站','country',{mapRole:'site'})]),r=projectQianchuangSheets(s),v=snapshotForCitySheet(s,r,'other');assert.deepEqual(v.mapRootIds,[]);assert.deepEqual(v.directoryRootIds,['world']);assert.deepEqual(v.unassignedPlaceIds,[]);assert.equal(v.places.find(p=>p.entityId==='site').parentEntityId,'world');assert.deepEqual(v.places.find(p=>p.entityId==='world').childEntityIds,['site']);s=snapshot([p('city','未知城',null,{mapRole:'site',mapLevel:'city'}),p('site','车站','city',{mapRole:'site'})]);r=projectQianchuangSheets(s);v=snapshotForCitySheet(s,r,'city');assert.deepEqual(projectQianchuangBrowse(v,'city').pinIds,['site']);assert.equal(s.places[0].mapRole,'site');});
 test('十城常见5区11点示意中心窄屏可点且无随机区域轮廓，超过组数不重复区名框',()=>{for(const [id,city]of Object.entries(CITY_MAPS)){const groups=[3,2,2,1,1,2].map((n,i)=>({entityId:i===5?null:'area'+i,siteIds:Array.from({length:n},(_,j)=>i+'-'+j)})),layout=citySchematicLayout(id,groups),points=layout.flatMap(r=>r.points);assert.equal(new Set(points.map(p=>p.x+','+p.y)).size,11);for(let i=0;i<points.length;i++)for(let j=0;j<i;j++)assert.ok(Math.max(Math.abs(points[i].x-points[j].x)*2.53,Math.abs(points[i].y-points[j].y)*2.53*city.height/city.width)>22,id);assert.ok(layout.every(r=>r.contours.length===0));const many=citySchematicLayout(id,Array.from({length:12},(_,i)=>({entityId:'a'+i,siteIds:[]})));assert.ok(many.slice(city.groups.length).every(r=>r.labelBox===null));}});
 test('可信城市loader以实际模块位置解析本地资源并复用一次Promise',async()=>{let calls=[];const load=createCityMapLoader({moduleUrl:'https://local.test/scripts/extensions/third-party/Renamed/dist/qqj-app.js',fetchImpl:async url=>{calls.push(url);return{ok:true,text:async()=>'<svg></svg>'}}});const a=load('seoul'),b=load('seoul');assert.equal(a,b);assert.equal(await a,'<svg></svg>');assert.equal(calls.length,1);assert.ok(calls[0].startsWith('https://local.test/scripts/extensions/third-party/Renamed/assets/maps-real/seoul.svg?v='));});
-test('隐藏国家后的同branch兄弟顺序沿原childEntityIds，不按实体出现顺序重排',()=>{const s=snapshot([p('world','世界',null,{mapRole:'area'}),p('country','中国','world',{mapLevel:'country'}),p('second','后出现乙','country',{mapRole:'site'}),p('first','先显示甲','country',{mapRole:'site'})]);s.places.find(p=>p.entityId==='country').childEntityIds=['first','second'];const r=projectQianchuangSheets(s),v=snapshotForCitySheet(s,r,'other');assert.deepEqual(v.places.find(p=>p.entityId==='world').childEntityIds,['first','second']);assert.deepEqual(v.mapRootIds,[]);assert.deepEqual(v.unassignedPlaceIds,['world']);});
+test('隐藏国家后的同branch兄弟顺序沿原childEntityIds，不按实体出现顺序重排',()=>{const s=snapshot([p('world','世界',null,{mapRole:'area'}),p('country','中国','world',{mapLevel:'country'}),p('second','后出现乙','country',{mapRole:'site'}),p('first','先显示甲','country',{mapRole:'site'})]);s.places.find(p=>p.entityId==='country').childEntityIds=['first','second'];const r=projectQianchuangSheets(s),v=snapshotForCitySheet(s,r,'other');assert.deepEqual(v.places.find(p=>p.entityId==='world').childEntityIds,['first','second']);assert.deepEqual(v.mapRootIds,[]);assert.deepEqual(v.directoryRootIds,['world']);assert.deepEqual(v.unassignedPlaceIds,[]);});
 
-test('国家根隐藏后其直属叶沿原根分支先后排列',()=>{const s=snapshot([p('c1','中国',null,{mapLevel:'country'}),p('c2','美国',null,{mapLevel:'country'}),p('camp','营地',null,{mapRole:'site'}),p('a','甲站','c1',{mapRole:'site'}),p('b','乙站','c2',{mapRole:'site'})]),r=projectQianchuangSheets(s),v=snapshotForCitySheet(s,r,'other');assert.deepEqual(v.mapRootIds,[]);assert.deepEqual(v.unassignedPlaceIds,['a','b','camp']);});
+test('国家根隐藏后其直属叶沿原根分支先后排列',()=>{const s=snapshot([p('c1','中国',null,{mapLevel:'country'}),p('c2','美国',null,{mapLevel:'country'}),p('camp','营地',null,{mapRole:'site'}),p('a','甲站','c1',{mapRole:'site'}),p('b','乙站','c2',{mapRole:'site'})]),r=projectQianchuangSheets(s),v=snapshotForCitySheet(s,r,'other');assert.deepEqual(v.mapRootIds,[]);assert.deepEqual(v.directoryRootIds,['a','b']);assert.deepEqual(v.unassignedPlaceIds,['camp']);});
 
 test('城市常用规范全称沿现有七城目录识别，不把长名称任意截成城市',()=>{
  for(const [name,want] of [['首尔特别市','seoul'],['首爾特別市','seoul'],['北京市','beijing'],['上海市','shanghai'],['廣州市','guangzhou'],['东京都','tokyo'],['纽约市','new-york'],['洛杉矶市','los-angeles']]){
@@ -55,10 +80,10 @@ test('普通城市提及、别处地址、人工普通与多个城市不替旧�
  const explicit=snapshot([p('sh','上海',null,{mapRole:'area'}),p('hall','大厅','sh',{mapRole:'site'}),...make('首尔特别市龙山区汉南洞').places]);const r=projectQianchuangSheets(explicit);assert.equal(r.sheets.find(sheet=>sheet.id==='sh').assetId,'shanghai');assert.equal(r.sheets.some(sheet=>sheet.id==='other'),false);assert.equal(r.placeSheets.get('district'),null);
 });
 
-test('空城市不生成sheet或地图点，记录留未归属目录且位置映射有效',()=>{
+test('空城市不生成地图页或点位，有上级的进入地点目录，独立孤点才未归属',()=>{
  const s=snapshot([p('cn','中国'),p('bj','北京','cn'),p('gz','广州',null,{mapLevel:'city',mapRole:'area'}),p('sh','上海','cn'),p('hall','旧档场地','sh'),p('fx','云城',null,{mapLevel:'city'}),p('room','直接房间','fx',{mapRole:'interior'})]);s.mapRootIds.push('gz');s.userPosition.placeEntityId='bj';const before=structuredClone(s),r=projectQianchuangSheets(s);
  assert.deepEqual(r.sheets.map(sheet=>sheet.id),['sh','fx']);assert.equal(r.placeSheets.get('bj'),null);assert.equal(r.placeSheets.get('gz'),null);assert.equal(r.defaultSheetId,'sh');
- const v=snapshotForCitySheet(s,r,'other');assert.deepEqual(v.places.map(p=>p.entityId),['bj','gz']);assert.deepEqual(new Set(v.unassignedPlaceIds),new Set(['bj','gz']));assert.deepEqual(projectQianchuangBrowse(v).pinIds,[]);assert.deepEqual(s,before);
+ const v=snapshotForCitySheet(s,r,'other');assert.deepEqual(v.places.map(p=>p.entityId),['bj','gz']);assert.deepEqual(v.directoryRootIds,['bj']);assert.deepEqual(v.unassignedPlaceIds,['gz']);assert.deepEqual(projectQianchuangBrowse(v).pinIds,[]);assert.deepEqual(s,before);
 });
 
 test('新增三城仅完整别名选图，人工普通和源树保原',()=>{

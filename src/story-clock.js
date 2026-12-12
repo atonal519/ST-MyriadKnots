@@ -1,4 +1,4 @@
-import { calendarMonthDays } from './v3/calendar-rules.js';
+import { axisDateParts, calendarDateText, calendarMonthDays, cnNumber, CN_NUMBER } from './v3/calendar-rules.js';
 
 export const MYKNOTS_STORY_CLOCK_KEY = 'myknots_story_clock';
 export const STORY_CLOCK_DEPTH = 0;
@@ -36,33 +36,16 @@ export function normalizeStoryClockReferenceTags(value) {
 }
 
 // 只比较明确的日期词元，纪年和未识别月名保持各自身份。
-const CN_DIGITS = '零〇一二两兩三四五六七八九壹贰貳叁參叄肆伍陆陸柒捌玖';
-const CN_NUMBER = `(?:元|[0-9${CN_DIGITS}十拾百佰千仟廿卄卅卌]+)`;
-const CN_VALUES = Object.fromEntries([...CN_DIGITS].map((char, index) => [char, [0,0,1,2,2,2,3,4,5,6,7,8,9,1,2,2,3,3,3,4,5,6,6,7,8,9][index]]));
-function cnNumber(value) {
-  if (value === '元') return 1;
-  if (/^\d+$/u.test(value)) return Number(value);
-  if ([...value].every(char => char in CN_VALUES)) return Number([...value].map(char => CN_VALUES[char]).join(''));
-  const compact = value.match(/^([廿卄卅卌])([零〇一二三四五六七八九])?$/u);
-  if (compact) return ({ 廿: 20, 卄: 20, 卅: 30, 卌: 40 })[compact[1]] + (CN_VALUES[compact[2]] ?? 0);
-  let total = 0, digit = null;
-  for (const char of value) {
-    if (char in CN_VALUES) { if (digit !== null && digit !== 0) return null; digit = CN_VALUES[char]; }
-    else {
-      const unit = ({ 十: 10, 拾: 10, 百: 100, 佰: 100, 千: 1000, 仟: 1000 })[char];
-      if (!unit) return null;
-      total += (digit ?? 1) * unit; digit = null;
-    }
-  }
-  return total + (digit ?? 0);
-}
-
 function clockDateKey(raw, calendar) {
-  const value = String(raw ?? '').normalize('NFKC').trim();
+  const dateText = String(raw ?? '').normalize('NFKC').trim();
+  const value = calendar ? calendarDateText(dateText) : dateText;
+  const axis = axisDateParts(value, calendar);
+  if (axis === null) return ['', NaN, NaN, NaN];
+  if (axis) return axis;
   const iso = /^(\d{1,4})[-/.](\d{1,2})[-/.](\d{1,2})$/u.exec(value);
   if (iso) return ['', Number(iso[1]), Number(iso[2]), Number(iso[3])];
   const match = new RegExp(`^(?:([\\p{L}]*?)(${CN_NUMBER})\\s*年\\s*)?(${CN_NUMBER}|正|冬|腊|臘)月(?:初)?(${CN_NUMBER})(?:日|号|號)?$`, 'u').exec(value);
-  const seasonal = calendar?.months === 4 ? new RegExp(`^(?:([\\p{L}]*?)(${CN_NUMBER})\\s*年\\s*)?(春|夏|秋|冬)(?:月)?(?:初)?(${CN_NUMBER})(?:日|号|號)?$`, 'u').exec(value) : null;
+  const seasonal = calendar?.months === 4 && !calendar.axis ? new RegExp(`^(?:([\\p{L}]*?)(${CN_NUMBER})\\s*年\\s*)?(春|夏|秋|冬)(?:月)?(?:初)?(${CN_NUMBER})(?:日|号|號)?$`, 'u').exec(value) : null;
   if (!match && !seasonal) return value;
   const [, era = '', year, month, day] = seasonal ?? match;
   return [era, year ? cnNumber(year) ?? NaN : null, seasonal ? ({ 春: 1, 夏: 2, 秋: 3, 冬: 4 })[month] : ({ 正: 1, 冬: 11, 腊: 12, 臘: 12 })[month] ?? cnNumber(month), cnNumber(day)];
@@ -103,12 +86,13 @@ export function parseClockFields(raw, calendar = null) {
   const month = Array.isArray(dateParts) ? dateParts[2] : Number(numericDate?.[1]), day = Array.isArray(dateParts) ? dateParts[3] : Number(numericDate?.[2]);
   const gregorianYear = /^(\d{4})[-/.]\d{1,2}[-/.]\d{1,2}$/u.exec(normalizedDate)?.[1]
     ?? /^(\d{4})年\d{1,2}月\d{1,2}(?:日|号|號)?$/u.exec(normalizedDate)?.[1];
-  const maxDay = (numericDate || Array.isArray(dateParts)) && month >= 1 && month <= 12
-    ? calendar ? calendarMonthDays(calendar)[month - 1] ?? 0
+  const monthDays = calendar && calendarMonthDays(calendar,Array.isArray(dateParts) ? dateParts[1] : null);
+  const maxDay = (numericDate || Array.isArray(dateParts)) && month >= 1 && month <= (monthDays?.length ?? 12)
+    ? calendar ? monthDays[month - 1] ?? 0
       : gregorianYear ? new Date(Date.UTC(Number(gregorianYear), month, 0)).getUTCDate() : 31
     : 0;
-  const dateValid = Boolean(date) && !/^(?:未知|未明确|未明|不详)$/u.test(date) && (!(numericDate || Array.isArray(dateParts)) || month >= 1 && month <= 12 && day >= 1 && day <= maxDay)
-    && (!Array.isArray(dateParts) || dateParts[1] === null || Number.isSafeInteger(dateParts[1]) && dateParts[1] >= 0);
+  const dateValid = Boolean(date) && !/^(?:未知|未明确|未明|不详)$/u.test(date) && (!(numericDate || Array.isArray(dateParts)) || month >= 1 && day >= 1 && day <= maxDay)
+    && (!Array.isArray(dateParts) || dateParts[1] === null || Number.isSafeInteger(dateParts[1]) && dateParts[1] >= (calendar && !calendar.axis ? 1 : 0));
   return Object.freeze({ raw: value, date: dateValid ? date : null, weekday: weekdayValid ? weekday : null, time: timeValid ? time : null, complete: Boolean(dateValid && (weekdayValid || weekdayUnknown) && timeValid) });
 }
 

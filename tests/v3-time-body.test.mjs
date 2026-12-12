@@ -45,13 +45,13 @@ function backend() {
     setPermanentDelete(value){permanentDelete=value;},setRemoveHook(value){removeHook=value;} };
 }
 const raw = (i, body='陌生人阿岚的手腕擦伤仍疼痛。') => `<!-- QQJ-start | date=2026-05-${String(i+1).padStart(2,'0')} | weekday=周一 | time=08:00 -->${body}<!-- QQJ-end | date=2026-05-${String(i+1).padStart(2,'0')} | weekday=周一 | time=09:00 -->`;
-async function harness({ count=2, unstable=false, generate=()=>({changes:[]}), sanitizer={}, tags='', annualSettingsProvider=()=>({ready:false}), memoryStateProvider=null, memoryActivityStateProvider=null, waitForCurrentSummary }={}) {
+async function harness({ count=2, unstable=false, generate=()=>({changes:[]}), sanitizer={}, tags='', annualSettingsProvider=()=>({ready:false}), memoryStateProvider=null, memoryActivityStateProvider=null, waitForCurrentSummary, storyCalendarProvider }={}) {
   let chatId=CHAT,on=true,calls=0,busy=true,cse=false,sync='idle', counter=0;
   const chat=[]; for(let i=0;i<count;i++) { chat.push({is_user:false,mes:raw(i)}); if(!unstable||i<count-1) chat.push({is_user:true,mes:'继续'}); }
   const source={status:'ready',root:{chatId:CHAT,narrativeGeneration:'gen',headCheckpointId:'head'},rootRevision:1,floors:[],floorMemories:[],stateDeltas:[],entities:[],capabilities:{}};
   async function seal() { const candidates=await scanAssistantCandidates(chat,{sanitizerOptions:sanitizer,chatId:CHAT}); source.floors=candidates.filter(candidate=>candidate.stabilityProof).map((candidate,i)=>createFloorRecord({candidate,id:`floor-${i+1}`,chatId:CHAT,narrativeGeneration:'gen'})); }
   await seal(); const back=backend(),store=createTimeStore(back),hostAdapter={snapshot:()=>({chat,chatId:'host',context:{chatMetadata:{qianqianjie:{chatId}}}})};
-  const options={store,hostAdapter,newUuid:()=>`test-${++counter}`,foundationStore:{readRoot:async()=>({data:source.root})},session:{identity:()=>({chatId,hostChatId:'host'})},
+  const options={store,hostAdapter,storyCalendarProvider,newUuid:()=>`test-${++counter}`,foundationStore:{readRoot:async()=>({data:source.root})},session:{identity:()=>({chatId,hostChatId:'host'})},
     getReachable:()=>source,waitForCurrentSummary,getMemoryState:()=>memoryStateProvider ? memoryStateProvider() : ({memoryWorkBusy:busy,activeCse:cse?{}:null,memorySyncStatus:sync}),sanitizerOptions:()=>sanitizer,storyClockReferenceTags:()=>tags,isEnabled:()=>on,annualSettingsProvider,logger:{warn(){}},
     generateTimeTask:async task=>{calls++;assert.equal(task.transportBudget.remaining,1);assert.equal(task.transportRetries,0);assert.ok(estimateRecallTokens(task.systemPrompt+task.taskMessages[0].content)<=TIME_INPUT_TOKENS);return generate(JSON.parse(task.taskMessages[0].content),calls,task);}};
   if (memoryActivityStateProvider) options.getMemoryActivityState = memoryActivityStateProvider;
@@ -2367,6 +2367,114 @@ test('关联图不可用不阻断普通停止项删除，也不授权删除activ
   assert.equal(h.calls(), 0);
 });
 
+
+const calendarForAxisTest = days => ({prefix:'星夜纪', months:7, axis:['无月','虹月','微月','焰月','祭月','朔月','芒月'].map((name,i)=>({name,days:i===5?days:50}))});
+const calendarStamp = date => '<!-- SDC-start | date=' + date + ' | weekday=未知 | time=08:00 -->阿岚约好见面。<!-- SDC-end | date=' + date + ' | weekday=未知 | time=09:00 -->';
+
+test('轴历法推演发出后改月长，旧结果不能写入，新请求按新规则计算',async()=>{
+  let calendar=calendarForAxisTest(50),times=0;
+  const h=await harness({count:1,storyCalendarProvider:()=>calendar, generate:request=>{
+    if (request.currentReview) return reviewModel(request);
+    times++;
+    assert.equal(request.calendarRule.monthDays[5],times===1?50:51);
+    calendar=calendarForAxisTest(51);
+    return bodyModel(request,{type:'deadline',label:'见面',observation:'约好次日见面',occurrenceTime:'',dueTime:'明天',progression:''});
+  }});
+  h.chat[0].mes=calendarStamp('星夜纪7年朔月50日');await h.seal();
+  await h.runtime.authorizeHistory();
+  assert.equal(times,1);
+  assert.equal((await h.store.read(CHAT)).batches.length,0,'旧规则返回不发布');
+  await h.runtime.authorizeHistory();
+  assert.equal(times,2);
+  const batches=(await h.store.read(CHAT)).batches;
+  assert.equal(batches[0].changes[0].dueTime.date,'星夜纪7年朔月51日');
+});
+
+test('轴历法计划确认期间月长若变化，停止旧计划且不请求模型', async()=>{
+  let calendar=calendarForAxisTest(50);
+  const h=await harness({count:1,storyCalendarProvider:()=>calendar});
+  h.chat[0].mes=calendarStamp('星夜纪7年朔月50日');await h.seal();
+  const plan=await h.runtime.prepareHistoryPlan();
+  calendar=calendarForAxisTest(51);
+  await h.runtime.organize(plan);
+  assert.equal(h.calls(),0);
+  assert.equal((await h.store.read(CHAT)).batches.length,0);
+});
+
+test('轴历法重新读取相对期限、固定期限、推测及召回提醒，不改旧增量',async()=>{
+  const original=calendarForAxisTest(50), calendar=calendarForAxisTest(51);
+  const h=await harness({count:1,storyCalendarProvider:()=>original});
+  h.chat[0].mes=calendarStamp('星夜纪7年朔月50日');await h.seal();
+  const source=await readTimeBody(h.source,h.hostAdapter.snapshot(),{calendar:original});
+  const fragments=planTimeBody(source,[],{history:true}).groups.flat();
+  const prepared=await prepareTimeRequest(source,[],{fragments});
+  assert.equal(prepared.request.currentTime.monthDay,50);
+  const deadline=(label,dueTime)=>bodyModel(prepared.request,{type:'deadline',label,observation:'约好见面',occurrenceTime:'',dueTime,progression:''}).changes[0];
+  const batch=await compileTimeResponse({changes:[deadline('次日','明天'),deadline('固定','7年芒月1日'),deadline('两天','两天后')]},prepared);
+  assert.equal(batch.changes.length,3);
+  const old=structuredClone(batch);
+  const fresh=await readTimeBody(h.source,h.hostAdapter.snapshot(),{calendar});
+  const rerun=await prepareTimeRequest(fresh,[],{fragments:planTimeBody(fresh,[],{history:true}).groups.flat()});
+  assert.deepEqual(rerun.sourceKeys,prepared.sourceKeys);
+  assert.notEqual(rerun.signature,prepared.signature);
+  const items=replayTimeBatches([batch],fresh);
+  assert.equal(items[0].dueTime.date,'星夜纪7年朔月51日');
+  assert.equal(items[1].dueTime.date,'星夜纪7年芒月1日');
+  assert.equal(items[2].dueTime.date,'星夜纪7年芒月1日');
+  const projection=timeRecallProjection(items,{entities:[],currentState:[]},rerun.request.currentTime);
+  assert.deepEqual(Object.fromEntries(projection.reminders.map(v=>[v.label,v.distance])),{'次日':1,'固定':2,'两天':2});
+  const prediction={...items[0],projection:{observationKey:items[0].observationKey,applicableTime:prepared.request.currentTime,text:'旧推测'}};
+  assert.equal(validTimeProjection(prediction,rerun.request.currentTime),false);
+  assert.deepEqual(batch,old);
+});
+
+test('轴历法手工周期与期限无观察日期也使用当前月表，月长变化不改存档', async () => {
+  const axis = ['无月','虹月','微月','焰月','祭月','朔月','芒月'].map(name=>({name,days:50}));
+  let calendar = {prefix:'星夜纪', months:7, axis};
+  const h = await harness({count:1,storyCalendarProvider:()=>calendar});
+  h.source.entities.push({ id: PERSON, displayName: '阿岚', entityType: 'person', recordStatus: 'active', status: 'active' });
+  await h.runtime.createItem({subjectEntityId:PERSON, type:'cycle',label:'换班',observation:'手动登记',occurrenceTime:'7年6月50日',periodDays:1});
+  const original = h.runtime.getState().trackedItems[0];
+  assert.equal(original.dueTime.date,'星夜纪7年芒月1日');
+  const before = structuredClone((await h.store.read(CHAT)).batches);
+  calendar = {...calendar, axis:axis.map((m,i)=>i===5 ? {...m,days:51}:m)};
+  await h.reload().refreshStatus({force:true});
+  assert.equal(h.runtime.getState().trackedItems[0].dueTime.date,'星夜纪7年朔月51日');
+  assert.deepEqual((await h.store.read(CHAT)).batches, before);
+  await h.runtime.editItem(original.id,{occurrenceTime:'7年朔月51日'},original.observationKey);
+  assert.equal(h.runtime.getState().trackedItems[0].dueTime.date,'星夜纪7年芒月1日');
+  await h.runtime.createItem({subjectEntityId:PERSON,type:'deadline',label:'集合',observation:'手动登记',dueTime:'7年6月51日'});
+  assert.equal(h.runtime.getState().trackedItems.find(i=>i.label==='集合').dueTime.date,'星夜纪7年朔月51日');
+  assert.equal(h.calls(),0);
+});
+
+test('分年历法撤销指定后，手工周期、相对期限恢复原月长，存档原文不变',async()=>{
+  for (const months of [4,12]) {
+    const base={months,prefix:''}, monthDays=months===4?[30,30,30,30]:[31,28,31,30,31,30,31,31,30,31,30,31];
+    const last=monthDays[1], current='2024年2月'+last+'日';
+    const custom={...base,yearTables:[{year:2024,manual:true,days:monthDays.map((d,i)=>i===1?d+1:d)}]};
+    let calendar=custom;
+    const h=await harness({count:1,storyCalendarProvider:()=>calendar});
+    h.source.entities.push({id:PERSON,displayName:'阿岚',entityType:'person',recordStatus:'active',status:'active'});
+    await h.runtime.createItem({subjectEntityId:PERSON,type:'cycle',label:'跨月换班',observation:'登记',occurrenceTime:current,periodDays:1});
+    assert.equal(h.runtime.getState().trackedItems[0].dueTime.date,'2024年2月'+(last+1)+'日');
+    const full=structuredClone((await h.store.read(CHAT)).batches);
+    calendar=base;
+    await h.reload().refreshStatus({force:true});
+    assert.equal(h.runtime.getState().trackedItems[0].dueTime.date,'2024年3月1日');
+    assert.deepEqual((await h.store.read(CHAT)).batches,full);
+    assert.equal(h.calls(),0);
+    const sourceHarness=await harness({count:1,storyCalendarProvider:()=>custom});
+    sourceHarness.chat[0].mes=calendarStamp(current);await sourceHarness.seal();
+    const source=await readTimeBody(sourceHarness.source,sourceHarness.hostAdapter.snapshot(),{calendar:custom});
+    const prepared=await prepareTimeRequest(source,[],{fragments:planTimeBody(source,[],{history:true}).groups.flat()});
+    const deadline=bodyModel(prepared.request,{type:'deadline',label:'次日',observation:'约好见面',occurrenceTime:'',dueTime:'明天',progression:''}).changes[0];
+    const batch=await compileTimeResponse({changes:[deadline]},prepared);
+    const fresh=await readTimeBody(sourceHarness.source,sourceHarness.hostAdapter.snapshot(),{calendar:base});
+    assert.equal(replayTimeBatches([batch],fresh)[0].dueTime.date,'2024年3月1日');
+    assert.deepEqual(source.bodyFloors.map(f=>f.timeSourceFingerprint),fresh.bodyFloors.map(f=>f.timeSourceFingerprint));
+  }
+});
 
 test('第二批人工时间按字段合并，旧名称窗承接新期限，同字段竞争与删除准确', async () => {
   const h = await harness({ count: 1 });

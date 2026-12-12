@@ -5,7 +5,8 @@ import { sha256 } from '../identity.js';
 import { buildEntityIdentityDirectory, deriveUserIdentityProjection, isIdentityDeleted, resolveIdentityEntityId } from './entity-identity.js';
 import { projectAnnualSettings } from './time-annual-setting.js';
 import { parseJsonOutput } from '../compact-api-client.js';
-import { calendarKey, calendarMonthDays, fixedCalendarDate, normalizeStoryCalendar, shiftCalendarDate } from './calendar-rules.js';
+import { calendarDateText, calendarForYear, knownMonthSpan, calendarKey, calendarMonthDays, fixedCalendarDate, normalizeStoryCalendar, shiftCalendarDate,
+  axisDateParts, axisMonthShortName, axisPrefix, cnNumber, CN_DIGITS, CN_NUMBER } from './calendar-rules.js';
 
 export const TIME_HEAD_ID = 'v3-time-head';
 const MAINLINE_TIME_PROMPT_MIN_VERSION = 33;
@@ -22,11 +23,14 @@ function yearlessGregorianOrdinal(value) {
 export function timeDistance(from, to) {
   const calendar = to?.calendar ?? from?.calendar;
   if (calendar) {
+    if (from?.calendar && to?.calendar && (from.calendar.axis || to.calendar.axis || from.calendar.yearTables || to.calendar.yearTables)
+      && calendarKey(from.calendar) !== calendarKey(to.calendar)) return null;
     from = effectiveTime(from, calendar); to = effectiveTime(to, calendar);
     if (!from?.calendar || calendarKey(from.calendar) !== calendarKey(to?.calendar)) return null;
     if (Number.isInteger(from.day) && Number.isInteger(to.day)) return to.day - from.day;
     if (from.year === null && to.year === null && Number.isInteger(from.calendarOrdinal) && Number.isInteger(to.calendarOrdinal)) {
-      if (from.month === calendar.months && to.month === 1 || from.month === 1 && to.month === calendar.months) return null;
+      if (!knownMonthSpan(calendar,from.month,to.month)) return null;
+      if (calendar.months > 1 && (from.month === calendar.months && to.month === 1 || from.month === 1 && to.month === calendar.months)) return null;
       return to.calendarOrdinal - from.calendarOrdinal;
     }
     return null;
@@ -96,45 +100,41 @@ export function projectTimeSource(value, anchor = null) {
   const date = !dateText && clock && anchor?.date ? { ...anchor } : projectDateSource(dateText, anchor);
   return { ...date, raw: raw || date.raw, minute: clock?.minute ?? null, clock: clock?.clock ?? null };
 }
-// Adapted from cn-date.js's stateless number parsing; it has no host date dependency.
-const CN_DIGITS = '零〇一二两兩三四五六七八九壹贰貳叁參叄肆伍陆陸柒捌玖';
-const CN_NUMBER = `(?:元|[0-9${CN_DIGITS}十拾百佰千仟廿卄卅卌]+)`;
 const PERIOD_TEXT = `(?:(?![0-9${CN_DIGITS}十拾百佰千仟廿卄卅卌初月日号號])\\p{L}){1,12}?`;
 const APPROXIMATE_DATE_PREFIX = new RegExp(`^(?:大约|大約|大概|约莫|约|約)(?=\\s|[0-9${CN_DIGITS}]|(?:公元|公历|公曆|西历|西曆|闰|閏|正月|冬月|腊月|臘月|今天|当日|当天|今日|昨天|昨日|前一天|前天|前日|明天|明日|次日|翌日|后天|後天|去年|今年|明年|前年|后年|後年))`, 'u');
 const RELATIVE_DATE_WORDS = new Set(['今天', '当日', '当天', '今日', '昨天', '昨日', '前一天', '前天', '前日', '明天', '明日', '次日', '翌日', '后天', '後天', '去年', '今年', '明年', '前年', '后年', '後年']);
-const CN_VALUES = Object.fromEntries([...CN_DIGITS].map((char, index) => [char, [0,0,1,2,2,2,3,4,5,6,7,8,9,1,2,2,3,3,3,4,5,6,6,7,8,9][index]]));
-function cnNumber(value) {
-  if (value === '元') return 1;
-  if (/^\d+$/u.test(value)) return Number(value);
-  if ([...value].every(char => char in CN_VALUES)) return Number([...value].map(char => CN_VALUES[char]).join(''));
-  const compact = value.match(/^([廿卄卅卌])([零〇一二三四五六七八九])?$/u);
-  if (compact) return ({ 廿: 20, 卄: 20, 卅: 30, 卌: 40 })[compact[1]] + (CN_VALUES[compact[2]] ?? 0);
-  let total = 0, digit = null;
-  for (const char of value) {
-    if (char in CN_VALUES) { if (digit !== null && digit !== 0) return null; digit = CN_VALUES[char]; }
-    else {
-      const unit = ({ 十: 10, 拾: 10, 百: 100, 佰: 100, 千: 1000, 仟: 1000 })[char];
-      if (!unit) return null;
-      total += (digit ?? 1) * unit; digit = null;
-    }
-  }
-  return total + (digit ?? 0);
-}
 const normalizeDateDigits = value => value.replace(/[０-９]/gu, char => String(char.charCodeAt(0) - 0xFF10)).replace(/：/gu, ':');
 
+// 预览、失焦补全和直接保存共用当年的月表。完整月名优先，不给四季或其他历法强加“月”。
+export function completeStoryMonth(fields, calendar) {
+  const month = String(fields.month ?? '').normalize('NFKC').trim();
+  if (!calendar?.axis || !month) return month;
+  const year = String(fields.year ?? '').normalize('NFKC').trim().replace(/年$/u, '');
+  const number = year ? cnNumber(year) : null;
+  if (year && !Number.isSafeInteger(number)) return month;
+  const {axis} = calendarForYear(calendar,number);
+  if (axis.some(item => item.name === month)) return month;
+  const matches = axis.filter(item => axisMonthShortName(item.name) === month);
+  return matches.length === 1 ? matches[0].name : month;
+}
+
 // 人工时间五格只负责固定格式；复用中文数字解析，不把具名月或纪年前缀解释成公历规则。
-export function formatStoryTimeFields(fields = {}) {
+export function formatStoryTimeFields(fields = {}, calendar = null) {
   const clean = key => String(fields[key] ?? '').normalize('NFKC').trim();
   const integer = (value, label) => {
     if (!value) return '';
     const number = cnNumber(value);
+    if (label === '年份' && calendar?.axis && number === 0) return '0';
     if (!Number.isSafeInteger(number) || number < 1) throw new Error(`${label}请填写正整数或中文数字。`);
     return String(number);
   };
   const prefix = clean('prefix'), year = integer(clean('year').replace(/年$/u, ''), '年份');
-  const monthInput = clean('month');
+  const monthInput = completeStoryMonth(fields,calendar);
   let month = monthInput.replace(/月$/u, '').replace(/^閏/u, '闰'), monthSuffix = '';
-  if (month) {
+  const table = calendarForYear(calendar,year ? Number(year) : null);
+  const axisIndex = table?.axis?.findIndex(item => item.name === monthInput) ?? -1;
+  if (axisIndex >= 0) month = monthInput;
+  else if (month) {
     const leap = month.startsWith('闰') ? '闰' : '', name = month.slice(leap.length);
     if (!name) throw new Error('请填写月份名称或数字。');
     const numeric = cnNumber(name);
@@ -143,6 +143,15 @@ export function formatStoryTimeFields(fields = {}) {
     else monthSuffix = monthInput.endsWith('月') || leap ? '月' : '';
   }
   const day = integer(clean('day').replace(/(?:日|号|號)$/u, '').replace(/^初/u, ''), '日期');
+  if ((calendar?.axis || calendar?.yearTables) && month) {
+    const season = !calendar.axis && calendar.months===4 ? ['春','夏','秋','冬'].indexOf(month) : -1;
+    const index = axisIndex >= 0 ? axisIndex : season>=0 ? season : /^\d+$/u.test(month) ? Number(month) - 1 : null;
+    if (index !== null) {
+      const monthDays = calendarMonthDays(calendar,year ? Number(year) : null);
+      if (!monthDays[index]) throw new Error(`当前历法共 ${monthDays.length} 个月，请核对月份。`);
+      if (Number(day) > monthDays[index]) throw new Error(`${table.axis?.[index]?.name ?? month+'月'}只有 ${monthDays[index]} 天，请核对日期。`);
+    }
+  }
   const inputClock = clean('clock').replace(/\s*(?:~|～|-|–|—|至|到)\s*/gu, '~');
   let clock = '';
   if (inputClock && isStoryClockOnly(inputClock) && parseClock(inputClock)?.traditional) clock = inputClock;
@@ -156,16 +165,23 @@ export function formatStoryTimeFields(fields = {}) {
       return `${match[1].padStart(2, '0')}:${match[2].padStart(2, '0')}`;
     }).join('~');
   }
-  return `${prefix}${year ? `${year}年` : ''}${month ? `${month}${monthSuffix}` : ''}${day ? `${day}日` : ''}${clock ? ` ${clock}` : ''}`.trim() || null;
+  return `${prefix}${year ? `${calendar?.axis && /\d$/u.test(prefix) ? ' ' : ''}${year}年` : ''}${month ? `${month}${monthSuffix}` : ''}${day ? `${day}日` : ''}${clock ? ` ${clock}` : ''}`.trim() || null;
 }
 
-export function storyTimeFields(raw) {
+export function storyTimeFields(raw, calendar = null) {
   // 旧时间仅用于预填；时间段先提取时钟，再用同一投影读取日期，未识别部分由原文保留。
   const normalized = String(raw ?? '').normalize('NFKC').trim();
   const body = splitTrailingParentheticals(normalized).body;
   const range = storyClockRangeSpan(normalized) ?? storyClockRangeSpan(body);
-  const projected = projectTime(range ? normalized.replace(range.match, '').trim() : normalized, null, { allowShortGregorianYear: true });
-  const [era, , namedMonth] = projected.monthIdentity ? JSON.parse(projected.monthIdentity) : [];
+  const dateText = range ? normalized.replace(range.match, '').trim() : normalized;
+  const projected = projectTime(dateText, null, { allowShortGregorianYear: true, calendar });
+  let [era, , namedMonth] = projected.monthIdentity ? JSON.parse(projected.monthIdentity) : [];
+  if (projected.calendar?.axis) {
+    era = axisPrefix(dateText, calendar);
+    const name = calendarForYear(calendar,projected.year).axis[projected.month - 1].name;
+    const original = dateText.slice(era.length), short = axisMonthShortName(name);
+    if (original.includes(name) || (short && original.includes(short))) namedMonth = name;
+  }
   return { prefix: era ?? normalized.match(/^(公元|公历|公曆|西历|西曆)/u)?.[1] ?? '',
     year: projected.year == null ? '' : String(projected.year), month: namedMonth ?? (projected.month == null ? '' : String(projected.month)),
     day: projected.monthDay == null ? '' : String(projected.monthDay), clock: range?.match.trim() ?? projected.clock ?? (() => { const span = storyClockEndpointSpan(normalized); const value = span?.traditional && span.approximate ? span.match.trim() : ''; return isStoryClockOnly(value) ? value : ''; })() };
@@ -241,7 +257,7 @@ export function isRelativeStoryTime(value) {
   const dateSource = (clock ? normalized.replace(clock.match, ' ').trim().replace(/[T，]$/u, '').trim() : normalized)
     .replace(/[\s，,]*(?:凌晨|清晨|拂晓|黎明|早晨|早上|上午|中午|正午|下午|傍晚|黄昏|晚上|夜晚|夜间|夜里|午夜|深夜)$/u, '').trim();
   return RELATIVE_DATE_WORDS.has(dateSource)
-    || new RegExp(`^${CN_NUMBER}\\s*(?:天|日|周|星期)(?:前|后|後)$`, 'u').test(dateSource);
+    || new RegExp(`^${CN_NUMBER}\\s*(?:天|日|周|星期)\\s*(?:前|后|後)$`, 'u').test(dateSource);
 }
 function hasClock(value, minute) {
   if (!Number.isInteger(minute)) return Boolean(parseClock(value)?.traditional);
@@ -260,10 +276,15 @@ export function formatStoryTime(value, sourceText = '') {
 const STANDARD_DATE_PREFIXES = ['公元','公历','公曆','西历','西曆'];
 function flexibleDate(raw, anchor, options = {}) {
   // A trailing weekday annotates a date; ordinal weekdays remain the date itself.
-  const dateText = raw.replace(/(?:[\s，,]+|(?<=[日号]))(?:星期|周|週)[一二三四五六日天]\s*$|[\s，,]*[（(](?:星期|周|週)[一二三四五六日天][）)]\s*$/u, '').trim();
+  const dateText = (options.calendar ? calendarDateText(raw) : raw).replace(/(?:[\s，,]+|(?<=[日号]))(?:星期|周|週)[一二三四五六日天]\s*$|[\s，,]*[（(](?:星期|周|週)[一二三四五六日天][）)]\s*$/u, '').trim();
   const unknown = () => ({ raw: raw || '时间未知', date: null, day: null, year: null, month: null, monthDay: null });
   const calendar = normalizeStoryCalendar(options.calendar);
   if (calendar) {
+    const axisDate = axisDateParts(dateText, calendar);
+    if (axisDate !== undefined) {
+      const date = axisDate && fixedCalendarDate(axisDate[1], axisDate[2], axisDate[3], calendar);
+      return date ? { ...date, raw } : unknown();
+    }
     const explicitPrefix = calendar.prefix && dateText.startsWith(calendar.prefix);
     const input = explicitPrefix ? dateText.slice(calendar.prefix.length).replace(/^[\s:：,，·]+/u, '')
       : !calendar.prefix ? dateText.replace(/^(?:公元|公历|公曆|西历|西曆)[\s:：,，·]*/u, '') : dateText;
@@ -277,14 +298,15 @@ function flexibleDate(raw, anchor, options = {}) {
       const month = ({ 春: 1, 夏: 2, 秋: 3, 冬: 4 })[values[2]] ?? cnNumber(values[2]);
       const monthDay = cnNumber(values[3]);
       // 四月制识别春夏秋冬；十二月制仍要求数字月份，不猜其他具名月份。
-      if (calendar.months === 12 && /春|夏|秋|冬/u.test(values[2])) return unknown();
+      if ((calendar.months !== 4 || calendar.axis) && /春|夏|秋|冬/u.test(values[2])) return unknown();
       const date = fixedCalendarDate(year, month, monthDay, calendar);
       return date ? { ...date, raw } : unknown();
     }
-    const relative = input.match(new RegExp(`^(${CN_NUMBER})(天|日|周|星期)(前|后|後)$`, 'u'));
+    const relative = input.match(new RegExp(`^(${CN_NUMBER})\\s*(天|日|周|星期)\\s*(前|后|後)$`, 'u'));
     const offsets = { 今天: 0, 当日: 0, 当天: 0, 今日: 0, 昨天: -1, 昨日: -1, 前一天: -1, 前天: -2, 前日: -2, 明天: 1, 明日: 1, 次日: 1, 翌日: 1, 后天: 2, 後天: 2 };
     const offset = relative ? cnNumber(relative[1]) * (['周', '星期'].includes(relative[2]) ? 7 : 1) * (relative[3] === '前' ? -1 : 1) : offsets[input];
-    if (offset !== undefined && anchor?.calendar && calendarKey(anchor.calendar) === calendarKey(calendar)) {
+    if (offset !== undefined && anchor?.calendar) {
+      if (calendarKey(anchor.calendar) !== calendarKey(calendar)) return unknown();
       const date = shiftCalendarDate(anchor, offset);
       return date ? { ...date, raw } : unknown();
     }
@@ -380,7 +402,8 @@ function flexibleDate(raw, anchor, options = {}) {
   const namedNumericPrefix = dateText.match(/^([\p{L}]+)[^\p{L}\d]*\d/u);
   if (namedNumericPrefix && !STANDARD_DATE_PREFIXES.includes(namedNumericPrefix[1])) return unknown();
   if (/[闰閏]/u.test(dateText) || yearPrefix?.[1] && !STANDARD_DATE_PREFIXES.includes(yearPrefix[1])) return unknown();
-  return { ...projectDateSource(normalized, anchor, options), raw: raw || '时间未知' };
+  // 故事历法的序号不是 Unix 日期。无法匹配的相对词不能借系统日期换算。
+  return { ...projectDateSource(normalized, anchor?.calendar ? null : anchor, options), raw: raw || '时间未知' };
 }
 // 边界只在读时派生，不能附到会再次保存的时间对象上。
 export function storyTimeBounds(value) {
@@ -421,7 +444,7 @@ export function shiftTime(time, days) {
   time = effectiveTime(time);
   if (time?.calendar) {
     const shifted = shiftCalendarDate(time, days);
-    return shifted ? { ...shifted, raw: `${days}天后`, minute: time.minute, clock: time.clock } : unknownProjectedTime(`${days}天后`);
+    return shifted ? { ...shifted, raw: days < 0 ? `${-days}天前` : `${days}天后`, minute: time.minute, clock: time.clock } : unknownProjectedTime(`${days}天后`);
   }
   if (Number.isInteger(time?.day)) return projectTime(`${new Date((time.day + days) * DAY).toISOString().slice(0, 10)}${time.clock ? ` ${time.clock}` : ''}`);
   return projectTime(`${days}天后${time?.clock ? ` ${time.clock}` : ''}`, time);
@@ -541,9 +564,26 @@ export function evaluateTimeBatches(batches, reachable) {
     }
   }
   // 规则只改变读时计算视图；旧增量、观察键和正文来源指纹保持原样。
-  const projectedItems = [...items.values()].map(item => reachable.calendar ? { ...item,
-    observationTime: effectiveTime(item.observationTime, reachable.calendar), occurrenceTime: effectiveTime(item.occurrenceTime, reachable.calendar),
-    dueTime: effectiveTime(item.dueTime, reachable.calendar) } : item);
+  const projectedItems = [...items.values()].map(item => {
+    const calendar = reachable.calendar;
+    if (!calendar) return item;
+    const observationTime = effectiveTime(item.observationTime, calendar);
+    const projectItemTime = value => {
+      if ((calendar.axis || calendar.yearTables || value?.calendar?.yearTables) && observationTime?.calendar && isRelativeStoryTime(value?.raw)
+        && calendarKey(value?.calendar) !== calendarKey(calendar)) {
+        // 续记可能保留更早的发生日，只重算能由本次观察复现的相对日期。
+        const previous = projectTime(value.raw, item.observationTime);
+        if (!value.date || previous.date === value.date) return projectTime(value.raw, observationTime, { calendar });
+      }
+      return effectiveTime(value, calendar);
+    };
+    const occurrenceTime = projectItemTime(item.occurrenceTime);
+    // 周期截止日是按间隔推得的，月长变化时不能把旧的推算结果当成事实日期。
+    const cycle = (calendar.axis || calendar.yearTables || item.dueTime?.calendar?.yearTables) && item.type === 'cycle' && item.periodDays > 0 && occurrenceTime?.calendar
+      && item.dueTime?.raw === `${item.periodDays}天后`;
+    const dueTime = cycle ? shiftTime(occurrenceTime, item.periodDays) : projectItemTime(item.dueTime);
+    return { ...item, observationTime, occurrenceTime, dueTime };
+  });
   return { items: projectedItems, processedSourceKeys, bodyReads, validBatches };
 }
 
@@ -687,12 +727,12 @@ export async function compileTimeEdit(item, fields, reachable, batchId, items = 
   if (identityChanged && item.mergedInto && status !== 'active') throw fail('请先恢复追踪并解除归并，再修改人物归属。');
   const subjectName = selectedPerson?.displayName ?? savedTimePerson?.subjectName ?? item.subjectName;
   const observationTime = fields.observationTime === undefined ? item.observationTime : projectTime(fields.observationTime, null, { calendar: reachable.calendar });
-  const occurrenceTime = fields.occurrenceTime === undefined ? item.occurrenceTime : projectTime(fields.occurrenceTime, observationTime);
+  const occurrenceTime = fields.occurrenceTime === undefined ? item.occurrenceTime : projectTime(fields.occurrenceTime, observationTime, { calendar: reachable.calendar ?? observationTime?.calendar });
   const periodDays = fields.periodDays === undefined ? item.periodDays : fields.periodDays === '' || fields.periodDays === null ? null : Number(fields.periodDays);
   if (periodDays !== null && periodDays !== undefined && (!Number.isInteger(periodDays) || periodDays <= 0 || periodDays > 3660)) throw fail('周期天数需为1到3660的整数，或留空。');
   const dueTime = fields.occurrenceTime === undefined && fields.periodDays === undefined && fields.dueTime === undefined ? item.dueTime
     : item.type === 'cycle' && periodDays && effectiveTime(occurrenceTime)?.date ? shiftTime(occurrenceTime, periodDays)
-    : fields.dueTime === undefined ? item.dueTime : projectTime(fields.dueTime, observationTime);
+    : fields.dueTime === undefined ? item.dueTime : projectTime(fields.dueTime, observationTime, { calendar: reachable.calendar ?? observationTime?.calendar });
   const factsChanged = label !== item.label || observation !== item.observation || status !== item.status
     || JSON.stringify([observationTime, occurrenceTime, dueTime, periodDays ?? null]) !== JSON.stringify([item.observationTime, item.occurrenceTime, item.dueTime, item.periodDays ?? null]);
   const cutoff = reachable.floors.at(-1), times = reachable.bodyTimes ?? storyTimes(reachable.floorMemories, reachable.floors);
@@ -804,11 +844,13 @@ export function validTimeProjection(item, currentTime) {
 }
 
 export function createTimeBodyRequest(reachable, fragments, cutoff) {
-  const currentTime = effectiveTime(cutoff?.observationTime ?? reachable.bodyTimes?.get(cutoff?.id) ?? storyTimes(reachable.floorMemories ?? [], reachable.floors ?? []).get(cutoff?.id) ?? projectTime(''));
+  const currentTime = effectiveTime(cutoff?.observationTime ?? reachable.bodyTimes?.get(cutoff?.id) ?? storyTimes(reachable.floorMemories ?? [], reachable.floors ?? [], (raw, anchor) => projectTime(raw, anchor, { calendar: reachable.calendar })).get(cutoff?.id) ?? projectTime(''), reachable.calendar);
+  const calendar = currentTime.calendar ?? reachable.calendar;
   const observations = fragments.map((fragment, index) => ({ ...fragment, observationTime: effectiveTime(fragment.observationTime), sourceKey: `S${index + 1}`,
     observationElapsedDays: timeDistance(fragment.observationTime, currentTime), observationElapsedHours: timeHours(fragment.observationTime, currentTime), ...hoursRangeField('observationElapsedHoursRange', fragment.observationTime, currentTime) }));
   return { chatId: reachable.root.chatId, currentTime,
-    ...(currentTime.calendar ? { calendarRule: { ...currentTime.calendar, monthDays: calendarMonthDays(currentTime.calendar), leapYears: false } } : {}),
+    ...(calendar ? { calendarRule: { ...calendar, monthDays: calendarMonthDays(calendar,currentTime.year), leapYears: false,
+      ...(calendar.yearTables ? { monthDaysYear:currentTime.year, rule:'按日期所属年份查 yearTables，未单列的年份使用基础月表。monthDays 仅对应当前年份。' } : {}) } } : {}),
     cutoffFloorId: cutoff?.floorId ?? cutoff?.id ?? null, people: [], observations, trackedItems: [], context: [], currentStates: [] };
 }
 
@@ -1014,10 +1056,11 @@ export async function compileTimeResponse(response, prepared, batches = []) {
         && (!previous.canonicalFingerprint || previous.canonicalFingerprint === newest.canonicalFingerprint && previous.sourceKey === newest.sourceKey));
       const hasObservation = Boolean(newest && newest.assistantSeq >= oldObservationSeq && !sameObservation);
       const observationTime = hasObservation ? newest.observationTime : old.observationTime;
-      const observedOccurrence = projectTime(value.occurrenceTime, observationTime);
+      const calendar = observationTime?.calendar ?? prepared.request.currentTime?.calendar ?? prepared.request.calendarRule;
+      const observedOccurrence = projectTime(value.occurrenceTime, observationTime, { calendar });
       const occurrenceTime = old && !(value.type === 'cycle' && hasObservation && observedOccurrence.date) ? old.occurrenceTime : observedOccurrence;
       const periodDays = hasObservation && Number.isInteger(value.periodDays) && value.periodDays > 0 && value.periodDays <= 3660 ? value.periodDays : old?.periodDays ?? null;
-      const dueTime = !hasObservation ? old.dueTime : value.type === 'cycle' && periodDays && effectiveTime(occurrenceTime)?.date ? shiftTime(occurrenceTime, periodDays) : projectTime(value.dueTime, observationTime);
+      const dueTime = !hasObservation ? old.dueTime : value.type === 'cycle' && periodDays && effectiveTime(occurrenceTime)?.date ? shiftTime(occurrenceTime, periodDays) : projectTime(value.dueTime, observationTime, { calendar });
       const id = old?.id ?? candidateId;
       if (ids.has(id)) throw itemFail('时间事项重复。');
       if (hasObservation && !text(value.observation)) throw itemFail('时间事项缺少原观察。');

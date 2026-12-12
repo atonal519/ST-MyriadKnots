@@ -1,5 +1,5 @@
 import { parseJsonOutput } from '../compact-api-client.js';
-import { calendarKey, fixedCalendarDate } from './calendar-rules.js';
+import { calendarKey, fixedCalendarDate, knownMonthSpan } from './calendar-rules.js';
 import { projectTime } from './time-engine.js';
 
 const clean = (value, maximum = 4000) => String(value ?? '').replace(/[\u0000-\u001f\u007f]/gu, ' ').replace(/\s+/gu, ' ').trim().slice(0, maximum);
@@ -46,13 +46,26 @@ export function buildAnnualSettingSources({ people = [], userPersona = null } = 
 }
 
 const validMonthDay = (month, day) => Number.isInteger(month) && month >= 1 && month <= 12 && Number.isInteger(day) && day >= 1 && day <= DAYS[month - 1];
-function ordinaryMonthDay(value, calendar = null) {
+function ordinaryMonthDay(value, calendar = null, year = null) {
   const raw = clean(value, 300).normalize('NFKC').replace(/^每年\s*/u, '').trim();
   if (calendar) {
     // 已确认历法与正文共用日期解析，保留原文；不借当前锚点把相对词当年度日期。
-    const parsed = projectTime(raw, null, { calendar });
-    return calendarKey(parsed.calendar) === calendarKey(calendar) && Number.isInteger(parsed.month) && Number.isInteger(parsed.monthDay)
-      ? { month: parsed.month, day: parsed.monthDay } : null;
+    const selected = projectTime(raw,null,{calendar});
+    const monthDay = date => calendarKey(date.calendar) === calendarKey(calendar) && Number.isInteger(date.month) && Number.isInteger(date.monthDay)
+      ? {month:date.month,day:date.monthDay} : null;
+    if (selected.year != null || !calendar.yearTables) return monthDay(selected);
+    // 每年重复的无年日期先按照目标年解释。仅特殊年份存在的日期也要能标注“本年没有”。
+    const inYear = y => monthDay(projectTime(y + (/^\d{1,2}[-/.]\d{1,2}$/u.test(raw) ? '-' : '年') + raw,null,{calendar}));
+    if (Number.isInteger(year)) {
+      const current = inYear(year);
+      if (current) return current;
+    }
+    if (monthDay(selected)) return monthDay(selected);
+    for (const table of calendar.yearTables) {
+      const historical = inYear(table.year);
+      if (historical) return historical;
+    }
+    return null;
   }
   if (/[历曆紀纪闰閏]/u.test(raw.replace(/^(?:公元|公历|公曆|西历|西曆)\s*/u, ''))) return null;
   const full = raw.match(/^(?:(?:公元|公历|公曆|西历|西曆)\s*)?(?:\d{1,4}[-/.年])?(\d{1,2})[-/.月](\d{1,2})(?:日|号)?$/u);
@@ -96,11 +109,13 @@ function occurrence(item, currentTime) {
   if (currentTime?.monthIdentity) return { reason: 'unknown-date' };
   const raw = clean(item.originalDate, 300).normalize('NFKC');
   if (!currentTime?.calendar && /[历曆紀纪闰閏]/u.test(raw.replace(/^(?:公元|公历|公曆|西历|西曆)\s*/u, ''))) return { reason: 'unknown-date' };
-  const parsed = ordinaryMonthDay(raw, currentTime?.calendar) ?? (!currentTime?.calendar && legacyCalendar === 'gregorian' && validMonthDay(item.month, item.day) ? { month: item.month, day: item.day } : null);
+  const parsed = ordinaryMonthDay(raw, currentTime?.calendar,currentTime?.year) ?? (!currentTime?.calendar && legacyCalendar === 'gregorian' && validMonthDay(item.month, item.day) ? { month: item.month, day: item.day } : null);
   if (!parsed) return { reason: 'unknown-date' };
   const { month, day } = parsed;
   if (currentTime?.calendar) {
     const next = fixedCalendarDate(currentTime.year, month, day, currentTime.calendar);
+    if (!next && Number.isInteger(currentTime.year)) return { reason: 'no-date-this-year' };
+    if (currentTime.year == null && !knownMonthSpan(currentTime.calendar,currentTime.month,month)) return { reason:'unknown-year' };
     const distance = next && Number.isInteger(currentTime.calendarOrdinal) ? next.calendarOrdinal - currentTime.calendarOrdinal : null;
     if (distance === null) return { reason: 'unknown-date' };
     if (distance < 0) return { reason: currentTime.year === null ? 'unknown-year' : 'past-this-year' };
@@ -128,7 +143,7 @@ export function projectAnnualSettings(records = [], currentTime = null, bodyRemi
   const items = [], reminders = [];
   for (const record of records) for (const [index, item] of (record.items ?? []).entries()) {
     const next = occurrence(item, currentTime);
-    const monthDay = ordinaryMonthDay(item.originalDate, currentTime?.calendar);
+    const monthDay = ordinaryMonthDay(item.originalDate, currentTime?.calendar,currentTime?.year);
     const { calendar: _legacyCalendar, ...currentItem } = item;
     const duplicate = next && bodyReminders.some(body => body.type === 'deadline' && body.subjectEntityId === record.subjectEntityId
       && calendarKey(body.dueTime?.calendar) === calendarKey(currentTime?.calendar)

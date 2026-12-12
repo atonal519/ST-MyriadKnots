@@ -3,7 +3,7 @@ import { publicErrorMessage } from '../public-error.js';
 import { hasUnfinishedQianshiHistory } from '../v3/qianshi-domain.js';
 import { createOperationMenuController } from './operation-menu-controller.js';
 import { createInlineSelect } from './inline-select.js';
-import { formatStoryTimeFields, storyTimeFields } from '../v3/time-engine.js';
+import { completeStoryMonth, formatStoryTimeFields, storyTimeFields } from '../v3/time-engine.js';
 
 const VALID_STATUS = new Set(['planned', 'inProgress', 'completed', 'cancelled', 'occurred', 'unknown']);
 const STATUS_COPY = Object.freeze({ planned: '已计划 / 尚未记录完成', inProgress: '进行中 / 尚未记录完成', completed: '已完成', cancelled: '已取消', occurred: '已发生', unknown: '状态未明' });
@@ -92,7 +92,7 @@ function historyResultCopy(history) {
   return parts.join('') || '本次事项任务未完成，已有记录保留。';
 }
 
-export function createQianshiTimelineView({ runtime, dialog = null, documentRef = globalThis.document } = {}) {
+export function createQianshiTimelineView({ runtime, dialog = null, calendarContextProvider = () => null, documentRef = globalThis.document } = {}) {
   if (!runtime || ['getState', 'getQianshiSnapshot', 'prepareQianshiHistory', 'startQianshiHistory', 'stopQianshiHistory', 'canEditQianshiEventText', 'editQianshiEventText', 'subscribe']
     .some(name => typeof runtime[name] !== 'function')) throw new TypeError('千事时间线 runtime 无效');
   if (!documentRef?.createElement) throw new TypeError('千事时间线 documentRef 无效');
@@ -317,10 +317,18 @@ export function createQianshiTimelineView({ runtime, dialog = null, documentRef 
       const clearFlag = field === 'timeDraft' ? 'clearTime' : 'clearScheduledTime';
       const dirty = () => state[clearFlag] === true || Object.keys(state[initial]).some(key => state[field][key] !== state[initial][key]);
       const valueKey = field === 'timeDraft' ? 'storyTime' : 'scheduledTime';
-      const update = () => { try { preview.textContent = dirty() ? `保存后：${formatStoryTimeFields(state[field]) || '时间未知'}` : `${titleText}：${raw || '时间未知'}`; } catch (error) { preview.textContent = error.message; } };
+      const update = () => { try { preview.textContent = dirty() ? `保存后：${formatStoryTimeFields(state[field], state.calendar) || '时间未知'}` : `${titleText}：${raw || '时间未知'}`; } catch (error) { preview.textContent = error.message; } };
       for (const [key, labelText, placeholder] of [['prefix', '前缀', '可留空'], ['year', '年', '2027'], ['month', '月', '3 / 夏月'], ['day', '日', '5'], ['clock', '时间', '07:45 / 卯正一刻']]) {
         const input = element('input', 'settings-input qqj-qianshi-time-input'); input.value = state[field][key]; input.placeholder = placeholder; input.setAttribute('aria-label', `${titleText}${labelText}`);
-        input.addEventListener('input', () => { state[field][key] = input.value; update(); }); fields.append(label(labelText, input)); controls.push(input);
+        input.addEventListener('input', () => { state[field][key] = input.value; update(); });
+        if (key === 'month' && state.calendar?.axis) {
+          input.placeholder = '月名或序号';
+          input.addEventListener('blur', () => {
+            const name = completeStoryMonth(state[field], state.calendar);
+            if (name !== input.value) { input.value = state[field].month = name; update(); }
+          });
+        }
+        fields.append(label(labelText, input)); controls.push(input);
       }
       const clear = element('button', 'secondary-action qqj-qianshi-time-clear', '清空'); clear.type = 'button';
       clear.addEventListener('click', () => { for (const key of Object.keys(state[field])) state[field][key] = ''; state[valueKey === 'storyTime' ? 'clearTime' : 'clearScheduledTime'] = true; for (const input of controls) input.value = ''; update(); });
@@ -372,8 +380,8 @@ export function createQianshiTimelineView({ runtime, dialog = null, documentRef 
     const peopleDirty = () => state.selectedPersonIds.size !== state.initialPersonIds.size || [...state.initialPersonIds].some(id => !state.selectedPersonIds.has(id)) || JSON.stringify(state.retainedPeople) !== JSON.stringify(state.initialRetainedPeople);
     section.submit = async () => {
       let storyTimeValue, scheduledTimeValue;
-      if (storyTimeEditor.dirty()) storyTimeValue = formatStoryTimeFields(state.timeDraft);
-      if (scheduled?.dirty()) scheduledTimeValue = formatStoryTimeFields(state.scheduledTimeDraft);
+      if (storyTimeEditor.dirty()) storyTimeValue = formatStoryTimeFields(state.timeDraft, state.calendar);
+      if (scheduled?.dirty()) scheduledTimeValue = formatStoryTimeFields(state.scheduledTimeDraft, state.calendar);
       const clean = value => String(value ?? '').normalize('NFKC').replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim();
       const next = { title: clean(state.title).slice(0, 500), description: clean(state.description).slice(0, 4000), object: clean(state.object).slice(0, 1000) || null,
         status: state.status, actionStatus: state.actionStatus, ...(storyTimeValue !== undefined ? { storyTime: storyTimeValue } : {}), ...(scheduledTimeValue !== undefined ? { scheduledTime: scheduledTimeValue } : {}),
@@ -502,14 +510,16 @@ export function createQianshiTimelineView({ runtime, dialog = null, documentRef 
     edit.addEventListener('click', () => {
       menu.open = false;
       if ((snapshot?.timeline?.undatedEventIds ?? []).includes(event.id)) undatedOpenState = true;
-      const timeDraft = storyTimeFields(event.storyTime);
-      const scheduledTimeDraft = storyTimeFields(event.scheduledTime);
+      const context = calendarContextProvider();
+      const calendar = context?.chatId === chatId ? context.calendar : null;
+      const timeDraft = storyTimeFields(event.storyTime, calendar);
+      const scheduledTimeDraft = storyTimeFields(event.scheduledTime, calendar);
       // 目录包含当前已识别的全部人物；无法归入目录的旧参与者只按原记录保留，不按姓名猜身份。
       const peopleCandidates = typeof runtime.getQianshiEditPeople === 'function' ? runtime.getQianshiEditPeople() : [];
       const candidateIds = new Set(peopleCandidates.map(person => person.entityId));
       const selectedPersonIds = new Set((event.people ?? []).map(person => person.entityId).filter(id => candidateIds.has(id)));
       const retainedPeople = (event.people ?? []).filter(person => !person.entityId || !candidateIds.has(person.entityId)).map(person => ({ entityId: person.entityId ?? null, name: person.name }));
-      const draft = { editing: true, title: event.title, description: event.description, timeDraft, initialTimeDraft: { ...timeDraft },
+      const draft = { editing: true, title: event.title, description: event.description, calendar, timeDraft, initialTimeDraft: { ...timeDraft },
         scheduledTimeDraft, initialScheduledTimeDraft: { ...scheduledTimeDraft }, selectedPersonIds, initialPersonIds: new Set(selectedPersonIds),
         retainedPeople, initialRetainedPeople: structuredClone(retainedPeople), peopleCandidates,
         object: event.object ?? '', status: event.status, actionStatus: event.actionStatus ?? event.status,

@@ -11,7 +11,8 @@ import { createContext, runInContext, SourceTextModule, SyntheticModule } from '
 import { dirname, resolve, basename, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createHash } from 'node:crypto';
-import { normalizeStoryCalendar } from '../src/v3/calendar-rules.js';
+import { normalizeStoryCalendar, readAxisCalendar } from '../src/v3/calendar-rules.js';
+import { captureCalendarYears, liveAxisCalendar, sameAxis, switchCalendar } from '../src/v3/calendar-history.js';
 import { DEFAULT_MYKNOTS_STORY_CLOCK_PROMPT } from '../src/story-clock.js';
 import { ChatSessionError } from '../src/chat-session.js';
 import { cloneHostJsonMetadata, readHostState } from '../src/host-context.js';
@@ -1373,7 +1374,7 @@ test('生产入口行为接线：V3 memory 区分分析与摘要 API，session/l
     on(name, handler) { const handlers = productionEventHandlers.get(name) ?? new Set(); handlers.add(handler); productionEventHandlers.set(name, handlers); },
     removeListener(name, handler) { productionEventHandlers.get(name)?.delete(handler); },
   };
-  const productionEventTypes = { APP_READY: 'app-ready', CHAT_CHANGED: 'chat', GENERATION_STARTED: 'generation-started', MESSAGE_SENT: 'sent', GENERATION_STOPPED: 'generation-stopped', GENERATION_ENDED: 'generation-ended', GROUP_WRAPPER_FINISHED: 'group-wrapper-finished' };
+  const productionEventTypes = { MESSAGE_RECEIVED:'calendar-received', APP_READY: 'app-ready', CHAT_CHANGED: 'chat', GENERATION_STARTED: 'generation-started', MESSAGE_SENT: 'sent', GENERATION_STOPPED: 'generation-stopped', GENERATION_ENDED: 'generation-ended', GROUP_WRAPPER_FINISHED: 'group-wrapper-finished' };
   const hostUuid = '123e4567-e89b-42d3-a456-426614174000';
   let hostUuidCalls = 0;
   const uuidv4 = () => { hostUuidCalls += 1; return hostUuid; };
@@ -1420,9 +1421,11 @@ test('生产入口行为接线：V3 memory 区分分析与摘要 API，session/l
   define('./src/tauri-backend.js', { isTauriTavern: () => nativeTauri });
   define('./src/private-recall-diagnostics.js', { createPrivateRecallDiagnostics: () => ({ start: async () => false, dispose() {} }) });
   define('./src/bootstrap.js', { bootstrap: options => { bootstrapOptions = options; return { refresh() {}, setEnabled() {}, openMemory() { openMemoryCalls += 1; } }; } });
+  let enableCalendarUpdates = false;
   const productionSettings = { generalPrompt: '旧通用附加残留', processingPrompt: '  破限接线\n', summaryPrompt: '摘要指导', csePrompt: 'CSE 指导', profilePrompt: '人物资料指导', storyClockReferenceTags: 'Ti,时标', storyCalendars: {} };
-  define('./src/settings.js', { createSettingsStore: () => ({ migrateLegacyApiSettings() {}, isEnabled: () => false, processingPrompt: () => productionSettings.processingPrompt, wrappers: () => ({ keepTags: 'content', extraTags: '' }), get: () => productionSettings, update: patch => Object.assign(productionSettings, patch) }) });
-  define('./src/v3/calendar-rules.js', { normalizeStoryCalendar });
+  define('./src/settings.js', { createSettingsStore: () => ({ migrateLegacyApiSettings() {}, isEnabled: () => enableCalendarUpdates, processingPrompt: () => productionSettings.processingPrompt, wrappers: () => ({ keepTags: 'content', extraTags: '' }), get: () => productionSettings, update: patch => Object.assign(productionSettings, patch) }) });
+  define('./src/v3/calendar-rules.js', { normalizeStoryCalendar, readAxisCalendar });
+  define('./src/v3/calendar-history.js', { captureCalendarYears,liveAxisCalendar,sameAxis,switchCalendar });
   define('./src/api-routing.js', {
     createApiResolver: () => ({}),
     createApiTools: options => { apiToolsOptions = options; return { abortAll() {} }; },
@@ -1718,6 +1721,56 @@ test('生产入口行为接线：V3 memory 区分分析与摘要 API，session/l
   assert.equal(timeBatches.length, 0, '保存历法只刷新计算视图，不开启时间 API');
   await assert.rejects(bootstrapOptions.onCalendarChange({ chatId: 'other', calendar: { months: 12, prefix: '' } }), /聊天已变化/u);
   await assert.rejects(bootstrapOptions.onCalendarChange({ chatId: 'test', calendar: { months: 6, prefix: '' } }), /特殊年/u);
+  const originalCalendar = productionSettings.storyCalendars.test;
+  const axisMonths = ['无月','虹月','微月','焰月','祭月','朔月','芒月'].map(name => ({ name, days: 50 }));
+  productionHostContext.chatMetadata = { qianqianjie: { chatId:'test' }, 'sp-store':{ data:{ 'caldesc-user': { kind:'custom', title:'星夜纪', months:axisMonths } } } };
+  const axisRule = bootstrapOptions.calendarContextProvider({ includeAxis:true }).axisCalendar;
+  assert.equal(axisRule.months, 7);
+  assert.equal(v3MemoryOptions.storyCalendarProvider().months, 4, '未选择跟随，原设置不受影响');
+  await bootstrapOptions.onCalendarChange({ chatId:'test',calendar:axisRule });
+  axisMonths[5].days = 51;
+  assert.equal(timeOptions.storyCalendarProvider().axis[5].days, 51, '时间推演实时使用轴月长');
+  assert.equal(v3MemoryOptions.storyCalendarProvider('test').axis[5].days, 51, '千事与召回跟随新月长');
+  assert.equal(memoryTransferOptions.captureCalendar('test').axis[5].days, 51, '迁出取得有效历法');
+  assert.equal(productionSettings.storyCalendars.test.axis[5].days,50, '只读不改保存的副本');
+  assert.equal(timeBatches.length,0);
+  productionHostContext.chatMetadata.qianqianjie.chatId = 'other';
+  assert.equal(v3MemoryOptions.storyCalendarProvider('test').axis[5].days,50, '切聊后的数据不污染原聊天');
+  assert.equal(v3MemoryOptions.storyCalendarProvider('other').months,6);
+  productionHostContext.chatMetadata.qianqianjie.chatId='test';
+  enableCalendarUpdates=true;
+  const receiveYear=year=>{
+    productionHostContext.chat=[{is_user:false,mes:'<!-- SDC-end | date='+year+'年无月1日 | weekday=未知 | time=11:30 -->'}];
+    for(const handler of productionEventHandlers.get('calendar-received') ?? [])handler(0);
+  };
+  receiveYear(255);
+  assert.equal(productionSettings.storyCalendars.test.activeYear,255);
+  axisMonths[5].days=50;
+  receiveYear(256);
+  assert.equal(timeOptions.storyCalendarProvider().yearTables[0].axis[5].days,51);
+  assert.equal(v3MemoryOptions.storyCalendarProvider('test').axis[5].days,50);
+  assert.equal(memoryTransferOptions.captureCalendar('test').yearTables[0].year,255);
+  const realRule={months:12,prefix:''};
+  await bootstrapOptions.onCalendarChange({chatId:'test',calendar:realRule});
+  assert.equal(timeOptions.storyCalendarProvider().months,12);
+  const tickYear=year=>{
+    productionHostContext.chat=[{is_user:false,mes:'<!-- QQJ-end | date='+year+'年1月1日 | weekday=未知 | time=11:00 -->'}];
+    for (const handler of productionEventHandlers.get('calendar-received') ?? [])handler(0);
+  };
+  tickYear(2024);tickYear(2025);
+  assert.equal(timeOptions.storyCalendarProvider().activeYear,2025);
+  assert.equal(timeOptions.storyCalendarProvider().yearTables.at(-1).days[1],28);
+  await bootstrapOptions.onCalendarChange({chatId:'test',calendar:{months:4,prefix:''}});
+  tickYear(2026);
+  assert.equal(timeOptions.storyCalendarProvider().yearTables.at(-1).days.length,4);
+  productionHostContext.chat=[];
+  await bootstrapOptions.onCalendarChange({chatId:'test',calendar:axisRule});
+  assert.equal(timeOptions.storyCalendarProvider().yearTables[0].axis[5].days,51);
+  assert.equal(timeBatches.length,0);
+  enableCalendarUpdates=false;
+  delete productionHostContext.chat;
+  delete productionHostContext.chatMetadata;
+  productionSettings.storyCalendars.test = originalCalendar;
   assert.equal(memoryManagementOptions.timeRuntime, timeRuntime);
   const ledgerEnabled = bootstrapOptions.isSevenDaysLedgerInjectionEnabled;
   const peer = peerExtensionSettings['schedule-planner'];
