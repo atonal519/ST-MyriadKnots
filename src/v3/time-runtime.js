@@ -1031,7 +1031,7 @@ export function createTimeRuntime({ store, foundationStore, hostAdapter, session
     historyAuthorization = through ? { chatId: identity().chatId, through, reviewAuthorization: newUuid() } : null;
     return runBatch();
   }
-  async function recallProjection(source) {
+  async function recallProjection(source, { readOnly = false } = {}) {
     if (!enabled() || source?.status !== 'ready' || identity().chatId !== source.chatId) return null;
     const token = epoch, bodyKey = sourceKey(getReachable()), annual = await optionalAnnualSnapshot();
     const key = JSON.stringify([source.chatId, source.headCheckpointId, source.rootRevision, source.identityProjection, bodyKey, annual.ready, annual.fingerprint]);
@@ -1064,10 +1064,10 @@ export function createTimeRuntime({ store, foundationStore, hostAdapter, session
       const freshAnnual = await optionalAnnualSnapshot();
       if (!enabled() || token !== epoch || identity().chatId !== source.chatId || sourceKey(getReachable()) !== bodyKey
         || freshAnnual.ready !== annual.ready || freshAnnual.fingerprint !== annual.fingerprint) return null;
-      projectionCache = { key, value };
+      if (!readOnly) projectionCache = { key, value };
       return value;
     } catch (error) {
-      if (token === epoch) { last = { status: 'failed', message: '时间记录暂时无法读取；本轮继续使用原记忆召回。' }; notify(); }
+      if (!readOnly && token === epoch) { last = { status: 'failed', message: '时间记录暂时无法读取；本轮继续使用原记忆召回。' }; notify(); }
       logger?.warn?.('[qianqianjie] time projection unavailable', { code: error?.code ?? error?.name ?? 'QQJ_TIME_READ_FAILED' });
       return null;
     }

@@ -377,7 +377,7 @@ v3RecallRuntime = createV3RecallRuntime({
   notifyUser: notification => globalThis.toastr?.[notification?.kind]?.(notification?.text),
   sanitizerOptions,
   identityProjectionProvider, placeWorkspaceDependencyProvider,
-  timeProjectionProvider: source => timeRuntime.recallProjection(source),
+  timeProjectionProvider: (source, options) => timeRuntime.recallProjection(source, options),
   qianshiProgressProvider: async (source, context) => {
     // Selected Qianshi receipts replay saved IDs and do not consume current story time.
     const selectedOnly = Array.isArray(context?.selectedEventIds) || Array.isArray(context?.selectedMatterIds);

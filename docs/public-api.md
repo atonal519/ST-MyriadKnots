@@ -101,6 +101,10 @@ Studio 在 TauriTavern 中准备自动重写或回填成稿前，可以同步调
 
 千千结空闲时放行。忙碌时，只有相关任务都在等待已确认旧楼的摘要或人物状态模型响应，且所有输入都在重写目标之前，才允许并行。Studio 收到响应后应在回填前再次检查。此方法只读取当前任务阶段和已捕获的范围，不扫描聊天正文或发起存储请求。
 
+### `readStudioRewriteRecall({ chat, messageId, message })`
+
+Studio 可用相同参数异步读取本轮的冻结召回，应用当前人工修改后返回 `{ recallText, prequelText, depth }`。读取沿用原选材，缺少可用回执时返回 `null`。
+
 ### `getPeopleSnapshot()`
 
 同步读取当前已经加载的人物工作区投影，不读取完整记忆图，也不触发摘要或人物分析。

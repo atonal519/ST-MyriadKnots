@@ -27,24 +27,71 @@ export function studioFeedbackTailIndex(chat, endIndex = (chat?.length ?? 0) - 1
 
 export const hasStudioFeedbackTail = (chat, endIndex) => studioFeedbackTailIndex(chat, endIndex) >= 0;
 
+export function withoutStudioTemporaryMessages(chat, hostChat = chat) {
+  let result = chat, temporary = false;
+  for (let index = 0; index < (chat?.length ?? 0); index += 1) {
+    const message = chat[index];
+    if (message?.is_user === true) {
+      temporary = isStudioFeedbackMessage(chat, index);
+      // Prompt preprocessing may remove hidden host rows before the legacy feedback marker.
+      const marker = message.extra?.auto_rewrite_temporary;
+      if (!temporary && hostChat !== chat && message.is_system === false && marker?.kind === undefined
+        && Number.isSafeInteger(marker?.sourceIndex)) {
+        const hostIndex = marker.sourceIndex + 1;
+        temporary = hostChat?.[hostIndex]?.extra?.auto_rewrite_temporary?.id === marker.id
+          && isStudioFeedbackMessage(hostChat, hostIndex);
+      }
+    }
+    if (temporary && (message?.is_user === true || message?.is_user === false && message.is_system !== true)) {
+      if (result === chat) result = chat.slice();
+      result[index] = null;
+    }
+  }
+  return result;
+}
+
 export function studioUsesPreparedRecall(chat, type) {
   try { return globalThis[STUDIO_RUNTIME]?.usesPreparedKnotsRecall?.(chat, type) === true; }
   catch { return false; }
+}
+
+export function hasLegacyStudioRewriteRuntime() {
+  try {
+    const runtime = globalThis[STUDIO_RUNTIME];
+    return typeof runtime?.disable === 'function' && typeof runtime.usesPreparedKnotsRecall !== 'function';
+  } catch { return false; }
 }
 
 export function studioDefersAutomaticCse(chat) {
   return globalThis[STUDIO_RUNTIME]?.defersAutomaticCharacterAnalysis?.(chat) === true;
 }
 
+function studioTimingRecorder() {
+  try {
+    const runtime = globalThis[STUDIO_RUNTIME], record = runtime?.recordKnotsTiming;
+    if (typeof record !== 'function') {
+      if (record != null) void Promise.resolve(record).catch(() => {});
+      return null;
+    }
+    return (chat, details) => {
+      try {
+        const result = record.call(runtime, chat, details);
+        if (result != null) void Promise.resolve(result).catch(() => {});
+      } catch { /* Optional timing must not interrupt the task. */ }
+    };
+  } catch { return null; }
+}
+
 export function recordStudioKnotsTiming(chat, details) {
-  globalThis[STUDIO_RUNTIME]?.recordKnotsTiming?.(chat, details);
+  studioTimingRecorder()?.(chat, details);
 }
 
 export function timeStudioKnotsStep(chat, operation, task, details = {}) {
-  if (!globalThis[STUDIO_RUNTIME]?.recordKnotsTiming) return task();
+  const record = studioTimingRecorder();
+  if (!record) return task();
   return (async () => {
     const startedAt = Date.now();
-    recordStudioKnotsTiming(chat, { ...details, operation, phase: 'started', startedAt });
+    record(chat, { ...details, operation, phase: 'started', startedAt });
     let outcome = 'rejected';
     try {
       const value = await task();
@@ -52,7 +99,7 @@ export function timeStudioKnotsStep(chat, operation, task, details = {}) {
       return value;
     } finally {
       const finishedAt = Date.now();
-      recordStudioKnotsTiming(chat, { ...details, operation, phase: 'finished',
+      record(chat, { ...details, operation, phase: 'finished',
         startedAt, finishedAt, runMs: finishedAt - startedAt, outcome });
     }
   })();

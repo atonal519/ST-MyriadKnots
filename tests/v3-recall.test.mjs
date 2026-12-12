@@ -2905,7 +2905,7 @@ test('实际召回保最新swipe地点用于检索，但不独立注入并签空
 test('地点参考变化触发同用户重选，无关显示元数据变化仍复用原回执', async () => {
   let selectorCalls = 0;
   const source = runtimeFixture();
-  const harness = createRuntimeHarness({ sourceReader: async () => structuredClone(source),
+  const harness = createRuntimeHarness({ prequel: '', sourceReader: async () => structuredClone(source),
     selector: input => { selectorCalls += 1; return selectRecall(input); } });
   const firstText = '林岚仍住在卧室。<location>东区公寓·卧室</location>';
   harness.chat.splice(0, harness.chat.length,
@@ -2927,7 +2927,15 @@ test('地点参考变化触发同用户重选，无关显示元数据变化仍�
   assert.equal(metadataOnly.lastRecall.reusedReceipt, true, '无关显示元数据不改变地点参考依赖');
   assert.equal(selectorCalls, 1);
 
+  const draft = { is_user: false, is_system: false, mes: '首稿。<location>新首稿的地点</location>' };
+  harness.chat.push(draft);
+  harness.handlers.get('generation-ended')();
+  const target = { chat: harness.chat, messageId: harness.chat.length - 1, message: draft };
+  assert.equal((await harness.runtime.readStudioRewriteRecall(target))?.recallText, metadataOnly.lastRecall.injectionText);
   harness.chat[1].swipes[0] = '林岚仍住在卧室。<location>西区公寓·卧室</location>';
+  assert.equal(await harness.runtime.readStudioRewriteRecall(target), null, 'Studio 拒用旧地点依赖');
+  assert.equal(selectorCalls, 1, 'Studio 只读拒用后不重选');
+  harness.chat.pop();
   const changed = await harness.runtime.intercept(cleanCore(), 12000, null, 'regenerate');
   assert.equal(changed.lastRecall.reusedReceipt, false, '地点标签变化进入同一回执依赖并重选');
   assert.equal(selectorCalls, 2);
@@ -2943,7 +2951,7 @@ test('地点参考变化触发同用户重选，无关显示元数据变化仍�
 test('continue仍从当前回复读取地点参考', async () => {
   let selectorInput = null;
   const source = runtimeFixture();
-  const harness = createRuntimeHarness({ sourceReader: async () => structuredClone(source),
+  const harness = createRuntimeHarness({ prequel: '', sourceReader: async () => structuredClone(source),
     reachableReader: async () => rawReachableFromSource(source),
     selector: input => { selectorInput = input; return selectRecall(input); } });
   harness.chat.splice(0, harness.chat.length,
@@ -2954,7 +2962,11 @@ test('continue仍从当前回复读取地点参考', async () => {
   harness.userMessage.mes = '继续';
   await harness.runtime.intercept(structuredClone(harness.chat), 12000, null, 'continue');
   assert.deepEqual(selectorInput.source.bodyMatch.locationReferences.map(value => value.text), ['阳台']);
+  harness.handlers.get('generation-ended')();
+  const target = { chat: harness.chat, messageId: harness.chat.length - 1, message: harness.chat.at(-1) };
+  assert.ok(await harness.runtime.readStudioRewriteRecall(target), '同楼续写票保留验签的当前楼地点');
   harness.chat.at(-1).mes = '当前回复没有地点标注。';
+  assert.equal(await harness.runtime.readStudioRewriteRecall(target), null, '同楼续写票必须核对原选地点');
   await harness.runtime.intercept(structuredClone(harness.chat), 12000, null, 'continue');
   assert.deepEqual(selectorInput.source.bodyMatch.locationReferences, [], '最新合格消息无地点时不回找前序客房');
   assert.equal(harness.userMessage.extra[RECALL_RECEIPT_KEY].locationReferenceDependency, 'null');
@@ -3219,14 +3231,14 @@ function createRuntimeHarness({ sourceReader, selector = selectRecall, useDefaul
   runtime.bind({
     eventSource: { on(event, handler) { handlers.set(event, handler); } },
     eventTypes: {
-      GENERATION_STARTED: 'generation-started', GENERATION_STOPPED: 'generation-stopped', GENERATION_ENDED: 'generation-ended',
+      MESSAGE_SENT: 'message-sent', GENERATION_STARTED: 'generation-started', GENERATION_STOPPED: 'generation-stopped', GENERATION_ENDED: 'generation-ended',
       CHAT_CHANGED: 'chat-changed', MESSAGE_EDITED: 'message-edited', MESSAGE_DELETED: 'message-deleted', MESSAGE_SWIPED: 'message-swiped', MESSAGE_SWIPE_DELETED: 'message-swipe-deleted',
     },
   });
   return { runtime, prompts, handlers, userMessage, chat, context, source, contextWrappers, setSnapshotHook(value) { currentSnapshotHook = value; }, get saves() { return saves; }, get snapshots() { return snapshots; } };
 }
 
-test('Studio independent feedback does not replace the real recall user or write a receipt', async () => {
+test('Studio independent feedback does not replace the real recall user or write a receipt', async t => {
   const h = createRuntimeHarness();
   await h.runtime.intercept(h.chat, 12000, null, 'normal');
   const previous = h.runtime.getState().lastRecall;
@@ -3239,6 +3251,15 @@ test('Studio independent feedback does not replace the real recall user or write
   const draft = { is_user: false, is_system: false, mes: 'initial draft' };
   const feedback = { is_user: true, is_system: false, mes: 'temporary rewrite instruction',
     extra: { auto_rewrite_temporary: { id: 'rewrite-feedback', sourceIndex: draftIndex } } };
+  const runtimeKey = Symbol.for('st.auto-rewrite-studio.runtime');
+  const previousStudio = globalThis[runtimeKey];
+  t.after(() => {
+    if (previousStudio === undefined) delete globalThis[runtimeKey];
+    else globalThis[runtimeKey] = previousStudio;
+  });
+  let rewriting = true;
+  globalThis[runtimeKey] = { usesPreparedKnotsRecall: (chat, type) =>
+    rewriting && chat === h.chat && [undefined, 'normal'].includes(type) };
   h.chat.push(draft, feedback);
   h.handlers.get('generation-started')('normal', { automatic_trigger: true });
   await h.runtime.intercept(structuredClone(h.chat), 12000, () => assert.fail('rewrite must continue'), 'normal');
@@ -3255,6 +3276,7 @@ test('Studio independent feedback does not replace the real recall user or write
   assert.equal(current?.userMessageIndex, previous.userMessageIndex);
   assert.equal(current?.injectionText, previous.injectionText);
 
+  rewriting = false;
   h.chat.splice(draftIndex + 1);
   h.handlers.get('generation-started')('swipe');
   await h.runtime.intercept(h.chat, 12000, null, 'swipe');
@@ -3262,7 +3284,91 @@ test('Studio independent feedback does not replace the real recall user or write
   assert.equal(h.runtime.getState().lastRecall?.generationType, 'swipe');
 });
 
-test('Studio 同楼重写只读本轮有效回执，原生重写与临时修改意见均不重新召回', async () => {
+test('Studio 遗留意见和临时稿不影响普通续写、滑动或重生成的召回', async t => {
+  for (const [kind, studioLoaded] of [['continue', false], ['swipe', true], ['regenerate', true]]) {
+    await t.test(kind, async t => {
+      const runtimeKey = Symbol.for('st.auto-rewrite-studio.runtime');
+      const previous = globalThis[runtimeKey];
+      t.after(() => {
+        if (previous === undefined) delete globalThis[runtimeKey];
+        else globalThis[runtimeKey] = previous;
+      });
+      if (studioLoaded) globalThis[runtimeKey] = {
+        usesPreparedKnotsRecall: () => false, isRewriteOutputPending: () => false,
+      };
+      else delete globalThis[runtimeKey];
+      let query;
+      const h = createRuntimeHarness({ prequel: '', queryBuilder: options => {
+        assert.equal(options.coreChat.some(message => /旧重写指令|待续写的旧稿/u.test(message?.mes ?? '')), false);
+        query = buildRecallQueryContext(options);
+        return query;
+      } });
+      const legacy = kind === 'swipe';
+      if (legacy) h.chat[0].is_system = true;
+      const feedback = { is_user: true, is_system: false, mes: '旧重写指令',
+        extra: { auto_rewrite_temporary: { id: 'rewrite-abc', sourceIndex: 2, ...(legacy ? {} : { kind: 'studio-feedback' }) } } };
+      const preview = { is_user: false, is_system: false, mes: '待续写的旧稿' };
+      h.chat.push({ is_user: false, is_system: false, mes: '首稿' }, feedback, preview);
+      h.handlers.get('generation-started')(kind);
+      const core = structuredClone(h.chat.filter(message => !message.is_system));
+      if (kind === 'swipe') core.pop();
+      const originalCore = structuredClone(core);
+      const result = await h.runtime.intercept(core, 12000, null, kind);
+      assert.equal(result.lastRecall?.status, 'ready');
+      assert.equal(result.lastRecall?.generationType, kind);
+      assert.equal(result.lastRecall?.userMessageIndex, 1);
+      assert.equal(query.latestUserText, h.userMessage.mes.normalize('NFKC'));
+      assert.doesNotMatch(query.text, /旧重写指令|待续写的旧稿/u);
+      assert.ok(latestPromptValue(h.prompts, RECALL_PROMPT_SLOT));
+      h.handlers.get('generation-ended')();
+      assert.equal(latestPromptValue(h.prompts, RECALL_PROMPT_SLOT), '');
+      await flushReceiptSave();
+      assert.ok(h.userMessage.extra[RECALL_RECEIPT_KEY]);
+      assert.equal(feedback.extra[RECALL_RECEIPT_KEY], undefined);
+      assert.deepEqual(core, originalCore);
+    });
+  }
+});
+
+test('Studio 5.2.3 只绕过刚发送临时意见自动启动的生成', async t => {
+  const runtimeKey = Symbol.for('st.auto-rewrite-studio.runtime');
+  const previous = globalThis[runtimeKey];
+  t.after(() => {
+    if (previous === undefined) delete globalThis[runtimeKey];
+    else globalThis[runtimeKey] = previous;
+  });
+  globalThis[runtimeKey] = { disable() {} };
+  const h = createRuntimeHarness({ prequel: '' });
+  await h.runtime.intercept(h.chat, 12000, null, 'normal');
+  h.handlers.get('generation-ended')();
+  await flushReceiptSave();
+  const first = h.runtime.getState().lastRecall;
+  const prompts = h.prompts.length;
+  const draft = { is_user: false, is_system: false, mes: '首稿' };
+  const feedback = { is_user: true, is_system: false, mes: '旧版临时修改意见',
+    extra: { auto_rewrite_temporary: { id: 'rewrite-legacy', sourceIndex: 2 } } };
+  h.chat.push(draft, feedback);
+  h.handlers.get('message-sent')(3);
+  h.handlers.get('generation-started')('normal', { automatic_trigger: true });
+  await h.runtime.intercept(structuredClone(h.chat), 12000, null, 'normal');
+  h.handlers.get('generation-stopped')();
+  h.handlers.get('generation-ended')();
+  assert.equal(h.prompts.length, prompts);
+  assert.deepEqual(h.runtime.getState().lastRecall, first);
+  assert.equal(feedback.extra[RECALL_RECEIPT_KEY], undefined);
+
+  h.handlers.get('generation-started')('normal', { automatic_trigger: true });
+  const later = await h.runtime.intercept(structuredClone(h.chat), 12000, null, 'normal');
+  assert.equal(later.lastRecall?.status, 'ready');
+  assert.equal(later.lastRecall.reusedReceipt, true);
+  assert.notEqual(later.lastRecall.requestDiagnosticId, first.requestDiagnosticId);
+  assert.equal(feedback.extra[RECALL_RECEIPT_KEY], undefined);
+  assert.ok(latestPromptValue(h.prompts, RECALL_PROMPT_SLOT));
+  h.handlers.get('generation-ended')();
+  assert.equal(latestPromptValue(h.prompts, RECALL_PROMPT_SLOT), '');
+});
+
+test('Studio 同楼重写只读本轮有效回执，原生重写与临时修改意见均不重新召回', async t => {
   let selections = 0;
   const h = createRuntimeHarness({ prequel: '钟楼一带的前情。', selector: (...args) => {
     selections += 1;
@@ -3283,15 +3389,17 @@ test('Studio 同楼重写只读本轮有效回执，原生重写与临时修改�
   });
   const runtimeKey = Symbol.for('st.auto-rewrite-studio.runtime');
   const previous = globalThis[runtimeKey];
-  globalThis[runtimeKey] = { usesPreparedKnotsRecall: (chat, type) => chat === h.chat && [undefined, 'swipe'].includes(type) };
-  try {
-    h.handlers.get('generation-started')('swipe');
-    await h.runtime.intercept(h.chat, 12000, null, 'swipe');
-    h.handlers.get('generation-ended')();
-  } finally {
+  t.after(() => {
     if (previous === undefined) delete globalThis[runtimeKey];
     else globalThis[runtimeKey] = previous;
-  }
+  });
+  let rewriteType = 'swipe';
+  globalThis[runtimeKey] = { usesPreparedKnotsRecall: (chat, type) =>
+    rewriteType !== null && chat === h.chat && [undefined, rewriteType].includes(type) };
+  h.handlers.get('generation-started')('swipe');
+  await h.runtime.intercept(h.chat, 12000, null, 'swipe');
+  h.handlers.get('generation-ended')();
+  rewriteType = 'normal';
   const feedback = { is_user: true, is_system: false, mes: '临时修改意见',
     extra: { auto_rewrite_temporary: { id: 'rewrite-proof', sourceIndex: target.messageId, kind: 'studio-feedback' } } };
   h.chat.push(feedback);
@@ -3301,6 +3409,7 @@ test('Studio 同楼重写只读本轮有效回执，原生重写与临时修改�
   assert.equal(h.prompts.length, promptCount);
   assert.equal(h.userMessage.extra[RECALL_RECEIPT_KEY], receipt);
   assert.equal(feedback.extra[RECALL_RECEIPT_KEY], undefined);
+  rewriteType = null;
   h.chat.pop();
   assert.equal(await h.runtime.readStudioRewriteRecall({ ...target, chat: [...h.chat] }), null);
   h.runtime.invalidate('chatChanged');
@@ -3727,7 +3836,7 @@ test('同USER手工摘要修订只更新有关冻结内容，不重新调用选�
   const raw = await singleFloorReachable({ summary: '钟楼手工旧稿。' });
   raw.floorMemories[0].summary = { effectiveSource: 'user', aiText: 'AI原稿。', userText: '钟楼手工旧稿。' };
   let selections = 0;
-  const h = createRuntimeHarness({ sourceReader: options => readRecallSource(options), reachableReader: async () => structuredClone(raw), manualMemorySnapshot: () => raw,
+  const h = createRuntimeHarness({ prequel: '', sourceReader: options => readRecallSource(options), reachableReader: async () => structuredClone(raw), manualMemorySnapshot: () => raw,
     selector: input => { selections++; return selectRecall(input); } });
   h.chat[0].is_hidden = true;
   const first = await h.runtime.intercept([structuredClone(h.userMessage)], 12000, null, 'normal');
@@ -3736,6 +3845,21 @@ test('同USER手工摘要修订只更新有关冻结内容，不重新调用选�
   raw.floorMemories[0].summary.userText = '钟楼手工新稿：约定取消。';
   raw.rootRevision++;
   raw.root.headCheckpointId = raw.checkpoint.id = 'head-manual-revision';
+  await flushReceiptSave();
+  const receipt = structuredClone(h.userMessage.extra[RECALL_RECEIPT_KEY]);
+  const draft = { is_user: false, is_system: false, mes: '本轮首稿。' };
+  h.chat.push(draft);
+  h.handlers.get('generation-ended')();
+  const [saves, promptCount, state] = [h.saves, h.prompts.length, h.runtime.getState()];
+  const rewrite = await h.runtime.readStudioRewriteRecall({ chat: h.chat, messageId: h.chat.length - 1, message: draft });
+  assert.match(rewrite?.recallText, /钟楼手工新稿[:：]约定取消/u);
+  assert.doesNotMatch(rewrite.recallText, /钟楼手工旧稿|AI原稿/u);
+  assert.deepEqual(h.userMessage.extra[RECALL_RECEIPT_KEY], receipt);
+  assert.equal(h.saves, saves);
+  assert.equal(h.prompts.length, promptCount);
+  assert.deepEqual(h.runtime.getState(), state);
+  assert.equal(selections, 1);
+  h.chat.pop();
   const revised = await h.runtime.intercept([structuredClone(h.userMessage)], 12000, null, 'regenerate');
   assert.equal(revised.lastRecall.status, 'ready', JSON.stringify(revised.lastRecall));
   assert.match(revised.lastRecall.injectionText, /钟楼手工新稿[:：]约定取消/u);
@@ -10086,7 +10210,7 @@ test('知情范围：旧冷热冻结票四入口更新R接收范围及已选Q上
 test('第二批冻结人物明确删除与归并按稳定ID到达CSE，四入口和冷读不重选', async t => {
   for (const mode of ['delete', 'merge', 'legacyDelete']) await t.test(mode, async () => {
     let projection = {}, selections = 0;
-    const h = createRuntimeHarness({ manualMemorySnapshot: () => null, identityProjectionProvider: async () => projection,
+    const h = createRuntimeHarness({ prequel: '', manualMemorySnapshot: () => null, identityProjectionProvider: async () => projection,
       selector: input => { selections++; return selectRecall(input); } });
     const target = h.source.entities[2].entityId;
     h.source.currentState = [{ subjectEntityId: PERSON, core: [], adaptive: [], situational: [{ stateId: ITEM,
@@ -10101,6 +10225,21 @@ test('第二批冻结人物明确删除与归并按稳定ID到达CSE，四入口
     }
     projection = mode === 'merge' ? { identityRedirectsByEntityId: { [PERSON]: target }, currentNamesByEntityId: { [target]: '合并保留人物' } }
       : { deletedEntityIds: [PERSON] };
+    const receipt = structuredClone(h.userMessage.extra[RECALL_RECEIPT_KEY]);
+    const draft = { is_user: false, is_system: false, mes: '本轮首稿。' };
+    h.chat.push(draft);
+    h.handlers.get('generation-ended')();
+    const [saves, promptCount, state] = [h.saves, h.prompts.length, h.runtime.getState()];
+    const rewrite = await h.runtime.readStudioRewriteRecall({ chat: h.chat, messageId: h.chat.length - 1, message: draft });
+    assert.ok(rewrite);
+    if (mode === 'merge') assert.match(rewrite.recallText, /合并保留人物/u);
+    else assert.doesNotMatch(rewrite.recallText, /冻结人物唯一人工状态/u);
+    assert.deepEqual(h.userMessage.extra[RECALL_RECEIPT_KEY], receipt);
+    assert.equal(h.saves, saves);
+    assert.equal(h.prompts.length, promptCount);
+    assert.deepEqual(h.runtime.getState(), state);
+    assert.equal(selections, 1);
+    h.chat.pop();
     for (const type of ['normal', 'regenerate', 'swipe', 'continue']) {
       const result = await h.runtime.intercept(h.chat, 12000, null, type);
       assert.equal(result.lastRecall.reusedReceipt, true);
@@ -10155,11 +10294,15 @@ test('千事时效旧冻结票四生成入口和冷读按原选ID补剧情时间
 test('第六批时间召回：人工改写清空重填及删项贯通四入口冷热票，自动推进保原选择', async t => {
   for (const type of ['normal', 'regenerate', 'continue', 'swipe']) await t.test(type, async () => {
     let revision = null, label = '最初钟楼约定', available = true, selected = 0, observationKey = 'first';
-    const provider = () => ({ fingerprint: revision ?? 'initial', corrections: {}, presentItemIds: available ? ['chosen'] : [],
+    let readOnlyProjection;
+    const provider = (_source, options) => {
+      readOnlyProjection = options?.readOnly;
+      return { fingerprint: revision ?? 'initial', corrections: {}, presentItemIds: available ? ['chosen'] : [],
       manualTimeItems: revision ? { chosen: { revision, revisionsByObservation: { first: null, [observationKey]: revision } } } : {},
       reminders: label ? [{ itemId: 'chosen', type: 'deadline', distance: 0, text: `阿裴 / ${label}`, rankText: '钟楼赴约',
-        sourceSignature: JSON.stringify([PERSON, observationKey, []]) }] : [] });
-    const options = { timeProjectionProvider: provider, selector: input => { selected++; return selectRecall(input); } };
+        sourceSignature: JSON.stringify([PERSON, observationKey, []]) }] : [] };
+    };
+    const options = { prequel: '', timeProjectionProvider: provider, selector: input => { selected++; return selectRecall(input); } };
     let h = createRuntimeHarness(options);
     await h.runtime.intercept(h.chat, 12000, null, 'normal');
     assert.match(h.runtime.getState().lastRecall.injectionText, /最初钟楼约定/u);
@@ -10167,6 +10310,15 @@ test('第六批时间召回：人工改写清空重填及删项贯通四入口�
     await h.runtime.intercept(h.chat, 12000, null, type);
     assert.match(h.runtime.getState().lastRecall.injectionText, /最初钟楼约定/u);
     revision = 'manual-1'; observationKey = 'edit-1'; label = '人工钟楼改名';
+    if (type === 'normal') {
+      const draft = { is_user: false, is_system: false, mes: '本轮首稿。' };
+      h.chat.push(draft);
+      h.handlers.get('generation-ended')();
+      const result = await h.runtime.readStudioRewriteRecall({ chat: h.chat, messageId: h.chat.length - 1, message: draft });
+      assert.match(result?.recallText, /人工钟楼改名/u);
+      assert.equal(readOnlyProjection, true);
+      h.chat.pop();
+    }
     await h.runtime.intercept(h.chat, 12000, null, type);
     assert.match(h.runtime.getState().lastRecall.injectionText, /人工钟楼改名/u);
     revision = 'manual-2'; observationKey = 'edit-2'; label = '';

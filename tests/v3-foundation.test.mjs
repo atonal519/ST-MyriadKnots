@@ -12,6 +12,7 @@ import { sha256 } from '../src/identity.js';
 import { entityIndexKey } from '../src/v3/memory-schema.js';
 import { createChatSession } from '../src/chat-session.js';
 import { createPluginLifecycle } from '../src/plugin-lifecycle.js';
+import { recordStudioKnotsTiming, timeStudioKnotsStep } from '../src/v3/studio-message.js';
 import { createV3MemoryRuntime } from '../src/v3/memory-runtime.js';
 
 const CHAT = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
@@ -124,6 +125,44 @@ test('Studio feedback and transaction previews do not become nextUser proof or a
     extra: { auto_rewrite_temporary: { id: 'rewrite-job', sourceIndex: 99 } } };
   const candidates = await scanAssistantCandidates([assistant('real reply'), notStudioFeedback]);
   assert.equal(candidates[0].stabilityProof?.messageIndex, 1);
+});
+test('Studio 可选计时故障保留任务结果及原异常', async t => {
+  const runtimeKey = Symbol.for('st.auto-rewrite-studio.runtime');
+  const previous = globalThis[runtimeKey];
+  t.after(() => {
+    if (previous === undefined) delete globalThis[runtimeKey];
+    else globalThis[runtimeKey] = previous;
+  });
+  const chat = [];
+  const timingError = new Error('计时记录失败');
+  const taskError = new Error('业务失败');
+  const taskResult = {};
+  for (const mode of ['getter', 'rejecting getter', 'sync', 'async']) await t.test(mode, async () => {
+    const phases = [];
+    globalThis[runtimeKey] = mode.endsWith('getter') ? {
+      get recordKnotsTiming() {
+        if (mode === 'getter') throw timingError;
+        return Promise.reject(timingError);
+      },
+    } : {
+      recordKnotsTiming(current, { phase, outcome }) {
+        assert.equal(this, globalThis[runtimeKey]);
+        assert.equal(current, chat);
+        phases.push([phase, outcome]);
+        if (mode === 'sync') throw timingError;
+        return Promise.reject(timingError);
+      },
+    };
+    recordStudioKnotsTiming(chat, { phase: 'waiting' });
+    let tasks = 0;
+    assert.equal(await timeStudioKnotsStep(chat, 'test', () => { tasks++; return taskResult; }), taskResult);
+    await assert.rejects(async () => timeStudioKnotsStep(chat, 'test', async () => { tasks++; throw taskError; }),
+      error => error === taskError);
+    assert.equal(tasks, 2);
+    if (!mode.endsWith('getter')) assert.deepEqual(phases, [['waiting', undefined], ['started', undefined],
+      ['finished', 'resolved'], ['started', undefined], ['finished', 'rejected']]);
+    await new Promise(resolve => setImmediate(resolve));
+  });
 });
 const system = (mes, type = 'generic') => ({ is_user: false, is_system: true, mes, extra: { type } });
 const legacyScanner = async (chat, options) => {
