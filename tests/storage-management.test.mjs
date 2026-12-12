@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { classifyStorageRecords, createStorageManagement, STORAGE_AUTO_BYTE_THRESHOLD, STORAGE_AUTO_RECORD_THRESHOLD } from '../src/storage-management.js';
+import { createActivitySignal, createPluginActivity } from '../src/plugin-activity.js';
+import { classifyStorageRecords, createStorageManagement, createTauriTrashGcProgressStore, STORAGE_AUTO_BYTE_THRESHOLD, STORAGE_AUTO_RECORD_THRESHOLD } from '../src/storage-management.js';
 import { createFoundationStore } from '../src/v3/foundation-store.js';
 import { buildFoundationIndexes } from '../src/v3/foundation-runtime.js';
 import { createSettingsStore } from '../src/settings.js';
@@ -88,9 +89,15 @@ function recordsWithOld(oldCount = 3) {
 function fixture({ oldCount = 3, busy = false, rootChanged = false, rootChatId = CHAT, removeHook = null, warmCache = false,
   cacheRootChanged = false, scanFailure = null, stableCount = 10, autoEnabled = false, vectorRuntime = null,
   trashGcSupport = undefined, pluginEnabled = true, trashGcCompletedAt = '', trashGcPages = null, streamRecords = false,
-  extraRecords = [], reachableOverride = null, rootHeadCheckpointId = null, settingsStore = null, memoryRuntimeOverride = null } = {}) {
+  extraRecords = [], reachableOverride = null, rootHeadCheckpointId = null, settingsStore = null, memoryRuntimeOverride = null,
+  trashGcProgressStore = null, foregroundBusy = false, studioRewriteBusy = false } = {}) {
   let items = [...recordsWithOld(oldCount), ...extraRecords], memoryState = { chatId: CHAT, stableCount, memorySnapshotStatus: 'ready', memorySyncStatus: 'idle' }, isBusy = busy;
   const removes = [], ordinaryRemoves = [], listeners = new Set(), sessionCalls = [];
+  const trashGcRequests = [], foregroundListeners = new Set();
+  let foreground = foregroundBusy;
+  const foregroundActivity = {
+    subscribeActivity(listener) { foregroundListeners.add(listener); return () => foregroundListeners.delete(listener); },
+  };
   let listCalls = 0, rootReads = 0, fullReads = 0, listFailure = null, rootReadFailure = null, maintenanceRootFailure = null;
   let streamedRecords = 0;
   let cacheRootMismatch = cacheRootChanged;
@@ -139,9 +146,10 @@ function fixture({ oldCount = 3, busy = false, rootChanged = false, rootChatId =
         if (trashGcSupport === '500') throw Object.assign(new Error('temporary health failure'), { status: 500 });
         return { capabilities: { trashGc: trashGcSupport } };
       },
-      async collectExpiredTrash() {
+      async collectExpiredTrash(_namespace, request) {
         trashCollectCalls += 1;
-        trashGcOnCall?.(trashCollectCalls);
+        trashGcRequests.push(structuredClone(request));
+        await trashGcOnCall?.(trashCollectCalls);
         if (trashGcPages) return structuredClone(trashGcPages[Math.min(trashPageIndex++, trashGcPages.length - 1)]);
         return { scanned: 0, deleted: 0, failed: 0, complete: true };
       },
@@ -177,12 +185,19 @@ function fixture({ oldCount = 3, busy = false, rootChanged = false, rootChatId =
     hostAdapter,
     isBusy: () => isBusy,
     isEnabled: () => enabled,
+    activitySources: [foregroundActivity],
+    isTrashGcForegroundBusy: () => foreground,
+    isStudioRewriteBusy: () => studioRewriteBusy,
+    trashGcProgressStore,
     logger: { warn() {} },
   });
   return {
     manager, removes, ordinaryRemoves, settingsValue, session, sessionCalls, store, client, hostAdapter,
     counts: () => ({ listCalls, rootReads, fullReads, streamedRecords }),
     trashGcCalls: () => ({ health: trashHealthCalls, collect: trashCollectCalls }),
+    trashGcRequests,
+    setForegroundBusy(value) { foreground = value; for (const listener of foregroundListeners) listener(); },
+    setStudioRewriteBusy(value) { studioRewriteBusy = value; for (const listener of foregroundListeners) listener(); },
     failNextScan(error) { pendingScanFailure = error; },
     failNextList(error) { listFailure = error; },
     failNextRootRead(error) { rootReadFailure = error; },
@@ -198,6 +213,130 @@ function fixture({ oldCount = 3, busy = false, rootChanged = false, rootChatId =
 };
 }
 const tick = () => new Promise(resolve => setImmediate(resolve));
+async function waitForState(predicate) {
+  const deadline = performance.now() + 5000;
+  while (!predicate() && performance.now() < deadline) await new Promise(resolve => setTimeout(resolve, 5));
+}
+
+test('Studio 排队时推迟自动清理；重写结束后仍先等千千结前台记忆', async t => {
+  const f = fixture({ autoEnabled: true, oldCount: 100, studioRewriteBusy: true });
+  t.after(() => f.manager.dispose());
+  await tick();
+  assert.equal(f.manager.getState().autoPending, true);
+  assert.equal(f.counts().fullReads, 0);
+  f.setForegroundBusy(true);
+  f.setStudioRewriteBusy(false);
+  await tick();
+  assert.equal(f.counts().fullReads, 0);
+  assert.equal(f.removes.length, 0);
+  const settled = waitForOperationSettled(f.manager);
+  f.setForegroundBusy(false);
+  assert.equal(await settled, true);
+  assert.equal(f.manager.getState().lastResult?.deletedCount, 100);
+});
+
+test('Studio 入队中止在途自动扫描，重写结束后从有效快照重新检查', async t => {
+  let releaseRead;
+  const heldRead = new Promise(resolve => { releaseRead = resolve; });
+  const f = fixture({ autoEnabled: true, oldCount: 100 });
+  t.after(() => { releaseRead(); f.manager.dispose(); });
+  const read = f.store.readReachable;
+  let scanSignal;
+  f.store.readReachable = async options => {
+    if (!scanSignal) { scanSignal = options?.signal; await heldRead; }
+    return read(options);
+  };
+  let summaryBusy = true;
+  const summary = createActivitySignal(() => ({ busy: summaryBusy, phase: 'extracting' }));
+  const activity = createPluginActivity([f.manager, summary]);
+  t.after(() => activity.dispose());
+  await tick();
+  assert.ok(scanSignal);
+  assert.equal(f.manager.getState().status, 'scanning', '存储页保留扫描进度');
+  assert.equal(activity.getState().phase, 'extracting', '扫描不会盖住摘要');
+  summaryBusy = false;
+  summary.notifyActivity();
+  assert.deepEqual(activity.getState(), { busy: false, phase: null, copy: '', backgroundPhase: 'scanning' });
+  f.setStudioRewriteBusy(true);
+  assert.equal(scanSignal.aborted, true);
+  assert.equal(f.manager.hasStudioBlockingActivity(), false);
+  assert.equal(f.removes.length, 0);
+  f.setStudioRewriteBusy(false);
+  releaseRead();
+  await waitForState(() => f.manager.getState().lastResult);
+  assert.equal(f.manager.getState().lastResult?.deletedCount, 100);
+  await waitForState(() => !activity.getState().backgroundPhase);
+  assert.equal(activity.getState().busy, false);
+});
+
+test('Studio 在锁内核验期间入队，释放保护且尚未删除任何记录', async t => {
+  let releaseRoot;
+  const heldRoot = new Promise(resolve => { releaseRoot = resolve; });
+  const f = fixture({ autoEnabled: true, oldCount: 100 });
+  t.after(() => { releaseRoot(); f.manager.dispose(); });
+  const get = f.client.get;
+  let validating = false;
+  f.client.get = async (...args) => {
+    if (!validating) { validating = true; await heldRoot; }
+    return get(...args);
+  };
+  await waitForState(() => validating);
+  assert.equal(validating, true);
+  assert.equal(f.session.getState().status, 'suspended');
+  f.setStudioRewriteBusy(true);
+  releaseRoot();
+  await waitForState(() => f.manager.getState().autoPending);
+  assert.equal(f.session.getState().status, 'ready');
+  assert.equal(f.manager.hasStudioBlockingActivity(), false);
+  assert.equal(f.removes.length, 0);
+});
+
+test('Studio 在删除期间等待保护释放，删除后的统计复扫并行', async t => {
+  let releaseDelete, releaseRefresh;
+  const heldDelete = new Promise(resolve => { releaseDelete = resolve; });
+  const heldRefresh = new Promise(resolve => { releaseRefresh = resolve; });
+  const f = fixture({ autoEnabled: true, oldCount: 100, async removeHook(recordId, _revision, records) {
+    await heldDelete;
+    if (recordId === `v3-run-${oldId(0)}`) records.splice(records.findIndex(record => record.recordId === recordId), 1);
+  } });
+  t.after(() => { releaseDelete(); releaseRefresh(); f.manager.dispose(); });
+  const list = f.client.list;
+  let refreshing = false;
+  f.client.list = async (...args) => {
+    if (f.removes.length === 100) { refreshing = true; await heldRefresh; }
+    return list(...args);
+  };
+  await waitForState(() => f.removes.length);
+  assert.ok(f.removes.length);
+  f.setStudioRewriteBusy(true);
+  assert.equal(f.manager.hasStudioBlockingActivity(), true);
+  assert.equal(f.session.getState().status, 'suspended');
+  releaseDelete();
+  await waitForState(() => refreshing);
+  assert.equal(refreshing, true);
+  assert.equal(f.session.getState().status, 'ready');
+  assert.equal(f.manager.getActivityState().phase, 'scanning');
+  assert.equal(f.manager.hasStudioBlockingActivity(), false);
+  releaseRefresh();
+  await waitForState(() => f.manager.getState().lastResult);
+  assert.equal(f.manager.getState().lastResult?.deletedCount, 99);
+  assert.equal(f.manager.getState().lastResult?.convergedCount, 1);
+});
+
+test('自动清理在原根全部确删后更新统计，不再读取整档；手动刷新仍读取真实数据', async t => {
+  const f = fixture({ autoEnabled: true, oldCount: 100 });
+  t.after(() => f.manager.dispose());
+  for (let i = 0; i < 200 && !f.manager.getState().lastResult; i += 1) await tick();
+  const state = f.manager.getState();
+  assert.equal(state.lastResult?.deletedCount, 100);
+  assert.equal(state.lastResult?.remainingCount, 0);
+  assert.equal(state.stats?.total.count, f.records().length);
+  assert.deepEqual(state.stats?.cleanup, { count: 0, bytes: 0 });
+  assert.equal(f.counts().listCalls, 1);
+  const refreshed = await f.manager.scan();
+  assert.deepEqual(refreshed.stats, state.stats);
+  assert.equal(f.counts().listCalls, 2);
+});
 
 test('切聊天时即使没有请求新统计，activity也取消旧手动扫描', async () => {
   const f = fixture(), otherId = 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee';
@@ -398,6 +537,275 @@ test('存储忙碌时到期维护让出，既有activity恢复后继续', async 
   assert.equal(f.manager.getState().trashGc.deleted, 3);
   f.manager.dispose();
 });
+
+function createNativeProgressFixture(value = null) {
+  const writes = [], reads = [], locks = [];
+  let lockTail = Promise.resolve(), beforeSave = null;
+  const globalRef = {
+    __TAURITAVERN__: { api: { extension: { store: {
+      async tryGetJson(options) {
+        reads.push(options);
+        return value ? { found: true, value: structuredClone(value) } : { found: false };
+      },
+      async setJson(options) {
+        await beforeSave?.(options.value);
+        value = structuredClone(options.value);
+        writes.push(structuredClone(options));
+      },
+    } } } },
+    navigator: { locks: { request(name, task) {
+      locks.push(name);
+      const pending = lockTail.then(task);
+      lockTail = pending.catch(() => {});
+      return pending;
+    } } },
+  };
+  return { adapter: () => createTauriTrashGcProgressStore({ globalRef }), writes, reads, locks,
+    readValue: () => structuredClone(value), setBeforeSave(task) { beforeSave = task; } };
+}
+
+function gate() {
+  let release;
+  const promise = new Promise(resolve => { release = resolve; });
+  return { promise, release };
+}
+
+const TT_TRASH_AFTER_FIRST = { table: 'table-a', key: 'key-032' };
+const TT_TRASH_FIRST = { scanned: 32, deleted: 1, failed: 0, complete: false, nextCursor: TT_TRASH_AFTER_FIRST };
+const TT_TRASH_LAST = { scanned: 8, deleted: 2, failed: 0, complete: true, nextCursor: null };
+
+test('TT 前台占用初次及页间让行，已确认页存档，回收站活动不阻塞 Studio', async () => {
+  const tt = createNativeProgressFixture(), page = gate(), save = gate();
+  const f = fixture({ trashGcSupport: true, trashGcPages: [TT_TRASH_FIRST, TT_TRASH_LAST],
+    trashGcProgressStore: tt.adapter(), foregroundBusy: true });
+  tt.setBeforeSave(progress => progress.progress ? save.promise : undefined);
+  f.setTrashGcOnCall(call => call === 1 ? page.promise : undefined);
+  try {
+    await tick();
+    assert.deepEqual(f.trashGcCalls(), { health: 0, collect: 0 });
+    assert.equal(f.manager.getState().trashGc.status, 'pending');
+    assert.equal(f.manager.getActivityState().busy, false);
+
+    f.setForegroundBusy(false);
+    await tick();
+    assert.deepEqual(f.manager.getActivityState(), { busy: true, phase: 'trashGc', scanned: 0, deleted: 0 });
+    assert.equal(f.manager.hasStudioBlockingActivity(), false);
+    assert.equal(f.trashGcRequests[0].cursor, null);
+    assert.match(f.trashGcRequests[0].scanId, /^[\da-f-]{36}$/i);
+
+    f.setForegroundBusy(true);
+    page.release();
+    await tick();
+    assert.equal(tt.writes.length, 0);
+    assert.equal(f.trashGcCalls().collect, 1);
+    assert.equal(f.manager.getActivityState().busy, true);
+    save.release();
+    await tick();
+    const stored = tt.readValue();
+    assert.deepEqual(stored.progress.cursor, TT_TRASH_AFTER_FIRST);
+    assert.equal(stored.progress.scanned, 32);
+    assert.equal(f.manager.getState().trashGc.status, 'pending');
+    assert.deepEqual(f.manager.getActivityState(), { busy: false, phase: null });
+
+    f.setForegroundBusy(false);
+    await tick();
+    assert.deepEqual(f.trashGcRequests[1], { limit: 32, cursor: TT_TRASH_AFTER_FIRST, scanId: stored.progress.scanId });
+    assert.equal(f.manager.getState().trashGc.status, 'completed');
+    assert.equal(f.manager.getState().trashGc.scanned, 40);
+    assert.equal(f.manager.getState().trashGc.deleted, 3);
+    assert.equal(tt.readValue().progress, null);
+    assert.equal(tt.writes.length, 2);
+  } finally { page.release(); save.release(); f.manager.dispose(); }
+});
+
+test('TT Studio 重写占用初次及页间让行，重写结束自动续扫，手动清理仍可越过并续扫', async () => {
+  const tt = createNativeProgressFixture(), page1 = gate(), page2 = gate(), save1 = gate(), save2 = gate();
+  const secondCursor = { table: 'table-a', key: 'key-064' };
+  const secondPage = { scanned: 32, deleted: 0, failed: 0, complete: false, nextCursor: secondCursor };
+  const f = fixture({ trashGcSupport: true, trashGcPages: [TT_TRASH_FIRST, secondPage, TT_TRASH_LAST],
+    trashGcProgressStore: tt.adapter(), studioRewriteBusy: true });
+  tt.setBeforeSave(progress => progress.progress?.scanned === 32 ? save1.promise
+    : progress.progress?.scanned === 64 ? save2.promise : undefined);
+  f.setTrashGcOnCall(call => call === 1 ? page1.promise : call === 2 ? page2.promise : undefined);
+  try {
+    await tick();
+    assert.deepEqual(f.trashGcCalls(), { health: 0, collect: 0 });
+    assert.equal(f.manager.getState().trashGc.status, 'pending');
+    assert.equal(f.manager.getActivityState().busy, false);
+
+    f.setStudioRewriteBusy(false);
+    await tick();
+    assert.deepEqual(f.manager.getActivityState(), { busy: true, phase: 'trashGc', scanned: 0, deleted: 0 });
+    assert.equal(f.manager.hasStudioBlockingActivity(), false);
+    assert.equal(f.trashGcRequests[0].cursor, null);
+
+    f.setStudioRewriteBusy(true);
+    page1.release();
+    await tick();
+    assert.equal(tt.writes.length, 0);
+    assert.equal(f.trashGcCalls().collect, 1);
+    assert.equal(f.manager.getActivityState().busy, true);
+    save1.release();
+    await tick();
+    const stored1 = tt.readValue();
+    assert.deepEqual(stored1.progress.cursor, TT_TRASH_AFTER_FIRST);
+    assert.equal(stored1.progress.scanned, 32);
+    assert.equal(f.manager.getState().trashGc.status, 'pending');
+    assert.deepEqual(f.manager.getActivityState(), { busy: false, phase: null });
+    assert.equal(f.trashGcCalls().collect, 1);
+
+    // Automatic resume when Studio rewrite finishes:
+    f.setStudioRewriteBusy(false);
+    await tick();
+    assert.equal(f.trashGcCalls().collect, 2);
+    assert.deepEqual(f.trashGcRequests[1], { limit: 32, cursor: TT_TRASH_AFTER_FIRST, scanId: stored1.progress.scanId });
+
+    // Pause again after page 2, then verify manual override while Studio rewrite is still busy:
+    f.setStudioRewriteBusy(true);
+    page2.release();
+    save2.release();
+    await tick();
+    assert.deepEqual(tt.readValue().progress.cursor, secondCursor);
+    assert.equal(f.manager.getState().trashGc.status, 'pending');
+    assert.equal(f.trashGcCalls().collect, 2);
+
+    await f.manager.collectExpiredTrash();
+    const manual = f.trashGcRequests.at(-1);
+    assert.deepEqual(manual.cursor, secondCursor);
+    assert.equal(manual.scanId, stored1.progress.scanId);
+    assert.equal(f.trashGcCalls().collect, 3);
+    assert.equal(tt.readValue().progress, null);
+
+    const callsBefore = f.trashGcCalls().collect;
+    f.setStudioRewriteBusy(false);
+    await tick();
+    assert.equal(f.trashGcCalls().collect, callsBefore);
+    assert.equal(f.manager.getState().trashGc.status, 'completed');
+    assert.equal(f.manager.getState().trashGc.scanned, 72);
+    assert.equal(f.manager.getState().trashGc.deleted, 3);
+  } finally { page1.release(); page2.release(); save1.release(); save2.release(); f.manager.dispose(); }
+
+  // Safe fallback when isStudioRewriteBusy throws:
+  const base = fixture({ trashGcSupport: true, trashGcPages: [TT_TRASH_LAST] });
+  base.manager.dispose();
+  const throwingManager = createStorageManagement({
+    client: base.client, store: base.store, session: base.session, hostAdapter: base.hostAdapter,
+    settings: { get: () => base.settingsValue, update: patch => Object.assign(base.settingsValue, patch) },
+    memoryRuntime: { getState: () => ({ chatId: CHAT, stableCount: 10, memorySnapshotStatus: 'ready', memorySyncStatus: 'idle' }),
+      getActivityState: () => ({ chatId: CHAT, stableCount: 10, memorySnapshotStatus: 'ready', memorySyncStatus: 'idle' }), subscribe: () => () => {} },
+    isStudioRewriteBusy: () => { throw new Error('studio runtime unavailable'); },
+    logger: { warn() {} },
+  });
+  try {
+    await tick();
+    assert.equal(throwingManager.getState().trashGc.status, 'pending');
+  } finally { throwingManager.dispose(); }
+});
+
+test('TT 锁内完成在途页，重建管理器从存档续扫，完成记录阻止下次重复扫描', async () => {
+  const tt = createNativeProgressFixture(), page = gate();
+  const first = fixture({ trashGcSupport: true, trashGcPages: [TT_TRASH_FIRST], trashGcProgressStore: tt.adapter() });
+  first.setTrashGcOnCall(() => page.promise);
+  let second, third;
+  try {
+    await tick();
+    assert.equal(first.trashGcCalls().collect, 1);
+    first.manager.dispose();
+    second = fixture({ trashGcSupport: true, trashGcPages: [TT_TRASH_LAST], trashGcProgressStore: tt.adapter() });
+    await tick();
+    assert.equal(tt.locks.length, 2);
+    assert.equal(tt.locks[0], tt.locks[1]);
+    assert.equal(second.manager.getActivityState().busy, false);
+    assert.equal(second.trashGcCalls().collect, 0);
+
+    page.release();
+    await tick();
+    assert.equal(first.trashGcCalls().collect, 1);
+    assert.equal(first.manager.getState().trashGc.status, 'pending');
+    assert.deepEqual(second.trashGcRequests, [{ limit: 32, cursor: TT_TRASH_AFTER_FIRST, scanId: first.trashGcRequests[0].scanId }]);
+    assert.equal(second.manager.getState().trashGc.scanned, 40);
+    assert.equal(second.manager.getState().trashGc.status, 'completed');
+    assert.equal(tt.writes.length, 2);
+    assert.equal(tt.writes[0].namespace, 'qqj-trash-gc-maintenance-v1');
+    assert.equal(tt.writes[0].key, tt.writes[1].key);
+    assert.equal(tt.writes[0].table, tt.writes[1].table);
+    assert.ok(Buffer.byteLength(JSON.stringify(tt.writes[0].value)) < 512);
+    assert.deepEqual(tt.readValue(), { version: 1, completedAt: Date.parse(second.settingsValue.storageTrashGcLastCompletedAt), progress: null });
+
+    third = fixture({ trashGcSupport: true, trashGcProgressStore: tt.adapter() });
+    await tick();
+    third.setStableCount(11);
+    await tick();
+    assert.deepEqual(third.trashGcCalls(), { health: 0, collect: 0 });
+    assert.equal(tt.writes.length, 2);
+    assert.equal(tt.reads.length, 3);
+  } finally { page.release(); first.manager.dispose(); second?.manager.dispose(); third?.manager.dispose(); }
+});
+
+test('TT 更新旧设置完成时间并移除过期断点，非法 TT 游标从头开始', async t => {
+  const before = Date.now() - 1000, prior = '0a30a621-e28c-47a1-8b43-69a4086286b7';
+  const progress = { startedAt: before - 1, scanId: prior, cursor: TT_TRASH_AFTER_FIRST, scanned: 32, deleted: 1, failed: 0 };
+  await t.test('旧设置较新，跳过本次并原子清除落后的断点', async () => {
+    const tt = createNativeProgressFixture({ version: 1, completedAt: 0, progress });
+    const f = fixture({ trashGcSupport: true, trashGcProgressStore: tt.adapter(), trashGcCompletedAt: new Date(before).toISOString() });
+    try {
+      await tick();
+      assert.deepEqual(f.trashGcCalls(), { health: 0, collect: 0 });
+      assert.deepEqual(tt.readValue(), { version: 1, completedAt: before, progress: null });
+      assert.equal(tt.writes.length, 1);
+      f.setStableCount(11);
+      await tick();
+      assert.equal(tt.writes.length, 1);
+      assert.equal(tt.reads.length, 1);
+    } finally { f.manager.dispose(); }
+  });
+  await t.test('完成时间与断点相同仍以成功完成为准', async () => {
+    const tt = createNativeProgressFixture({ version: 1, completedAt: progress.startedAt, progress });
+    const f = fixture({ trashGcSupport: true, trashGcProgressStore: tt.adapter() });
+    try {
+      await tick();
+      assert.deepEqual(f.trashGcCalls(), { health: 0, collect: 0 });
+      assert.equal(tt.readValue().progress, null);
+    } finally { f.manager.dispose(); }
+  });
+  await t.test('路径片段损坏时用新扫描而非反复请求无效页', async () => {
+    const tt = createNativeProgressFixture({ version: 1, completedAt: 0,
+      progress: { ...progress, cursor: { table: 'table-a', key: '..' } } });
+    const f = fixture({ trashGcSupport: true, trashGcPages: [TT_TRASH_LAST], trashGcProgressStore: tt.adapter() });
+    try {
+      await tick();
+      assert.equal(f.trashGcRequests[0].cursor, null);
+      assert.notEqual(f.trashGcRequests[0].scanId, prior);
+      assert.equal(f.manager.getState().trashGc.scanned, 8);
+      assert.equal(tt.readValue().progress, null);
+    } finally { f.manager.dispose(); }
+  });
+});
+
+test('TT 回收站页存档失败时仅保留最后存档游标，手动重试从该页续扫', async () => {
+  const tt = createNativeProgressFixture(), error = new Error('store unavailable');
+  const secondPage = { ...TT_TRASH_FIRST, nextCursor: { table: 'table-a', key: 'key-064' } };
+  const f = fixture({ trashGcSupport: true, trashGcPages: [TT_TRASH_FIRST, secondPage, secondPage, TT_TRASH_LAST],
+    trashGcProgressStore: tt.adapter() });
+  tt.setBeforeSave(value => { if (value.progress?.scanned === 64) throw error; });
+  try {
+    await tick();
+    assert.equal(f.manager.getState().trashGc.status, 'error');
+    assert.equal(f.manager.getState().trashGc.error, error);
+    assert.equal(f.manager.getActivityState().busy, false);
+    assert.deepEqual(tt.readValue().progress.cursor, TT_TRASH_AFTER_FIRST);
+    assert.equal(tt.writes.length, 1);
+
+    tt.setBeforeSave(null);
+    const result = await f.manager.collectExpiredTrash();
+    assert.equal(result.status, 'completed');
+    assert.equal(result.scanned, 72);
+    assert.deepEqual(f.trashGcRequests[1], f.trashGcRequests[2]);
+    assert.equal(tt.writes.length, 3);
+    assert.equal(tt.readValue().progress, null);
+  } finally { f.manager.dispose(); }
+});
+
 function waitForOperationSettled(manager, timeoutMs = 5000) {
   return new Promise(resolve => {
     let sawOperation = false, idleNotifications = 0, timer = null;
@@ -886,8 +1294,8 @@ test('自动清理阶段异常不登记扫描失败节点，同节点仍可重�
   assert.equal(f.counts().fullReads, 2);
   const retriedCleanup = waitForOperationSettled(f.manager);
   f.setStableCount(20);
-  assert.equal(await retriedCleanup, true, '同节点重新扫描、清理与复扫应完成');
-  assert.equal(f.counts().fullReads, 4, '重试完整扫描并完成清理后还会复扫统计');
+  assert.equal(await retriedCleanup, true, '同节点重新扫描及清理应完成');
+  assert.equal(f.counts().fullReads, 3, '重试扫描和全部确删后直接更新统计');
   assert.equal(f.settingsValue.storageAutoCleanupProgress[CHAT], 20);
 });
 

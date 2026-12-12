@@ -226,7 +226,7 @@ export async function prepareTimeRequest(reachable, batches = [], options = {}) 
 
 export function createTimeRuntime({ store, foundationStore, hostAdapter, session, generateTimeTask, waitForCurrentSummary = async () => false, processingPrompt = () => '', annualSettingsProvider = () => ({ ready: false }), storyCalendarProvider = () => null, sanitizerOptions = () => ({}), storyClockReferenceTags = () => '', newUuid = newIdentityUuid, getReachable = () => null, getMemoryState = () => null, getMemoryActivityState = getMemoryState, isEnabled = () => false, onInvalidate = () => {}, logger = console }) {
   let epoch = 0, active = null, last = null, pendingDeletionCount = 0, projectionCache = null, pendingReceipt = null, statusKey = null, statusRead = null, trackedItems = null, stoppedItems = null, annualItems = null, qianshiReferences = null, itemsKey = null, coverage = null, clockContentChanged = false, historyAuthorization = null, automatic = null, startingController = null;
-  let refreshingStatuses = 0;
+  let refreshingStatuses = 0, summaryWaitController = null;
   const activity = createActivitySignal(() => ({ busy: Boolean(active || startingController || statusRead || refreshingStatuses), phase: active?.phase ?? (startingController || statusRead || refreshingStatuses ? 'loading' : null) }));
   const subscribers = new Set();
   const enabled = () => isEnabled() === true;
@@ -934,7 +934,9 @@ export function createTimeRuntime({ store, foundationStore, hostAdapter, session
       if (extractingFloorId && reachable?.floors?.at(-1)?.id === extractingFloorId
         && !reachable.floorMemories.some(memory => (memory.sourceFloorIds ?? [memory.floorId]).includes(extractingFloorId))) {
         // Reuse only a summary already running for this floor, so new identities and its date fallback arrive before the one time request.
-        await waitForCurrentSummary(extractingFloorId, { signal: controller.signal });
+        summaryWaitController = controller;
+        try { await waitForCurrentSummary(extractingFloorId, { signal: controller.signal }); }
+        finally { if (summaryWaitController === controller) summaryWaitController = null; }
       }
       if (token !== epoch || controller.signal.aborted || !enabled()) return getState();
       const source = await bodySource();
@@ -1029,7 +1031,7 @@ export function createTimeRuntime({ store, foundationStore, hostAdapter, session
     historyAuthorization = through ? { chatId: identity().chatId, through, reviewAuthorization: newUuid() } : null;
     return runBatch();
   }
-  async function recallProjection(source) {
+  async function recallProjection(source, { readOnly = false } = {}) {
     if (!enabled() || source?.status !== 'ready' || identity().chatId !== source.chatId) return null;
     const token = epoch, bodyKey = sourceKey(getReachable()), annual = await optionalAnnualSnapshot();
     const key = JSON.stringify([source.chatId, source.headCheckpointId, source.rootRevision, source.identityProjection, bodyKey, annual.ready, annual.fingerprint]);
@@ -1062,10 +1064,10 @@ export function createTimeRuntime({ store, foundationStore, hostAdapter, session
       const freshAnnual = await optionalAnnualSnapshot();
       if (!enabled() || token !== epoch || identity().chatId !== source.chatId || sourceKey(getReachable()) !== bodyKey
         || freshAnnual.ready !== annual.ready || freshAnnual.fingerprint !== annual.fingerprint) return null;
-      projectionCache = { key, value };
+      if (!readOnly) projectionCache = { key, value };
       return value;
     } catch (error) {
-      if (token === epoch) { last = { status: 'failed', message: '时间记录暂时无法读取；本轮继续使用原记忆召回。' }; notify(); }
+      if (!readOnly && token === epoch) { last = { status: 'failed', message: '时间记录暂时无法读取；本轮继续使用原记忆召回。' }; notify(); }
       logger?.warn?.('[qianqianjie] time projection unavailable', { code: error?.code ?? error?.name ?? 'QQJ_TIME_READ_FAILED' });
       return null;
     }
@@ -1102,6 +1104,8 @@ export function createTimeRuntime({ store, foundationStore, hostAdapter, session
       .map(item => ({ id: item.id, qianshiRef: { ...item.qianshiRef } }));
   }
   return Object.freeze({ subscribeActivity: activity.subscribeActivity, runBatch, prepareHistoryPlan, organize, authorizeHistory, createItem, editItem, editItems, deleteItems, refreshStatus, recallProjection, currentStoryContext,
+    // Status reads and waiting for an existing summary do not start time writes.
+    hasStudioBlockingActivity: () => Boolean(active || (startingController && startingController !== summaryWaitController)),
     getQianshiReferences: () => qianshiReferences === null ? null : structuredClone(qianshiReferences), getQianshiReferencesForChat, getState, getActivityState, invalidate, stop, bind,
     subscribe(listener) { subscribers.add(listener); return () => subscribers.delete(listener); } });
 }

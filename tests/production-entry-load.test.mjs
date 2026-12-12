@@ -366,7 +366,7 @@ async function generatedCurrentReceipt18({ hostGlobalName, chat, userMessage, ro
   return { receipt, result };
 }
 
-async function isolateBundle(hostGlobalName, { enabled = false, manualAliases = false, temporaryPeople = false, wrapperSeed = null, coreCacheEnabled, withExistingPanel = false, legacyReceiptUi = false, legacyReceiptPrequelBudget = null, mainApi = 'openai', invokeTypes = [], invokeLocationReference = false, locationReferenceChat = false, initializeWithoutSubtle = false, allowIdentityWrites = false, unstableAi0 = false, withoutQqjIdentity = false, numericCse = null, recallInterrupt = false, recallOverlap = null, recallExcludedEdit = false, emptyCoreUser = null, verifyRecallAttributePrompt = false, fileOwnedIdentity = false, tauri = false, privateDiagnostics = false, startupBindFailure = false, metadataWithUncloneableField = false, metadataProxy = false, firstIdentityChat = null, nativeBranch = null, clockSetterFailure = false, messagesWithUncloneableField = false } = {}) {
+async function isolateBundle(hostGlobalName, { enabled = false, manualAliases = false, temporaryPeople = false, wrapperSeed = null, coreCacheEnabled, withExistingPanel = false, legacyReceiptUi = false, legacyReceiptPrequelBudget = null, mainApi = 'openai', invokeTypes = [], invokeLocationReference = false, locationReferenceChat = false, initializeWithoutSubtle = false, allowIdentityWrites = false, unstableAi0 = false, withoutQqjIdentity = false, numericCse = null, recallInterrupt = false, recallOverlap = null, recallExcludedEdit = false, emptyCoreUser = null, verifyRecallAttributePrompt = false, fileOwnedIdentity = false, tauri = false, privateDiagnostics = false, startupBindFailure = false, metadataWithUncloneableField = false, metadataProxy = false, firstIdentityChat = null, nativeBranch = null, clockSetterFailure = false, messagesWithUncloneableField = false, probeTtTrashStudio = false } = {}) {
   const manifest = JSON.parse(await readFile(resolve(root, 'manifest.json'), 'utf8'));
   const bundlePath = process.env.QQJ_TEST_BUNDLE ? resolve(process.env.QQJ_TEST_BUNDLE) : resolve(root, manifest.js.split('?')[0]);
   const seededSettings = wrapperSeed ? structuredClone(wrapperSeed) : { qianqianjie: {}, 'schedule-planner': {} };
@@ -386,10 +386,19 @@ async function isolateBundle(hostGlobalName, { enabled = false, manualAliases = 
   let saveMetadataCalls = 0;
   let chatSaveCalls = 0;
   const ttKey = ({ namespace, table = 'main', key }) => `${namespace}/${table}/${key}`;
+  const ttMaintenance = new Map();
+  const gcMayStart = Promise.withResolvers(), gcMayFinish = Promise.withResolvers();
+  let gcPageStarted = false;
   const ttStore = {
-    async tryGetJson(options) { const key = ttKey(options); ttReadKeys.push(key); return ttRecords.has(key) ? { found: true, value: structuredClone(ttRecords.get(key)) } : { found: false }; },
+    async tryGetJson(options) {
+      const key = ttKey(options);
+      const records = options.namespace === 'qqj-trash-gc-maintenance-v1' ? ttMaintenance : ttRecords;
+      ttReadKeys.push(key);
+      return records.has(key) ? { found: true, value: structuredClone(records.get(key)) } : { found: false };
+    },
     async deleteJson(options) { ttRecords.delete(ttKey(options)); },
     async setJson(options) {
+      if (options.namespace === 'qqj-trash-gc-maintenance-v1') { ttMaintenance.set(ttKey(options), nativeJson(options.value)); return; }
       if (!tauri || !nativeBranch) { ttRecords.set(ttKey(options), nativeJson(options.value)); return; }
       ttWritesInFlight++; ttMaxWritesInFlight = Math.max(ttMaxWritesInFlight, ttWritesInFlight);
       try {
@@ -409,7 +418,9 @@ async function isolateBundle(hostGlobalName, { enabled = false, manualAliases = 
         ttRecords.set(ttKey(options), nativeJson(options.value));
       } finally { ttWritesInFlight--; }
     },
-    async listKeys({ namespace, table = 'main' }) { const prefix = `${namespace}/${table}/`; return [...ttRecords.keys()].filter(key => key.startsWith(prefix)).map(key => key.slice(prefix.length)); },
+    async listKeys({ namespace, table = 'main' }) {
+      if (probeTtTrashStudio && namespace === 'qqj-bainiao-v1') { gcPageStarted = true; await gcMayFinish.promise; }
+      const prefix = `${namespace}/${table}/`; return [...ttRecords.keys()].filter(key => key.startsWith(prefix)).map(key => key.slice(prefix.length)); },
     async listTables({ namespace }) { return [...new Set([...ttRecords.keys()].filter(key => key.startsWith(`${namespace}/`)).map(key => key.split('/')[1]))]; },
   };
   let hostShaCalls = 0;
@@ -548,6 +559,10 @@ async function isolateBundle(hostGlobalName, { enabled = false, manualAliases = 
   const context = createContext({
     ...(tauri ? { __TAURITAVERN__: { ready: Promise.resolve(), api: { extension: { store: ttStore } } },
       location: { origin: 'tauri://localhost' }, indexedDB: ttIdb.indexedDB, IDBKeyRange: ttIdb.keyRange } : {}),
+    ...(probeTtTrashStudio ? { navigator: { locks: { async request(name, optionsOrTask, task) {
+      if (name === 'qqj-trash-gc-maintenance-v1') await gcMayStart.promise;
+      return (task ?? optionsOrTask)({ name });
+    } } } } : {}),
     ...(recallOverlap ? { toastr: { warning(text) { overlapNotices.push(text); if (recallOverlap.notifyThrows) throw new Error('synthetic notification failure'); } } } : {}),
     console: testConsole, crypto: initializeWithoutSubtle ? {} : globalThis.crypto, TextEncoder, TextDecoder, URL, URLSearchParams, AbortController, DOMException, structuredClone, setTimeout, clearTimeout, setInterval, clearInterval,
     ...(privateDiagnostics ? { location: { origin: 'https://tavern.invalid' }, addEventListener(name, callback) { if (name === 'beforeunload') unloads.push(callback); } } : {}),
@@ -700,6 +715,15 @@ async function isolateBundle(hostGlobalName, { enabled = false, manualAliases = 
     assert.equal(snapshot?.identity?.qqjChatId, host.chatMetadata.qianqianjie.chatId);
     if (!nativeBranch) assert.equal(snapshot.memory.syncStatus, 'idle', JSON.stringify({ snapshot, startupWarnings: startupWarnings.map(args => args.map(value => value?.code ?? String(value))) }));
   }
+  if (probeTtTrashStudio) {
+    try {
+      gcMayStart.resolve();
+      for (let attempt = 0; attempt < 200 && !gcPageStarted; attempt += 1) await new Promise(resolve => setImmediate(resolve));
+      assert.equal(gcPageStarted, true, 'the real native storage route is inside an active GC page');
+      const messageId = hostChat.findIndex(message => message.is_user === false && message.is_system !== true);
+      assert.equal(context.qqj_v3_public_bridge_v1.getStudioRewriteBlocker({ chat: hostChat, messageId, message: hostChat[messageId] }), '');
+    } finally { gcMayFinish.resolve(); }
+  }
   if (recallExcludedEdit) hostChat[0].is_hidden = false;
   for (const type of invokeTypes) await context.qqj_v3_recall_interceptor([], 8192, () => { abortCalls += 1; }, type);
   let overlapResult = null;
@@ -812,7 +836,8 @@ async function isolateBundle(hostGlobalName, { enabled = false, manualAliases = 
   const publicBridgeSnapshotStatus = enabled ? null : context.qqj_v3_public_bridge_v1?.getSnapshot?.()?.status;
   const publicBridgePromptSnapshotType = typeof context.qqj_v3_public_bridge_v1?.getPromptSnapshot;
   const publicBridgePromptSnapshotStatus = enabled ? null : context.qqj_v3_public_bridge_v1?.getPromptSnapshot?.()?.status;
-  return { status: entry.status, overlapResult, mainDispatches, streamReads, numericRecallCalls, seedCseCalls: readyRecords?.numericCseCalls ?? 0, ttRootChecks, ttMaxWritesInFlight, fetchRequests, branchSource, hostFile: nativeJson(hostFile), effectivePeople: nativeJson(effectivePeople), wrapperSettings: nativeJson(seededSettings['schedule-planner'].bodyWrappers), get backendCalls() { return backendCalls; }, backendHealthCalls, backendDataCalls, backendDataRequestPaths, chatReadCalls, backendTrashGcPostCalls, backendWriteCalls, saveMetadataCalls, chatSaveCalls, finalQqjMetadata: host.chatMetadata.qianqianjie ? { ...host.chatMetadata.qianqianjie } : null, hostChat, documentRef, receiptDocument, initialHistoricalReceiptSchemaVersion, historicalReceiptCheck, localForageCreateCalls, backendRecords, ttRecords, ttReadKeys, privateRecords, hostShaCalls, hostShaInputs, ai0BodyReadCount: ai0BodyReads - initialAi0BodyReads, eventRegistrations, startupWarnings, mesAppendCalls, message, styleAppendCalls, observerInstances, interceptorType: typeof context.qqj_v3_recall_interceptor, publicBridgeType: typeof context.qqj_v3_public_bridge_v1, getPublicSnapshot: () => context.qqj_v3_public_bridge_v1?.getSnapshot?.() ?? null, publicBridgeReadStatus, publicBridgeSnapshotType, publicBridgeSnapshotStatus, publicBridgePromptSnapshotType, publicBridgePromptSnapshotStatus, promptCalls, locationReferenceResult, emptyCoreUserResult, legacyReceiptPrequelBudgetResult, abortCalls };
+  const studioBlocker = context.qqj_v3_public_bridge_v1?.getStudioRewriteBlocker;
+  return { status: entry.status, overlapResult, mainDispatches, streamReads, numericRecallCalls, seedCseCalls: readyRecords?.numericCseCalls ?? 0, ttRootChecks, ttMaxWritesInFlight, fetchRequests, branchSource, hostFile: nativeJson(hostFile), effectivePeople: nativeJson(effectivePeople), wrapperSettings: nativeJson(seededSettings['schedule-planner'].bodyWrappers), get backendCalls() { return backendCalls; }, backendHealthCalls, backendDataCalls, backendDataRequestPaths, chatReadCalls, backendTrashGcPostCalls, backendWriteCalls, saveMetadataCalls, chatSaveCalls, finalQqjMetadata: host.chatMetadata.qianqianjie ? { ...host.chatMetadata.qianqianjie } : null, hostChat, documentRef, receiptDocument, initialHistoricalReceiptSchemaVersion, historicalReceiptCheck, localForageCreateCalls, backendRecords, ttRecords, ttReadKeys, privateRecords, hostShaCalls, hostShaInputs, ai0BodyReadCount: ai0BodyReads - initialAi0BodyReads, eventRegistrations, startupWarnings, mesAppendCalls, message, styleAppendCalls, observerInstances, interceptorType: typeof context.qqj_v3_recall_interceptor, publicBridgeType: typeof context.qqj_v3_public_bridge_v1, studioBlocker, getPublicSnapshot: () => context.qqj_v3_public_bridge_v1?.getSnapshot?.() ?? null, publicBridgeReadStatus, publicBridgeSnapshotType, publicBridgeSnapshotStatus, publicBridgePromptSnapshotType, publicBridgePromptSnapshotStatus, promptCalls, locationReferenceResult, emptyCoreUserResult, legacyReceiptPrequelBudgetResult, abortCalls };
 }
 
 for (const host of ['SillyTavern', 'Luker']) {
@@ -1040,10 +1065,22 @@ test('TT生产默认路由分支批写四路并在全部引用保存后才发布
   assert.equal(result.fetchRequests.some(request => /generate|completion|openai|embedding/iu.test(request.url)), false);
 });
 
+test('TT production bridge allows Studio while an automatic trash page holds the native storage lock', async () => {
+  await isolateBundle('SillyTavern', { enabled: true, tauri: true, fileOwnedIdentity: true, coreCacheEnabled: false, probeTtTrashStudio: true });
+});
+
 test('TT production bundle reads the file identity graph through native store without BaiNiao HTTP', async () => {
   const result = await isolateBundle('SillyTavern', { enabled: true, tauri: true, fileOwnedIdentity: true });
   assert.equal(result.status, 'evaluated');
   assert.equal(result.startupWarnings.length, 0);
+  const messageId = result.hostChat.findIndex(message => message.is_user === false && message.is_system !== true);
+  const message = result.hostChat[messageId];
+  assert.ok(message);
+  const currentBlocker = result.studioBlocker({ chat: result.hostChat, messageId, message });
+  assert.equal(typeof currentBlocker, 'string', 'the production bridge returns its current activity synchronously');
+  const otherChatBlocker = result.studioBlocker({ chat: [...result.hostChat], messageId, message });
+  assert.ok(otherChatBlocker);
+  assert.notEqual(otherChatBlocker, currentBlocker);
   const rootSlot = [...result.ttRecords].find(([, value]) => {
     const slot = value.format === 'qqj-tt-json-v2' ? JSON.parse(value.serialized) : value;
     return slot.collection === `chat-${result.finalQqjMetadata.chatId}` && slot.recordId === 'v3-root';
@@ -1147,6 +1184,7 @@ test('manifest 唯一登记主入口，生产分包依赖完整、内容哈希�
   assert.equal(cacheDate.toISOString().slice(0, 10), `${year}-${month}-${day}`, 'cache key 必须包含合法日期');
   assert.equal(manifest.generate_interceptor, 'qqj_v3_recall_interceptor');
   assert.equal(manifest.version, '1.3.10');
+  const notice = await readFile(resolve(dirname(manifestPath), manifest.update_notice), 'utf8');
   assert.equal(typeof manifest.author, 'string', 'TT 2.2.0 installer requires author');
   assert.ok(manifest.author.length > 0);
   const bundlePath = resolve(process.env.QQJ_TEST_BUNDLE ?? resolve(root, manifest.js.split('?')[0]));
@@ -1302,6 +1340,9 @@ test('生产入口行为接线：V3 memory 区分分析与摘要 API，session/l
   let chatMemoryManagement;
   let storageManagementOptions;
   let storageManagement;
+  let storageBusy = false, storageBlocksStudio = false;
+  let identityPreparing = false, foundationInspecting = false, memoryWriting = false;
+  const nativeGcProgressStore = {};
   let memoryTransferOptions, memoryTransferRuntime, transferActive = false;
   let inlineRendererOptions;
   let hostAdapterOptions;
@@ -1390,14 +1431,14 @@ test('生产入口行为接线：V3 memory 区分分析与摘要 API，session/l
   define('./src/compact-api-client.js', { createCompactApiClient: options => { compactOptions = options; return compactStub; } });
   define('./src/chat-session.js', { createChatSession: options => {
     sessionOptions = options;
-    return { prepare: () => options.identityCoordinator.prepare(), identity: () => { if (sessionIdentityError) throw sessionIdentityError; return { chatId: 'test' }; }, invalidate() {}, getState: () => sessionState };
+    return { prepare: () => options.identityCoordinator.prepare(), getActivityState: () => ({ busy: identityPreparing }), identity: () => { if (sessionIdentityError) throw sessionIdentityError; return { chatId: 'test' }; }, invalidate() {}, getState: () => sessionState };
   } });
   define('./src/chat-identity.js', { createChatIdentityCoordinator: options => { identityOptions = options; return { prepare: () => options.freshUuid() }; } });
   define('./src/host-context.js', { cloneHostJsonMetadata, readHostState, createHostChatList: options => { hostChatListOptions = options; return productionListHostChats; } });
   define('./src/chat-memory-management.js', { createChatMemoryManagement: options => { memoryManagementOptions = options; chatMemoryManagement = { getState: () => ({ status: 'idle' }), deleteCurrent() {} }; return chatMemoryManagement; } });
   define('./src/chat-memory-migration.js', { createChatMemoryMigration: options => { memoryMigrationOptions = options; memoryMigrationRuntime = { getState: () => ({ status: 'idle' }) }; return memoryMigrationRuntime; } });
   define('./src/memory-transfer.js', { createMemoryTransfer: options => { memoryTransferOptions = options; memoryTransferRuntime = { getState: () => ({ active: transferActive }), getActivityState: () => ({ busy: transferActive }) }; return memoryTransferRuntime; } });
-  define('./src/storage-management.js', { createStorageManagement: options => { storageManagementOptions = options; storageManagement = { getState: () => ({ status: 'idle' }), scan() {}, cleanup() {}, setAutoEnabled() {}, subscribe() {}, dispose() {} }; return storageManagement; } });
+  define('./src/storage-management.js', { createTauriTrashGcProgressStore: () => nativeGcProgressStore, createStorageManagement: options => { storageManagementOptions = options; storageManagement = { getState: () => ({ status: 'idle' }), getActivityState: () => ({ busy: storageBusy }), hasStudioBlockingActivity: () => storageBlocksStudio, scan() {}, cleanup() {}, setAutoEnabled() {}, subscribe() {}, dispose() {} }; return storageManagement; } });
   define('./src/plugin-lifecycle.js', {
     createPluginLifecycle: options => {
       lifecycleOptions = options;
@@ -1446,7 +1487,7 @@ test('生产入口行为接线：V3 memory 区分分析与摘要 API，session/l
   const productionReachable = { baseline: { userPersona: { entityId: 'user-id', name: '用户' } }, entities: [
     { id: 'awake-id', entityType: 'person', displayName: '在场人物' }, { id: 'sleep-id', entityType: 'person', displayName: '休眠人物' },
   ] };
-  define('./src/v3/foundation-runtime.js', { createFoundationRuntime: options => { foundationOptions = options; return { getReachable: () => productionReachable }; } });
+  define('./src/v3/foundation-runtime.js', { createFoundationRuntime: options => { foundationOptions = options; return { getReachable: () => productionReachable, hasStudioBlockingActivity: () => foundationInspecting }; } });
   define('./src/v3/place-foundation.js', { filterPlaceFoundationSources, placeWorkspaceDependency });
   define('./src/v3/entity-identity.js', {
     normalizeIdentityProjection,
@@ -1466,7 +1507,7 @@ test('生产入口行为接线：V3 memory 区分分析与摘要 API，session/l
   define('./src/v3/time-runtime.js', { createTimeStore: () => ({}), createTimeRuntime: options => { timeOptions = options; return timeRuntime; } });
   const memoryStartOptions = [];
   let failMemoryStart = false;
-  define('./src/v3/memory-runtime.js', { createV3MemoryRuntime: options => { v3MemoryOptions = options; v3MemoryRuntime = { bind(bindOptions) { v3MemoryBindOptions = bindOptions; }, async start(startOptions) { memoryStartOptions.push(startOptions); backgroundStarts.push('memory'); if (failMemoryStart) throw new TypeError('PRIVATE late memory failure'); }, async setEnabled(value) { runtimeEnables.push(`memory:${value}`); }, async confirmConsecutiveAssistants() { confirmationCalls += 1; }, getState: () => ({}), getActivityState: () => ({ memoryWorkBusy: false, activeExtraction: false, activeCse: false, qianshiHistoryActive: false }), getQianshiRecall: input => { qianshiRecallInputs.push(input); return { text: '' }; }, shouldBlockMainGeneration: () => false, allowsRealtimeTailFromEmpty: () => false }; return v3MemoryRuntime; } });
+  define('./src/v3/memory-runtime.js', { createV3MemoryRuntime: options => { v3MemoryOptions = options; v3MemoryRuntime = { bind(bindOptions) { v3MemoryBindOptions = bindOptions; }, async start(startOptions) { memoryStartOptions.push(startOptions); backgroundStarts.push('memory'); if (failMemoryStart) throw new TypeError('PRIVATE late memory failure'); }, async setEnabled(value) { runtimeEnables.push(`memory:${value}`); }, async confirmConsecutiveAssistants() { confirmationCalls += 1; }, getState: () => ({}), hasForegroundStorageActivity: () => memoryWriting, getActivityState: () => ({ memoryWorkBusy: false, activeExtraction: false, activeCse: false, qianshiHistoryActive: false }), getQianshiRecall: input => { qianshiRecallInputs.push(input); return { text: '' }; }, shouldBlockMainGeneration: () => false, allowsRealtimeTailFromEmpty: () => false }; return v3MemoryRuntime; } });
   define('./src/v3/preparation-diagnostic.js', { preparationFailureDiagnostic: error => ({ prepareStep: null, name: error?.name ?? null, code: error?.code ?? null, detail: null, location: null }) });
   define('./src/v3/message-floor-anchor.js', { persistMessageFloorAnchors: persistAnchors, persistTargetChatIdentity: async () => ({ status: 'persisted' }), readTargetChatFile: async () => ({ header: { chat_metadata: {} }, chat: [] }) });
   define('./src/v3/recall-runtime.js', { createV3RecallRuntime: options => { v3RecallOptions = options; v3RecallRuntime = { bind() {}, async setEnabled(value) { runtimeEnables.push(`recall:${value}`); }, async intercept() {}, invalidate(reason) { recallInvalidations.push(reason); }, getState: () => ({}), getPromptSnapshot: () => null }; return v3RecallRuntime; } });
@@ -1495,6 +1536,8 @@ test('生产入口行为接线：V3 memory 区分分析与摘要 API，session/l
     },
   });
   define('./src/v3/public-memory-bridge.js', { installPublicMemoryBridge: options => { publicMemoryBridgeOptions = options; return { bridge: {}, cleanup() {} }; } });
+  define('./src/v3/studio-rewrite-blocker.js', { readStudioRewriteBlocker: (_target, { otherActivity }) => otherActivity() ? 'busy' : '' });
+  define('./src/v3/studio-message.js', { timeStudioKnotsStep: (_chat, _operation, task) => task() });
   define('./src/v3/public-qianshi-bridge.js', { installPublicQianshiBridge: options => { publicQianshiBridgeOptions = options; return { bridge: {}, cleanup() {} }; } });
   define('./src/story-clock.js', { createMyKnotsStoryClockController: () => ({ refresh: () => ({ status: 'closed' }), getState: () => ({ status: 'closed' }), clear() {} }), createStoryClockStatusProjection: ({ controller, labelFor }) => options => ({ ...controller.refresh(options), label: labelFor(controller.getState()) }), extensionStoryClockState: () => ({ active: false, custom: false }) });
 
@@ -1794,6 +1837,24 @@ test('生产入口行为接线：V3 memory 区分分析与摘要 API，session/l
   assert.equal(bootstrapOptions.storageManagement, storageManagement);
   assert.equal(storageManagementOptions.client, backendClient);
   assert.equal(storageManagementOptions.memoryRuntime, v3MemoryRuntime);
+  assert.equal(storageManagementOptions.trashGcProgressStore, nativeGcProgressStore);
+  assert.equal(storageManagementOptions.isTrashGcForegroundBusy(), false);
+  identityPreparing = true;
+  assert.equal(storageManagementOptions.isTrashGcForegroundBusy(), true);
+  identityPreparing = false;
+  foundationInspecting = true;
+  assert.equal(storageManagementOptions.isTrashGcForegroundBusy(), true);
+  foundationInspecting = false;
+  memoryWriting = true;
+  assert.equal(storageManagementOptions.isTrashGcForegroundBusy(), true);
+  memoryWriting = false;
+  storageBusy = true;
+  assert.equal(publicMemoryBridgeOptions.studioRewriteBlocker({}), '');
+  storageBlocksStudio = true;
+  assert.equal(publicMemoryBridgeOptions.studioRewriteBlocker({}), 'busy');
+  storageBusy = false;
+  storageBlocksStudio = false;
+  assert.ok(storageManagementOptions.activitySources.includes(publicMemoryBridgeOptions.session));
   assert.deepEqual(bootstrapOptions.sessionStateProvider(), sessionState);
   const claimsBeforeUiWait = hostUuidCalls;
   assert.equal(await bootstrapOptions.prepareSession(), hostUuid);

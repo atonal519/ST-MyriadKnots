@@ -178,11 +178,17 @@ const skipReasonCopy = value => ({
   qianshiManuallyDeleted: '已移除手动删除的千事材料', timeManuallyEdited: '已移除手动修改前的时间材料',
 })[value] ?? text(value);
 const workBusy = state => Boolean(state.memoryWorkBusy || state.activeMemoryWork || state.activeAutoMemory || state.activeExtraction || state.activeCse);
-const memoryBusy = state => Boolean((state.activeExtraction && state.activeExtraction.phase !== 'analyzingCse') || ['revising', 'extracting', 'reconciling', 'committing'].includes(state.activeMemoryWork?.phase) || state.activeAutoMemory?.phase === 'extracting');
+const memoryBusy = state => Boolean((state.activeExtraction && state.activeExtraction.phase !== 'analyzingCse') || ['revising', 'checkingFloor', 'extracting', 'reconciling', 'committing'].includes(state.activeMemoryWork?.phase) || state.activeAutoMemory?.phase === 'extracting');
 const cseBusy = state => Boolean(state.activeCse || state.activeMemoryWork?.phase === 'analyzingCse' || state.activeAutoMemory?.phase === 'analyzingCse');
-const workPhaseCopy = state => ({ reconciling: '正在同步楼层', syncing: '正在同步记忆状态', extracting: '正在提取摘要', analyzingCse: '正在分析人物状态', revisingCse: '正在保存人物状态', committing: '正在保存结果', resetting: '正在重建后端数据', revising: '正在保存修订' })[state.activeMemoryWork?.phase ?? state.activeAutoMemory?.phase ?? state.activeExtraction?.phase ?? state.activeCse?.phase] ?? '正在处理';
+const workPhaseCopy = state => {
+  const parent = state.activeMemoryWork?.phase ?? state.activeAutoMemory?.phase;
+  if (state.activeExtraction?.phase === 'committing' && (!parent || parent === 'extracting')) return '正在保存摘要';
+  const phase = parent ?? state.activeExtraction?.phase ?? state.activeCse?.phase;
+  if (state.activeMemoryWork?.kind === 'manual' && phase === 'extracting' && state.activeExtraction?.phase === 'extracting') return '正在等模型回复';
+  return ({ checkingFloor: '正在核对本楼', reconciling: '正在同步楼层', syncing: '正在同步记忆状态', extracting: '正在提取摘要', analyzingCse: '正在分析人物状态', revisingCse: '正在保存人物状态', committing: '正在保存结果', resetting: '正在重建后端数据', revising: '正在保存修订' })[phase] ?? '正在处理';
+};
 const DIAGNOSTIC_STATUS = new Set(['idle', 'preparing', 'ready', 'error', 'disabled', 'suspended', 'running', 'uninitialized', 'stale', 'needsReview', 'conflict', 'empty', 'skipped', 'failed', 'partial', 'pending', 'noChange', 'notApplicable', 'unavailable', 'syncing', 'caughtUp', 'waitingRealtime', 'pendingRebuild', 'rebuilding', 'paused', 'completed', 'deleting', 'historicalDebt', 'realtimeTail', 'notReady', 'unknown']);
-const DIAGNOSTIC_PHASE = new Set(['preparing', 'checkingIndexes', 'migrating', 'loading', 'inspecting', 'generating', 'generatingAvatar', 'building', 'sealing', 'savingProfile', 'savingSelection', 'savingAvatar', 'deleting', 'deletingPerson', 'qianshiHistory', 'qianshiRejudge', 'organizingPlaces', 'cleaning', 'scanning', 'checking', 'updating', 'request', 'capturing', 'completed', 'stale', 'retryableError', 'anchor', 'load', 'foundation', 'extracting', 'validating', 'committing', 'resetting', 'reconciling', 'syncing', 'analyzingCse', 'revisingCse', 'revising', 'baseline', 'analyzing', 'correcting', 'pending', 'input', 'source', 'selecting', 'receipt', 'starting', 'deletingRecords', 'deletingBinding', 'clearingHost', 'unknown']);
+const DIAGNOSTIC_PHASE = new Set(['preparing', 'checkingIndexes', 'migrating', 'loading', 'inspecting', 'generating', 'generatingAvatar', 'building', 'sealing', 'savingProfile', 'savingSelection', 'savingAvatar', 'deleting', 'deletingPerson', 'qianshiHistory', 'qianshiRejudge', 'organizingPlaces', 'cleaning', 'scanning', 'trashGc', 'checking', 'updating', 'request', 'capturing', 'completed', 'stale', 'retryableError', 'anchor', 'load', 'foundation', 'checkingFloor', 'extracting', 'validating', 'committing', 'resetting', 'reconciling', 'syncing', 'analyzingCse', 'revisingCse', 'revising', 'baseline', 'analyzing', 'correcting', 'pending', 'input', 'source', 'selecting', 'receipt', 'starting', 'deletingRecords', 'deletingBinding', 'clearingHost', 'unknown']);
 const DIAGNOSTIC_KIND = new Set(['manual', 'auto', 'unknown']);
 const DIAGNOSTIC_REVIEW_REASON = new Set(['missingRoot', 'indexNeedsReseal', 'stableCountMismatch', 'candidateCountMismatch', 'locatorMismatch', 'markerMismatch', 'fingerprintMismatch']);
 const DIAGNOSTIC_MARKER_STATUS = new Set(['none', 'valid', 'foreign', 'invalid']);
@@ -492,7 +498,10 @@ export function createV3FoundationView({ runtime, recallRuntime = null, vectorRu
     }
     if (page === 'memories') {
       if (state.activeMemoryWork?.kind === 'auto' && state.activeMemoryWork.phase === 'reconciling' && !state.activeExtraction) return `正在同步楼层 · 已记忆 ${state.rememberedCount ?? 0}/${state.stableCount ?? 0} 楼`;
-      if (memoryBusy(state)) return `正在处理摘要 · ${state.rememberedCount ?? 0}/${state.stableCount ?? 0} 楼${state.activeAutoMemory?.cseBlocked ? ' · 人物状态待重试' : ''}`;
+      if (memoryBusy(state)) {
+        const phase = state.activeMemoryWork?.phase === 'checkingFloor' || ['extracting', 'committing'].includes(state.activeExtraction?.phase) ? workPhaseCopy(state) : '正在处理摘要';
+        return `${phase} · ${state.rememberedCount ?? 0}/${state.stableCount ?? 0} 楼${state.activeAutoMemory?.cseBlocked ? ' · 人物状态待重试' : ''}`;
+      }
       const failure = pageFailure(state), error = failure?.copy;
       if (error && failure.source === 'extractor' && state.lastExtractorError?.code === 'V3_MEMORY_PREFIX_CHANGED') return ownsError(error);
       if (error) return ownsError(failure.source !== 'extractor' || state.lastExtractorError.floorId === null ? `记忆读取失败 · ${error}`
@@ -934,7 +943,9 @@ export function createV3FoundationView({ runtime, recallRuntime = null, vectorRu
       ui: {
         syncingOverlayActive: Boolean(syncingChatId && syncingChatId === foundationState?.chatId),
         workBusy: memoryKnown ? workBusy(memory) : 'unknown',
-        pluginActivity: { busy: pluginActivity.busy === true, phase: pluginActivity.busy ? enumDiagnostic(pluginActivity.phase, DIAGNOSTIC_PHASE) : null },
+        pluginActivity: { busy: pluginActivity.busy === true, phase: pluginActivity.busy ? enumDiagnostic(pluginActivity.phase, DIAGNOSTIC_PHASE) : null,
+          ...(pluginActivity.backgroundPhase ? { backgroundPhase: enumDiagnostic(pluginActivity.backgroundPhase, DIAGNOSTIC_PHASE) } : {}),
+          ...(pluginActivity.trashGc ? { trashGc: { scanned: countDiagnostic(pluginActivity.trashGc.scanned), deleted: countDiagnostic(pluginActivity.trashGc.deleted) } } : {}) },
         deleting,
         deletePending,
       },

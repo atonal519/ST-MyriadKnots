@@ -12,6 +12,7 @@ import { sha256 } from '../src/identity.js';
 import { entityIndexKey } from '../src/v3/memory-schema.js';
 import { createChatSession } from '../src/chat-session.js';
 import { createPluginLifecycle } from '../src/plugin-lifecycle.js';
+import { recordStudioKnotsTiming, timeStudioKnotsStep } from '../src/v3/studio-message.js';
 import { createV3MemoryRuntime } from '../src/v3/memory-runtime.js';
 
 const CHAT = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
@@ -106,6 +107,63 @@ test('batch foundation confirms each byte-sized package before a later HTTP fail
 const assistant = (mes, extra = {}) => ({ is_user: false, is_system: false, mes, swipes: [mes], swipe_id: 0, extra, ...extra });
 const hiddenAssistant = mes => ({ ...assistant(mes), is_system: true, extra: {} });
 const user = mes => ({ is_user: true, is_system: false, mes, send_date: `test-user:${mes}` });
+
+test('Studio feedback and transaction previews do not become nextUser proof or assistant floors', async () => {
+  for (const kind of [undefined, 'studio-feedback']) {
+    const draft = assistant('original draft');
+    const feedback = { ...user('temporary rewrite instruction'),
+      extra: { auto_rewrite_temporary: { id: 'rewrite-job', sourceIndex: 0, ...(kind !== undefined ? { kind } : {}) } } };
+    const chat = [draft, feedback, assistant('temporary preview'), assistant('temporary continuation')];
+    const candidates = await scanAssistantCandidates(chat);
+    assert.deepEqual(candidates.map(item => [item.hostLocator.messageIndex, item.stabilityProof]), [[0, null]]);
+
+    const resumed = await scanAssistantCandidates([...chat, user('new normal turn'), assistant('normal reply'), user('confirm')]);
+    assert.deepEqual(resumed.map(item => [item.hostLocator.messageIndex, item.stabilityProof?.messageIndex ?? null]), [[0, null], [5, 6]]);
+  }
+
+  const notStudioFeedback = { ...user('ordinary message with unrelated extension data'),
+    extra: { auto_rewrite_temporary: { id: 'rewrite-job', sourceIndex: 99 } } };
+  const candidates = await scanAssistantCandidates([assistant('real reply'), notStudioFeedback]);
+  assert.equal(candidates[0].stabilityProof?.messageIndex, 1);
+});
+test('Studio 可选计时故障保留任务结果及原异常', async t => {
+  const runtimeKey = Symbol.for('st.auto-rewrite-studio.runtime');
+  const previous = globalThis[runtimeKey];
+  t.after(() => {
+    if (previous === undefined) delete globalThis[runtimeKey];
+    else globalThis[runtimeKey] = previous;
+  });
+  const chat = [];
+  const timingError = new Error('计时记录失败');
+  const taskError = new Error('业务失败');
+  const taskResult = {};
+  for (const mode of ['getter', 'rejecting getter', 'sync', 'async']) await t.test(mode, async () => {
+    const phases = [];
+    globalThis[runtimeKey] = mode.endsWith('getter') ? {
+      get recordKnotsTiming() {
+        if (mode === 'getter') throw timingError;
+        return Promise.reject(timingError);
+      },
+    } : {
+      recordKnotsTiming(current, { phase, outcome }) {
+        assert.equal(this, globalThis[runtimeKey]);
+        assert.equal(current, chat);
+        phases.push([phase, outcome]);
+        if (mode === 'sync') throw timingError;
+        return Promise.reject(timingError);
+      },
+    };
+    recordStudioKnotsTiming(chat, { phase: 'waiting' });
+    let tasks = 0;
+    assert.equal(await timeStudioKnotsStep(chat, 'test', () => { tasks++; return taskResult; }), taskResult);
+    await assert.rejects(async () => timeStudioKnotsStep(chat, 'test', async () => { tasks++; throw taskError; }),
+      error => error === taskError);
+    assert.equal(tasks, 2);
+    if (!mode.endsWith('getter')) assert.deepEqual(phases, [['waiting', undefined], ['started', undefined],
+      ['finished', 'resolved'], ['started', undefined], ['finished', 'rejected']]);
+    await new Promise(resolve => setImmediate(resolve));
+  });
+});
 const system = (mes, type = 'generic') => ({ is_user: false, is_system: true, mes, extra: { type } });
 const legacyScanner = async (chat, options) => {
   const candidates = await scanAssistantCandidates(chat, options);
@@ -2038,7 +2096,9 @@ test('A-old与无锚A-new交错CAS保赢方存档，身份待核不猜楼自动�
   assert.equal(second.getState().status, 'error');
   assert.equal(second.getState().activeRun, null);
   assert.equal(second.getState().lastRun.phase, 'retryableError');
-  assert.match(second.getState().lastError, /记录发生冲突/u);
+  // With unchanged floorOrder shards reused, this race now surfaces the
+  // equivalent checkpoint conflict instead of an index-record conflict.
+  assert.match(second.getState().lastError, /待提交的记忆快照发生冲突/u);
   assert.equal(reachable.root.sourceSnapshotFingerprint, reachable.checkpoint.sourceSnapshotFingerprint);
   const oldFloors = [...h.backend.records.values()].filter(item => item.data.recordType === 'floor' && item.data.content.canonicalContent === 'A-old');
   assert.ok(oldFloors.length > 0);
@@ -3792,6 +3852,196 @@ test('保存期间仅楼标变坏仍保健康提交，终态使用提交后证�
   assert.equal(state.activeRun, null);
   assert.equal(state.reviewReason.code, 'markerMismatch');
   assert.equal(state.bindingIssues[0].code, 'markerRejected');
+});
+
+test('129→130 楼增量封口只写新 floorOrder 分片，早期定位变化时重新生成 shard 0', async () => {
+  const h = harness(Array.from({ length: 130 }, (_, index) => assistant(`长图楼-${index + 1}`)));
+  await h.runtime.start();
+  const firstRoot = h.backend.records.get(`chat-${CHAT}/v3-root`).data;
+  const firstCheckpoint = h.backend.records.get(`chat-${CHAT}/v3-checkpoint-${firstRoot.headCheckpointId}`).data;
+  assert.equal(firstCheckpoint.producedRefs.floors.length, 129);
+  const firstIndexKeys = firstCheckpoint.producedRefs.indexes;
+  assert.equal(firstIndexKeys.length, 2, '129 楼落在两个 floorOrder 分片');
+  const shard0Key = firstIndexKeys.find(key => key.startsWith('v3-index-floorOrder-0-'));
+  const firstShard1Key = firstIndexKeys.find(key => key.startsWith('v3-index-floorOrder-1-'));
+  assert.ok(shard0Key && firstShard1Key);
+
+  h.context.chat.push(assistant('长图楼-131'));
+  const indexPuts = [];
+  h.backend.setBeforePut(({ key, data }) => { if (data?.recordType === 'index') indexPuts.push(key); });
+  const sealed = await h.runtime.refreshStatus();
+  h.backend.setBeforePut(null);
+  assert.equal(sealed.status, 'ready');
+  const secondRoot = h.backend.records.get(`chat-${CHAT}/v3-root`).data;
+  const secondCheckpoint = h.backend.records.get(`chat-${CHAT}/v3-checkpoint-${secondRoot.headCheckpointId}`).data;
+  const secondShard0Key = secondCheckpoint.producedRefs.indexes.find(key => key.startsWith('v3-index-floorOrder-0-'));
+  const secondShard1Key = secondCheckpoint.producedRefs.indexes.find(key => key.startsWith('v3-index-floorOrder-1-'));
+  assert.equal(secondShard0Key, shard0Key, '未变化的分片 0 保持原记录');
+  assert.notEqual(secondShard1Key, firstShard1Key, '新楼所在分片 1 重新生成');
+  assert.deepEqual(indexPuts, [secondShard1Key], '只写入新分片 1');
+  const secondRun = h.backend.records.get(`chat-${CHAT}/v3-run-${secondCheckpoint.runId}`).data;
+  assert.equal(secondRun.preparedRecordRefs.includes(shard0Key), false, '复用的分片不列入 preparedRecordRefs');
+  assert.equal(secondRun.preparedRecordRefs.includes(secondShard1Key), true);
+  const secondReachable = await h.store.readReachable({ mode: 'runtime' });
+  assert.equal(secondReachable.status, 'ready');
+  assert.ok(secondReachable.checkpoint.producedRefs.indexes.includes(shard0Key));
+  assert.ok(secondReachable.checkpoint.producedRefs.indexes.includes(secondShard1Key));
+  assert.deepEqual(new Set(secondReachable.root.indexManifest.floor), new Set([shard0Key, secondShard1Key]));
+
+  h.context.chat.unshift(user('插入的非楼层消息'));
+  const relocatedPuts = [];
+  h.backend.setBeforePut(({ key, data }) => { if (data?.recordType === 'index') relocatedPuts.push(key); });
+  const relocated = await h.runtime.refreshStatus();
+  h.backend.setBeforePut(null);
+  assert.equal(relocated.status, 'ready');
+  const thirdRoot = h.backend.records.get(`chat-${CHAT}/v3-root`).data;
+  const thirdCheckpoint = h.backend.records.get(`chat-${CHAT}/v3-checkpoint-${thirdRoot.headCheckpointId}`).data;
+  const movedShard0Key = thirdCheckpoint.producedRefs.indexes.find(key => key.startsWith('v3-index-floorOrder-0-'));
+  assert.notEqual(movedShard0Key, shard0Key, '早期楼 hostLocator 变化必须重新生成 shard 0');
+  assert.ok(relocatedPuts.includes(movedShard0Key), '重新生成的 shard 0 必须落盘');
+  assert.equal(thirdCheckpoint.producedRefs.indexes.includes(shard0Key), false);
+  const relocatedReachable = await h.store.readReachable({ mode: 'runtime' });
+  assert.equal(relocatedReachable.status, 'ready');
+  assert.equal(relocatedReachable.floors[0].hostLocator.messageIndex, 1, '插入非楼层消息后首楼 messageIndex 后移');
+});
+
+test('封口超时后重试复用已写的新楼与新分片，prepared 恢复不触碰未变分片', async () => {
+  const h = harness(Array.from({ length: 130 }, (_, index) => assistant(`恢复楼-${index + 1}`)));
+  await h.runtime.start();
+  const firstRoot = h.backend.records.get(`chat-${CHAT}/v3-root`).data;
+  const firstCheckpoint = h.backend.records.get(`chat-${CHAT}/v3-checkpoint-${firstRoot.headCheckpointId}`).data;
+  const shard0Key = firstCheckpoint.producedRefs.indexes.find(key => key.startsWith('v3-index-floorOrder-0-'));
+  const oldShard1Key = firstCheckpoint.producedRefs.indexes.find(key => key.startsWith('v3-index-floorOrder-1-'));
+  assert.ok(shard0Key && oldShard1Key);
+
+  h.context.chat.push(assistant('恢复楼-131'));
+  const failedIndexPuts = [];
+  let timedOut = false;
+  h.backend.setBeforePut(({ key, data }) => {
+    if (data?.recordType === 'index') failedIndexPuts.push(key);
+    if (!timedOut && key.startsWith('v3-checkpoint-')) {
+      timedOut = true;
+      throw Object.assign(new Error('BACKEND_TIMEOUT'), { code: 'BACKEND_TIMEOUT' });
+    }
+  });
+  const failed = await h.runtime.refreshStatus();
+  h.backend.setBeforePut(null);
+  assert.equal(failed.status, 'error');
+  assert.equal(timedOut, true, '首次封口的 checkpoint PUT 被中断');
+  const newShardKey = failedIndexPuts.find(key => key.startsWith('v3-index-floorOrder-1-') && key !== oldShard1Key);
+  assert.ok(newShardKey, '失败前新分片已写入');
+  const newFloor = [...h.backend.records.values()].map(item => item.data)
+    .find(item => item.recordType === 'floor' && item.content?.canonicalContent === '恢复楼-130');
+  assert.ok(newFloor, '失败前新楼已写入');
+  const newFloorKey = h.store.recordKey(newFloor);
+  const retryableRun = [...h.backend.records.values()].map(item => item.data)
+    .find(item => item.recordType === 'run' && item.phase === 'retryableError');
+  assert.ok(retryableRun);
+  assert.ok(retryableRun.preparedRecordRefs.includes(newFloorKey));
+  assert.ok(retryableRun.preparedRecordRefs.includes(newShardKey));
+  assert.equal(h.backend.records.get(`chat-${CHAT}/${newShardKey}`).revision, 1);
+
+  h.backend.calls.length = 0;
+  const retried = await h.runtime.refreshStatus();
+  assert.equal(retried.status, 'ready');
+  const finalRoot = h.backend.records.get(`chat-${CHAT}/v3-root`).data;
+  const finalCheckpoint = h.backend.records.get(`chat-${CHAT}/v3-checkpoint-${finalRoot.headCheckpointId}`).data;
+  const checkpointPutAt = h.backend.calls.findIndex(call => call[0] === 'put' && call[2] === `v3-checkpoint-${finalCheckpoint.id}`);
+  assert.ok(checkpointPutAt >= 0);
+  const shard0PreparedCalls = h.backend.calls.slice(0, checkpointPutAt).filter(call => call[2] === shard0Key);
+  assert.equal(shard0PreparedCalls.length, 0, 'prepared 恢复既不读取也不重写未变化分片');
+  const shard0Puts = h.backend.calls.filter(call => call[0] === 'put' && call[2] === shard0Key);
+  assert.equal(shard0Puts.length, 0, '未变化分片不重写');
+  const shard0CommitChecks = h.backend.calls.slice(checkpointPutAt).filter(call => call[2] === shard0Key);
+  assert.ok(shard0CommitChecks.every(call => call[0] === 'get'), 'root CAS 前重读落盘图时仅按完整索引集校验未变化分片');
+  const newIndexCalls = h.backend.calls.filter(call => call[2] === newShardKey);
+  assert.ok(newIndexCalls.some(call => call[0] === 'get'), '恢复时核验已写入的新分片');
+  assert.equal(newIndexCalls.some(call => call[0] === 'put'), false, '已写入的新分片不被重写');
+  const newFloorCalls = h.backend.calls.filter(call => call[2] === newFloorKey);
+  assert.ok(newFloorCalls.some(call => call[0] === 'get'));
+  assert.equal(newFloorCalls.some(call => call[0] === 'put'), false);
+  assert.ok(h.backend.calls.some(call => call[0] === 'get' && call[2] === h.store.recordKey(retryableRun)), '重试读取并恢复 prepared run');
+  assert.ok(finalCheckpoint.producedRefs.indexes.includes(shard0Key));
+  assert.ok(finalCheckpoint.producedRefs.indexes.includes(newShardKey));
+  assert.deepEqual(new Set(finalRoot.indexManifest.floor), new Set([shard0Key, newShardKey]));
+  const finalReachable = await h.store.readReachable({ mode: 'runtime' });
+  assert.equal(finalReachable.status, 'ready');
+  assert.equal(finalReachable.floors.at(-1).content.canonicalContent, '恢复楼-130');
+});
+
+test('legacy 布局或 legacy 快照缺索引时重封口不复用旧索引，写入 checkpoint 对应的新 floorOrder 分片', async () => {
+  {
+    const h = harness();
+    await h.runtime.start();
+    const legacy = await installLegacyIndexFixture(h);
+    const legacyFloorOrderKeys = legacy.keys.filter(key => key.includes('-floorOrder-'));
+    assert.ok(legacyFloorOrderKeys.length > 0);
+    h.context.chat.push(user('确认第三楼'));
+    const indexPuts = [];
+    h.backend.setBeforePut(({ key, data }) => { if (data?.recordType === 'index') indexPuts.push(key); });
+    const store = createFoundationStore({
+      client: h.backend.client,
+      contextProvider: () => ({ hostChatId: h.context.chatId, chatId: CHAT, characterLocator: 'character.png', personaLocator: 'persona.png' }),
+    });
+    const runtime = createFoundationRuntime({
+      hostAdapter: createHostAdapter({ globalRef: { SillyTavern: { getContext: () => h.context } } }),
+      store, contextProvider: () => h.context, scanCandidates: legacyScanner, newUuid: uuidFactory(16000),
+      now: () => new Date('2026-09-02T04:00:00.000Z'), logger: { warn() {} },
+    });
+    const state = await runtime.start();
+    h.backend.setBeforePut(null);
+    assert.equal(state.status, 'ready');
+    const upgraded = await store.readReachable({ mode: 'runtime' });
+    assert.equal(upgraded.checkpoint.indexLayout, 'floorOrder-v1');
+    assert.ok(upgraded.indexes.every(index => index.kind === 'floorOrder'));
+    const upgradedKeys = upgraded.checkpoint.producedRefs.indexes;
+    assert.ok(upgradedKeys.every(key => !legacyFloorOrderKeys.includes(key)), '缺少 floorOrder-v1 布局标识时不得复用旧 floorOrder');
+    assert.deepEqual(new Set(indexPuts), new Set(upgradedKeys));
+    for (const key of upgradedKeys) {
+      assert.equal(h.backend.records.get(`chat-${CHAT}/${key}`).data.sourceCheckpointId, upgraded.checkpoint.id);
+    }
+    assert.ok(legacyFloorOrderKeys.every(key => h.backend.records.has(`chat-${CHAT}/${key}`)), '旧索引只变为不可达历史');
+    assert.deepEqual(new Set(upgraded.root.indexManifest.floor), new Set(upgradedKeys));
+  }
+  {
+    const h = harness(Array.from({ length: 130 }, (_, index) => assistant(`缺索引楼-${index + 1}`)));
+    await h.runtime.start();
+    const collection = `chat-${CHAT}/`;
+    const rootEnvelope = h.backend.records.get(`${collection}v3-root`);
+    const checkpointEnvelope = h.backend.records.get(`${collection}v3-checkpoint-${rootEnvelope.data.headCheckpointId}`);
+    const runEnvelope = h.backend.records.get(`${collection}v3-run-${checkpointEnvelope.data.runId}`);
+    const oldIndexKeys = checkpointEnvelope.data.producedRefs.indexes;
+    assert.equal(oldIndexKeys.length, 2);
+    h.backend.records.delete(`${collection}${oldIndexKeys[0]}`);
+    delete rootEnvelope.data.sourceSnapshotFingerprint;
+    delete checkpointEnvelope.data.sourceSnapshotFingerprint;
+    delete runEnvelope.data.inputSnapshotFingerprint;
+    const indexPuts = [];
+    h.backend.setBeforePut(({ key, data }) => { if (data?.recordType === 'index') indexPuts.push(key); });
+    const store = createFoundationStore({
+      client: h.backend.client,
+      contextProvider: () => ({ hostChatId: h.context.chatId, chatId: CHAT, characterLocator: 'character.png', personaLocator: 'persona.png' }),
+    });
+    const runtime = createFoundationRuntime({
+      hostAdapter: createHostAdapter({ globalRef: { SillyTavern: { getContext: () => h.context } } }),
+      store, contextProvider: () => h.context, scanCandidates: legacyScanner, newUuid: uuidFactory(17000),
+      now: () => new Date('2026-09-02T04:30:00.000Z'), logger: { warn() {} },
+    });
+    const state = await runtime.start();
+    h.backend.setBeforePut(null);
+    assert.equal(state.status, 'ready');
+    const upgraded = await store.readReachable({ mode: 'runtime' });
+    const upgradedKeys = upgraded.checkpoint.producedRefs.indexes;
+    assert.equal(upgraded.checkpoint.indexLayout, 'floorOrder-v1');
+    assert.equal(upgradedKeys.length, 2);
+    assert.ok(upgradedKeys.every(key => !oldIndexKeys.includes(key)), 'indexesMissing 为真时必须全部重写而不复用残留分片');
+    assert.deepEqual(new Set(indexPuts), new Set(upgradedKeys));
+    for (const key of upgradedKeys) {
+      assert.equal(h.backend.records.get(`chat-${CHAT}/${key}`).data.sourceCheckpointId, upgraded.checkpoint.id);
+    }
+    assert.ok(h.backend.records.has(`${collection}${oldIndexKeys[1]}`), '未删除的旧分片也保留为不可达历史');
+    assert.deepEqual(new Set(upgraded.root.indexManifest.floor), new Set(upgradedKeys));
+  }
 });
 
 test('管理刷新同目标等价重入复用完整任务且核对期间持续busy', async () => {

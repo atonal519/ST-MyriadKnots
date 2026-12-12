@@ -32,7 +32,7 @@ import { createChatSession } from './src/chat-session.js';
 import { createChatIdentityCoordinator } from './src/chat-identity.js';
 import { readHostState, cloneHostJsonMetadata, createHostChatList } from './src/host-context.js';
 import { createChatMemoryManagement } from './src/chat-memory-management.js';
-import { createStorageManagement } from './src/storage-management.js';
+import { createStorageManagement, createTauriTrashGcProgressStore } from './src/storage-management.js';
 import { createMemoryTransfer } from './src/memory-transfer.js';
 import { createPluginLifecycle } from './src/plugin-lifecycle.js';
 import { createSourcePermissionController } from './src/source-permission.js';
@@ -55,6 +55,8 @@ import { createChatBranchInitializer } from './src/v3/chat-branch-inheritance.js
 import { copyLatestPeople } from './src/v3/chat-branch-inheritance.js';
 import { createChatMemoryMigration } from './src/chat-memory-migration.js';
 import { installPublicMemoryBridge } from './src/v3/public-memory-bridge.js';
+import { readStudioRewriteBlocker } from './src/v3/studio-rewrite-blocker.js';
+import { timeStudioKnotsStep } from './src/v3/studio-message.js';
 import { scanWorldInfo, createWorldInfoSourceCandidates } from './src/world-info-scanner.js';
 import { installPublicQianshiBridge } from './src/v3/public-qianshi-bridge.js';
 import { createMyKnotsStoryClockController, createStoryClockStatusProjection, extensionStoryClockState } from './src/story-clock.js';
@@ -375,7 +377,7 @@ v3RecallRuntime = createV3RecallRuntime({
   notifyUser: notification => globalThis.toastr?.[notification?.kind]?.(notification?.text),
   sanitizerOptions,
   identityProjectionProvider, placeWorkspaceDependencyProvider,
-  timeProjectionProvider: source => timeRuntime.recallProjection(source),
+  timeProjectionProvider: (source, options) => timeRuntime.recallProjection(source, options),
   qianshiProgressProvider: async (source, context) => {
     // Selected Qianshi receipts replay saved IDs and do not consume current story time.
     const selectedOnly = Array.isArray(context?.selectedEventIds) || Array.isArray(context?.selectedMatterIds);
@@ -497,7 +499,20 @@ const chatMemoryManagement = createChatMemoryManagement({
   createHistoricalRebuild,
   isMainGenerationActive: isMemoryWorkBlocked,
 });
+const trashGcProgressStore = createTauriTrashGcProgressStore();
+const studioRewriteActivity = {
+  subscribeActivity(listener) {
+    const event = 'auto-rewrite-studio:rewrite-activity';
+    globalThis.addEventListener?.(event, listener);
+    return () => globalThis.removeEventListener?.(event, listener);
+  },
+};
 const storageManagement = createStorageManagement({
+  trashGcProgressStore,
+  isTrashGcForegroundBusy: () => Boolean(trashGcProgressStore && (session.getActivityState().busy
+    || foundationRuntime.hasStudioBlockingActivity() || v3MemoryRuntime.hasForegroundStorageActivity())),
+  isStudioRewriteBusy: () => Boolean(globalThis.__TAURITAVERN__ &&
+    globalThis[Symbol.for('st.auto-rewrite-studio.runtime')]?.hasRewriteWork?.(contextProvider().chat)),
   client: backendClient,
   store: foundationStore,
   session,
@@ -506,7 +521,7 @@ const storageManagement = createStorageManagement({
   memoryRuntime: v3MemoryRuntime,
   foundationRuntime,
   vectorRuntime: vectorIndex,
-  activitySources: [vectorIndex, foundationRuntime, v3RecallRuntime, peopleWorkspaceRuntime, timeRuntime, chatMemoryManagement],
+  activitySources: [session, vectorIndex, foundationRuntime, v3RecallRuntime, peopleWorkspaceRuntime, timeRuntime, chatMemoryManagement, studioRewriteActivity],
   isEnabled: () => settings.isEnabled(),
   isBusy: () => {
     const memory = v3MemoryRuntime.getActivityState(), management = chatMemoryManagement.getState();
@@ -542,6 +557,12 @@ memoryTransfer = createMemoryTransfer({
     await timeRuntime.refreshStatus({ force: true });
   },
 });
+const studioActivitySources = [
+  ['chat-session', session], ['recall', v3RecallRuntime], ['foundation', foundationRuntime],
+  ['story-time', timeRuntime], ['people-workspace', peopleWorkspaceRuntime], ['vector-index', vectorIndex],
+  ['chat-memory-management', chatMemoryManagement], ['storage-management', storageManagement],
+  ['memory-transfer', memoryTransfer], ['vector-api', vectorApi],
+];
 const publicMemoryBridgeMount = installPublicMemoryBridge({
   session,
   store: foundationStore,
@@ -550,6 +571,13 @@ const publicMemoryBridgeMount = installPublicMemoryBridge({
   memoryRuntime: v3MemoryRuntime,
   peopleRuntime: peopleWorkspaceRuntime,
   recallRuntime: v3RecallRuntime,
+  studioRewriteBlocker: target => readStudioRewriteBlocker(target, {
+    currentHost: hostAdapter.snapshot(),
+    memoryRuntime: v3MemoryRuntime,
+    compactClient,
+    otherActivity: () => studioActivitySources.find(([, source]) => source.hasStudioBlockingActivity?.()
+      ?? source.getActivityState?.().busy === true)?.[0],
+  }),
   isEnabled: settings.isEnabled,
   sanitizerOptions,
   identityProjectionProvider,
@@ -577,7 +605,8 @@ globalThis.addEventListener?.('beforeunload', publicQianshiBridgeMount.cleanup, 
 globalThis.addEventListener?.('beforeunload', autoHideController.dispose, { once: true });
 globalThis.addEventListener?.('beforeunload', inlineRenderer.destroy, { once: true });
 globalThis.addEventListener?.('beforeunload', storageManagement.dispose, { once: true });
-globalThis.qqj_v3_recall_interceptor = (coreChat, contextSize, abort, type) => v3RecallRuntime.intercept(coreChat, contextSize, abort, type);
+globalThis.qqj_v3_recall_interceptor = (coreChat, contextSize, abort, type) => timeStudioKnotsStep(contextProvider().chat,
+  'recall', () => v3RecallRuntime.intercept(coreChat, contextSize, abort, type), { generationType: type });
 // Static map preparation stays outside chat/model/storage work.
 const startQianchuangMaps = () => startQianchuangMapCatalog({ genericAssets: QIANCHUANG_MAP_ASSETS, cityAssets: CITY_MAPS,
   sanitizeSvg: svg => DOMPurify.sanitize(svg, { USE_PROFILES: { svg: true, svgFilters: true } }),

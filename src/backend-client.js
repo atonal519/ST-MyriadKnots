@@ -259,15 +259,19 @@ export function createBackendClient({ fetchImpl, headers = () => ({}), baseUrl =
       if (signal?.aborted) throw signal.reason ?? new DOMException('Aborted', 'AbortError');
       return results;
     },
-    async *iterRecords(collection, { signal, requireStreaming = false } = {}) {
+    async *iterRecords(collection, { signal, requireStreaming = false, batchNativeReads = false } = {}) {
       if (typeof fetchImpl.iterRecords === 'function') {
         const source = fetchImpl.iterRecords(NAMESPACE, collection, { signal });
         try {
+          const batched = batchNativeReads && typeof source.nextBatch === 'function';
           while (true) {
             const next = await request(collectionKey(collection), { signal }, { method: 'GET', recordType: 'collection' }, timeoutMs,
-              async (_url, options) => ({ ok: true, status: 200, json: () => source.next(options.signal) }));
+              async (_url, options) => ({ ok: true, status: 200, json: () => batched ? source.nextBatch(options.signal) : source.next(options.signal) }));
             if (next.done) return;
-            yield next.value;
+            for (const value of batched ? next.value : [next.value]) {
+              signal?.throwIfAborted();
+              yield value;
+            }
           }
         } finally { await source.return(); }
       }
@@ -312,9 +316,14 @@ export function createBackendClient({ fetchImpl, headers = () => ({}), baseUrl =
     },
     async remove(collection, recordId, expectedRevision, { signal } = {}) { return request(key(collection, recordId), { method: 'DELETE', body: JSON.stringify({ expectedRevision }), signal }, { method: 'DELETE', recordType: recordTypeFromId(recordId) }); },
     async removePermanent(collection, recordId, expectedRevision, { signal } = {}) { return request(`${key(collection, recordId)}/permanent`, { method: 'DELETE', body: JSON.stringify({ expectedRevision }), signal }, { method: 'DELETE', recordType: recordTypeFromId(recordId) }); },
-    async collectExpiredTrash(namespace = NAMESPACE, { limit = 32, cursor = null, signal } = {}) {
+    async collectExpiredTrash(namespace = NAMESPACE, { limit = 32, cursor = null, scanId = null, rebuildExpiryIndex = false, signal } = {}) {
       const path = `/v1/trash/${encodeURIComponent(namespace)}/collect-expired`;
-      return request(path, { method: 'POST', body: JSON.stringify({ limit, cursor }), signal }, null, listTimeoutMs);
+      const body = { limit, cursor };
+      if (useTauri && scanId !== null) {
+        body.scanId = scanId;
+        body.expiryIndex = rebuildExpiryIndex ? 'rebuild' : true;
+      }
+      return request(path, { method: 'POST', body: JSON.stringify(body), signal }, null, listTimeoutMs);
     },
     getDiagnosticSnapshot() {
       const copy = value => value ? { ...value } : null;

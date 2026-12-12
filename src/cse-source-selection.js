@@ -80,7 +80,7 @@ async function targetWindow(snapshot, floor, sanitizerOptions, sourceSnapshot = 
     if (!selected) continue;
     rows.push({ messageIndex: index, role: 'assistant', raw: index === targetIndex && sourceSnapshot ? sourceSnapshot.canonicalContent : selected.rawContent,
       rawFingerprint: index === targetIndex && sourceSnapshot ? sourceSnapshot.rawFingerprint : null });
-    const userRaw = selectedUserInput(snapshot.chat?.[index - 1])?.content;
+    const userRaw = selectedUserInput(snapshot.chat, index - 1)?.content;
     if (userRaw) rows.push({ messageIndex: index - 1, role: 'user', raw: userRaw });
     assistantCount += 1;
   }

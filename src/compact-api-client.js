@@ -300,11 +300,32 @@ function abortable(task, signal) {
   });
 }
 
-async function readSseResponse(response, { requireSse = false, signal, secrets = [] } = {}) {
+async function waitForReply(request, task, signal) {
+  try {
+    return await abortable(() => {
+      const reply = task();
+      request.waitingSignal = signal;
+      return reply;
+    }, signal);
+  } finally { request.waitingSignal = null; }
+}
+
+async function readJsonReply(response, readReply, signal) {
+  try {
+    if (typeof response.arrayBuffer !== 'function') return await abortable(() => response.json(), signal);
+    const bytes = await readReply(() => response.arrayBuffer());
+    return JSON.parse(new TextDecoder().decode(bytes));
+  } catch (error) {
+    if (signal?.aborted || error?.name === 'AbortError') throw abortError();
+    throw safeError('http-response-json');
+  }
+}
+
+async function readSseResponse(response, { requireSse = false, signal, secrets = [], readReply }) {
   const reader = response.body?.getReader?.();
   if (!reader) {
     if (requireSse) throw safeError('stream-protocol');
-    let data; try { data = await abortable(() => response.json(), signal); } catch (error) { if (signal?.aborted || error?.name === 'AbortError') throw abortError(); throw safeError('http-response-json'); }
+    const data = await readJsonReply(response, readReply, signal);
     throwResponseError(data, secrets);
     return completionDetails(data);
   }
@@ -329,7 +350,7 @@ async function readSseResponse(response, { requireSse = false, signal, secrets =
   };
   try {
     while (!complete) {
-      const { done, value } = await abortable(() => reader.read(), signal);
+      const { done, value } = await readReply(() => reader.read());
       if (done) { eof = true; buffer += decoder.decode(); if (buffer) line(buffer); flush(); break; }
       buffer += decoder.decode(value, { stream: true });
       const lines = buffer.split('\n'); buffer = lines.pop() || '';
@@ -384,6 +405,33 @@ function requestFailure(budget, error, cancelled = false) {
 export function createCompactApiClient({ fetchImpl, headers = () => ({}), retryWait = wait, timeoutMs = seconds => seconds * 1000, onBusyChange = () => {}, processingPrompt = () => getSharedProcessingPrompt((globalThis.SillyTavern ?? globalThis.Luker)?.getContext?.()?.extensionSettings) } = {}) {
   if (fetchImpl !== undefined && typeof fetchImpl !== 'function') throw new Error('fetch 不可用');
   let activeRequests = 0;
+  const studioRequests = new Map();
+  async function trackStudioRequest(budget, task) {
+    let active = studioRequests.get(budget);
+    if (!active) {
+      active = new Set();
+      studioRequests.set(budget, active);
+    }
+    const request = { waitingSignal: null };
+    active.add(request);
+    try { return await task(request); }
+    finally {
+      active.delete(request);
+      if (!active.size) studioRequests.delete(budget);
+    }
+  }
+  function isWaitingForReply(budget) {
+    if (!budget) return false;
+    const active = studioRequests.get(budget);
+    const signal = active?.size === 1 ? active.values().next().value.waitingSignal : null;
+    return Boolean(signal && !signal.aborted);
+  }
+  function hasStudioBlockingActivity(allowedBudgets) {
+    for (const budget of studioRequests.keys()) {
+      if (!allowedBudgets?.has(budget) || !isWaitingForReply(budget)) return true;
+    }
+    return false;
+  }
   const activity = createActivitySignal(() => ({ busy: activeRequests > 0, phase: activeRequests > 0 ? 'request' : null }));
   const changeBusy = delta => {
     const wasBusy = activeRequests > 0;
@@ -398,7 +446,7 @@ export function createCompactApiClient({ fetchImpl, headers = () => ({}), retryW
     if (typeof current !== 'function') throw new Error('fetch 不可用');
     return current;
   };
-  const request = async ({ path, body, config, signal, stream = false, retries = null, transportBudget = null }) => {
+  const request = async ({ path, body, config, signal, stream = false, retries = null, transportBudget = null }, studioRequest) => {
     if (!config?.url || !config?.key) throw safeError('config');
     const retryCount = normalizeRetryCount(config.qqjRetryCount) ?? 2;
     retries = Math.min(retries ?? retryCount, retryCount);
@@ -417,9 +465,10 @@ export function createCompactApiClient({ fetchImpl, headers = () => ({}), retryW
           transportBudget.used += 1;
         }
         const linked = linkedController(signal, config.timeoutSec, timeoutMs);
+        const readReply = task => waitForReply(studioRequest, task, linked.controller.signal);
         requestProgress(transportBudget, 'fetch', { attemptStartedAt: Date.now(), attemptEndedAt: null, timeoutMs: linked.timeoutMs, outcome: 'running', error: null, endedAt: null });
         try {
-          const response = await abortable(() => resolveFetch()(path, { method: 'POST', headers: { ...headers(), 'Content-Type': 'application/json' }, body: JSON.stringify(body), signal: linked.controller.signal }), linked.controller.signal);
+          const response = await readReply(() => resolveFetch()(path, { method: 'POST', headers: { ...headers(), 'Content-Type': 'application/json' }, body: JSON.stringify(body), signal: linked.controller.signal }));
           if (!response.ok) {
             if ((response.status === 429 || response.status >= 500) && attempt < retries && retryAvailable()) {
               requestFailure(transportBudget, mapHttpError(response.status));
@@ -438,15 +487,15 @@ export function createCompactApiClient({ fetchImpl, headers = () => ({}), retryW
             // Streaming stays on SSE unless the server explicitly labels its response as JSON.
             if (contentType === 'application/json' || contentType.endsWith('+json')) {
               requestProgress(transportBudget, 'responseBody');
-              let data; try { data = await abortable(() => response.json(), linked.controller.signal); } catch (error) { if (linked.controller.signal.aborted || error?.name === 'AbortError') throw abortError(); throw safeError('http-response-json'); }
+              const data = await readJsonReply(response, readReply, linked.controller.signal);
               throwResponseError(data, secrets);
               return completionDetails(data);
             }
             requestProgress(transportBudget, 'sseBody');
-            return await abortable(() => readSseResponse(response, { requireSse: contentType === 'text/event-stream', signal: linked.controller.signal, secrets }), linked.controller.signal);
+            return await abortable(() => readSseResponse(response, { requireSse: contentType === 'text/event-stream', signal: linked.controller.signal, secrets, readReply }), linked.controller.signal);
           }
           requestProgress(transportBudget, 'responseBody');
-          let data; try { data = await abortable(() => response.json(), linked.controller.signal); } catch (error) { if (linked.controller.signal.aborted || error?.name === 'AbortError') throw abortError(); throw safeError('http-response-json'); }
+          const data = await readJsonReply(response, readReply, linked.controller.signal);
           throwResponseError(data, secrets);
           return data;
         } catch (error) {
@@ -465,8 +514,11 @@ export function createCompactApiClient({ fetchImpl, headers = () => ({}), retryW
       changeBusy(-1);
     }
   };
-  const generateTask = async ({ config, taskMessages, jsonSchema, signal, maxTokens = 12000, temperature = 0.2, systemPrompt, transportBudget = null, parseMode = 'strict' } = {}) => {
-    transportBudget ??= { remaining: 1 + (normalizeRetryCount(config?.qqjRetryCount) ?? 2), used: 0 };
+  const generateTask = async (options = {}) => {
+    const transportBudget = options.transportBudget ?? { remaining: 1 + (normalizeRetryCount(options.config?.qqjRetryCount) ?? 2), used: 0 };
+    return trackStudioRequest(transportBudget, studioRequest => generateWithBudget(options, transportBudget, studioRequest));
+  };
+  const generateWithBudget = async ({ config, taskMessages, jsonSchema, signal, maxTokens = 12000, temperature = 0.2, systemPrompt, parseMode = 'strict' }, transportBudget, studioRequest) => {
     requestProgress(transportBudget, 'preparing', { outcome: 'running', error: null, endedAt: null, attemptStartedAt: null, attemptEndedAt: null, timeoutMs: null });
     const compactMessages = [
       { role: 'system', content: typeof systemPrompt === 'string' && systemPrompt.trim()
@@ -509,7 +561,7 @@ export function createCompactApiClient({ fetchImpl, headers = () => ({}), retryW
     }
     for (;;) {
       try {
-        const response = await request({ path: '/api/backends/chat-completions/generate', body, config, signal, stream: body.stream === true, transportBudget });
+        const response = await request({ path: '/api/backends/chat-completions/generate', body, config, signal, stream: body.stream === true, transportBudget }, studioRequest);
         const completion = body.stream === true && typeof response?.text === 'string' ? response : completionDetails(response);
         const payload = parseMode === 'semantic'
           ? { textData: completion.text }
@@ -527,15 +579,16 @@ export function createCompactApiClient({ fetchImpl, headers = () => ({}), retryW
     await generateTask({ config, systemPrompt: withBaseProcessingPrompt('This is a plain-text connection check. Reply with a short confirmation.', processingPrompt), taskMessages: [{ role: 'user', content: 'Reply with OK.' }], signal, temperature: 0, parseMode: 'semantic' });
     return { ok: true, model: config?.model || DEFAULT_MODEL };
   };
-  const fetchModels = async ({ config, signal } = {}) => {
+  const fetchModels = async ({ config, signal } = {}) => trackStudioRequest(null, async studioRequest => {
     const body = { chat_completion_source: 'openai', reverse_proxy: normalizeApiUrl(config?.url), proxy_password: config?.key };
-    const data = await request({ path: '/api/backends/chat-completions/status', body, config, signal, retries: 1 });
+    const data = await request({ path: '/api/backends/chat-completions/status', body, config, signal, retries: 1 }, studioRequest);
     const models = (Array.isArray(data?.data) ? data.data : Array.isArray(data?.models) ? data.models : [])
       .map(item => typeof item === 'string' ? item : item?.id).filter(Boolean).map(String).sort();
     if (!models.length) throw safeError('models');
     return [...new Set(models)];
-  };
-  return { generateTask, testConnection, fetchModels, getActivityState: activity.getActivityState, subscribeActivity: activity.subscribeActivity };
+  });
+  return { generateTask, testConnection, fetchModels, isWaitingForReply, hasStudioBlockingActivity,
+    getActivityState: activity.getActivityState, subscribeActivity: activity.subscribeActivity };
 }
 
 export { PROTECTED_BODY_KEYS };

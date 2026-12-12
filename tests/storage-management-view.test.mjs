@@ -130,3 +130,19 @@ test('清理前状态变化与部分失败按实际结果显示，不能伪报�
   await flatten(container).find(node => node.textContent === '清理到期回收站').fire('click');
   assert.doesNotMatch(flatten(container).findLast(node => node.className.startsWith('settings-result')).className, /success/u);
 });
+
+test('存储页跨聊天显示回收检查进度，暂停时可刷新统计', async () => {
+  const f = fixture(), container = new Node('div');
+  const view = createStorageManagementView({ manager: f.manager, documentRef });
+  view.mount(container); await view.activate();
+  const findButton = label => flatten(container).find(node => node.tag === 'button' && node.textContent === label);
+  f.setState({ status: 'ready', trashGc: { status: 'running', scanned: 69370, deleted: 4 } });
+  assert.match(container.textContent, /正在检查回收站 · 已查 69370 项，清理 4 项/u);
+  assert.equal(findButton('刷新统计').disabled, true);
+  f.setState({ trashGc: { status: 'pending', scanned: 69370, deleted: 4 } });
+  assert.match(container.textContent, /回收站检查已暂停，将在空闲时继续。已查 69370 项，清理 4 项/u);
+  assert.equal(findButton('刷新统计').disabled, false);
+  f.setState({ trashGc: { status: 'running', scanned: 69402, deleted: 5 } });
+  assert.match(container.textContent, /正在检查回收站 · 已查 69402 项，清理 5 项/u);
+  view.deactivate();
+});

@@ -1,5 +1,6 @@
 import { VECTOR_INDEX_ID, vectorRecordOwned } from './v3/vector-index.js';
 import { NAMESPACE } from './constants.js';
+import { isTauriStorageSegment, isTauriTavern } from './tauri-backend.js';
 import {
   validateFoundationCheckpoint,
   validateFoundationFloorContent,
@@ -156,6 +157,48 @@ function sameIdentity(left, right) {
     && left.characterLocator === right.characterLocator && left.personaLocator === right.personaLocator);
 }
 
+const TRASH_GC_CHECKPOINT = Object.freeze({ namespace: 'qqj-trash-gc-maintenance-v1', table: 'maintenance', key: 'trash-gc' });
+const TRASH_GC_LOCK = 'qqj-trash-gc-maintenance-v1';
+
+export function createTauriTrashGcProgressStore({ globalRef = globalThis } = {}) {
+  if (!isTauriTavern(globalRef)) return null;
+  const ready = async () => {
+    await (globalRef.__TAURITAVERN__?.ready ?? globalRef.__TAURITAVERN_MAIN_READY__);
+    const store = globalRef.__TAURITAVERN__?.api?.extension?.store;
+    if (typeof store?.tryGetJson !== 'function' || typeof store?.setJson !== 'function')
+      throw errorWith('QQJ_TRASH_GC_PROGRESS_UNAVAILABLE', '无法访问回收站清理进度。');
+    return store;
+  };
+  return {
+    async load() {
+      const store = await ready();
+      const result = await store.tryGetJson(TRASH_GC_CHECKPOINT);
+      if (result?.found === true) return result.value;
+      if (result?.found === false) return null;
+      throw errorWith('QQJ_TRASH_GC_PROGRESS_INVALID', '无法读取回收站清理进度。');
+    },
+    async save(value) {
+      const store = await ready();
+      await store.setJson({ ...TRASH_GC_CHECKPOINT, value });
+    },
+    withLock(task) {
+      const locks = globalRef.navigator?.locks;
+      return typeof locks?.request === 'function' ? locks.request(TRASH_GC_LOCK, task) : task();
+    },
+  };
+}
+
+const validCount = value => Number.isSafeInteger(value) && value >= 0;
+const trashGcCounts = ({ scanned = 0, deleted = 0, failed = 0 } = {}) => ({ scanned, deleted, failed });
+
+function readTrashGcProgress(progress, completedAt) {
+  if (!Number.isSafeInteger(progress?.startedAt) || progress.startedAt <= completedAt
+    || !isTauriStorageSegment(progress.scanId) || !isTauriStorageSegment(progress.cursor?.table)
+    || !isTauriStorageSegment(progress.cursor?.key) || Array.isArray(progress.cursor)
+    || !validCount(progress.scanned) || !validCount(progress.deleted) || !validCount(progress.failed)) return null;
+  return progress;
+}
+
 export function createStorageManagement({
   client,
   store,
@@ -167,6 +210,9 @@ export function createStorageManagement({
   vectorRuntime = null,
   activitySources = [],
   isBusy = () => false,
+  isTrashGcForegroundBusy = () => false,
+  isStudioRewriteBusy = () => false,
+  trashGcProgressStore = null,
   isEnabled = () => true,
   logger = console,
 } = {}) {
@@ -182,6 +228,8 @@ export function createStorageManagement({
   let trashGcCapabilityCheck = null;
   let trashGcCheck = null;
   let trashGcProgress = null;
+  let trashGcCompletedAt = 0;
+  let trashGcCheckpointLoaded = !trashGcProgressStore;
   let trashGcRetryAfter = 0;
   let trashGcState = { status: 'idle', scanned: 0, deleted: 0, failed: 0, error: null, automatic: false };
   const automaticAttempts = new Map();
@@ -213,12 +261,22 @@ export function createStorageManagement({
     try { return Boolean(isBusy()); }
     catch { return true; }
   };
+  const foregroundStorageBusy = () => {
+    try { return Boolean(isTrashGcForegroundBusy()); }
+    catch { return true; }
+  };
+  const studioRewriteBusy = () => {
+    try { return Boolean(isStudioRewriteBusy()); }
+    catch { return true; }
+  };
+  const automaticCleanupBusy = () => workBusy() || foregroundStorageBusy() || studioRewriteBusy();
+  const operationPhase = () => operation?.refreshing ? 'scanning' : operation?.kind ?? null;
   const scopedState = () => {
     let identity = null;
     try { identity = currentIdentity(); } catch { /* current chat may still be preparing */ }
     const sameChat = identity?.chatId && resultState.chatId === identity.chatId;
     return Object.freeze({
-      status: operation && inCurrentHost(operation.identity) ? operation.kind : sameChat ? resultState.status : 'idle',
+      status: operation && inCurrentHost(operation.identity) ? operationPhase() : sameChat ? resultState.status : 'idle',
       chatId: sameChat ? resultState.chatId : identity?.chatId ?? null,
       stats: sameChat && resultState.stats ? clone(resultState.stats) : null,
       lastResult: sameChat && resultState.lastResult ? clone(resultState.lastResult) : null,
@@ -315,7 +373,7 @@ export function createStorageManagement({
       if (reachable?.status !== 'ready' || !reachable.root || !reachable.root.headCheckpointId) {
         const totals = { count: 0, bytes: 0 };
         if (typeof client.iterRecords === 'function') {
-          for await (const item of client.iterRecords(`chat-${identity.chatId}`, { signal })) { checkCancelled(); totals.count += 1; totals.bytes += textBytes(item); }
+          for await (const item of client.iterRecords(`chat-${identity.chatId}`, { signal, batchNativeReads: true })) { checkCancelled(); totals.count += 1; totals.bytes += textBytes(item); }
         } else {
           const records = await client.list(`chat-${identity.chatId}`, { signal });
           checkCancelled();
@@ -330,7 +388,7 @@ export function createStorageManagement({
         const classifier = createStorageClassifier(reachable, identity.chatId);
         const vectorRecords = [];
         let sourceIndex = 0;
-        for await (const record of client.iterRecords(`chat-${identity.chatId}`, { signal })) {
+        for await (const record of client.iterRecords(`chat-${identity.chatId}`, { signal, batchNativeReads: true })) {
           checkCancelled();
           if (record?.recordId === VECTOR_INDEX_ID || String(record?.recordId ?? '').startsWith('qqj-vector-shard-')) vectorRecords.push({ record, sourceIndex });
           else await classifier.add(record, sourceIndex);
@@ -431,15 +489,21 @@ export function createStorageManagement({
     return { deletedCount, convergedCount, error: firstError };
   }
 
-  async function cleanFromSnapshot(identity, snapshot, { automatic = false } = {}) {
+  async function cleanFromSnapshot(current, snapshot, { automatic = false } = {}) {
+    const { identity } = current;
     if (snapshot.status !== 'ready') return { status: snapshot.status, deletedCount: 0, convergedCount: 0, remainingCount: 0, automatic };
     if (!snapshot.candidates.length) return { status: 'completed', deletedCount: 0, convergedCount: 0, remainingCount: 0, automatic };
-    if (inCurrentHost(identity) && workBusy()) throw errorWith('QQJ_STORAGE_BUSY', '当前正在生成或处理千千结任务，请等待完成后再清理。');
+    if (inCurrentHost(identity) && (automatic ? automaticCleanupBusy() : workBusy())) {
+      throw errorWith('QQJ_STORAGE_BUSY', '当前正在生成或处理千千结任务，请等待完成后再清理。');
+    }
     let suspended = false, removed = null, lockedRootChanged = false, maintenanceError = null, releaseError = null;
     try {
       if (inCurrentHost(identity)) { session.suspend(identity.chatId); suspended = true; }
       const before = await readRootUnderMaintenance(identity);
       if (!rootMatches(before, snapshot.anchor)) throw errorWith('QQJ_STORAGE_ROOT_CHANGED', '当前版本已在扫描后变化，本次没有删除；请刷新统计后重试。');
+      if (automatic && inCurrentHost(identity) && studioRewriteBusy()) {
+        throw errorWith('QQJ_STORAGE_BUSY', '等待 Studio 重写完成后再清理。');
+      }
       removed = await removeCandidates(identity, snapshot.candidates);
       try {
         const after = await readRootUnderMaintenance(identity);
@@ -452,10 +516,15 @@ export function createStorageManagement({
         catch (error) { releaseError = error; }
       }
     }
-    if (!removed) throw maintenanceError ?? releaseError ?? errorWith('QQJ_STORAGE_CLEANUP_FAILED', '清理没有开始。');
+    if (!removed) throw releaseError ?? maintenanceError ?? errorWith('QQJ_STORAGE_CLEANUP_FAILED', '清理没有开始。');
+    const allDeleted = automatic && suspended && !lockedRootChanged && !removed.error && !maintenanceError && !releaseError
+      && removed.deletedCount === snapshot.candidates.length;
     let refreshed = null, refreshError = null;
     if (releaseError) refreshError = releaseError;
-    else {
+    else if (!allDeleted) {
+      // The protection has been released. The remaining work only reads statistics.
+      current.refreshing = true;
+      notify();
       try { refreshed = await scanSnapshot(identity); }
       catch (error) { refreshError = error; }
     }
@@ -466,7 +535,14 @@ export function createStorageManagement({
     const status = error ? 'partial' : rootChanged ? 'stale' : 'completed';
     const result = Object.freeze({ status, deletedCount: removed.deletedCount, convergedCount: removed.convergedCount, remainingCount, automatic,
       error, rootChanged });
-    setResult(identity, { status: refreshed?.status ?? 'error', stats: refreshed?.stats ?? snapshot.stats, error: result.error, lastResult: result });
+    const stats = allDeleted ? {
+      ...snapshot.stats,
+      total: { count: snapshot.stats.total.count - snapshot.stats.cleanup.count, bytes: snapshot.stats.total.bytes - snapshot.stats.cleanup.bytes },
+      cleanup: { count: 0, bytes: 0 },
+      breakdown: { ...snapshot.stats.breakdown, cleanup: emptyBreakdown() },
+    } : refreshed?.stats ?? snapshot.stats;
+    setResult(identity, { status: allDeleted ? 'ready' : refreshed?.status ?? 'error', stats, error: result.error, lastResult: result });
+    // A result calculated from deletions is for display only; future cleanup uses a fresh scan.
     rememberAutomaticSnapshot(identity, refreshed, currentStableCount(identity));
     return result;
   }
@@ -482,7 +558,7 @@ export function createStorageManagement({
     current.promise = (async () => {
       const snapshot = await scanSnapshot(identity);
       if (snapshot.status === 'ready' && snapshot.candidates.length === 0) rememberAutomaticSnapshot(identity, snapshot, stableCount);
-      return cleanFromSnapshot(identity, snapshot, { automatic });
+      return cleanFromSnapshot(current, snapshot, { automatic });
     })().catch(error => {
       if (inCurrentHost(identity)) setResult(identity, { status: resultState.stats ? 'ready' : 'error', error, lastResult: null });
       throw error;
@@ -526,83 +602,144 @@ export function createStorageManagement({
     })();
     return trashGcCapabilityCheck;
   }
-  async function collectExpiredTrash({ automatic = false } = {}) {
-    if (trashGcCheck) return trashGcCheck;
-    if (automatic && trashGcCapability === false) return { status: 'unsupported', deleted: 0 };
-    if (automatic) {
-      if (disposed || !isEnabled?.()) return { status: 'idle', deleted: 0 };
-      const completedAt = Date.parse(settings.get().storageTrashGcLastCompletedAt);
-      if (Number.isFinite(completedAt) && Date.now() - completedAt < TRASH_GC_INTERVAL_MS) return { status: 'idle', deleted: 0 };
-      if (Date.now() < trashGcRetryAfter) return { status: 'pending', deleted: 0 };
+  const legacyTrashGcCompletedAt = () => Date.parse(settings.get().storageTrashGcLastCompletedAt) || 0;
+  const saveTrashGcCheckpoint = (progress, completedAt = trashGcCompletedAt) =>
+    trashGcProgressStore?.save({ version: 1, completedAt, progress });
+  const trashGcPaused = (automatic, starting = false) => {
+    if (disposed || workBusy() || ((!starting || automatic) && !isEnabled?.())) return true;
+    return automatic && (foregroundStorageBusy() || studioRewriteBusy());
+  };
+
+  function pendTrashGc(automatic) {
+    trashGcState = { ...trashGcState, status: 'pending', error: null, automatic };
+    return { status: 'pending', ...trashGcCounts(trashGcState) };
+  }
+
+  function trashGcScheduledStatus() {
+    if (disposed || !isEnabled?.()) return 'idle';
+    if (trashGcCapability === false || !client?.collectExpiredTrash || typeof client?.health !== 'function') return 'unsupported';
+    if (Date.now() < trashGcRetryAfter) return 'pending';
+    const completedAt = Math.max(legacyTrashGcCompletedAt(), trashGcCompletedAt);
+    if (trashGcCheckpointLoaded && (!trashGcProgressStore || !trashGcProgress)
+      && completedAt && Date.now() - completedAt < TRASH_GC_INTERVAL_MS) return 'idle';
+    return null;
+  }
+
+  async function loadTrashGcCheckpoint() {
+    const saved = await trashGcProgressStore.load();
+    const versioned = saved?.version === 1 ? saved : null;
+    const savedCompletedAt = validCount(versioned?.completedAt) ? versioned.completedAt : 0;
+    trashGcCompletedAt = Math.max(savedCompletedAt, legacyTrashGcCompletedAt());
+    trashGcProgress = readTrashGcProgress(versioned?.progress, trashGcCompletedAt);
+    if (trashGcCompletedAt > savedCompletedAt || (versioned?.progress && !trashGcProgress))
+      await saveTrashGcCheckpoint(trashGcProgress);
+    trashGcCheckpointLoaded = true;
+  }
+
+  async function runTrashGc(current, automatic) {
+    if (trashGcPaused(automatic, true) || operation) return pendTrashGc(automatic);
+    if (trashGcProgressStore) {
+      await loadTrashGcCheckpoint();
+      if (trashGcProgress) trashGcState = { ...trashGcState, ...trashGcCounts(trashGcProgress) };
+      const status = automatic ? trashGcScheduledStatus() : null;
+      if (status) {
+        if (status === 'idle' && trashGcState.status === 'pending' && !trashGcProgress) {
+          trashGcState = { status: 'idle', ...trashGcCounts(), error: null, automatic };
+          notify();
+        }
+        return { status, deleted: 0 };
+      }
+      if (trashGcPaused(automatic, true) || operation) return pendTrashGc(automatic);
     }
-    if (workBusy() || operation) {
-      trashGcState = { ...trashGcState, status: 'pending', automatic, error: null };
-      notify();
-      return { status: 'pending', deleted: 0 };
-    }
-    const current = { kind: 'trashGc', identity: (() => { try { return currentIdentity(); } catch { return null; } })(), promise: null };
     operation = current;
     trashGcState = { ...trashGcState, status: 'checking', error: null, automatic };
     notify();
-    current.promise = (async () => {
-      const capability = await readTrashGcCapability({ retry: !automatic || (trashGcCapability === 'error' && Date.now() >= trashGcRetryAfter) });
-      if (capability === false) {
-        const error = errorWith('QQJ_TRASH_GC_UNSUPPORTED', '当前存储后端尚不支持回收站清理，请更新后端后重试。');
-        trashGcProgress = null;
-        trashGcRetryAfter = Date.now() + TRASH_GC_INTERVAL_MS;
-        trashGcState = { ...trashGcState, status: 'unsupported', error, automatic };
-        return { status: 'unsupported', deleted: 0, error };
-      }
-      if (capability === 'error') {
-        const error = trashGcState.error ?? errorWith('QQJ_TRASH_GC_HEALTH_FAILED', '无法确认后端回收站清理能力。');
-        trashGcRetryAfter = Date.now() + TRASH_GC_INTERVAL_MS;
-        return { status: 'error', deleted: 0, error };
-      }
-      trashGcProgress ??= { cursor: null, scanned: 0, deleted: 0, failed: 0 };
-      trashGcState = { status: 'running', ...trashGcProgress, error: null, automatic };
-      let complete = false;
-      while (!complete) {
-        const page = await client.collectExpiredTrash(NAMESPACE, { limit: 32, cursor: trashGcProgress.cursor });
-        if (!page || !Number.isSafeInteger(page.scanned) || page.scanned < 0
-          || !Number.isSafeInteger(page.deleted) || page.deleted < 0
-          || !Number.isSafeInteger(page.failed) || page.failed < 0 || typeof page.complete !== 'boolean'
-          || (!page.complete && (!page.nextCursor || JSON.stringify(page.nextCursor) === JSON.stringify(trashGcProgress.cursor)))) {
-          throw errorWith('QQJ_TRASH_GC_RESPONSE_INVALID', '后端回收站清理没有返回有效进度。');
-        }
-        trashGcProgress = { cursor: page.complete ? null : page.nextCursor,
-          scanned: trashGcProgress.scanned + page.scanned, deleted: trashGcProgress.deleted + page.deleted,
-          failed: trashGcProgress.failed + page.failed };
-        trashGcState = { status: 'running', ...trashGcProgress, error: null, automatic };
-        notify();
-        complete = page.complete;
-        if (!complete && (disposed || !isEnabled?.() || workBusy())) {
-          trashGcState = { status: 'pending', ...trashGcProgress, error: null, automatic };
-          return { status: 'pending', ...trashGcProgress };
-        }
-      }
-      const result = { ...trashGcProgress };
+    const capability = await readTrashGcCapability({ retry: !automatic || (trashGcCapability === 'error' && Date.now() >= trashGcRetryAfter) });
+    if (capability === false) {
+      const error = errorWith('QQJ_TRASH_GC_UNSUPPORTED', '当前存储后端尚不支持回收站清理，请更新后端后重试。');
       trashGcProgress = null;
-      if (result.failed) {
-        trashGcRetryAfter = Date.now() + TRASH_GC_INTERVAL_MS;
-        trashGcState = { status: 'partial', ...result, error: errorWith('QQJ_TRASH_GC_PARTIAL', '部分回收站记录未能核验或清理；可在存储管理中手动重试。'), automatic };
-        return { status: 'partial', ...result, error: trashGcState.error };
-      }
-      settings.update({ storageTrashGcLastCompletedAt: new Date().toISOString() });
-      trashGcRetryAfter = 0;
-      trashGcState = { status: 'completed', ...result, error: null, automatic };
-      return { status: 'completed', ...result };
-    })().catch(error => {
       trashGcRetryAfter = Date.now() + TRASH_GC_INTERVAL_MS;
-      trashGcState = { status: 'error', ...(trashGcProgress ?? { scanned: 0, deleted: 0, failed: 0 }), error, automatic };
-      return { status: 'error', ...trashGcProgress, error };
-    }).finally(() => {
-      if (operation === current) operation = null;
+      trashGcState = { ...trashGcState, status: 'unsupported', error, automatic };
+      return { status: 'unsupported', deleted: 0, error };
+    }
+    if (capability === 'error') {
+      const error = trashGcState.error ?? errorWith('QQJ_TRASH_GC_HEALTH_FAILED', '无法确认后端回收站清理能力。');
+      trashGcRetryAfter = Date.now() + TRASH_GC_INTERVAL_MS;
+      return { status: 'error', deleted: 0, error };
+    }
+    let cursor = trashGcProgress ?? {
+      cursor: null, ...trashGcCounts(),
+      ...(trashGcProgressStore ? {
+        scanId: globalThis.SillyTavern?.getContext?.()?.uuidv4?.() ?? globalThis.crypto.randomUUID(),
+        startedAt: Math.max(Date.now(), trashGcCompletedAt + 1),
+      } : {}),
+    };
+    trashGcState = { status: 'running', ...trashGcCounts(cursor), error: null, automatic };
+    notify();
+    if (trashGcProgressStore && trashGcPaused(automatic, true)) return pendTrashGc(automatic);
+    while (true) {
+      const page = await client.collectExpiredTrash(NAMESPACE, { limit: 32, cursor: cursor.cursor,
+        ...(cursor.scanId ? { scanId: cursor.scanId } : {}),
+        ...(!automatic && cursor.scanId && !cursor.cursor ? { rebuildExpiryIndex: true } : {}) });
+      if (!page || !validCount(page.scanned) || !validCount(page.deleted) || !validCount(page.failed)
+        || typeof page.complete !== 'boolean'
+        || (!page.complete && (!page.nextCursor || JSON.stringify(page.nextCursor) === JSON.stringify(cursor.cursor)
+          || (trashGcProgressStore && (!isTauriStorageSegment(page.nextCursor.table) || !isTauriStorageSegment(page.nextCursor.key)))))) {
+        throw errorWith('QQJ_TRASH_GC_RESPONSE_INVALID', '后端回收站清理没有返回有效进度。');
+      }
+      const result = { scanned: cursor.scanned + page.scanned, deleted: cursor.deleted + page.deleted, failed: cursor.failed + page.failed };
+      if (page.complete) {
+        const completedAt = result.failed ? trashGcCompletedAt : Math.max(trashGcCompletedAt, Date.now());
+        if (trashGcProgressStore) await saveTrashGcCheckpoint(null, completedAt);
+        trashGcProgress = null;
+        if (result.failed) {
+          trashGcRetryAfter = Date.now() + TRASH_GC_INTERVAL_MS;
+          trashGcState = { status: 'partial', ...result, error: errorWith('QQJ_TRASH_GC_PARTIAL', '部分回收站记录未能核验或清理；可在存储管理中手动重试。'), automatic };
+          return { status: 'partial', ...result, error: trashGcState.error };
+        }
+        trashGcCompletedAt = completedAt;
+        settings.update({ storageTrashGcLastCompletedAt: new Date(completedAt).toISOString() });
+        trashGcRetryAfter = 0;
+        trashGcState = { status: 'completed', ...result, error: null, automatic };
+        return { status: 'completed', ...result };
+      }
+      cursor = { ...cursor, ...result, cursor: page.nextCursor };
+      if (trashGcProgressStore) await saveTrashGcCheckpoint(cursor);
+      trashGcProgress = cursor;
+      trashGcState = { status: 'running', ...result, error: null, automatic };
       notify();
-      scheduleAutomatic();
+      if (trashGcPaused(automatic)) return pendTrashGc(automatic);
+    }
+  }
+
+  function collectExpiredTrash({ automatic = false } = {}) {
+    if (trashGcCheck) return trashGcCheck;
+    const status = automatic ? trashGcScheduledStatus() : null;
+    if (status) return Promise.resolve({ status, deleted: 0 });
+    if (trashGcPaused(automatic, true) || operation) {
+      const pending = pendTrashGc(automatic);
+      notify();
+      return Promise.resolve(pending);
+    }
+    const current = { kind: 'trashGc', identity: (() => { try { return currentIdentity(); } catch { return null; } })(), promise: null };
+    const run = () => runTrashGc(current, automatic);
+    trashGcCheck = current.promise = Promise.resolve().then(() =>
+      trashGcProgressStore?.withLock ? trashGcProgressStore.withLock(run) : run()
+    ).catch(error => {
+      trashGcRetryAfter = Date.now() + TRASH_GC_INTERVAL_MS;
+      const result = trashGcCounts(trashGcProgress ?? undefined);
+      trashGcState = { status: 'error', ...result, error, automatic };
+      return { status: 'error', ...result, error };
+    }).finally(() => {
+      trashGcCheck = null;
+      const started = operation === current;
+      if (started) operation = null;
+      notify();
+      if (started) scheduleAutomatic();
     });
-    trashGcCheck = current.promise.finally(() => { trashGcCheck = null; });
     return trashGcCheck;
   }
+
   async function checkAutomatic() {
     if (disposed) return;
     if (isEnabled?.()) await collectExpiredTrash({ automatic: true });
@@ -621,11 +758,14 @@ export function createStorageManagement({
       return;
     }
     if (memory.stableCount - previous < AUTO_FLOOR_INTERVAL) return;
-    if (workBusy() || operation) { setResult(identity, { autoPending: true }); return; }
+    if (automaticCleanupBusy() || operation) { setResult(identity, { autoPending: true }); return; }
     const targetStableCount = memory.stableCount;
     setResult(identity, { autoPending: false });
+    const controller = new AbortController();
+    const { signal } = controller;
+    let yielded = false;
     automaticCheck = (async () => {
-      const current = { kind: 'scanning', identity, promise: null };
+      const current = { kind: 'scanning', identity, promise: null, automatic: true, controller };
       operation = current; notify();
       current.promise = (async () => {
         const reusable = await takeReusableAutomaticSnapshot(identity, targetStableCount);
@@ -639,9 +779,9 @@ export function createStorageManagement({
         }
         let snapshot = reusable.snapshot;
         if (!snapshot) {
-          try { snapshot = await scanSnapshot(identity); }
+          try { snapshot = await scanSnapshot(identity, { signal }); }
           catch (error) {
-            if (inCurrentHost(identity) && !['QQJ_STORAGE_ROOT_CHANGED', 'QQJ_STORAGE_ROOT_IDENTITY_MISMATCH', 'QQJ_STORAGE_CHAT_CHANGED'].includes(error?.code)) {
+            if (!signal.aborted && inCurrentHost(identity) && !['QQJ_STORAGE_ROOT_CHANGED', 'QQJ_STORAGE_ROOT_IDENTITY_MISMATCH', 'QQJ_STORAGE_CHAT_CHANGED'].includes(error?.code)) {
               try {
                 const rootAnchor = await currentRootAnchor(identity);
                 automaticAttempts.set(identity.chatId, { stableCount: targetStableCount, rootAnchor });
@@ -650,10 +790,11 @@ export function createStorageManagement({
             throw error;
           }
         }
+        signal.throwIfAborted();
         if (snapshot.status !== 'ready') return false;
         if (snapshot.stats.cleanup.count >= STORAGE_AUTO_RECORD_THRESHOLD || snapshot.stats.cleanup.bytes >= STORAGE_AUTO_BYTE_THRESHOLD) {
           current.kind = 'cleaning'; notify();
-          await cleanFromSnapshot(identity, snapshot, { automatic: true });
+          await cleanFromSnapshot(current, snapshot, { automatic: true });
         } else setResult(identity, { status: 'ready', stats: snapshot.stats, error: null, lastResult: null });
         return true;
       })();
@@ -663,26 +804,33 @@ export function createStorageManagement({
           updateProgress(identity.chatId, targetStableCount);
           automaticAttempts.delete(identity.chatId);
         }
-      } catch (error) {
-        throw error;
       } finally {
         if (operation === current) operation = null;
         notify();
       }
     })().catch(error => {
-      if (inCurrentHost(identity)) setResult(identity, { autoPending: ['QQJ_STORAGE_BUSY', 'QQJ_STORAGE_ROOT_CHANGED'].includes(error?.code), error });
+      if (signal.aborted || error?.code === 'QQJ_STORAGE_BUSY') {
+        yielded = true;
+        if (inCurrentHost(identity)) setResult(identity, { autoPending: true });
+        return;
+      }
+      if (inCurrentHost(identity)) setResult(identity, { autoPending: error?.code === 'QQJ_STORAGE_ROOT_CHANGED', error });
       try { logger?.warn?.('[qianqianjie] 自动存储清理检查未完成', { code: error?.code ?? error?.name ?? 'QQJ_STORAGE_AUTO_FAILED' }); } catch { /* diagnostics only */ }
-    }).finally(() => { automaticCheck = null; notify(); });
+    }).finally(() => { automaticCheck = null; notify(); if (yielded) scheduleAutomatic(); });
   }
   const scheduleAutomatic = () => { void Promise.resolve().then(checkAutomatic); };
   const activity = () => {
-    if (operation?.kind === 'scanning' && operation.controller && !hostMatches(operation.identity)) {
-      operation.controller.abort(errorWith('QQJ_STORAGE_CHAT_CHANGED', '当前聊天已经变化，已停止旧聊天的存储统计。'));
+    if (operation?.kind === 'scanning' && operation.controller) {
+      if (!hostMatches(operation.identity)) {
+        operation.controller.abort(errorWith('QQJ_STORAGE_CHAT_CHANGED', '当前聊天已经变化，已停止旧聊天的存储统计。'));
+      } else if (operation.automatic && studioRewriteBusy()) {
+        operation.controller.abort(errorWith('QQJ_STORAGE_BUSY', '等待 Studio 重写完成后再清理。'));
+      }
     }
     notify(); scheduleAutomatic();
   };
   const unsubscribers = [...new Set([memoryRuntime, ...activitySources])]
-    .map(source => typeof source?.subscribe === 'function' ? source.subscribe(activity) : null).filter(Boolean);
+    .map(source => (source?.subscribeActivity ?? source?.subscribe)?.call(source, activity)).filter(Boolean);
 
   function setAutoEnabled(enabled) {
     const identity = capture();
@@ -701,7 +849,13 @@ export function createStorageManagement({
     cleanup,
     collectExpiredTrash() { return collectExpiredTrash({ automatic: false }); },
     setAutoEnabled,
-    getActivityState: () => ({ busy: Boolean(operation) || trashGcState.status === 'checking', phase: operation?.kind ?? (trashGcState.status === 'checking' ? 'cleaning' : null) }),
+    getActivityState: () => operation?.kind === 'trashGc'
+      ? { busy: true, phase: 'trashGc', scanned: trashGcState.scanned, deleted: trashGcState.deleted }
+      : { busy: Boolean(operation), phase: operationPhase(),
+        ...(operation?.automatic && operationPhase() === 'scanning' ? { background: true } : {}) },
+    hasStudioBlockingActivity: () => Boolean(operation && !operation.refreshing
+      && (operation.kind === 'cleaning' || (operation.kind === 'scanning'
+        && !(operation.automatic && operation.controller.signal.aborted)))),
     getState: scopedState,
     subscribe(listener) { if (typeof listener !== 'function') throw new TypeError('存储管理 listener 无效'); subscribers.add(listener); return () => subscribers.delete(listener); },
     dispose() { disposed = true; for (const unsubscribe of unsubscribers) unsubscribe(); subscribers.clear(); },

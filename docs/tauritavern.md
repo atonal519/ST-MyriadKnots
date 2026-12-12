@@ -17,6 +17,8 @@ The API contract was checked against [TauriTavern v2.2.0 extension.store](https:
 - Automatic large exports write a single `.qqj-memory` file through the browser file API, or through an OPFS temporary file and TT 2.4's public `download()` helper. The file contains the existing volume checksums and final manifest; imports read it by ranges. Environments without those file capabilities automatically submit the existing separate volumes and manifest to the host downloader. Browser download permissions still apply.
 - Import undo records store only QQJ-owned metadata and candidate-reply witnesses. Full chat bodies and other plugins' variables stay in the chat file, avoiding a second giant native JSON write at import completion. Existing full-chat undo records remain readable. The request deadline is unchanged; diagnostics label this write `memoryTransferRollback`.
 - Native reads return the freshly parsed JSON directly, avoiding a second serialize/parse copy. The storage format, key order, revision checks, read/write locking and lazy iteration are unchanged.
+- Automatic trash collection checkpoints each acknowledged page in a separate native extension namespace. An active page retains the data lock until it settles. New pages yield to chat preparation, memory inspection, and commits. Each record is read and checked under the same data lock before removing its expired trash versions.
+- The TT adapter caches table and key names for consecutive pages of one sweep. Resuming after restart enumerates again from the saved cursor. The 4,609-record adapter test compares the number of native calls with and without the cache.
 
 ## Validation and limits
 

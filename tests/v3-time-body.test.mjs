@@ -14,6 +14,8 @@ import { createV3FoundationView } from '../src/ui/v3-foundation-view.js';
 import { MIGRATION_ALIAS_KEY } from '../src/v3/migration-prefix.js';
 import { createTauriBackendFetch } from '../src/tauri-backend.js';
 import { createBackendClient } from '../src/backend-client.js';
+import { createCompactApiClient } from '../src/compact-api-client.js';
+import { readStudioRewriteBlocker, studioInputBoundary } from '../src/v3/studio-rewrite-blocker.js';
 const CHAT = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', PERSON = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
 class UiNode {
   constructor(tag) { this.tag = tag; this.children = []; this.listeners = {}; this.textContent = ''; this.className = ''; this.disabled = false; this.value = ''; this.open = false; this.attributes = {}; }
@@ -43,19 +45,97 @@ function backend() {
     setPermanentDelete(value){permanentDelete=value;},setRemoveHook(value){removeHook=value;} };
 }
 const raw = (i, body='陌生人阿岚的手腕擦伤仍疼痛。') => `<!-- QQJ-start | date=2026-05-${String(i+1).padStart(2,'0')} | weekday=周一 | time=08:00 -->${body}<!-- QQJ-end | date=2026-05-${String(i+1).padStart(2,'0')} | weekday=周一 | time=09:00 -->`;
-async function harness({ count=2, unstable=false, generate=()=>({changes:[]}), sanitizer={}, tags='', annualSettingsProvider=()=>({ready:false}), memoryStateProvider=null, memoryActivityStateProvider=null }={}) {
+async function harness({ count=2, unstable=false, generate=()=>({changes:[]}), sanitizer={}, tags='', annualSettingsProvider=()=>({ready:false}), memoryStateProvider=null, memoryActivityStateProvider=null, waitForCurrentSummary }={}) {
   let chatId=CHAT,on=true,calls=0,busy=true,cse=false,sync='idle', counter=0;
   const chat=[]; for(let i=0;i<count;i++) { chat.push({is_user:false,mes:raw(i)}); if(!unstable||i<count-1) chat.push({is_user:true,mes:'继续'}); }
   const source={status:'ready',root:{chatId:CHAT,narrativeGeneration:'gen',headCheckpointId:'head'},rootRevision:1,floors:[],floorMemories:[],stateDeltas:[],entities:[],capabilities:{}};
   async function seal() { const candidates=await scanAssistantCandidates(chat,{sanitizerOptions:sanitizer,chatId:CHAT}); source.floors=candidates.filter(candidate=>candidate.stabilityProof).map((candidate,i)=>createFloorRecord({candidate,id:`floor-${i+1}`,chatId:CHAT,narrativeGeneration:'gen'})); }
   await seal(); const back=backend(),store=createTimeStore(back),hostAdapter={snapshot:()=>({chat,chatId:'host',context:{chatMetadata:{qianqianjie:{chatId}}}})};
   const options={store,hostAdapter,newUuid:()=>`test-${++counter}`,foundationStore:{readRoot:async()=>({data:source.root})},session:{identity:()=>({chatId,hostChatId:'host'})},
-    getReachable:()=>source,getMemoryState:()=>memoryStateProvider ? memoryStateProvider() : ({memoryWorkBusy:busy,activeCse:cse?{}:null,memorySyncStatus:sync}),sanitizerOptions:()=>sanitizer,storyClockReferenceTags:()=>tags,isEnabled:()=>on,annualSettingsProvider,logger:{warn(){}},
+    getReachable:()=>source,waitForCurrentSummary,getMemoryState:()=>memoryStateProvider ? memoryStateProvider() : ({memoryWorkBusy:busy,activeCse:cse?{}:null,memorySyncStatus:sync}),sanitizerOptions:()=>sanitizer,storyClockReferenceTags:()=>tags,isEnabled:()=>on,annualSettingsProvider,logger:{warn(){}},
     generateTimeTask:async task=>{calls++;assert.equal(task.transportBudget.remaining,1);assert.equal(task.transportRetries,0);assert.ok(estimateRecallTokens(task.systemPrompt+task.taskMessages[0].content)<=TIME_INPUT_TOKENS);return generate(JSON.parse(task.taskMessages[0].content),calls,task);}};
   if (memoryActivityStateProvider) options.getMemoryActivityState = memoryActivityStateProvider;
   let runtime=createTimeRuntime(options);
   return {source,chat,store,back,seal,hostAdapter,foundationStore:options.foundationStore,get runtime(){return runtime;},reload(){runtime=createTimeRuntime(options);return runtime;},calls:()=>calls,setChat:value=>chatId=value,setEnabled:value=>on=value,setSync:value=>sync=value,body:()=>readTimeBody(source,hostAdapter.snapshot(),{sanitizerOptions:sanitizer,storyClockReferenceTags:tags})};
 }
+
+test('Studio can overlap an earlier summary while time waits, then waits for time preparation', { timeout: 5000 }, async () => {
+  const summaryWait = Promise.withResolvers(), finishSummaryWait = Promise.withResolvers();
+  const networkEntered = Promise.withResolvers(), networkReply = Promise.withResolvers();
+  const timeReadEntered = Promise.withResolvers(), finishTimeRead = Promise.withResolvers();
+  const h = await harness({
+    count: 1,
+    memoryActivityStateProvider: () => ({ activeExtraction: { floorId: 'floor-1' } }),
+    waitForCurrentSummary: floorId => { summaryWait.resolve(floorId); return finishSummaryWait.promise; },
+  });
+  const draft = { is_user: false, mes: 'Studio target draft' };
+  h.chat.push(draft);
+  const get = h.back.client.get;
+  let holdTimeRead = true;
+  h.back.client.get = async (...args) => {
+    if (holdTimeRead) {
+      holdTimeRead = false;
+      timeReadEntered.resolve();
+      await finishTimeRead.promise;
+    }
+    return get(...args);
+  };
+  const budget = { remaining: 3, used: 0 };
+  const compactClient = createCompactApiClient({ fetchImpl: async () => {
+    networkEntered.resolve();
+    return networkReply.promise;
+  } });
+  const oldFloor = { hostLocator: { messageIndex: 0 }, stability: { status: 'stable', stabilizedBy: 'nextUser', proof: { messageIndex: 1 } } };
+  const earlierFloor = { chat: h.chat, hostChatId: 'host', chatId: CHAT, through: studioInputBoundary([oldFloor]), budget };
+  let waits = [earlierFloor];
+  const blocker = (target = { chat: h.chat, messageId: 2, message: draft }) => readStudioRewriteBlocker(target, {
+    currentHost: h.hostAdapter.snapshot(), compactClient,
+    memoryRuntime: { getStudioRewriteWaits: () => waits },
+    otherActivity: () => h.runtime.hasStudioBlockingActivity() && 'time',
+  });
+
+  const running = h.runtime.runBatch();
+  const summaryController = new AbortController();
+  let request;
+  try {
+    assert.equal(await summaryWait.promise, 'floor-1');
+    assert.equal(h.runtime.getActivityState().busy, true);
+    assert.equal(h.runtime.hasStudioBlockingActivity(), false);
+    request = compactClient.generateTask({
+      config: { url: 'https://fixture.invalid', key: 'test', model: 'test', timeoutSec: 5, stream: false },
+      taskMessages: [{ role: 'user', content: 'Earlier floor' }], transportBudget: budget, signal: summaryController.signal,
+    });
+    assert.notEqual(blocker(), '', 'a request in preparation is not a confirmed network wait');
+    await networkEntered.promise;
+    assert.equal(compactClient.isWaitingForReply(budget), true);
+    assert.equal(blocker(), '', 'an earlier same-chat network wait can overlap this Studio target');
+    const targetWitness = { ...oldFloor, stability: { status: 'stable', stabilizedBy: 'nextAssistant', proof: { messageIndex: 2 } } };
+    waits = [{ ...earlierFloor, through: studioInputBoundary([targetWitness]) }];
+    assert.notEqual(blocker(), '', 'an early stabilization witness can depend on the Studio target');
+    const noWitness = { ...targetWitness, stability: { status: 'stable', stabilizedBy: 'nextAssistant' } };
+    waits = [{ ...earlierFloor, through: studioInputBoundary([noWitness]) }];
+    assert.notEqual(blocker(), '', 'an unproven floor boundary still blocks');
+    waits = [{ ...earlierFloor, hostChatId: 'other-host' }];
+    assert.notEqual(blocker(), '', 'the same chat array can belong to a different host chat');
+    waits = null;
+    assert.notEqual(blocker(), '', 'unknown memory activity still blocks');
+    waits = [earlierFloor];
+
+    finishSummaryWait.resolve(true);
+    await timeReadEntered.promise;
+    assert.equal(h.runtime.getActivityState().busy, true);
+    assert.equal(h.runtime.hasStudioBlockingActivity(), true);
+    assert.notEqual(blocker(), '', 'preparation for a potentially writing time batch owns the window');
+    networkReply.resolve(Response.json({ choices: [{ message: { content: '{"summary":"Earlier floor"}' } }] }));
+    await request;
+  } finally {
+    finishSummaryWait.resolve(false);
+    finishTimeRead.resolve();
+    summaryController.abort();
+    await Promise.allSettled([running, request]);
+  }
+});
+
 const reviewModel = (request,patch={}) => ({changes:request.trackedItems.map(item=>({itemId:item.id,progression:'截至当前可能仍有轻微不适，未确认恢复。',assessmentReason:'',...patch}))});
 const bodyModel = (request,patch={}) => request.currentReview ? reviewModel(request,patch) : ({changes:[{itemId:null,subjectEntityId:null,subjectName:'阿岚',type:'body',label:'手腕擦伤',observation:'手腕擦伤仍疼痛',occurrenceTime:'昨天',dueTime:'',periodDays:null,status:'active',stateRefs:[],progression:'疼痛可能逐渐减轻，仍待新观察确认',sourceKeys:[request.observations[0].sourceKey],...patch}]});
 

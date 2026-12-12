@@ -23,10 +23,11 @@ import { buildExtractorSystemPrompt, buildHighFloorExtractorSystemPrompt, runExt
 import { collectFloorMemoryEntityIds, collectStateDeltaEntityIds, memorySourceFloorIds, validateEntityRecord, validateFloorMemory } from './memory-schema.js';
 import { recordPersistenceDiagnostic, sanitizeDiagnosticValue, sanitizeSensitiveText, sanitizeTaskMetadata } from './safe-metadata.js';
 import { createCseRuntime } from './cse-runtime.js';
+import { studioInputBoundary } from './studio-rewrite-blocker.js';
 import { filterReachableDeltas, replayCurrentState } from './cse-engine.js';
 import { validateCseGraph } from './cse-schema.js';
 import { assessMemoryCoverageFromHost, diagnosticsWithRealtimeOrigin, realtimeOriginFromReachable } from './memory-coverage.js';
-import { isHostNarratorMessage, selectAssistantMessage, selectUserStabilityAnchor } from './foundation-domain.js';
+import { isHostNarratorMessage, selectAssistantMessage, selectUserStabilityAnchor, sentUserAnchorsAssistant } from './foundation-domain.js';
 import { normalizeStoryClockReferenceTags, resolveStoryClock } from '../story-clock.js';
 import { parseJsonOutput } from '../compact-api-client.js';
 import { sanitizeMemoryContent } from '../memory-content-sanitizer.js';
@@ -39,9 +40,11 @@ import { publicErrorMessage } from '../public-error.js';
 import { annotateQianshiFollowingReviews, compileQianshiDelta, preserveManualQianshiEvents, createQianshiCandidateIndex, effectiveQianshiDelta, hasUnfinishedQianshiHistory, normalizeQianshiEventLinks, pendingQianshiDelta, prepareQianshiCandidates, prepareQianshiRecallCandidates, projectQianshiCandidateSelection, projectQianshiGraph, projectQianshiRecall, publicQianshiSnapshot, qianshiDeletedEvents, QIANSHI_CANDIDATE_CHARACTER_BUDGET, QIANSHI_HISTORY_INPUT_TOKENS, QIANSHI_HISTORY_OUTPUT_TOKENS, qianshiRecallPendingHeader, QIANSHI_RECALL_PENDING_HEADER, QIANSHI_RECALL_PROJECTION_VERSION } from './qianshi-domain.js';
 import { estimateRecallTokens } from './recall-selector.js';
 import { markPreparationFailure, preparationFailureDiagnostic, preparationStepFor, storedPreparationDiagnostic } from './preparation-diagnostic.js';
-import { floorProvenanceForReachable, migrationPartition, partitionScannedCandidates } from './migration-prefix.js';
+import { floorProvenanceForReachable, migrationPartition, partitionScannedCandidates, MIGRATION_ALIAS_KEY } from './migration-prefix.js';
 import { mainlineTimeText } from './time-engine.js';
-import { isMemoryExcludedFloor } from './memory-exclusion.js';
+import { isMemoryExcludedFloor, isMemoryExcludedMessage } from './memory-exclusion.js';
+import { hasStudioFeedbackTail, isStudioFeedbackMessage, isStudioPendingOutput, isStudioRewriteEvent, isStudioSavedRewrite,
+  recordStudioKnotsTiming, studioDefersAutomaticCse, timeStudioKnotsStep } from './studio-message.js';
 
 const EVENTS = Object.freeze(['CHAT_CHANGED', 'CHAT_RENAMED', 'MESSAGE_SENT', 'MESSAGE_RECEIVED', 'MESSAGE_EDITED', 'MESSAGE_DELETED', 'MESSAGE_SWIPED', 'MESSAGE_SWIPE_DELETED']);
 const HISTORY_MUTATION_EVENTS = new Set(['MESSAGE_EDITED', 'MESSAGE_DELETED', 'MESSAGE_SWIPED', 'MESSAGE_SWIPE_DELETED']);
@@ -454,6 +457,7 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
   let epoch = 0;
   let active = null;
   let reachable = null;
+  let lastCseCommit = null;
   let lastFailure = null;
   let lastExtractorRequest = null;
   const requestSnapshot = (value, attempts = value?.attempts) => {
@@ -511,6 +515,7 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
   let autoEpoch = 0;
   let autoTriggerReason = null;
   let autoTriggerAuthorization = null;
+  let deferredStudioCse = null;
   let lastAutoRun = null;
   let historicalAuthorization = null;
   let historicalAggregate = false;
@@ -551,13 +556,19 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
   const currentReferenceTags = () => normalizeStoryClockReferenceTags(typeof storyClockReferenceTags === 'function' ? storyClockReferenceTags() : storyClockReferenceTags);
   const currentClockSignature = floor => clockEvidence(currentRawSelection(hostAdapter, floor), currentReferenceTags()).signature;
   let commitTail = Promise.resolve();
+  let pendingCommits = 0;
   const commitGate = task => {
-    const pending = commitTail.then(task);
+    pendingCommits += 1;
+    const pending = commitTail.then(task).finally(() => {
+      pendingCommits -= 1;
+      if (!pendingCommits) activity.notifyActivity();
+    });
     commitTail = pending.catch(() => {});
     return pending;
   };
   const cseRuntime = createCseRuntime({ store, hostAdapter, generateAnalysisTask, isEnabled, commitGate, promptGuidance: csePromptGuidance, processingPrompt, filterWorldInfoSources, sanitizerOptions,
     captureBusinessIdentity, storeForIdentity, identityProjectionProvider, onGraphCommitted: (value, committedIdentityProjection) => {
+    lastCseCommit = value;
     reachable = value;
     identityProjection = reuseIdentityProjection(identityProjection, committedIdentityProjection);
     foundationRuntime.adoptReachable?.(value);
@@ -638,6 +649,7 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
     }
   };
   let qianchuangSource = null, qianchuangIdentity = null, qianchuangProjection = null, qianchuangRevision = 0;
+  let manualPlaceWrites = 0;
   function getQianchuangSnapshot() {
     const foundation = foundationRuntime.getState();
     const hostChatId = currentHostChatId();
@@ -677,7 +689,11 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
       scope:{knownThroughFloorId:coveredFloorIds.at(-1)??null,coveredFloorIds,coveredItemIds:[]}};
   }
   function savePlace(entityId,fields,context,options={}){
-    return savePlaceRecord(entityId,fields,context,options);
+    manualPlaceWrites += 1;
+    return savePlaceRecord(entityId,fields,context,options).finally(() => {
+      manualPlaceWrites -= 1;
+      if (!manualPlaceWrites) activity.notifyActivity();
+    });
   }
   async function savePlaceRecord(entityId, fields, context, { remove = false, createdEntity = null, childIds = [] } = {}) {
     if (!placeWorkspaceStore || !context?.chatId || context.chatId!==currentHostChatId()) throw errorWith('QQJ_PLACE_UNAVAILABLE', '当前环境无法保存地点资料。');
@@ -1132,6 +1148,19 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
     }
     return { snapshot, selected };
   }
+  // Only reuse binding inputs within one manual prepare attempt. Stability
+  // proofs are still recomputed by foundation; the bindings don't consume them.
+  function bindingScanInputs(chat, chatId) {
+    return Array.from(chat, (message, index) => {
+      const selected = selectAssistantMessage(message);
+      const marker = selected ? inspectMessageFloorAnchor(message, chatId) : null;
+      return [message, message?.is_user === true && isStudioFeedbackMessage(chat, index),
+        selected?.rawContent, selected?.swipeId, selected?.selectedSwipeIndex,
+        marker?.status, marker?.anchor?.floorId, marker?.anchor?.chatId,
+        isMemoryExcludedMessage(message), message?.extra?.[MIGRATION_ALIAS_KEY]];
+    });
+  }
+
   async function confirmedExtractionCandidates(value, snapshot) {
     const scanned = await scanAssistantCandidates(snapshot.chat, { chatId: value.root.chatId, sanitizerOptions: sanitizerOptions() });
     const candidates = partitionScannedCandidates(value, snapshot.chat, value.root.chatId, scanned).live;
@@ -1146,7 +1175,7 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
   }
   async function anchorExtractionTarget(target) {
     const { snapshot } = assertExtractionTarget(target);
-    const source = await latestReachableForCommit({ epoch, pinnedTarget: true });
+    const source = await latestReachableForCommit({ epoch, pinnedTarget: true }, reachable?.status === 'ready' ? reachable : null);
     assertExtractionTarget(target);
     if (source.root.chatId !== target.chatId) throw errorWith('V3_MEMORY_EXTRACTION_TARGET_CHANGED', '当前聊天已变化，请重新点击本楼的重新提取。');
     const scanned = await scanAssistantCandidates(snapshot.chat, { chatId: target.chatId, sanitizerOptions: sanitizerOptions() });
@@ -1352,6 +1381,7 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
     autoEpoch += 1;
     autoTriggerReason = null;
     autoTriggerAuthorization = null;
+    if (['automationCancelled', 'memoryInvalidated', 'CHAT_CHANGED'].includes(reason)) deferredStudioCse = null;
     historicalAuthorization = null;
     historicalAggregate = false;
     if (workRun?.kind === 'auto') {
@@ -1361,7 +1391,7 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
     }
   };
   const cancelEarlyStabilization = reason => { try { foundationRuntime.cancelEarlyStabilization?.(reason); } catch { /* foundation cancellation is best-effort */ } };
-  const invalidate = ({ deletedChatId = null } = {}) => { cancelContentIssueSettlement(); lastContentIssueNoticeKey = null; lastExtractorRequest = null; if (deletedChatId) clearChatFailures(deletedChatId); placeWorkspaceStore?.invalidate?.(deletedChatId); releaseUnstartedQianshiPlans(); cancelEarlyStabilization('memoryInvalidated'); cancelAutomation('memoryInvalidated'); qianshiHistoryRun?.controller.abort('memoryInvalidated'); qianshiHistoryRun = null; qianshiHistoryPlan = null; qianshiRejudgePlan = null; qianshiHistoryState = Object.freeze({ status: 'idle', jobId: null, processedFloors: 0, totalFloors: 0, calls: 0, message: '', request: null }); qianshiCandidateIndex?.invalidate(); epoch += 1; active?.controller.abort('memoryInvalidated'); active = null; workRun?.controller?.abort('memoryInvalidated'); workRun = null; cseRebuildPlan = null; reachable = null; memorySnapshotStatus = 'unavailable'; memorySyncStatus = 'idle'; memorySyncError = null; backgroundSync = null; backgroundSyncKey = null; timeFallbackByFloor = new Map(); failureScope = null; coverage = unknownCoverage(0); emptyRealtimeOrigin = null; pendingExplicitInitializations.clear(); formalGenerationActive = false; generationArm = null; generationLifecycle = null; stoppedGenerationFinal = null; observedHostChatLength = 0; establishedMemoryChatId = null; grantedEventKeys.clear(); suffixGenerationContext = null; lastFailure = null; lastAutoRun = null; lastAutomaticInputKey = null; lastNoticeKey = null; awaitingFoundation = false; historicalAggregate = false; sessionCandidates.clear(); pendingResults.clear(); cseRuntime.invalidate(); notify(); };
+  const invalidate = ({ deletedChatId = null } = {}) => { cancelContentIssueSettlement(); lastContentIssueNoticeKey = null; lastExtractorRequest = null; if (deletedChatId) clearChatFailures(deletedChatId); placeWorkspaceStore?.invalidate?.(deletedChatId); releaseUnstartedQianshiPlans(); cancelEarlyStabilization('memoryInvalidated'); cancelAutomation('memoryInvalidated'); qianshiHistoryRun?.controller.abort('memoryInvalidated'); qianshiHistoryRun = null; qianshiHistoryPlan = null; qianshiRejudgePlan = null; qianshiHistoryState = Object.freeze({ status: 'idle', jobId: null, processedFloors: 0, totalFloors: 0, calls: 0, message: '', request: null }); qianshiCandidateIndex?.invalidate(); epoch += 1; lastCseCommit = null; active?.controller.abort('memoryInvalidated'); active = null; workRun?.controller?.abort('memoryInvalidated'); workRun = null; cseRebuildPlan = null; reachable = null; memorySnapshotStatus = 'unavailable'; memorySyncStatus = 'idle'; memorySyncError = null; backgroundSync = null; backgroundSyncKey = null; timeFallbackByFloor = new Map(); failureScope = null; coverage = unknownCoverage(0); emptyRealtimeOrigin = null; pendingExplicitInitializations.clear(); formalGenerationActive = false; generationArm = null; generationLifecycle = null; stoppedGenerationFinal = null; observedHostChatLength = 0; establishedMemoryChatId = null; grantedEventKeys.clear(); suffixGenerationContext = null; lastFailure = null; lastAutoRun = null; lastAutomaticInputKey = null; lastNoticeKey = null; awaitingFoundation = false; historicalAggregate = false; sessionCandidates.clear(); pendingResults.clear(); cseRuntime.invalidate(); notify(); };
   cseRuntime.subscribe(state => notify(state));
   function runManualWork(reason, task) {
     if (workRun) return ['revising', 'revisingCse'].includes(reason)
@@ -1603,6 +1633,30 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
     return projectActivityState(foundation, cse, coverage.total);
   }
 
+  // The historical pipeline has two independent lanes. An active request in one
+  // cannot hide preparation, synchronization or a commit in the other.
+  function getStudioRewriteWaits() {
+    if (pendingCommits || manualPlaceWrites || coverageReads || refreshInFlight || foundationReload || backgroundSync
+      || memorySyncStatus === 'syncing' || pendingExplicitInitializations.size || preparingQianshi || qianshiHistoryRun
+      || (autoScheduled && !workRun)) return null;
+    const cse = cseRuntime.getStudioRewriteWaits();
+    if (!cse) return null;
+    if (workRun && (workRun.aggregateHistorical || !workRun.studioWait
+      || (workRun.studioWait === 'summary' ? !active : !cse.length)
+      || (workRun.studioDrain && (!workRun.studioDrainWait || !cse.length)))) return null;
+    if (!active) return cse;
+    if (active.phase === 'analyzingCse') return cse.length ? cse : null;
+    return active.phase === 'extracting' && active.studioWait ? [active.studioWait, ...cse] : null;
+  }
+
+  async function awaitStudioWork(operation, key, kind, task) {
+    operation[key] = kind;
+    try {
+      return await (kind === 'summary' ? timeStudioKnotsStep(hostAdapter.snapshot().chat, 'memory-summary', task) : task());
+    }
+    finally { operation[key] = null; }
+  }
+
   function getDiagnosticState() {
     const failure = value => value ? { ...recordPersistenceDiagnostic(value), ...Object.fromEntries(['code', 'name', 'phase', 'floorId', 'runId', 'attempts', 'httpStatus', 'count', 'lastFailedAt'].filter(key => value[key] !== undefined).map(key => [key, value[key]]).concat(value.prefixDifference ? [['prefixDifference', safePrefixDifference(value.prefixDifference)]] : [])) } : null;
     const request = requestSnapshot(active?.transportBudget?.diagnostic ?? lastExtractorRequest, active?.transportBudget?.used ?? lastExtractorRequest?.attempts);
@@ -1618,14 +1672,19 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
       lastExtractorError: failure(lastFailure ? { ...(failureScopeMatches(reachable?.root) ? failureScope.failures[lastFailure.floorId] ?? {} : {}), ...lastFailure } : null), lastAutomationError: failure(failureScopeMatches(reachable?.root) ? failureScope.automationFailure : null) };
   }
 
+  let coverageReads = 0;
   async function refreshCoverage(expectedEpoch = epoch) {
     const source = reachable;
     const realtimeOrigin = Boolean(realtimeOriginFromReachable(source) || (source?.root && emptyRealtimeOrigin
       && emptyRealtimeOrigin.chatId === source.root.chatId
       && (emptyRealtimeOrigin.narrativeGeneration === null || emptyRealtimeOrigin.narrativeGeneration === source.root.narrativeGeneration)));
-    const next = source
-      ? await assessMemoryCoverageFromHost({ reachable: source, snapshot: hostAdapter.snapshot(), sanitizerOptions: sanitizerOptions(), realtimeOrigin })
-      : unknownCoverage(0);
+    coverageReads += 1;
+    let next;
+    try {
+      next = source
+        ? await assessMemoryCoverageFromHost({ reachable: source, snapshot: hostAdapter.snapshot(), sanitizerOptions: sanitizerOptions(), realtimeOrigin })
+        : unknownCoverage(0);
+    } finally { coverageReads -= 1; }
     if (expectedEpoch === epoch && reachable === source) {
       coverage = next;
       if (realtimeOrigin && emptyRealtimeOrigin?.narrativeGeneration === null) {
@@ -1689,6 +1748,7 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
       ? `${nextReachable.root.chatId}:${nextReachable.rootRevision}:${nextReachable.root.headCheckpointId}:${readOnlyReview ? 'review' : 'ready'}:${skipSavedAnchors ? 'skipAnchors' : 'anchors'}:${skipCoverage ? 'skipCoverage' : 'coverage'}`
       : null;
     if (backgroundSync && backgroundSyncKey === syncKey) return getState();
+    const previousInputKey = currentInputKey();
     reachable = nextReachable;
     setIdentityProjection(identityProjection, nextReachable);
     if (nextReachable?.root) readFailureScope(nextReachable);
@@ -1737,8 +1797,11 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
     const source = nextReachable;
     const settlement = Promise.resolve().then(async () => {
       const synchronized = await synchronizeMemoryView(source, expectedEpoch, { readOnlyReview, skipSavedAnchors, skipCoverage, revision });
-      if (synchronized && !readOnlyReview && hasAutomaticCatchupWork() && lastAutoRun?.status === 'caughtUp'
-        && lastAutomaticInputKey !== currentInputKey()) void scheduleAutomation('postBoundaryCatchup');
+      if (synchronized && !readOnlyReview && !workRun && !autoTriggerReason && hasAutomaticCatchupWork()
+        && ['caughtUp', 'completed', 'waiting'].includes(lastAutoRun?.status)
+        && previousInputKey !== currentInputKey() && lastAutomaticInputKey !== currentInputKey()) {
+        void scheduleAutomation('postBoundaryCatchup');
+      }
     }).catch(error => {
       if (expectedEpoch !== epoch || reachable !== source || revision !== syncRevision) return;
       memorySyncStatus = 'error';
@@ -1748,7 +1811,11 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
       }
       notify();
     }).finally(() => {
-      if (backgroundSync === settlement) { backgroundSync = null; backgroundSyncKey = null; }
+      if (backgroundSync === settlement) {
+        backgroundSync = null;
+        backgroundSyncKey = null;
+        activity.notifyActivity();
+      }
     });
     backgroundSync = settlement;
     return getState();
@@ -2026,7 +2093,7 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
     ? hostAdapter.getUserIdentity()
     : hostAdapter?.snapshot?.().userIdentity ?? null;
   async function extractorDependencySnapshot(value, floorId, { userIdentity, promptGuidance, identityProjectionSnapshot = null,
-    referenceTags = currentReferenceTags(), hostSnapshot = null, onUnavailable = null, extractionTarget = null } = {}) {
+    referenceTags = currentReferenceTags(), hostSnapshot = null, onUnavailable = null, extractionTarget = null, preparedBindings = null } = {}) {
     const frozenReferenceTags = normalizeStoryClockReferenceTags(referenceTags);
     const targetIndex = value?.floors?.findIndex(floor => floor.id === floorId) ?? -1;
     if (targetIndex < 0 || !value?.root || !value?.checkpoint) { onUnavailable?.({ kind: 'snapshotUnavailable' }); return null; }
@@ -2038,7 +2105,7 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
     if (extractionTarget || localReview) {
       if (extractionTarget) assertExtractionTarget(extractionTarget);
       const snapshot = hostSnapshot ?? hostAdapter.snapshot();
-      confirmed = await confirmedExtractionCandidates(value, snapshot);
+      confirmed = preparedBindings ?? await confirmedExtractionCandidates(value, snapshot);
     }
     if (localReview && !confirmed.has(floorId)) { onUnavailable?.({ kind: 'sourceUnavailable' }); return null; }
     let frozenProvenance = null;
@@ -2126,6 +2193,10 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
     if (preparedReachable?.root && typeof operationStore.readRoot === 'function') {
       const rootResult = await operationStore.readRoot();
       if (samePreparedRoot(preparedReachable, rootResult)) current = preparedReachable;
+      // CSE hands back the complete graph validated by commitRoot, not a UI projection.
+      else if (operation.dependencySnapshot && !operation.extractionTarget && !operation.pinnedTarget
+        && operationStore === store && lastCseCommit?.root.chatId === preparedReachable.root.chatId
+        && samePreparedRoot(lastCseCommit, rootResult)) current = lastCseCommit;
     }
     current ??= await operationStore.readReachable({ mode: 'runtime' });
     if (current.status !== 'ready') throw errorWith('V3_MEMORY_PREFIX_CHANGED', '记忆尚未完成核对，请刷新状态后重试。');
@@ -2733,8 +2804,12 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
     const checkpointMemoryIdentity = revisionReplacements.length === 1 ? revisionReplacement.id : revisionReplacements.map(value => [value.floorId, value.id]);
     const checkpointId = await deterministicUuid(['v3-memory-checkpoint', current.root.headCheckpointId, current.root.narrativeGeneration, action,
       checkpointMemoryIdentity, entities.map(entity => entity.id), runId]);
-    const indexes = await buildFoundationIndexes({ chatId: current.root.chatId, narrativeGeneration: current.root.narrativeGeneration, checkpointId, floors: current.floors, candidates: current.floors.map(floorItem => ({ hostLocator: floorItem.hostLocator, rawFingerprint: floorItem.content.rawFingerprint, canonicalFingerprint: floorItem.content.canonicalFingerprint })), entities, now: nowValue });
+    const existingIndexes = !current.indexesMissing && current.checkpoint?.indexLayout === V3_INDEX_LAYOUT_FLOOR_ORDER ? (current.indexes ?? []) : [];
+    const indexes = await buildFoundationIndexes({ chatId: current.root.chatId, narrativeGeneration: current.root.narrativeGeneration, checkpointId, floors: current.floors, candidates: current.floors.map(floorItem => ({ hostLocator: floorItem.hostLocator, rawFingerprint: floorItem.content.rawFingerprint, canonicalFingerprint: floorItem.content.canonicalFingerprint })), entities, existingIndexes, now: nowValue });
     const indexKeys = indexes.map(index => operationStore.recordKey(index));
+    const existingIndexKeys = new Set(existingIndexes.map(index => operationStore.recordKey(index)));
+    const newIndexes = indexes.filter((index, offset) => !existingIndexKeys.has(indexKeys[offset]));
+    const newIndexKeys = newIndexes.map(index => operationStore.recordKey(index));
     const provenance = floorProvenance(current);
     for (const value of revisionReplacements) {
       const prior = provenance[value.floorId] ?? {};
@@ -2746,7 +2821,7 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
     if (current.baseline) currentState = await replayCurrentState({ chatId: current.root.chatId, narrativeGeneration: current.root.narrativeGeneration, baselineId: current.baseline.id, floors: current.floors, floorMemories, stateDeltas: provisionalDeltas, now: nowValue, id: await deterministicUuid(['v3-cse-current-state', checkpointId]), previousId: current.currentStates?.at(-1)?.id ?? null });
     const preparedStateRefs = [...provisionalDeltas.map(delta => operationStore.recordKey(delta)), ...(currentState ? [operationStore.recordKey(currentState)] : [])];
     const runFloorIds = operation.floorIds?.length ? operation.floorIds : [revisionReplacement.floorId];
-    const run = validateFoundationRun({ schemaVersion: 3, recordType: 'run', id: runId, chatId: current.root.chatId, narrativeGeneration: current.root.narrativeGeneration, parentCheckpointId: current.root.headCheckpointId, inputSnapshotFingerprint: current.root.sourceSnapshotFingerprint, mode: 'localReextract', sessionEpoch: operation.epoch, inputFloorIds: runFloorIds, phase: 'completed', completedFloorIds: runFloorIds, failedItems: [], preparedRecordRefs: [...revisionReplacements.map(value => operationStore.recordKey(value)), ...newEntities.map(entity => operationStore.recordKey(entity)), ...preparedStateRefs, ...indexKeys, `v3-checkpoint-${checkpointId}`], diagnostics: { ...diagnosticsWithRealtimeOrigin(null, realtimeOriginFromReachable(current)), kind: 'extractor', promptVersion: EXTRACTOR_PROMPT_VERSION, extractorVersion: EXTRACTOR_VERSION, floorProvenance: provenance, validationErrors: validationErrors.slice(-20) }, startedAt: operation.startedAt, createdAt: nowValue, updatedAt: nowValue, recordStatus: 'active', supersedes: null }, { expectedChatId: current.root.chatId });
+    const run = validateFoundationRun({ schemaVersion: 3, recordType: 'run', id: runId, chatId: current.root.chatId, narrativeGeneration: current.root.narrativeGeneration, parentCheckpointId: current.root.headCheckpointId, inputSnapshotFingerprint: current.root.sourceSnapshotFingerprint, mode: 'localReextract', sessionEpoch: operation.epoch, inputFloorIds: runFloorIds, phase: 'completed', completedFloorIds: runFloorIds, failedItems: [], preparedRecordRefs: [...revisionReplacements.map(value => operationStore.recordKey(value)), ...newEntities.map(entity => operationStore.recordKey(entity)), ...preparedStateRefs, ...newIndexKeys, `v3-checkpoint-${checkpointId}`], diagnostics: { ...diagnosticsWithRealtimeOrigin(null, realtimeOriginFromReachable(current)), kind: 'extractor', promptVersion: EXTRACTOR_PROMPT_VERSION, extractorVersion: EXTRACTOR_VERSION, floorProvenance: provenance, validationErrors: validationErrors.slice(-20) }, startedAt: operation.startedAt, createdAt: nowValue, updatedAt: nowValue, recordStatus: 'active', supersedes: null }, { expectedChatId: current.root.chatId });
     const memoryReady = floorMemories.some(memory => memory.recordStatus === 'active');
     const stateFingerprint = await hash([current.root.narrativeGeneration, current.floors.map(item => item.id), current.floors.map(item => item.content.canonicalFingerprint)]);
     const cseReady = memoryReady && floorMemories.filter(memory => memory.recordStatus === 'active').every(memory => provisionalDeltas.some(delta => delta.floorId === memory.floorId));
@@ -2757,7 +2832,7 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
     const root = validateFoundationRoot({ ...current.root, capabilities, headCheckpointId: checkpointId, activeStateRefs: currentState ? [currentState.id] : [], indexManifest: { ...emptyManifest(), floor: indexKeys.filter(key => key.includes('-floorOrder-') || key.includes('-fingerprint-')), entity: indexKeys.filter(key => key.includes('-entity-')), reverseRef: indexKeys.filter(key => key.includes('-reverseRef-')) }, updatedAt: rootUpdatedAt }, { expectedChatId: current.root.chatId });
     await validateCseGraph({ root, checkpoint, run, floors: current.floors, floorMemories, entities, indexes, indexKeys, baseline: current.baseline, stateDeltas: provisionalDeltas, currentStates: currentState ? [currentState] : [] });
     if (operation.qianshiRejudge) operation.qianshiRejudgeCommittedReplacements = revisionReplacements;
-    await persistRecords([...newEntities, ...revisionReplacements, ...(currentState ? [currentState] : []), ...indexes], operation.controller.signal, { targetStore: operationStore, capturedLibraryPlaceIds: operation.capturedLibraryPlaceIds });
+    await persistRecords([...newEntities, ...revisionReplacements, ...(currentState ? [currentState] : []), ...newIndexes], operation.controller.signal, { targetStore: operationStore, capturedLibraryPlaceIds: operation.capturedLibraryPlaceIds });
     await persistRecords([run, checkpoint], operation.controller.signal, { concurrency: 1, targetStore: operationStore });
     if ((!operation.pinnedTarget && operation.epoch !== epoch) || operation.controller.signal.aborted) throw errorWith('V3_MEMORY_CANCELLED', '操作已取消。');
     if(operation.qianshiCreate){
@@ -2812,6 +2887,7 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
       ? sameTargetIdentity(captureTargetIdentity(), operation.targetIdentity) : reachable?.root?.chatId === committedReachable.root.chatId)
       && reachable?.root?.chatId === committedReachable.root.chatId;
     if (targetVisible) {
+      lastCseCommit = null;
       reachable = committedReachable;
       setIdentityProjection(identityProjection, committedReachable);
       foundationRuntime.adoptReachable?.(committedReachable);
@@ -2912,6 +2988,20 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
       prepareStep = 'sourceSelection';
       const hostSnapshot = hostAdapter.snapshot();
       const localReview = foundation.status === 'needsReview' && !extractionTarget;
+      const scanOptionsKey = () => {
+        const options = sanitizerOptions();
+        return JSON.stringify([String(options.keepTags ?? 'content'), String(options.extraTags ?? '')]);
+      };
+      const bindingInputs = extractionTarget ? bindingScanInputs(hostSnapshot.chat, intent.chatId) : null;
+      const bindingOptions = bindingInputs ? scanOptionsKey() : null;
+      const bindingsStillCurrent = () => {
+        if (!bindingInputs) return true;
+        const latest = hostAdapter.snapshot();
+        if (latest.chat !== hostSnapshot.chat || latest.chat.length !== bindingInputs.length
+          || !extractionIntentCurrent(intent) || scanOptionsKey() !== bindingOptions) return false;
+        return bindingScanInputs(latest.chat, intent.chatId).every((row, index) =>
+          row.every((value, field) => value === bindingInputs[index]?.[field]));
+      };
       const confirmed = extractionTarget || localReview ? await confirmedExtractionCandidates(reachable, hostSnapshot) : null;
       const source = reachable ? { ...reachable, ...(confirmed ? { floors: reachable.floors.map(floor => extractionTarget?.floorId === floor.id
         ? { ...floor, hostLocator: extractionTarget.hostLocator }
@@ -2921,7 +3011,8 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
       const inputMemoryMap = currentMemoryMap(inputSource);
       const memoryMap = currentMemoryMap(source);
       const liveFloors = liveFloorsFor(source);
-      const eligibleFloorIds = new Set(liveFloors.filter(item => {
+      const eligibilityFloors = !selectNext && !floorIds?.length && floorId ? liveFloors.filter(item => item.id === floorId) : liveFloors;
+      const eligibleFloorIds = new Set(eligibilityFloors.filter(item => {
         if (localReview && !confirmed.has(item.id)) return false;
         const selected = rawSelectionFromSnapshot(hostSnapshot, item);
         return !selected || sanitizeMemoryContent(selected.rawContent, sanitizerOptions()).trim();
@@ -3040,8 +3131,10 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
       const processingPromptSnapshot = typeof processingPrompt === 'function' ? processingPrompt() : processingPrompt;
       const verifiedUserIdentity = currentUserIdentity();
       prepareStep = 'dependencySnapshot';
+      if (!bindingsStillCurrent()) continue;
       const dependencySnapshot = await extractorDependencySnapshot(source, floor.id, { userIdentity: verifiedUserIdentity,
-        promptGuidance: promptGuidanceSnapshot, identityProjectionSnapshot, referenceTags: referenceTagsSnapshot, hostSnapshot, extractionTarget });
+        promptGuidance: promptGuidanceSnapshot, identityProjectionSnapshot, referenceTags: referenceTagsSnapshot, hostSnapshot, extractionTarget,
+        preparedBindings: extractionTarget ? confirmed : null });
       if (typeof store.readRoot === 'function') {
         prepareStep = 'rootCheck';
         const rootResult = await store.readRoot();
@@ -3055,6 +3148,7 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
           continue;
         }
       }
+      if (!bindingsStillCurrent()) continue;
       const liveSelectionsCurrent = sourceFloors.every(entry => currentRawSelection(hostAdapter, entry.floor)?.rawContent === entry.selected.rawContent);
       if (!extractionIntentCurrent(intent) || JSON.stringify(userIdentity ?? null) !== JSON.stringify(verifiedUserIdentity ?? null)
         || !liveSelectionsCurrent || !dependencySnapshot) {
@@ -3065,6 +3159,8 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
         source, floor: liveFloor, oldMemory: memoryMap.get(floor.id) ?? null, sourceRawFingerprint, sourceClock,
         userIdentity, promptGuidanceSnapshot, processingPromptSnapshot, dependencySnapshot, runId, expectedScope, scopedEntities,
         envelope, semanticInputFingerprint, selectedRawContent: selected.rawContent, sourceSelections: Object.freeze(sourceFloors.map(entry => Object.freeze({ floorId: entry.floor.id, rawContent: entry.selected.rawContent }))),
+        studioScope: !localReview ? { chat: hostSnapshot.chat, hostChatId: hostSnapshot.chatId,
+          chatId: source.root.chatId, through: studioInputBoundary(source.floors) } : null,
         sourceFloorIds: Object.freeze(aggregateFloors.map(item => item.id)), aggregate,
         qianshiUnavailable, qianshiDependency: qianshiCandidates ? clone({ request: qianshiCandidates.request, bindings: qianshiCandidates.bindings }) : null,
         preflightTiming: Object.freeze({ prepareMs: elapsedMs(manualWork.startedMonotonic), rootChecks, reprepareCount: attempt }),
@@ -3111,6 +3207,7 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
       fromAssistantSeq: source.floors.find(item => item.id === prepared.sourceFloorIds[0])?.assistantSeq,
       toAssistantSeq: floor.assistantSeq, lastAttemptError: null } };
     const releaseConfirmation = foundationRuntime.holdExtractionConfirmation?.(floor.id, runId) ?? null;
+    if (manualWork?.phase === 'checkingFloor') manualWork.phase = 'extracting';
     active = operation; handedToExtractor = true; notify();
     let result = null;
     let summaryCommitted = false;
@@ -3119,6 +3216,7 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
       operation.dependencyBoundaryMessageIndex = Math.max(...operation.dependencySnapshot.floorDependencies
         .map(item => item.hostLocator.messageIndex));
       operation.hostIdentity = generationIdentity(hostAdapter.snapshot());
+      if (prepared.studioScope) operation.studioWait = { ...prepared.studioScope, budget: operation.transportBudget };
       result = pending?.result ?? await runExtractorRequest({ generateUtilityTask, envelope, floor, existingEntities: scopedEntities, now: nowIso(now), supersedes: oldMemory?.id ?? null, preservedSummary: oldMemory?.summary?.effectiveSource === 'user' ? oldMemory.summary : null, expectedScope, promptGuidance: promptGuidanceSnapshot, processingPrompt: processingPromptSnapshot, aggregate, signal: operation.controller.signal, transportBudget: operation.transportBudget });
       operation.identityResult = result;
       const samePlaceSources = result.placeUnavailable && oldMemory && oldMemory.sourceRawFingerprint === result.memory.sourceRawFingerprint
@@ -3153,7 +3251,14 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
         operation.phase = 'analyzingCse';
         if (manualWork) manualWork.phase = 'analyzingCse';
         notify();
+        const beforeCse = reachable;
         await cseRuntime.analyzeFloor(floor.id);
+        // The post-summary coverage predates this CSE commit. Settle it
+        // before unlocking the manual action so the panel doesn't offer a rerun.
+        if (manualWork && workRun === manualWork && reachable !== beforeCse
+          && reachable === lastCseCommit && epoch === operation.epoch) {
+          await refreshCoverage(operation.epoch);
+        }
       }
     } catch (error) {
       if (extractionTarget) {
@@ -3196,7 +3301,7 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
     const intent = { epoch, chatId: currentHostChatId() };
     const preparedInput = await prepareExtractorInput({ selectNext: true, intent, manualWork });
     if (!preparedInput) return getState();
-    return extractFloorInternal(preparedInput.floor.id, { preparedInput, manualWork });
+    return awaitStudioWork(manualWork, 'studioWait', 'summary', () => extractFloorInternal(preparedInput.floor.id, { preparedInput, manualWork }));
   }
   async function reviseInternal(floorId, action, { userText = null, revisionNote = null, metadata = null } = {}) {
     if (active) throw errorWith('V3_MEMORY_BUSY', '当前记忆任务尚未结束，本次修改未保存。请保留草稿，任务结束后再保存。');
@@ -3420,7 +3525,7 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
     try { extractionTarget = options.extractionTarget ?? (typeof persistAnchors === 'function' && memorySourceFloorIds(currentMemoryMap(reachable).get(floorId)).length <= 1
       ? captureExtractionTarget(floorId) : null); }
     catch (error) { return Promise.reject(error); }
-    return runManualWork('extracting', async manualWork => {
+    return runManualWork(extractionTarget ? 'checkingFloor' : 'extracting', async manualWork => {
       if (extractionTarget) {
         const anchored = await anchorExtractionTarget(extractionTarget);
         floorId = anchored.floorId;
@@ -3428,7 +3533,8 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
       }
       const memory = currentMemoryMap(reachable).get(floorId);
       const sourceFloorIds = memorySourceFloorIds(memory);
-      const result = await extractFloorInternal(floorId, { ...options, manualWork, aggregate: sourceFloorIds.length > 1, floorIds: sourceFloorIds.length > 1 ? sourceFloorIds : null });
+      const result = await awaitStudioWork(manualWork, 'studioWait', 'summary', () => extractFloorInternal(floorId,
+        { ...options, manualWork, aggregate: sourceFloorIds.length > 1, floorIds: sourceFloorIds.length > 1 ? sourceFloorIds : null }));
       return { ...result, extractionFloorId: floorId };
     });
   };
@@ -3533,6 +3639,7 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
           if (cseSyncFailure?.serial === summarySyncSerial) return Promise.resolve();
           if (cseDrain) { cseWakeRequested = true; return cseDrain; }
           let drainedSerial = summarySyncSerial;
+          operation.studioDrain = true;
           cseDrain = (async () => {
             let syncFloor = null;
             let recoveredCseSync = false;
@@ -3552,7 +3659,7 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
                 if (!floor) break;
                 const attemptSerial = summarySyncSerial;
                 try {
-                  await cseRuntime.analyzeFloor(floor.id);
+                  await awaitStudioWork(operation, 'studioDrainWait', 'cse', () => cseRuntime.analyzeFloor(floor.id));
                   if (!allowed()) return;
                   const after = getState().floors.find(item => item.floorId === floor.id);
                   if (!['ready', 'noChange'].includes(after?.cse?.status)) {
@@ -3611,6 +3718,7 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
             }
           })().finally(() => {
             cseDrain = null;
+            operation.studioDrain = false;
             if (cseWakeRequested && summarySyncSerial > drainedSerial && allowed()
               && !cseGlobalFailure
               && cseSyncFailure?.serial !== summarySyncSerial) void wakeCse();
@@ -3646,7 +3754,7 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
           const hasCapturedPending = (value, key) => (value?.[key] ?? []).some(floorId => capturedFloorSet.has(floorId));
           if ((historical || localReview) && !hasCapturedPending(assessment, 'summaryPendingFloorIds')
             && (localReview || !hasCapturedPending(assessment, 'pendingFloorIds'))) {
-            if (cseDrain) await cseDrain;
+            if (cseDrain) await awaitStudioWork(operation, 'studioWait', 'cse', () => cseDrain);
             if (!allowed()) return getState();
             if (manualHistorical && historicalAuthorization === authorizedChatId) historicalAuthorization = null;
             if (manualHistorical) historicalAggregate = false;
@@ -3697,7 +3805,7 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
           if (pipelineHistorical) {
             const initializing = !cseRolesReady();
             const pending = wakeCse();
-            if (initializing) await pending;
+            if (initializing) await awaitStudioWork(operation, 'studioWait', 'cse', () => pending);
             if (!allowed()) return getState();
           }
           if (targets.length) {
@@ -3738,13 +3846,13 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
               summarySyncSerial += 1;
               const initializing = !cseRolesReady();
               const pending = wakeCse();
-              if (initializing) await pending;
+              if (initializing) await awaitStudioWork(operation, 'studioWait', 'cse', () => pending);
             } else for (const floor of targets) {
               if (!allowed()) return getState();
               const memory = currentMemoryMap(reachable).get(floor.id);
               let preparationError = null;
               try {
-                if (memory?.recordStatus !== 'active') await extractFloorInternal(floor.id, { analyzeState: false });
+                if (memory?.recordStatus !== 'active') await awaitStudioWork(operation, 'studioWait', 'summary', () => extractFloorInternal(floor.id, { analyzeState: false }));
               } catch (error) {
                 if (!allowed() || error?.name === 'AbortError' || STALE_MEMORY_CODES.has(error?.code)
                   || !['sourceSelection', 'sourceSanitization', 'timeSources', 'qianshiCandidates', 'extractorEnvelope'].includes(preparationStepFor(error))) throw error;
@@ -3768,7 +3876,7 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
                 summarySyncSerial += 1;
                 const initializing = !cseRolesReady();
                 const pending = wakeCse();
-                if (initializing) await pending;
+                if (initializing) await awaitStudioWork(operation, 'studioWait', 'cse', () => pending);
               }
             }
             if (!historical) continue;
@@ -3786,7 +3894,7 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
           if (afterExtraction.status === 'unknown') throw errorWith('V3_MEMORY_COVERAGE_UNCONFIRMED', '摘要保存后覆盖校验未确认，人物状态分析已暂停。');
           if (historical && hasCapturedPending(afterExtraction, 'summaryPendingFloorIds') && summaryFailures.length === 0) continue;
           if (pipelineHistorical) {
-            await wakeCse();
+            await awaitStudioWork(operation, 'studioWait', 'cse', wakeCse);
             if (!allowed()) return getState();
             if (cseSyncFailure) {
               lastAutoRun = Object.freeze({ status: processed || cseProcessed ? 'partial' : 'failed', reason, mode: operation.mode,
@@ -3821,7 +3929,18 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
             if (!allowed()) return getState();
             const before = getState().floors.find(item => item.floorId === floor.id);
             try {
-              if (!['ready', 'noChange'].includes(before?.cse?.status)) await cseRuntime.analyzeFloor(floor.id);
+              if (!['ready', 'noChange'].includes(before?.cse?.status)) {
+                const deferBeforeDispatch = reason === 'manualRetry' ? undefined : shouldDeferAutomaticCse;
+                const result = await awaitStudioWork(operation, 'studioWait', 'cse',
+                  () => cseRuntime.analyzeFloor(floor.id, { deferBeforeDispatch }));
+                if (result === null && allowed()) {
+                  const startedAt = Date.now(), targetFloor = floor.hostLocator?.messageIndex;
+                  deferredStudioCse = { chatId: currentHostChatId(), reason, authorization: eventAuthorization, startedAt, floor: targetFloor };
+                  recordStudioKnotsTiming(hostAdapter.snapshot().chat,
+                    { operation: 'auto-cse-deferral', phase: 'deferred', startedAt, floor: targetFloor });
+                  return getState();
+                }
+              }
             } catch (error) {
               if (!allowed()) return getState();
               if (cseBatchBlocked(error)) throw error;
@@ -3921,10 +4040,11 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
         }
         return getState();
       } finally {
-        if (cseDrain) await cseDrain;
+        if (cseDrain) await awaitStudioWork(operation, 'studioWait', 'cse', () => cseDrain);
         if (manualHistorical && historicalAuthorization === authorizedChatId) historicalAuthorization = null;
         if (workRun === operation) workRun = null;
         notify();
+        resumeDeferredStudioCse();
         const boundaryAdvanced = capturedInputKey !== null && capturedInputKey !== currentInputKey();
         if (!manualHistorical && operation.token === autoEpoch && hasAutomaticCatchupWork()
           && ((lastAutoRun?.status === 'waiting' && lastAutomaticInputKey !== currentInputKey()) || boundaryAdvanced)) {
@@ -3943,8 +4063,32 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
     return automation().enabled && lastAutoRun?.status !== 'paused';
   }
 
+  function shouldDeferAutomaticCse() {
+    return studioDefersAutomaticCse(hostAdapter.snapshot().chat);
+  }
+
+  function resumeDeferredStudioCse() {
+    const deferred = deferredStudioCse;
+    if (!deferred) return;
+    if (deferred.chatId !== currentHostChatId()) {
+      deferredStudioCse = null;
+      return;
+    }
+    if (shouldDeferAutomaticCse()) return;
+    deferredStudioCse = null;
+    const finishedAt = Date.now();
+    recordStudioKnotsTiming(hostAdapter.snapshot().chat, { operation: 'auto-cse-deferral', phase: 'released',
+      floor: deferred.floor, startedAt: deferred.startedAt, finishedAt, runMs: finishedAt - deferred.startedAt });
+    void scheduleAutomation(deferred.reason, deferred.authorization);
+  }
+
   function scheduleAutomation(reason = 'stableAssistant', authorization = null) {
     if (!scheduleAllowed(reason)) return Promise.resolve(getState());
+    if (deferredStudioCse && reason !== MANUAL_HISTORY_REASON && reason !== 'manualRetry'
+      && deferredStudioCse.chatId === currentHostChatId() && shouldDeferAutomaticCse()) {
+      if (authorization) deferredStudioCse.authorization = authorization;
+      return Promise.resolve(getState());
+    }
     autoTriggerReason = reason;
     if (authorization) autoTriggerAuthorization = authorization;
     if (autoScheduled) return autoScheduled;
@@ -3968,6 +4112,7 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
       return Promise.resolve(notify());
     }
     if (!automation().enabled) {
+      deferredStudioCse = null;
       if (autoTriggerReason !== MANUAL_HISTORY_REASON) autoTriggerReason = null;
       if (workRun?.kind === 'auto' && workRun.mode === 'realtime') {
         autoEpoch += 1;
@@ -3998,8 +4143,14 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
   const isAssistantSlot = message => Boolean(message && typeof message === 'object' && message.is_user === false
     && !isHostNarratorMessage(message) && !(message.is_system === true && message.extra?.type));
   const isValidSentUser = (snapshot, messageIndex) => Boolean(Number.isSafeInteger(messageIndex)
-    && selectUserStabilityAnchor(snapshot?.chat?.[messageIndex])
-    && isAssistantSlot(snapshot?.chat?.[messageIndex - 1]));
+    && selectUserStabilityAnchor(snapshot?.chat, messageIndex));
+  function resumeSealedRealtimeTail(reason) {
+    if (autoTriggerReason || !hasEstablishedChat() || reachable?.root?.chatId !== currentHostChatId()
+      || foundationRuntime.getState().status !== 'ready' || coverage.summaryStatus !== 'realtimeTail'
+      || !hasAutomaticCatchupWork()) return;
+    // A wake for an already sealed gap does not authorize historical work or seal a draft.
+    void scheduleAutomation(reason);
+  }
   const normalizedGenerationType = value => ['swipe', 'regenerate'].includes(value) ? value
     : [undefined, null, '', 'normal', 'continue'].includes(value) ? 'normal' : null;
   function captureGenerationLifecycle(type) {
@@ -4031,6 +4182,7 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
     if (!lifecycle || lifecycle.completed || !sameGenerationIdentity(lifecycle, snapshot)) return null;
     if (lifecycle.type === 'normal') return newAssistantSlot(lifecycle, snapshot, { requireContent: true, messageIndex });
     const index = Number.isSafeInteger(messageIndex) ? messageIndex : lifecycle.targetMessageIndex;
+    if (isStudioPendingOutput(snapshot.chat, index)) return null;
     const selected = Number.isSafeInteger(index) ? selectAssistantMessage(snapshot.chat?.[index]) : null;
     if (!selected || !meaningfulText(selected.rawContent)) return null;
     const changed = selected.rawContent !== lifecycle.startRawContent
@@ -4116,7 +4268,7 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
     for (const index of indexes) {
       if (index < start) continue;
       const message = snapshot.chat[index];
-      if (!isAssistantSlot(message)) continue;
+      if (!isAssistantSlot(message) || isStudioPendingOutput(snapshot.chat, index)) continue;
       const selected = selectAssistantMessage(message);
       if (requireContent && !meaningfulText(selected?.rawContent) && !meaningfulText(message.mes)) continue;
       return Object.freeze({ messageIndex: index });
@@ -4133,7 +4285,8 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
     const boundary = foundationRuntime.getState()?.pending;
     if (!boundary || !Number.isSafeInteger(boundary.assistantSeq) || !Number.isSafeInteger(boundary.messageIndex) || typeof boundary.canonicalFingerprint !== 'string') return;
     const prior = snapshot.chat?.[boundary.messageIndex];
-    if (!isAssistantSlot(prior) || !meaningfulText(selectAssistantMessage(prior)?.rawContent)) return;
+    if (!isAssistantSlot(prior) || isStudioPendingOutput(snapshot.chat, boundary.messageIndex)
+      || !meaningfulText(selectAssistantMessage(prior)?.rawContent)) return;
     generationArm = Object.freeze({
       ...generationIdentity(snapshot),
       boundary: Object.freeze({ assistantSeq: boundary.assistantSeq, messageIndex: boundary.messageIndex, canonicalFingerprint: boundary.canonicalFingerprint }),
@@ -4169,6 +4322,12 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
       return identityAllowed && !isStoppedGenerationFinal(name, args);
     } });
     if (bound || !eventSource?.on || !eventTypes) return false;
+    globalThis.addEventListener?.('auto-rewrite-studio:rewrite-activity', resumeDeferredStudioCse);
+    eventSource.on('auto-rewrite-studio:rewrite-saved', detail => {
+      let chat;
+      try { chat = hostAdapter.snapshot().chat; } catch { return; }
+      if (isStudioSavedRewrite(chat, detail)) resumeSealedRealtimeTail('studioRewriteSaved');
+    });
     const drainFoundationReload = () => {
       if (foundationReload) return foundationReload;
       foundationReload = Promise.resolve().then(async () => {
@@ -4196,8 +4355,10 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
             notifyConsecutiveAssistantBlock(foundationRuntime.getState());
             if (reloadEpoch === epoch && autoTriggerReason && scheduleAllowed(autoTriggerReason)) {
               const reason = autoTriggerReason;
+              const authorization = autoTriggerAuthorization;
               autoTriggerReason = null;
-              void scheduleAutomation(reason);
+              autoTriggerAuthorization = null;
+              void scheduleAutomation(reason, authorization);
             }
           } catch (error) {
             if (reloadEpoch !== epoch) continue;
@@ -4208,7 +4369,10 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
             notify();
           }
         }
-      }).finally(() => { foundationReload = null; });
+      }).finally(() => {
+        foundationReload = null;
+        activity.notifyActivity();
+      });
       return foundationReload;
     };
     let observedContentProjection = null;
@@ -4230,9 +4394,15 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
     const generationStoppedEvent = eventTypes.GENERATION_STOPPED;
     const generationEndedEvent = eventTypes.GENERATION_ENDED;
     const generationStartedEvent = eventTypes.GENERATION_STARTED;
+    const isStudioGeneration = () => {
+      try {
+        const chat = hostAdapter.snapshot().chat;
+        return hasStudioFeedbackTail(chat) || isStudioPendingOutput(chat, chat.length - 1);
+      } catch { return false; }
+    };
     if (generationStartedEvent && generationStoppedEvent && generationEndedEvent) {
       eventSource.on(generationStartedEvent, (type, _options, dryRun) => {
-        if (dryRun === true) return;
+        if (dryRun === true || isStudioGeneration()) return;
         cancelContentIssueSettlement();
         stoppedGenerationFinal = null;
         if (suffixGenerationContext && ((suffixGenerationContext.kind === 'swipe' && type !== 'swipe')
@@ -4249,6 +4419,7 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
       });
       eventSource.on(generationStoppedEvent, () => {
         formalGenerationActive = false;
+        if (isStudioGeneration()) { generationLifecycle = null; return; }
         generationArm = null;
         stoppedGenerationFinal = generationLifecycle;
         generationLifecycle = null;
@@ -4267,6 +4438,7 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
       });
       eventSource.on(generationEndedEvent, () => {
         formalGenerationActive = false;
+        if (isStudioGeneration()) { generationLifecycle = null; return; }
         settleContentIssuesAfterGeneration();
         if (!generationArm?.proven) generationArm = null;
         if (completeGeneration('generationCompleted')) {
@@ -4290,9 +4462,16 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
         const finalType = args[1];
         if (name === 'CHAT_CHANGED') { cancelContentIssueSettlement(); lastContentIssueNoticeKey = null; }
         let eventSnapshot = null;
-        if (name === 'MESSAGE_SENT') {
-          try { eventSnapshot = hostAdapter.snapshot(); } catch { return; }
-          if (!isValidSentUser(eventSnapshot, args[0])) return;
+        if (['MESSAGE_SENT', 'MESSAGE_RECEIVED', 'MESSAGE_SWIPED', 'MESSAGE_EDITED', 'MESSAGE_DELETED', 'MESSAGE_SWIPE_DELETED'].includes(name)) {
+          try { eventSnapshot = hostAdapter.snapshot(); } catch { /* Handle missing context below as before. */ }
+          if (name === 'MESSAGE_SENT') {
+            if (!isValidSentUser(eventSnapshot, args[0])) return;
+            if (!sentUserAnchorsAssistant(eventSnapshot.chat, args[0])) {
+              if (args[0] === eventSnapshot.chat.length - 1) resumeSealedRealtimeTail('newUserWithoutAnchor');
+              return;
+            }
+          }
+          if (isStudioRewriteEvent(eventSnapshot?.chat, name, args[0])) return;
         }
         const messageIndex = eventMessageIndex(name, args);
         if (isStoppedGenerationFinal(name, args, messageIndex)) {
@@ -4383,7 +4562,7 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
             cancelEarlyStabilization('mismatchedGenerationFinal');
             cancelAutomation();
           }
-          try { eventSnapshot = hostAdapter.snapshot(); } catch {
+          if (!eventSnapshot) {
             awaitingFoundation = true;
             markMemorySyncing();
             notify();
@@ -4457,7 +4636,7 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
       if (!automation().enabled || reachable?.root || !owner?.hostChatId
         || !sameTargetIdentity({ ...owner, chatId: null }, { ...captureTargetIdentity({ allowUnprepared: true }), chatId: null })
         || !Array.isArray(preparationSnapshot.chat)
-        || preparationSnapshot.chat.some((message, index, chat) => selectAssistantMessage(message) && selectUserStabilityAnchor(chat[index + 1]))) return getState();
+        || preparationSnapshot.chat.some((message, index, chat) => selectAssistantMessage(message) && selectUserStabilityAnchor(chat, index + 1))) return getState();
       if (!emptyRealtimeOrigin || !sameTargetIdentity({ ...emptyRealtimeOrigin, chatId: null }, { ...owner, chatId: null })) {
         emptyRealtimeOrigin = Object.freeze({ ...owner, chatId: null, narrativeGeneration: null, preparationObserved: true, pendingEvent: null });
       }
@@ -4730,7 +4909,7 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
       })?.id ?? null;
       operation.floorIds = targetFloorId ? [targetFloorId] : [];
       operation.phase = 'analyzingCse'; notify();
-      if (targetFloorId) await cseRuntime.analyzeFloor(targetFloorId, { replaceExisting: true });
+      if (targetFloorId) await awaitStudioWork(operation, 'studioWait', 'cse', () => cseRuntime.analyzeFloor(targetFloorId, { replaceExisting: true }));
       if (requestedEpoch !== epoch || !enabled()) return notify();
       await loadCurrent(requestedEpoch);
       return notify();
@@ -5076,7 +5255,11 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
     if (qianshiHistoryRun) return structuredClone(qianshiHistoryState);
     if (!qianshiHistoryPlan || planId !== qianshiHistoryPlan.planId) throw errorWith('QIANSHI_HISTORY_PLAN_STALE', '请重新准备千事历史补齐计划。');
     const processingPromptSnapshot = typeof processingPrompt === 'function' ? processingPrompt() : processingPrompt;
-    const plan = qianshiHistoryPlan, controller = new AbortController(), jobId = await deterministicUuid(['qianshi-history-job-v1', plan.planId, newUuid()]);
+    const plan = qianshiHistoryPlan, controller = new AbortController();
+    let jobId;
+    preparingQianshi += 1;
+    try { jobId = await deterministicUuid(['qianshi-history-job-v1', plan.planId, newUuid()]); }
+    finally { preparingQianshi -= 1; }
     const operation = { jobId, controller, store: plan.store, targetIdentity: plan.targetIdentity, pinnedTarget: true };
     let processedFloors = 0, calls = 0;
     qianshiHistoryRun = operation;
@@ -5824,7 +6007,11 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
     if (qianshiHistoryRun) return structuredClone(qianshiHistoryState);
     const plan = qianshiRejudgePlan;
     if (!plan || planId !== plan.planId) throw errorWith('QIANSHI_REJUDGE_PLAN_STALE', '请重新准备已存千事重判计划。');
-    const controller = new AbortController(), jobId = await deterministicUuid(['qianshi-rejudge-job-v1', plan.planId, newUuid()]);
+    const controller = new AbortController();
+    let jobId;
+    preparingQianshi += 1;
+    try { jobId = await deterministicUuid(['qianshi-rejudge-job-v1', plan.planId, newUuid()]); }
+    finally { preparingQianshi -= 1; }
     const rejudgeValidation = { qianshiRejudge: plan, qianshiRejudgeRawWitnesses: new Map() };
     const operation = { jobId, controller, store: plan.store, targetIdentity: plan.targetIdentity, pinnedTarget: true }, epochAtStart = epoch;
     let calls = 0, attemptedFloors = 0, stage = 'preparing';
@@ -6475,6 +6662,7 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
         currentStoryTime: [storyDate, storyClock].filter(Boolean).join(' ') || null, anchor });
     },
     waitForCurrentSummary,
-    prepareQianshiHistory, startQianshiHistory, stopQianshiHistory, prepareQianshiRejudge, startQianshiRejudge, getState: () => getState(), getActivityState, getDiagnosticState,
+    hasForegroundStorageActivity: () => Boolean(pendingCommits || manualPlaceWrites || refreshInFlight || foundationReload || backgroundSync),
+    prepareQianshiHistory, startQianshiHistory, stopQianshiHistory, prepareQianshiRejudge, startQianshiRejudge, getState: () => getState(), getActivityState, getStudioRewriteWaits, getDiagnosticState,
     subscribe(listener) { subscribers.add(listener); return () => subscribers.delete(listener); } });
 }

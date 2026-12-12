@@ -819,8 +819,11 @@ test('TT update preserves creation/generation and stale delete cannot erase data
 test('TT delete is one atomic write and trash restore preserves the original envelope', async t => {
   const f = await fixture(t);
   const one = await f.client.put('c', 'r', { a: 1 }, 0);
+  const write = f.store.setJson;
+  const namespaces = [];
+  f.store.setJson = opts => { namespaces.push(opts.namespace); return write(opts); };
   const deleted = await f.client.remove('c', 'r', 1);
-  assert.equal(f.writes(), 2);
+  assert.deepEqual(namespaces, ['qqj-bainiao-trash-expiry-v1', 'qqj-bainiao-v1']);
   await assert.rejects(f.client.get('c', 'r'), e => e.status === 404);
   assert.deepEqual(await f.client.list('c'), []);
   const trash = await (await f.request('trash/qianqianjie')).json();
@@ -829,6 +832,124 @@ test('TT delete is one atomic write and trash restore preserves the original env
   const restored = await f.request(`trash/qianqianjie/${deleted.trashId}/restore`, 'POST');
   assert.deepEqual(await restored.json(), one);
   assert.deepEqual(await (await f.request('trash/qianqianjie')).json(), []);
+});
+
+test('TT 回收站索引可断点建档，日常从到期候选读取真实记录', async t => {
+  const f = await fixture(t);
+  let now = Date.parse('2026-01-01T00:00:00Z');
+  t.mock.method(Date, 'now', () => now);
+  const namespace = 'qianqianjie';
+  const sourceNamespace = 'qqj-bainiao-v1';
+  const indexNamespace = 'qqj-bainiao-trash-expiry-v1';
+  await f.client.put('c', 'still-live', 'current', 0);
+  await f.client.put('c', 'historical-trash', 'legacy', 0);
+  await f.client.remove('c', 'historical-trash', 1);
+  await f.client.put('c', 'restorable', 'restored', 0);
+  const restored = await f.client.remove('c', 'restorable', 1);
+  const [indexTable] = await f.store.listTables({ namespace: indexNamespace });
+  for (const key of await f.store.listKeys({ namespace: indexNamespace, table: indexTable })) {
+    await f.store.deleteJson({ namespace: indexNamespace, table: indexTable, key });
+  }
+
+  let backend = f.fetchImpl;
+  const sweep = async (scanId, cursor = null, limit = 32, expiryIndex = true) => {
+    const response = await backend(`${API_BASE}/v1/trash/${namespace}/collect-expired`, {
+      method: 'POST', body: JSON.stringify({ scanId, cursor, limit, expiryIndex }),
+    });
+    assert.equal(response.status, 200);
+    return response.json();
+  };
+  const first = await sweep('build', null, 1);
+  assert.equal(first.nextCursor.buildingExpiryIndex, true);
+  assert.equal(first.scanned, 1);
+  assert.equal((await f.store.tryGetJson({ namespace: indexNamespace, table: indexTable, key: 'complete' })).found, false);
+  backend = createTauriBackendFetch({ globalRef: f.globalRef });
+  const second = await sweep('build', first.nextCursor);
+  assert.deepEqual([second.scanned, second.deleted, second.failed, second.complete], [2, 0, 0, true]);
+  assert.equal((await f.store.tryGetJson({ namespace: indexNamespace, table: indexTable, key: 'complete' })).found, true);
+
+  const reply = await f.request(`trash/${namespace}/${restored.trashId}/restore`, 'POST');
+  assert.equal(reply.status, 200);
+  await f.client.put('c', 'new-trash', 'newly deleted', 0);
+  await f.client.remove('c', 'new-trash', 1);
+  let realReads = 0;
+  let indexListings = 0;
+  const read = f.store.tryGetJson, list = f.store.listKeys;
+  f.store.tryGetJson = opts => { if (opts.namespace === sourceNamespace) realReads++; return read(opts); };
+  f.store.listKeys = opts => { if (opts.namespace === indexNamespace) indexListings++; return list(opts); };
+  assert.deepEqual(await sweep('nothing-due'), { scanned: 0, deleted: 0, failed: 0, nextCursor: null, complete: true });
+  assert.equal(realReads, 0);
+  indexListings = 0;
+  now += 31 * 86400000;
+  let cursor = null, scanned = 0, deleted = 0;
+  do {
+    const page = await sweep('due', cursor, 1);
+    scanned += page.scanned;
+    deleted += page.deleted;
+    assert.equal(page.failed, 0);
+    cursor = page.nextCursor;
+    if (cursor) assert.ok(cursor.table < 'r-', '旧版本读取到索引游标时仍从第一张记录表扫描');
+  } while (cursor);
+  assert.deepEqual([scanned, deleted, realReads, indexListings], [3, 2, 3, 1]);
+  assert.equal((await f.client.get('c', 'still-live')).data, 'current');
+  assert.equal((await f.client.get('c', 'restorable')).data, 'restored');
+
+  await f.client.put('c', 'missing-from-index', 'after a legacy restore', 0);
+  await f.client.remove('c', 'missing-from-index', 1);
+  const [missing] = (await f.store.listKeys({ namespace: indexNamespace, table: indexTable })).filter(key => key !== 'complete');
+  await f.store.deleteJson({ namespace: indexNamespace, table: indexTable, key: missing });
+  now += 31 * 86400000;
+  assert.equal((await sweep('before-repair')).scanned, 0);
+  const rebuilt = await sweep('repair', null, 32, 'rebuild');
+  assert.deepEqual([rebuilt.scanned, rebuilt.deleted, rebuilt.failed], [3, 1, 0]);
+});
+
+test('TT 建到期索引跨批出错时不会把部分索引标为完成', async t => {
+  const f = await fixture(t);
+  await f.client.put('c', 'r1', 1, 0);
+  await f.client.put('c', 'r2', 2, 0);
+  await f.client.remove('c', 'r2', 1);
+  f.resetReads();
+  f.failReadAt(1);
+  const pass = async cursor => {
+    const response = await f.request('trash/qianqianjie/collect-expired', 'POST',
+      { limit: 1, cursor, scanId: 'partial-build', expiryIndex: true });
+    assert.equal(response.status, 200);
+    return response.json();
+  };
+  const first = await pass(null);
+  assert.equal(first.failed, 1);
+  assert.equal(first.nextCursor.indexFailed, true);
+  const next = await pass(first.nextCursor);
+  assert.equal(next.complete, true);
+  const namespace = 'qqj-bainiao-trash-expiry-v1';
+  const [table] = await f.store.listTables({ namespace });
+  assert.equal((await f.store.tryGetJson({ namespace, table, key: 'complete' })).found, false);
+});
+
+test('TT 到期索引写入失败会保留原记录，原记录提交失败留下的候选也不会删除原记录', async t => {
+  const f = await fixture(t);
+  await f.client.put('c', 'keep', 'current', 0);
+  const sweep = async scanId => {
+    const response = await f.request('trash/qianqianjie/collect-expired', 'POST',
+      { limit: 32, scanId, expiryIndex: true });
+    assert.equal(response.status, 200);
+    return response.json();
+  };
+  await sweep('start');
+  const now = Date.now();
+  let expiryClock = now;
+  t.mock.method(Date, 'now', () => expiryClock);
+  for (const write of [1, 2]) {
+    f.resetWriteAttempts();
+    f.failWriteAt(write);
+    await assert.rejects(f.client.remove('c', 'keep', 1));
+    assert.equal((await f.client.get('c', 'keep')).data, 'current');
+  }
+  f.failWriteAt(null);
+  expiryClock += 31 * 86400000;
+  assert.deepEqual(await sweep('stale'), { scanned: 1, deleted: 0, failed: 0, nextCursor: null, complete: true });
+  assert.equal((await f.client.get('c', 'keep')).data, 'current');
 });
 
 test('TT delete/recreate preserves old generations; restore conflicts with new record', async t => {
@@ -1090,4 +1211,292 @@ test('TT custom baseUrl and ordinary SillyTavern stay on HTTP', async t => {
   delete globalThis.__TAURITAVERN__;
   assert.equal((await createBackendClient().health()).http, true);
   assert.equal(calls[1].url, '/api/plugins/st-bainiaodata/v1/health');
+});
+
+test('TT reuses native listings across GC pages without changing sweep results', async t => {
+  const f = await fixture(t);
+  const previous = globalThis.__TAURITAVERN__;
+  globalThis.__TAURITAVERN__ = f.globalRef.__TAURITAVERN__;
+  t.after(() => { if (previous === undefined) delete globalThis.__TAURITAVERN__; else globalThis.__TAURITAVERN__ = previous; });
+  const client = createBackendClient();
+  const collections = ['gc-a', 'gc-b'].sort((a, b) =>
+    nativeKey(JSON.stringify(['qianqianjie', a])) < nativeKey(JSON.stringify(['qianqianjie', b])) ? -1 : 1);
+  for (const [index, collection] of collections.entries()) {
+    const ids = index === 0 ? ['first', 'second'] : ['first', 'second', 'third', 'fourth'];
+    for (const id of ids) await client.put(collection, id, { id }, 0);
+  }
+  const originalTables = f.store.listTables, originalKeys = f.store.listKeys;
+  let tableCalls = 0, keyCalls = 0;
+  f.store.listTables = options => { tableCalls++; return originalTables(options); };
+  f.store.listKeys = options => { if (options.namespace === 'qqj-bainiao-v1') keyCalls++; return originalKeys(options); };
+  const sweep = async scanId => {
+    let cursor = null;
+    const pages = [];
+    do {
+      const page = await client.collectExpiredTrash('qianqianjie', { limit: 2, cursor, scanId });
+      pages.push(page);
+      cursor = page.nextCursor;
+    } while (cursor);
+    return pages;
+  };
+  const baseline = await sweep();
+  assert.equal(tableCalls, 3);
+  assert.equal(keyCalls, 5);
+  tableCalls = 0;
+  keyCalls = 0;
+  f.resetReads();
+  assert.equal(baseline[0].nextCursor.table, nativeKey(JSON.stringify(['qianqianjie', collections[0]])));
+  assert.equal(baseline[1].nextCursor.table, nativeKey(JSON.stringify(['qianqianjie', collections[1]])));
+  const indexedBuild = await sweep('gc-test');
+  assert.deepEqual(indexedBuild.map(page => ({
+    ...page, nextCursor: page.nextCursor && { table: page.nextCursor.table, key: page.nextCursor.key },
+  })), baseline);
+  assert.equal(tableCalls, 1);
+  assert.equal(keyCalls, 2);
+  assert.equal(f.reads(), 6);
+});
+
+test('TT GC abort drains its native read before a concurrent writer and resumes from the confirmed cursor', { timeout: 5000 }, async t => {
+  const f = await fixture(t);
+  const collection = 'gc-concurrent', namespace = 'qianqianjie';
+  const ids = ['alpha', 'bravo', 'charlie'].sort((a, b) => nativeKey(a) < nativeKey(b) ? -1 : 1);
+  const [, recordId] = ids;
+  for (const id of ids) await f.client.put(collection, id, { id }, 0);
+  await f.client.remove(collection, recordId, 1);
+  await f.client.put(collection, recordId, { revision: 2 }, 0);
+  await f.client.remove(collection, recordId, 1);
+  await f.client.put(collection, recordId, { revision: 3 }, 0);
+  const table = nativeKey(JSON.stringify([namespace, collection])), key = nativeKey(recordId);
+  const location = { namespace: 'qqj-bainiao-v1', table, key };
+  const slot = JSON.parse((await f.store.tryGetJson(location)).value.serialized);
+  slot.trash[0].expiresAt = '2026-01-01T00:00:00.000Z';
+  await f.store.setJson({ ...location, value: slot });
+  const sweep = async (cursor, signal) => {
+    const response = await f.fetchImpl(API_BASE + '/v1/trash/' + namespace + '/collect-expired', {
+      method: 'POST', body: JSON.stringify({ limit: 1, cursor, scanId: 'concurrent-gc' }), signal,
+    });
+    assert.equal(response.status, 200);
+    return response.json();
+  };
+  let listings = 0;
+  const listTables = f.store.listTables;
+  f.store.listTables = options => { listings++; return listTables(options); };
+  const first = await sweep(null);
+  assert.equal(first.nextCursor.key, nativeKey(ids[0]));
+
+  let announce, release;
+  const entered = new Promise(resolve => { announce = resolve; });
+  const blocked = new Promise(resolve => { release = resolve; });
+  t.after(release);
+  const get = f.store.tryGetJson;
+  let pause = true;
+  f.store.tryGetJson = async options => {
+    if (pause && options.key === key) {
+      pause = false;
+      announce();
+      await blocked;
+    }
+    return get(options);
+  };
+  const controller = new AbortController();
+  const stopped = sweep(first.nextCursor, controller.signal);
+  await entered;
+  const writer = createBackendClient({ fetchImpl: createTauriBackendFetch({ globalRef: f.globalRef }) });
+  const previousWrites = f.writes();
+  const write = writer.put(collection, recordId, { afterGcAbort: true }, 1);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(f.writes(), previousWrites, 'native GC read still owns the namespace lock');
+  controller.abort();
+  await assert.rejects(stopped, { name: 'AbortError' });
+  const requeuedPage = sweep(first.nextCursor);
+  release();
+
+  const saved = await write;
+  const resumed = await requeuedPage;
+  assert.equal(resumed.nextCursor.key, key);
+  assert.deepEqual([resumed.scanned, resumed.deleted, resumed.failed], [1, 1, 0]);
+  assert.equal(listings, 2, 'an aborted cache entry triggers fresh enumeration');
+  assert.deepEqual(await f.client.get(collection, recordId), saved);
+  const retained = await (await f.request('trash/qianqianjie')).json();
+  assert.deepEqual(retained.map(item => item.trashId), [slot.trash[1].trashId]);
+});
+
+test('TT GC re-enumerates after foreground key changes and when a client reopens mid-sweep', async t => {
+  const f = await fixture(t);
+  const collection = 'gc-reopen', namespace = 'qianqianjie';
+  const ids = ['one', 'two', 'three', 'four'].sort((a, b) => nativeKey(a) < nativeKey(b) ? -1 : 1);
+  for (const index of [0, 2, 3]) await f.client.put(collection, ids[index], index, 0);
+  let listings = 0;
+  const listTables = f.store.listTables;
+  f.store.listTables = options => { listings++; return listTables(options); };
+  const sweep = async (fetchImpl, cursor) => {
+    const response = await fetchImpl(API_BASE + '/v1/trash/' + namespace + '/collect-expired', {
+      method: 'POST', body: JSON.stringify({ limit: 1, cursor, scanId: 'reopen-gc' }),
+    });
+    assert.equal(response.status, 200);
+    return response.json();
+  };
+  const first = await sweep(f.fetchImpl, null);
+  assert.equal(first.nextCursor.key, nativeKey(ids[0]));
+  const reopened = createTauriBackendFetch({ globalRef: f.globalRef });
+  const writer = createBackendClient({ fetchImpl: reopened });
+  await writer.put(collection, ids[1], 1, 0);
+  await writer.removePermanent(collection, ids[2], 1);
+  const second = await sweep(f.fetchImpl, first.nextCursor);
+  assert.equal(second.nextCursor.key, nativeKey(ids[1]));
+  assert.equal(listings, 2);
+  const third = await sweep(reopened, second.nextCursor);
+  assert.deepEqual(third, { scanned: 1, deleted: 0, failed: 0, nextCursor: null, complete: true });
+  assert.equal(listings, 3);
+});
+
+test('HTTP GC requests retain their original body when given a local scan ID', async () => {
+  const expected = { limit: 8, cursor: { table: 'table', key: 'key' } };
+  const client = createBackendClient({
+    fetchImpl: async (url, options) => {
+      assert.equal(url, API_BASE + '/v1/trash/qianqianjie/collect-expired');
+      assert.deepEqual(JSON.parse(options.body), expected);
+      return { ok: true, status: 200, json: async () => ({ complete: true }) };
+    },
+  });
+  assert.deepEqual(await client.collectExpiredTrash('qianqianjie', { ...expected, scanId: 'local-only' }), { complete: true });
+});
+
+test('TT GC releases the namespace lock between full-scan slots so a queued writer runs before slot 2', { timeout: 5000 }, async t => {
+  const f = await fixture(t);
+  const collection = 'gc-slot-relock', namespace = 'qianqianjie';
+  const ids = ['alpha', 'bravo', 'charlie', 'delta'].sort((a, b) => nativeKey(a) < nativeKey(b) ? -1 : 1);
+  for (const id of ids) await f.client.put(collection, id, { id }, 0);
+  for (const id of ids) await f.client.remove(collection, id, 1);
+  const table = nativeKey(JSON.stringify([namespace, collection]));
+  for (const id of ids) {
+    const location = { namespace: 'qqj-bainiao-v1', table, key: nativeKey(id) };
+    const slot = JSON.parse((await f.store.tryGetJson(location)).value.serialized);
+    slot.trash[0].expiresAt = '2026-01-01T00:00:00.000Z';
+    await f.store.setJson({ ...location, value: slot });
+  }
+  // The foreground write and slot 2 both need the same namespace lock; the
+  // store-level order proves which one actually held it first.
+  const order = [];
+  let paused = false, release, announce;
+  const blocked = new Promise(resolve => { release = resolve; });
+  const entered = new Promise(resolve => { announce = resolve; });
+  t.after(release);
+  const get = f.store.tryGetJson, set = f.store.setJson;
+  t.after(() => { f.store.tryGetJson = get; f.store.setJson = set; });
+  f.store.setJson = async options => {
+    const result = await set(options);
+    if (options.table === table && options.key === nativeKey('zeta-writer')) order.push('writer');
+    return result;
+  };
+  f.store.tryGetJson = async options => {
+    if (!paused && options.table === table && options.key === nativeKey(ids[0])) {
+      paused = true;
+      announce();
+      await blocked;
+    }
+    if (options.table === table && options.key === nativeKey(ids[1])) order.push('slot2');
+    return get(options);
+  };
+  const sweep = f.fetchImpl(API_BASE + '/v1/trash/' + namespace + '/collect-expired', {
+    method: 'POST', body: JSON.stringify({ limit: 4, scanId: 'slot-relock-gc' }),
+  });
+  await entered;
+  const writer = createBackendClient({ fetchImpl: createTauriBackendFetch({ globalRef: f.globalRef }) });
+  const write = writer.put(collection, 'zeta-writer', { concurrent: true }, 0);
+  await new Promise(resolve => setTimeout(resolve, 20));
+  release();
+  const saved = await write;
+  const response = await sweep;
+  assert.equal(response.status, 200);
+  const result = await response.json();
+  assert.deepEqual(order, ['writer', 'slot2'], 'the queued foreground write owns the lock before slot 2 is swept');
+  assert.deepEqual([result.scanned, result.deleted, result.failed, result.complete], [4, 4, 0, true]);
+  assert.deepEqual(await f.client.get(collection, 'zeta-writer'), saved);
+});
+
+test('TT GC releases the namespace lock between expiry-index entries so a queued writer runs before entry 2', { timeout: 5000 }, async t => {
+  const f = await fixture(t);
+  let now = Date.parse('2026-01-01T00:00:00Z');
+  t.mock.method(Date, 'now', () => now);
+  const collection = 'gc-index-relock', namespace = 'qianqianjie', indexNamespace = 'qqj-bainiao-trash-expiry-v1';
+  const ids = ['alpha', 'bravo', 'charlie', 'delta'].sort((a, b) => nativeKey(a) < nativeKey(b) ? -1 : 1);
+  for (const id of ids) await f.client.put(collection, id, { id }, 0);
+  for (const id of ids) await f.client.remove(collection, id, 1);
+  const page = async body => {
+    const response = await f.fetchImpl(API_BASE + '/v1/trash/' + namespace + '/collect-expired', {
+      method: 'POST', body: JSON.stringify(body),
+    });
+    assert.equal(response.status, 200);
+    return response.json();
+  };
+  // Fresh trash is not due yet, so this pass only archives the expiry index.
+  const built = await page({ limit: 32, scanId: 'index-relock-gc', expiryIndex: true });
+  assert.deepEqual([built.scanned, built.deleted, built.failed, built.complete], [4, 0, 0, true]);
+  const [indexTable] = await f.store.listTables({ namespace: indexNamespace });
+  assert.equal((await f.store.tryGetJson({ namespace: indexNamespace, table: indexTable, key: 'complete' })).found, true);
+  now += 31 * 86400000;
+  const order = [];
+  let indexReads = 0, paused = false, release, announce;
+  const blocked = new Promise(resolve => { release = resolve; });
+  const entered = new Promise(resolve => { announce = resolve; });
+  t.after(release);
+  const get = f.store.tryGetJson, set = f.store.setJson;
+  t.after(() => { f.store.tryGetJson = get; f.store.setJson = set; });
+  f.store.setJson = async options => {
+    const result = await set(options);
+    if (options.key === nativeKey('zeta-writer')) order.push('writer');
+    return result;
+  };
+  f.store.tryGetJson = async options => {
+    if (/^\d{16}-r-[a-f\d]{64}$/u.test(options.key)) {
+      indexReads += 1;
+      if (indexReads === 2) order.push('entry2');
+      if (!paused) {
+        paused = true;
+        announce();
+        await blocked;
+      }
+    }
+    return get(options);
+  };
+  const sweep = page({ limit: 4, scanId: 'index-relock-gc', expiryIndex: true });
+  await entered;
+  const writer = createBackendClient({ fetchImpl: createTauriBackendFetch({ globalRef: f.globalRef }) });
+  const write = writer.put(collection, 'zeta-writer', { concurrent: true }, 0);
+  await new Promise(resolve => setTimeout(resolve, 20));
+  release();
+  const saved = await write;
+  const swept = await sweep;
+  assert.deepEqual(order, ['writer', 'entry2'], 'the queued foreground write owns the lock before due entry 2 is swept');
+  assert.deepEqual([swept.scanned, swept.deleted, swept.failed, swept.complete], [4, 4, 0, true]);
+  assert.equal(indexReads, 4);
+  assert.deepEqual(await f.client.get(collection, 'zeta-writer'), saved);
+});
+
+test('TT 存储统计小批读取，保持流顺序、让行和取消', async t => {
+  const f = await fixture(t);
+  for (let i = 0; i < 9; i++) await f.client.put('c', 'record-' + i, i, 0);
+  const readIds = async client => {
+    const records = [];
+    for await (const item of client.iterRecords('c', { batchNativeReads: client !== f.client })) records.push(item);
+    return records;
+  };
+  const expected = await readIds(f.client);
+  const client = createBackendClient({ fetchImpl: f.fetchImpl });
+  f.resetReads();
+  assert.deepEqual(await readIds(client), expected);
+  assert.equal(f.reads(), 9);
+  assert.equal(client.getDiagnosticSnapshot().sinceClientCreatedRequestCounts.get, 4, '三批数据与一次结束确认');
+
+  f.resetReads();
+  const controller = new AbortController();
+  const iterator = client.iterRecords('c', { batchNativeReads: true, signal: controller.signal });
+  const first = await iterator.next();
+  assert.deepEqual(first.value, expected[0]);
+  assert.equal(f.reads(), 4, '只预读一小批');
+  assert.equal((await f.client.get('c', first.value.recordId)).data, first.value.data, 'yield 后前台能取得同一个存储锁');
+  controller.abort();
+  await assert.rejects(iterator.next(), error => error.name === 'AbortError');
+  assert.equal(f.reads(), 5, '取消后既不产出已缓冲记录，也不开始下一批');
 });

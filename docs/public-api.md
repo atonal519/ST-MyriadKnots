@@ -10,7 +10,7 @@ const bridge = globalThis.qqj_v3_public_bridge_v1;
 
 界面中的调用说明和复制示例位于“设置 → 教程与配置文件 → API 接口”。
 
-## 十个方法
+## 方法
 
 ### `getStatus()`
 
@@ -94,6 +94,16 @@ const stop = bridge.subscribeReadiness(progress => {
 });
 // 消费者卸载时调用stop()；桥晚加载或替换时可沿正常宿主事件重新订阅。
 ```
+
+### `getStudioRewriteBlocker({ chat, messageId, message })`
+
+Studio 在 TauriTavern 中准备自动重写或回填成稿前，可以同步调用此方法。传入宿主当前的 `chat` 数组、助手回复的原始索引，以及该位置的消息对象。返回空字符串表示可以继续，非空字符串可用作排队面板的等待说明。
+
+千千结空闲时放行。忙碌时，只有相关任务都在等待已确认旧楼的摘要或人物状态模型响应，且所有输入都在重写目标之前，才允许并行。Studio 收到响应后应在回填前再次检查。此方法只读取当前任务阶段和已捕获的范围，不扫描聊天正文或发起存储请求。
+
+### `readStudioRewriteRecall({ chat, messageId, message })`
+
+Studio 可用相同参数异步读取本轮的冻结召回，应用当前人工修改后返回 `{ recallText, prequelText, depth }`。读取沿用原选材，缺少可用回执时返回 `null`。
 
 ### `getPeopleSnapshot()`
 

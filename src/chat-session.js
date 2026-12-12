@@ -113,7 +113,7 @@ export function createChatSession({ contextProvider, isEnabled = true, ensureCha
     operation.promise = (async () => {
       try {
         // 无身份的新空档先同步观察；正式输入仍按需捕获。
-        if (onPrepared && captureTaskInputs && !isUuid(context.host.chatId) && !context.raw.chat?.some((message, index, chat) => selectAssistantMessage(message) && selectUserStabilityAnchor(chat[index + 1]))) captureTaskInputs({ ...context, observeOnly: true });
+        if (onPrepared && captureTaskInputs && !isUuid(context.host.chatId) && !context.raw.chat?.some((message, index, chat) => selectAssistantMessage(message) && selectUserStabilityAnchor(chat, index + 1))) captureTaskInputs({ ...context, observeOnly: true });
         let branchPrepared = false;
         const chatId = identityCoordinator
           ? await identityCoordinator.prepare(context.raw, context.host, { signal: operation.controller.signal, getTaskInputs,
