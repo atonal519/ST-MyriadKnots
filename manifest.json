@@ -1,7 +1,7 @@
 {
   "display_name": "千千结",
   "loading_order": 999,
-  "js": "dist/qqj-app.js?v=20261212.396-368433976a51614d",
+  "js": "dist/qqj-app.js?v=20261212.397-575506a0eaf0ee51",
   "generate_interceptor": "qqj_v3_recall_interceptor",
   "version": "1.3.10",
   "description": "千千结长期记忆工具",
