@@ -6343,6 +6343,20 @@ test('同楼多段故事时间逐段生成稳定 chronology，完整区间不被
   assert.deepEqual(first.memory.chronology.map(item => item.itemId), second.memory.chronology.map(item => item.itemId));
 });
 
+test('轴历法的第50日沿摘要提取保留准确区间，数字月和月名可共存', async () => {
+  const calendar = { prefix:'星夜纪', months:7, axis:['无月','虹月','微月','焰月','祭月','朔月','芒月'].map(name=>({ name,days:50 })) };
+  const h = harness({ initialChat: [user('继续'), assistant('<!-- SDC-start | date=星夜纪7年6月50日 | weekday=未知 | time=12:45 -->原楼正文。<!-- SDC-end | date=星夜纪7年朔月50日 | weekday=未知 | time=13:10 -->'), assistant('确认稳定。')],
+    memoryRuntimeFactory: options => createV3MemoryRuntime({ ...options, storyCalendarProvider: () => calendar }),
+    utility: () => ({ jsonData: { summary: '原楼摘要。', time: [{ sourceText: '错误时间', description: '不应保留' }] } }) });
+  await h.runtime.start();
+  await h.runtime.extractFloor(h.runtime.getState().floors[0].floorId, { analyzeState: false });
+  const clock = JSON.parse(h.calls.find(call => call.systemPrompt === EXTRACTOR_SYSTEM_PROMPT).taskMessages[0].content).payload.storyClock;
+  assert.equal(clock.complete, true);
+  const time = h.runtime.getState().floors[0].memory.chronology[0].time;
+  assert.equal(time.precision, 'exact');
+  assert.equal(time.sourceText, '星夜纪7年6月50日 12:45 → 星夜纪7年朔月50日 13:10');
+});
+
 test('未知星期时间戳沿提取保存保留准确区间，模型时间不能替换可靠日期钟点', async () => {
   const h = harness({ initialChat: [user('继续'), assistant('<!-- QQJ-start | date=10月30日 | weekday=未知 | time=12:45 -->原楼正文。<!-- QQJ-end | date=10月30日 | weekday=未知 | time=13:10 -->'), assistant('确认稳定。')],
     utility: options => ({ jsonData: { summary: '原楼摘要。', time: [{ sourceText: '错误时间', description: '不应保留' }] } }) });

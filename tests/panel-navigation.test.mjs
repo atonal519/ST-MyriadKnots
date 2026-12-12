@@ -1,3 +1,4 @@
+import { createCalendarControls } from '../src/ui/settings/calendar-settings.js';
 import { createPanelGeometryController, desktopPanelSize, mobilePanelRect, PANEL_POSITION_KEY, PANEL_SIZE_KEY } from '../src/ui/layout.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -82,6 +83,7 @@ test('真实面板入口按千人/千结/千事/千窗/双丝网/设置映射视
   let apiSettingsMounts = 0, apiSettingsDisposals = 0, vectorSettingsMounts = 0, vectorSettingsDisposals = 0;
   let wrapperMounts = 0, wrapperDisposals = 0;
   const modules = {
+    './settings/calendar-settings.js': { createCalendarControls },
     './plugin-updates-view.js': { createPluginUpdatesView: () => ({ controls: new Node(), noticeRow: new Node(), feedback: new Node(), dispose() {} }) },
     './panel.html?raw': { default: '' }, './panel.css?inline': { default: '' },
     './scrollbar-style.js': { scrollbarCss },
@@ -183,8 +185,11 @@ test('真实面板入口按千人/千结/千事/千窗/双丝网/设置映射视
   const memoryRuntime = { subscribe(listener) { memoryListeners.add(listener); return () => memoryListeners.delete(listener); } };
   const autoHideApplies = [];
   let autoHideApplyStatus = 'applied';
-  let calendarChatId = foundationState.chatId, savedCalendar = null; const calendarChanges = [];
-  const calendarContextProvider = () => ({ chatId: calendarChatId, calendar: savedCalendar });
+  let calendarChatId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', savedCalendar = null; const calendarChanges = [];
+  let axisCalendar = null;
+  const calendarContextProvider = ({ includeAxis = false } = {}) => ({
+    chatId: calendarChatId, calendar: savedCalendar, axisCalendar: includeAxis ? axisCalendar : null,
+  });
   panel = entry.namespace.createPanel({ pluginUpdates, calendarContextProvider, onCalendarChange: async value => { calendarChanges.push(value); savedCalendar = value.calendar; }, settings, v3FoundationView, timeRuntime, memoryRuntime, peopleProfilesView, qianshiTimelineView, qianchuangView: { mount(target) { calls.push(['window-mount',target]); }, activate() { calls.push(['window-activate']); return Promise.resolve({status:'ready'}); }, deactivate() { calls.push(['window-deactivate']); } }, storageManagementView, memoryTransferViewFactory, documentRef, isSevenDaysLedgerInjectionEnabled: () => ledgerInjectionEnabled, onPluginEnabledChange: async value => { if (rejectPluginDisable && value === false) throw pluginDisableError; }, onPluginEnableFailure: (error, phase) => pluginFailures.push({ error, phase, settingsEnabled: settings.isEnabled() }), onTimeEvolutionChange: () => { timeChanges += 1; }, navigatorRef: { clipboard: { async writeText(value) { clipboardWrites.push(value); if (clipboardFail) throw new Error('clipboard denied'); } } }, dialog: { setAppearance(value) { dialogAppearances.push(value); }, confirm(options) { timeConfirms.push(options); dialogActive = true; return new Promise(resolve => { resolveTimeConfirm = result => { dialogActive = false; resolve(result); }; }); }, custom(options) { helpDialog = options; dialogActive = true; return Promise.resolve(true); }, closeAll() { resolveTimeConfirm?.(false); dialogActive = false; }, hasActive: () => dialogActive, cancelTop() { dialogCancels += 1; dialogActive = false; } }, onFabShowChange: value => { fabVisible = value; }, onAutoHideChange: async value => { autoHideApplies.push(value); return autoHideApplyStatus ? { status: autoHideApplyStatus } : undefined; } });
 
   await panel.show();
@@ -469,7 +474,11 @@ test('真实面板入口按千人/千结/千事/千窗/双丝网/设置映射视
   assert.match(panelCss, /#qqj-settings-time,#qqj-settings-auto-hide,#qqj-settings-core-cache\{justify-content:space-between\}/u);
   const memoryHints = memoryControls.filter(node => node.className === 'settings-hint');
   assert.match(memoryHints[0]?.textContent ?? '', /身体状态、周期与期限.*AI 正文.*召回 API.*当前楼.*近期事项/u);
-  assert.match(memoryHints.find(node => /推算时间间隔/u.test(node.textContent))?.textContent ?? '', /推算时间间隔.*当前聊天/u);
+  const calendarSection = flatten(memoryControls.find(node => node.id === 'qqj-settings-calendar'));
+  assert.ok(calendarSection.some(node => /推算时间间隔/u.test(node.textContent)));
+  assert.ok(calendarSection.some(node => /仅当前聊天/u.test(node.textContent)));
+  assert.equal(calendarSection.filter(node => node.attributes?.role === 'option').length, 3);
+  assert.ok(calendarSection.some(node => node.className === 'settings-sub-summary'));
   const timeInput = timeToggle.children.find(node => node.tag === 'input');
   let stoppedToggleClick = 0;
   timeToggle.fire('click', { stopPropagation() { stoppedToggleClick += 1; } });
@@ -491,18 +500,21 @@ test('真实面板入口按千人/千结/千事/千窗/双丝网/设置映射视
   assert.equal(values.timeEvolutionEnabled, true); assert.equal(timeChanges, 3);
 
   const calendarRow = memoryControls.find(node => node.id === 'qqj-settings-calendar');
-  const fourInput = flatten(calendarRow).find(node => node.attributes['aria-label'] === '4个月');
-  const twelveInput = flatten(calendarRow).find(node => node.attributes['aria-label'] === '12个月');
+  const calendarOption = value => {
+    const item = flatten(calendarRow).find(node => node.attributes['data-value'] === value);
+    return { get checked() { return item.attributes['aria-selected'] === 'true'; },
+      fire() { item.fire('click'); return new Promise(resolve => setImmediate(resolve)); } };
+  };
+  const fourInput = calendarOption('4'), twelveInput = calendarOption('12');
   const prefixInput = flatten(settingsGroups[1]).find(node => node.attributes['aria-label'] === '特殊纪年名称');
   assert.ok(memoryControls.indexOf(calendarRow) > memoryControls.indexOf(hideToggle));
   assert.equal(fourInput.checked, false); assert.equal(twelveInput.checked, true);
-  fourInput.checked = true;
   const cancelCalendar = fourInput.fire('change');
   assert.equal(twelveInput.checked, false, '等待确认时选择也保持互斥');
   assert.equal(calendarChanges.length, 0, '确认前不保存历法');
   resolveTimeConfirm(false); await cancelCalendar;
   assert.equal(fourInput.checked, false); assert.equal(twelveInput.checked, true);
-  prefixInput.value = '启航'; fourInput.checked = true; twelveInput.checked = false;
+  prefixInput.value = '启航';
   const saveCalendar = fourInput.fire('change');
   resolveTimeConfirm(true); await saveCalendar;
   assert.equal(calendarChanges.length, 1);
@@ -513,8 +525,54 @@ test('真实面板入口按千人/千结/千事/千窗/双丝网/设置映射视
   resolveTimeConfirm(true); await lateCalendar;
   assert.equal(calendarChanges.length, 1, '等待确认期间切换聊天不能把旧选择保存到新聊天');
   calendarChatId = foundationState.chatId;
+  calendarRow.open = true; calendarRow.fire('toggle');
   timeInput.checked = false; await timeInput.fire('change');
   assert.equal(values.timeEvolutionEnabled, false); assert.equal(timeConfirms.length, 5, '关闭不确认');
+  const follow = calendarOption('axis');
+  assert.ok(follow);
+  await follow.fire('change');
+  assert.equal(calendarChanges.length, 1, '未设轴历法不覆盖原选择');
+  axisCalendar = { months: 2, prefix: '古历', axis: [{name:'霜月',days:21},{name:'风月',days:40}] };
+  const changed = follow.fire('change');
+  assert.match(timeConfirms.at(-1).body, /霜月/);
+  axisCalendar = { ...axisCalendar, prefix:'新历' };
+  resolveTimeConfirm(true); await changed;
+  assert.equal(savedCalendar.months, 4, '等待期间轴发生变化，不保存旧预览');
+  const sync = follow.fire('change');
+  resolveTimeConfirm(true); await sync;
+  assert.equal(savedCalendar.axis[0].name, '霜月');
+  assert.equal(prefixInput.value, '新历');
+  assert.equal(prefixInput.disabled, true);
+  assert.equal(follow.checked, true);
+  assert.equal(fourInput.checked, false);
+  const byLabel = name=>flatten(calendarRow).find(node=>node.attributes['aria-label']===name);
+  const yearButton = name=>flatten(calendarRow).find(node=>node.tag==='button' && node.textContent===name);
+  byLabel('剧情年份').value='302';byLabel('剧情年份').fire('input');
+  byLabel('风月天数').value='0';byLabel('风月天数').fire('input');
+  assert.equal(yearButton('保存该年').disabled,true);
+  byLabel('风月天数').value='41';byLabel('风月天数').fire('input');
+  const abortYear=yearButton('保存该年').fire('click');resolveTimeConfirm(false);await abortYear;
+  assert.equal(savedCalendar.yearTables,undefined);
+  byLabel('风月天数').value='41';byLabel('风月天数').fire('input');
+  const saveYear=yearButton('保存该年').fire('click');resolveTimeConfirm(true);await saveYear;
+  assert.equal(savedCalendar.yearTables[0].year,302);
+  assert.equal(savedCalendar.yearTables[0].axis[1].days,41);
+  assert.equal(savedCalendar.axis[1].days,40);
+  const revertYear=yearButton('撤销指定').fire('click');resolveTimeConfirm(true);await revertYear;
+  assert.equal(savedCalendar.yearTables,undefined);
+  const toTwelve=twelveInput.fire('change'); resolveTimeConfirm(true);await toTwelve;
+  assert.equal(byLabel('按公历计算闰年'),undefined);
+  byLabel('剧情年份').value='2024';byLabel('剧情年份').fire('input');
+  assert.equal(byLabel('2月天数').value,'28');
+  byLabel('2月天数').value='29';byLabel('2月天数').fire('input');
+  const applyYear=yearButton('保存该年').fire('click');resolveTimeConfirm(true);await applyYear;
+  assert.equal(savedCalendar.yearTables[0].days[1],29);
+  assert.equal(savedCalendar.months,12);
+  byLabel('剧情年份').value='2028';byLabel('剧情年份').fire('input');
+  assert.equal(byLabel('2月天数').value,'28');
+  assert.equal(savedCalendar.axis, undefined);
+  assert.equal(prefixInput.disabled, false);
+  assert.equal(follow.checked, false);
   timeInput.checked = true; const rerenderedTime = timeInput.fire('change');
   panel.openSourceSettings(); resolveTimeConfirm(true); await rerenderedTime;
   assert.equal(values.timeEvolutionEnabled, false); assert.equal(timeChanges, 4, '重绘后旧确认不写入开启');
@@ -678,14 +736,16 @@ test('真实面板入口按千人/千结/千事/千窗/双丝网/设置映射视
   const unavailableSettingsPage = view.children[0];
   assert.equal(unavailableSettingsPage?.className, 'settings-page');
   assert.ok(unavailableSettingsPage.children.some(node => node.className === 'master-switch'), '关闭或无聊天时仍显示总开关');
-  const unavailableCalendarInputs = flatten(unavailableSettingsPage).filter(node => ['4个月', '12个月', '特殊纪年名称'].includes(node.attributes?.['aria-label']));
-  assert.equal(unavailableCalendarInputs.length, 3);
+  const findCalendarInputs = page => flatten(flatten(page).find(node => node.id === 'qqj-settings-calendar'))
+    .filter(node => ['button','input'].includes(node.tag));
+  const unavailableCalendarInputs = findCalendarInputs(unavailableSettingsPage);
+  assert.equal(unavailableCalendarInputs.length, 5);
   assert.ok(unavailableCalendarInputs.every(node => node.disabled === true), '身份不可用时仅禁用聊天历法控件');
   assert.ok(flatten(unavailableSettingsPage).some(node => node.textContent === '教程文档'), '全局设置和教程仍可显示');
   calendarChatId = readyCalendarChatId; savedCalendar = readyCalendar;
   panel.setEnabled(true);
   await panel.show();
-  const readyCalendarInputs = flatten(view.children[0]).filter(node => ['4个月', '12个月', '特殊纪年名称'].includes(node.attributes?.['aria-label']));
+  const readyCalendarInputs = findCalendarInputs(view.children[0]);
   assert.ok(readyCalendarInputs.every(node => node.disabled === false), '聊天身份恢复后历法可编辑');
   assert.equal(calendarChanges.length, calendarChangesBeforeUnavailable, '打开或恢复设置页不得保存历法');
   profileTab.fire('click'); await new Promise(resolve => setImmediate(resolve));

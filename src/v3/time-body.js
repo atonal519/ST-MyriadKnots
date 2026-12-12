@@ -35,10 +35,10 @@ function currentBodyClock(rawContent, canonicalContent, referenceTags, calendar 
   const timestamp = resolveStoryClock(rawContent, referenceTags, calendar);
   if (timestamp && (timestamp.text || timestamp.status !== 'incomplete')) return timestamp;
   const statusSource = stripMemoryTagBlocks(rawContent, 'content');
-  const status = inferCanonicalCurrentTime(statusSource, { allowOpeningFallback: false });
+  const status = inferCanonicalCurrentTime(statusSource, { allowOpeningFallback: false, calendar });
   if (status?.kind === 'ambiguous') return Object.freeze({ status: 'ambiguous', source: 'status', signature: status.signature ?? 'ambiguous-status-time' });
   if (status?.text) return Object.freeze({ status: 'available', source: 'status', text: status.text, signature: JSON.stringify([status.kind, status.text]) });
-  const content = inferCanonicalCurrentTime(canonicalContent);
+  const content = inferCanonicalCurrentTime(canonicalContent, { calendar });
   if (content?.text) return Object.freeze({ status: 'available', source: 'content', text: content.text, signature: JSON.stringify([content.kind, content.text]) });
   return timestamp?.status === 'incomplete' ? null : timestamp;
 }
@@ -135,7 +135,7 @@ export async function readTimeBody(reachable, host, { sanitizerOptions = {}, sto
     const ambiguous = !manual && clock?.status === 'ambiguous' && !clock.text;
     const summaryRaw = !manual && !ambiguous && !clock?.text ? mainlineTimeText(memoryByFloor.get(match?.floor.id)) : '';
     const raw = clock?.text ?? summaryRaw;
-    const sourceTimeRaw = sourceRaw || summaryRaw;
+    const sourceTimeRaw = sourceRaw || (!manual && sourceClock?.status !== 'ambiguous' ? mainlineTimeText(memoryByFloor.get(match?.floor.id)) : '');
     const time = manual ? manualTimes.get(match?.floor.id) ?? projectTime('')
       : ambiguous ? projectTime('')
         : raw ? projectTime(raw.split(/\s*(?:→|->|⟶)\s*/u).at(-1), clock?.meta && !clock.meta.date ? null : previous, { calendar }) : projectTime('');

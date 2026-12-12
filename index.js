@@ -61,7 +61,8 @@ import { scanWorldInfo, createWorldInfoSourceCandidates } from './src/world-info
 import { installPublicQianshiBridge } from './src/v3/public-qianshi-bridge.js';
 import { createMyKnotsStoryClockController, createStoryClockStatusProjection, extensionStoryClockState } from './src/story-clock.js';
 import { createInlineRenderer } from './src/ui/inline-renderer.js';
-import { normalizeStoryCalendar } from './src/v3/calendar-rules.js';
+import { normalizeStoryCalendar, readAxisCalendar } from './src/v3/calendar-rules.js';
+import { captureCalendarYears, liveAxisCalendar, sameAxis, switchCalendar } from './src/v3/calendar-history.js';
 
 let memoryTransfer = null;
 const isGenerating = () => Boolean(is_send_press || is_group_generating);
@@ -154,7 +155,7 @@ const apiTools = createApiTools({ resolver: apiResolver, compactClient, processi
 const listHostChats = createHostChatList({ headers: () => hostContext()?.getRequestHeaders?.() ?? {} });
 const initializeChatBranch = createChatBranchInitializer({ client: backendClient, hostAdapter, vectorRuntimeProvider: () => vectorIndex,
   coreRecordCacheProvider: () => coreRecordCache,
-  captureCalendar: chatId => settings.get().storyCalendars?.[chatId] ?? null,
+  captureCalendar: chatId => chatId ? storyCalendarProvider(chatId) : null,
   persistCalendar: (chatId, calendar) => persistStoryCalendar(chatId, calendar),
 });
 const identityCoordinator = createChatIdentityCoordinator({ client: backendClient, freshUuid: newUuid, listHostChats, initializeBranch: initializeChatBranch,
@@ -168,6 +169,7 @@ const identityCoordinator = createChatIdentityCoordinator({ client: backendClien
 });
 const session = createChatSession({ contextProvider, isEnabled: settings.isEnabled, identityCoordinator, onPrepared: ({ result }) => {
   const revision = pluginLifecycleFailureRevision;
+  observeCalendarYear({prepared:result.identity,history:true});
   void v3MemoryRuntime.start({ preparedIdentity: result.identity }).then(() => {
     if (session.getState().identity === result.identity && pluginLifecycleFailure?.phase === 'identityPrepare') clearPluginLifecycleFailureIfUnchanged(revision);
   }).catch(error => recordPluginLifecycleFailure(error, 'identityPrepare'));
@@ -185,18 +187,58 @@ const session = createChatSession({ contextProvider, isEnabled: settings.isEnabl
     target,
   };
 } });
+// 只向匹配的聊天取构画的即时月表。离线历史任务保留该聊天确认时的副本。
+function currentAxis(chatId, hostChatId) {
+  try {
+    const host = hostContext();
+    if (!chatId || host?.chatMetadata?.qianqianjie?.chatId !== chatId || (hostChatId && String(host.chatId ?? host.getCurrentChatId?.() ?? '').trim() !== hostChatId)) return null;
+    return readAxisCalendar(host.chatMetadata);
+  } catch { return null; }
+}
 // 设置页在禁用、未选聊天及身份准备期间仍须可打开；此时不读写聊天历法，保存仍走严格身份校验。
-const calendarContextProvider = () => {
+const calendarContextProvider = ({ includeAxis = false } = {}) => {
   let owner;
   try { owner = session.identity(); }
   catch { return { chatId: null, calendar: null }; }
-  return { chatId: owner.chatId, calendar: settings.get().storyCalendars[owner.chatId] ?? null };
+  const calendar = settings.get().storyCalendars[owner.chatId] ?? null;
+  if (!includeAxis && !calendar?.axis) return { chatId: owner.chatId, calendar };
+  const axisCalendar = currentAxis(owner.chatId, owner.hostChatId);
+  return { chatId: owner.chatId, calendar: liveAxisCalendar(calendar,axisCalendar), axisCalendar };
 };
 // 历法设置按 QQJ 聊天身份保存；读取计算规则不依赖时间推演开关。
-const storyCalendarProvider = chatId => chatId ? settings.get().storyCalendars[chatId] ?? null : calendarContextProvider().calendar;
-const persistStoryCalendar = (targetChatId, calendar) => {
+function storyCalendarProvider(chatId) {
+  if (!chatId) return calendarContextProvider().calendar;
+  const saved = settings.get().storyCalendars[chatId] ?? null;
+  return saved?.axis ? liveAxisCalendar(saved,currentAxis(chatId)) : saved;
+}
+// 只在确认当前聊天身份后观察剧情年份，后台读其他聊天不能更新它的月表。
+let inspectedCalendarChat = null;
+function observeCalendarYear({prepared,history=false,newFloor=false,messageIndex} = {}) {
+  try {
+    if (!settings.isEnabled()) return;
+    let owner = prepared;
+    if (!owner) { try { owner = session.identity(); } catch { return; } }
+    if (!owner?.chatId) return;
+    const saved = settings.get().storyCalendars[owner.chatId];
+    if (!saved) return;
+    const live = saved.axis ? currentAxis(owner.chatId,owner.hostChatId) : null;
+    if (saved.axis && !live) return;
+    const chat = hostContext().chat;
+    if (Number.isInteger(messageIndex) && messageIndex !== chat?.length-1) return;
+    const inspect = history && inspectedCalendarChat !== owner.chatId;
+    const next = captureCalendarYears(saved,live,chat,{ history:inspect,newFloor,referenceTags:settings.get().storyClockReferenceTags });
+    if (next !== saved) {
+      persistStoryCalendar(owner.chatId,next,{updateCurrent:true});
+      if (!prepared && !timeRuntime.getActivityState().active) timeRuntime.invalidate();
+    }
+    if (inspect) inspectedCalendarChat = owner.chatId;
+  } catch (error) {
+    console.warn('[qianqianjie] 无法记录当前聊天的年度月表',error);
+  }
+}
+const persistStoryCalendar = (targetChatId, calendar, {updateCurrent=false} = {}) => {
   const previous = { ...(settings.get().storyCalendars ?? {}) };
-  if (Object.hasOwn(previous, targetChatId)) return previous[targetChatId] ?? null;
+  if (!updateCurrent && Object.hasOwn(previous, targetChatId)) return previous[targetChatId] ?? null;
   try { settings.update({ storyCalendars: { ...previous, [targetChatId]: calendar } }, { observeSaveFailure: true }); }
   catch (error) { try { settings.update({ storyCalendars: previous }); } catch { /* restore in-memory settings if save scheduling failed */ } throw error; }
   return settings.get().storyCalendars?.[targetChatId] ?? null;
@@ -441,7 +483,7 @@ const captureHistoricalRebuildSources = (snapshot, overrides = {}) => captureReb
   getCharacterLorebooks: () => globalThis.TavernHelper?.getCharLorebooks?.(),
   getGlobalSelection: () => globalThis.TavernHelper?.getLorebookSettings?.()?.selected_global_lorebooks,
   loadWorldInfo,
-  calendarForChat: chatId => settings.get().storyCalendars?.[chatId] ?? null,
+  calendarForChat: chatId => chatId ? storyCalendarProvider(chatId) : null,
 });
 const createHistoricalRebuild = options => runHistoricalRebuildTask({
   ...options,
@@ -459,7 +501,7 @@ const createHistoricalRebuild = options => runHistoricalRebuildTask({
   storyClockReferenceTags: () => settings.get().storyClockReferenceTags,
   storyCalendarForChat: chatId => {
     const calendars = settings.get().storyCalendars ?? {};
-    if (Object.hasOwn(calendars, chatId)) return calendars[chatId] ?? null;
+    if (Object.hasOwn(calendars, chatId)) return storyCalendarProvider(chatId);
     return options.storyCalendar ? persistStoryCalendar(chatId, options.storyCalendar) : null;
   },
   generateTimeTask: taskRouter.generateRecallTask,
@@ -489,7 +531,7 @@ const chatMemoryManagement = createChatMemoryManagement({
       sourceIdentity, targetIdentity, entities, snapshotSourceIds: sourceReachable?.migrationDescriptor?.recordRefs?.peopleSnapshotIds ?? [], now: new Date().toISOString() }),
     copyTime: ({ sourceIdentity, targetIdentity, reachable }) => timeStore.copyPrefix(sourceIdentity.chatId, targetIdentity.chatId, reachable.floors, undefined, { migration: true }),
     copyVector: ({ sourceIdentity, targetIdentity, targetNarrativeGeneration, sourceReachable }) => vectorIndex.copyPrefix(sourceIdentity, targetIdentity, targetNarrativeGeneration, sourceReachable),
-    captureStoryCalendar: sourceChatId => settings.get().storyCalendars[sourceChatId] ?? null,
+    captureStoryCalendar: sourceChatId => sourceChatId ? storyCalendarProvider(sourceChatId) : null,
     persistStoryCalendar: (targetChatId, calendar) => persistStoryCalendar(targetChatId, calendar),
   }),
   autoHideController,
@@ -535,7 +577,7 @@ memoryTransfer = createMemoryTransfer({
   hostAdapter,
   pluginVersion,
   freshUuid: newUuid,
-  captureCalendar: chatId => settings.get().storyCalendars[chatId] ?? null,
+  captureCalendar: chatId => chatId ? storyCalendarProvider(chatId) : null,
   persistCalendar: persistStoryCalendar,
   isBusy: () => isGenerating() || [session, foundationRuntime, v3MemoryRuntime, v3RecallRuntime,
     peopleWorkspaceRuntime, vectorIndex, timeRuntime, chatMemoryManagement, storageManagement]
@@ -665,15 +707,27 @@ ui = bootstrap({
   onTimeEvolutionChange: async () => { await timeRuntime.stop(); await timeRuntime.runBatch(); },
   calendarContextProvider,
   onCalendarChange: async ({ chatId, calendar }) => {
-    const normalized = normalizeStoryCalendar(calendar);
+    let normalized = normalizeStoryCalendar(calendar);
     if (!normalized) throw new Error('特殊年请填写不含数字的纪年名称，例如启航。');
     const owner = session.identity();
     if (!chatId || owner?.chatId !== chatId || owner.hostChatId && owner.hostChatId !== hostAdapter.snapshot().chatId) throw new Error('当前聊天已变化，请重新设置历法。');
     const state = v3MemoryRuntime.getActivityState();
     if (memoryTransfer.getState().active || state.memoryWorkBusy || state.activeExtraction || state.activeCse || state.qianshiHistoryActive || timeRuntime.getActivityState().active) throw new Error('请等当前记忆任务完成后再设置历法。');
-    const previous = settings.get().storyCalendars;
-    try { settings.update({ storyCalendars: { ...previous, [chatId]: normalized } }, { observeSaveFailure: true }); }
-    catch (error) { settings.update({ storyCalendars: previous }); throw error; }
+    const live = normalized.axis && currentAxis(chatId,owner.hostChatId);
+    if (normalized.axis && !sameAxis(live,normalized)) {
+      throw new Error('构画历法已变化，请重新确认。');
+    }
+    const {storyCalendars:previous,storyCalendarArchives:archives={}} = settings.get();
+    const switched = switchCalendar(previous[chatId],normalized,archives[chatId]);
+    normalized = switched.calendar;
+    if (normalized.activeYear == null || Boolean(normalized.axis)!==Boolean(previous[chatId]?.axis) || normalized.months!==previous[chatId]?.months) {
+      normalized = captureCalendarYears(normalized,live,hostContext().chat,{history:true,referenceTags:settings.get().storyClockReferenceTags});
+    }
+    const kept = {...archives};
+    if (Object.keys(switched.archives).length) kept[chatId] = switched.archives;
+    else delete kept[chatId];
+    try { settings.update({storyCalendars:{...previous,[chatId]:normalized},storyCalendarArchives:kept},{observeSaveFailure:true}); }
+    catch(error) { settings.update({storyCalendars:previous,storyCalendarArchives:archives}); throw error; }
     // 更新本地计算缓存，不启动旧楼提取或时间 API。
     timeRuntime.invalidate();
     await timeRuntime.refreshStatus({ force: true });
@@ -735,13 +789,24 @@ void (async () => {
   const diagnosticRevisionAtStart = pluginLifecycleFailureRevision;
   try {
     const host = hostContext();
+    for (const name of ['MESSAGE_RECEIVED','MESSAGE_EDITED','MESSAGE_SWIPED']) {
+      const event = host?.eventTypes?.[name];
+      if (event) host.eventSource?.on?.(event,index => observeCalendarYear({
+        newFloor:name === 'MESSAGE_RECEIVED',
+        messageIndex:index,
+      }));
+    }
     lifecycle.bind({ eventSource: host?.eventSource, eventTypes: host?.eventTypes });
     v3MemoryRuntime.bind({ eventSource: host?.eventSource, eventTypes: host?.eventTypes });
     v3RecallRuntime.bind({ eventSource: host?.eventSource, eventTypes: host?.eventTypes });
     timeRuntime.bind({ eventSource: host?.eventSource, eventTypes: host?.eventTypes, foundationRuntime });
     for (const name of ['CHAT_CHANGED', 'GENERATION_STARTED']) {
       const eventName = host?.eventTypes?.[name];
-      if (eventName) host?.eventSource?.on?.(eventName, () => refreshStoryClock());
+      if (eventName) host?.eventSource?.on?.(eventName, () => {
+        if (name === 'GENERATION_STARTED') observeCalendarYear();
+        else inspectedCalendarChat = null;
+        refreshStoryClock();
+      });
     }
     refreshStoryClock({ announce: true });
     inlineRenderer.setEnabled(settings.isEnabled());

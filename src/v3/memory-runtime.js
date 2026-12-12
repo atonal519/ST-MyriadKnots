@@ -371,10 +371,10 @@ function qianshiRejudgeSourceSelection(sources, floor) {
 function capturePrecedingUserInputSnapshot(hostAdapter, floor, options) {
   return capturePrecedingUserInputFromSnapshot(hostAdapter.snapshot(), floor, options);
 }
-function clockEvidence(selected, referenceTags) {
-  const resolved = resolveStoryClock(selected?.rawContent, referenceTags);
+function clockEvidence(selected, referenceTags, calendar = null) {
+  const resolved = resolveStoryClock(selected?.rawContent, referenceTags, calendar);
   if (!resolved || resolved.status !== 'available' && !resolved.text) {
-    const current = inferCanonicalCurrentTime(selected?.rawContent);
+    const current = inferCanonicalCurrentTime(selected?.rawContent, { calendar });
     if (current?.text) {
       const statusClock = Object.freeze({ complete: false, namespace: `body-${current.kind}`, start: null, end: null, referenceText: current.text });
       return Object.freeze({ signature: JSON.stringify([statusClock.namespace, current.text]), clock: statusClock, displayText: current.text });
@@ -554,7 +554,7 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
   const qianshiCandidateIndex = qianshiCandidatePreparer === prepareQianshiCandidates ? qianshiCandidateIndexFactory() : null;
   const subscribers = new Set();
   const currentReferenceTags = () => normalizeStoryClockReferenceTags(typeof storyClockReferenceTags === 'function' ? storyClockReferenceTags() : storyClockReferenceTags);
-  const currentClockSignature = floor => clockEvidence(currentRawSelection(hostAdapter, floor), currentReferenceTags()).signature;
+  const currentClockSignature = floor => clockEvidence(currentRawSelection(hostAdapter, floor), currentReferenceTags(), storyCalendarProvider(floor.chatId)).signature;
   let commitTail = Promise.resolve();
   let pendingCommits = 0;
   const commitGate = task => {
@@ -1772,14 +1772,15 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
       const snapshot = hostAdapter.snapshot();
       observedHostChatLength = snapshot?.chat?.length ?? observedHostChatLength;
       const timeProvenance = floorProvenanceForReachable(nextReachable);
+      const calendar = storyCalendarProvider(nextReachable.root?.chatId);
       const frozenFloorIds = migrationPartition(nextReachable).frozenFloorIds;
       const memoriesByFloor = new Map((nextReachable.floorMemories ?? []).filter(memory => memory.recordStatus === 'active').map(memory => [memory.floorId, memory]));
       for (const floor of nextReachable.floors ?? []) {
         // Frozen floor locators belong to their source chat, not the current chat.
         const sameFloorClock = frozenFloorIds.has(floor.id) ? ''
-          : clockEvidence(rawSelectionFromSnapshot(snapshot, floor), currentReferenceTags()).displayText;
+          : clockEvidence(rawSelectionFromSnapshot(snapshot, floor), currentReferenceTags(), calendar).displayText;
         const manual = timeProvenance[floor.id]?.timeEdited === true;
-        const fallback = manual ? '' : sameFloorClock || inferCanonicalCurrentTime(floor.content?.canonicalContent)?.text || mainlineTimeText(memoriesByFloor.get(floor.id));
+        const fallback = manual ? '' : sameFloorClock || inferCanonicalCurrentTime(floor.content?.canonicalContent, { calendar })?.text || mainlineTimeText(memoriesByFloor.get(floor.id));
         timeFallbackByFloor.set(floor.id, fallback || '');
       }
     } else {
@@ -2095,6 +2096,7 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
   async function extractorDependencySnapshot(value, floorId, { userIdentity, promptGuidance, identityProjectionSnapshot = null,
     referenceTags = currentReferenceTags(), hostSnapshot = null, onUnavailable = null, extractionTarget = null, preparedBindings = null } = {}) {
     const frozenReferenceTags = normalizeStoryClockReferenceTags(referenceTags);
+    const calendar = storyCalendarProvider(value?.root?.chatId);
     const targetIndex = value?.floors?.findIndex(floor => floor.id === floorId) ?? -1;
     if (targetIndex < 0 || !value?.root || !value?.checkpoint) { onUnavailable?.({ kind: 'snapshotUnavailable' }); return null; }
     const partition = migrationPartition(value);
@@ -2127,7 +2129,7 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
         rawFingerprint: floor.content.rawFingerprint,
         canonicalFingerprint: floor.content.canonicalFingerprint,
         liveRawFingerprint: frozen ? floor.content.rawFingerprint : `sha256:${await sha256(selected.rawContent)}`,
-        storyClockSignature: frozen ? frozenProvenance[floor.id]?.storyClockSignature ?? null : clockEvidence(selected, frozenReferenceTags).signature,
+        storyClockSignature: frozen ? frozenProvenance[floor.id]?.storyClockSignature ?? null : clockEvidence(selected, frozenReferenceTags, calendar).signature,
       });
     }
     const floorIds = new Set(floorDependencies.map(floor => floor.id));
@@ -3036,13 +3038,14 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
       const sourceRawFingerprint = `sha256:${await sha256(selected.rawContent)}`;
       prepareStep = 'timeSources';
       const referenceTagsSnapshot = currentReferenceTags();
+      const calendar = storyCalendarProvider(source.root?.chatId);
       prepareStep = 'sourceSanitization';
       const priorAggregateMemory = aggregateFloors.length > 1 ? memoryMap.get(floor.id) : null;
       const sourceFloors = selectedSources.map(({ floor: sourceFloor, selected: sourceSelected }) => {
         const canonicalContent = sanitizeMemoryContent(sourceSelected.rawContent, sanitizerOptions());
         const sourceUserInputSnapshot = capturePrecedingUserInputFromSnapshot(hostSnapshot, sourceFloor, sanitizerOptions());
         prepareStep = 'timeSources';
-        const storyClockEvidence = clockEvidence(sourceSelected, referenceTagsSnapshot);
+        const storyClockEvidence = clockEvidence(sourceSelected, referenceTagsSnapshot, calendar);
         prepareStep = 'sourceSanitization';
         const priorMemory = memoryMap.get(sourceFloor.id);
         const priorSnapshot = priorMemory?.sourceFloorSnapshots?.find(value => value.floorId === sourceFloor.id)
@@ -3085,7 +3088,7 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
       for (let index = floorIndex - 1; index >= 0 && !previousStoryClock; index -= 1) {
         if (isArchivedInput(inputSource.floors[index].id)) continue;
         if (isMemoryExcludedFloor(inputSource.floors[index], hostSnapshot.chat, source.checkpoint)) continue;
-        previousStoryClock = clockEvidence(rawSelectionFromSnapshot(hostSnapshot, inputSource.floors[index]), referenceTagsSnapshot).clock;
+        previousStoryClock = clockEvidence(rawSelectionFromSnapshot(hostSnapshot, inputSource.floors[index]), referenceTagsSnapshot, calendar).clock;
       }
       prepareStep = 'sourceSelection';
       const firstFloorIndex = inputSource.floors.findIndex(item => item.id === aggregateFloors[0].id);
@@ -3103,7 +3106,7 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
         .filter(entity => !placesUnavailable || entity.entityType !== 'place');
       const previousMemoryContext = previousFloorContext(inputSource, floorIndex, inputMemoryMap, previousPlaceIdentity, firstFloorIndex, hostSnapshot.chat, isArchivedInput);
       prepareStep = 'qianshiCandidates';
-      const candidateSource = { ...inputSource, calendar: storyCalendarProvider(source.root?.chatId), floors: inputSource.floors.slice(0, firstFloorIndex),
+      const candidateSource = { ...inputSource, calendar, floors: inputSource.floors.slice(0, firstFloorIndex),
         floorMemories: inputSource.floorMemories.filter(memory => qianshiPrefixFloorIds.has(memory.floorId)), entities: scopedEntities };
       const candidateOptions = { canonicalContent, precedingUserInput: sourceUserInputSnapshot, identityProjection: identityProjectionSnapshot };
       let qianshiCandidates = null, qianshiUnavailable = false;
@@ -3156,7 +3159,7 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
       }
       return {
         intent: Object.freeze({ ...intent }),
-        source, floor: liveFloor, oldMemory: memoryMap.get(floor.id) ?? null, sourceRawFingerprint, sourceClock,
+        source, floor: liveFloor, oldMemory: memoryMap.get(floor.id) ?? null, sourceRawFingerprint, sourceClock, calendar,
         userIdentity, promptGuidanceSnapshot, processingPromptSnapshot, dependencySnapshot, runId, expectedScope, scopedEntities,
         envelope, semanticInputFingerprint, selectedRawContent: selected.rawContent, sourceSelections: Object.freeze(sourceFloors.map(entry => Object.freeze({ floorId: entry.floor.id, rawContent: entry.selected.rawContent }))),
         studioScope: !localReview ? { chat: hostSnapshot.chat, hostChatId: hostSnapshot.chatId,
@@ -3217,7 +3220,7 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
         .map(item => item.hostLocator.messageIndex));
       operation.hostIdentity = generationIdentity(hostAdapter.snapshot());
       if (prepared.studioScope) operation.studioWait = { ...prepared.studioScope, budget: operation.transportBudget };
-      result = pending?.result ?? await runExtractorRequest({ generateUtilityTask, envelope, floor, existingEntities: scopedEntities, now: nowIso(now), supersedes: oldMemory?.id ?? null, preservedSummary: oldMemory?.summary?.effectiveSource === 'user' ? oldMemory.summary : null, expectedScope, promptGuidance: promptGuidanceSnapshot, processingPrompt: processingPromptSnapshot, aggregate, signal: operation.controller.signal, transportBudget: operation.transportBudget });
+      result = pending?.result ?? await runExtractorRequest({ generateUtilityTask, envelope, floor, calendar: prepared.calendar, existingEntities: scopedEntities, now: nowIso(now), supersedes: oldMemory?.id ?? null, preservedSummary: oldMemory?.summary?.effectiveSource === 'user' ? oldMemory.summary : null, expectedScope, promptGuidance: promptGuidanceSnapshot, processingPrompt: processingPromptSnapshot, aggregate, signal: operation.controller.signal, transportBudget: operation.transportBudget });
       operation.identityResult = result;
       const samePlaceSources = result.placeUnavailable && oldMemory && oldMemory.sourceRawFingerprint === result.memory.sourceRawFingerprint
         && oldMemory.sourceCanonicalContent === result.memory.sourceCanonicalContent

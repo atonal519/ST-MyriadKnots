@@ -1,3 +1,4 @@
+import { calendarKey } from './calendar-rules.js';
 import { stableJson } from '../memory-transfer-json.js';
 import { createActivitySignal } from '../plugin-activity.js';
 import { withBaseProcessingPrompt } from '../internal-processing-prompt.js';
@@ -478,20 +479,21 @@ export function createTimeRuntime({ store, foundationStore, hostAdapter, session
     return { ...plan, groups: plan.groups.length ? plan.groups : supplement ? [[]] : [], bodyBatchCount: plan.batchCount,
       batchCount: plan.batchCount + Number(currentReview) + Number(annualSetting.shouldRequest), apiCalls: plan.apiCalls + Number(currentReview) + Number(annualSetting.shouldRequest),
       currentWitness, currentReview, retryCurrentReview, reviewAuthorization: currentReview ? newUuid() : null, annualSetting: { ...annualSetting, fingerprint: settingSnapshot.fingerprint, triggerFingerprint }, supplement,
-      epoch: token, chatId: identity().chatId, narrativeGeneration: source.root.narrativeGeneration };
+      epoch: token, chatId: identity().chatId, calendarKey: calendarKey(source.calendar), narrativeGeneration: source.root.narrativeGeneration };
   }
   async function organize(plan) {
     if (!plan || plan.epoch !== epoch || plan.chatId !== identity().chatId || manualBlock()) return notify();
     return runPlan(plan, true);
   }
   function storedTimeSource(source, batches) {
-    const bodyTimes = storyTimes(source.floorMemories ?? [], source.floors ?? []);
+    const calendar = storyCalendarProvider(source.root.chatId);
+    const bodyTimes = storyTimes(source.floorMemories ?? [], source.floors ?? [], (raw, anchor) => projectTime(raw, anchor, { calendar }));
     const storedTimes = new Map(batches.map(batch => [batch.cutoffFloorId, batch.currentTime]));
     for (const [floorId, time] of storedTimes) {
       const edited = source.run?.diagnostics?.floorProvenance?.[floorId]?.timeEdited === true;
-      if (!bodyTimes.get(floorId)?.date && !edited) bodyTimes.set(floorId, time);
+      if (!bodyTimes.get(floorId)?.date && !edited) bodyTimes.set(floorId, calendar ? effectiveTime(time, calendar) : time);
     }
-    return { ...source, bodyFloors: [], bodyTimes };
+    return { ...source, calendar, bodyFloors: [], bodyTimes };
   }
   async function assertCurrentItems(stored, selected) {
     const latest = getReachable();
@@ -572,6 +574,7 @@ export function createTimeRuntime({ store, foundationStore, hostAdapter, session
         const nextHead = { ...headWithoutReviewAttempt, ...(currentReviewAttempt ? { currentReviewAttempt } : {}), batchIds: [...stored.head.batchIds, batch.id], ...(lastRun ? { lastRun } : {}) };
         if (!createFields) await assertCurrentItems(stored, mergedEdits);
         if (!valid()) throw new Error('当前聊天已变化，本次编辑未应用。');
+        assertCalendarUnchanged(calendarKey(reachable.calendar), storyCalendarProvider(operation.chatId));
         try { await store.putHead(operation.chatId, nextHead, stored.revision, operation.controller.signal); }
         catch (error) {
           if ([error?.status, error?.httpStatus].includes(409) && attempt < 3) continue;
@@ -690,11 +693,15 @@ export function createTimeRuntime({ store, foundationStore, hostAdapter, session
     }
     return stored;
   }
+  function assertCalendarUnchanged(key, calendar) {
+    if (key !== calendarKey(calendar)) throw Object.assign(new Error('历法已变化。'), { code: 'QQJ_TIME_CALENDAR_CHANGED' });
+  }
   async function validateBody(operation, source, fragments) {
     if (!current(operation)) return false;
     const root = await foundationStore.readRoot();
     if (!current(operation) || root.data?.chatId !== operation.chatId || root.data?.narrativeGeneration !== source.root.narrativeGeneration) return false;
     const latest = await bodySource();
+    if (current(operation)) assertCalendarUnchanged(calendarKey(source.calendar), latest.calendar);
     return current(operation) && fragments.every(fragment => latest.bodyFloors.some(body => body.floorId === fragment.floorId
       && body.canonicalFingerprint === fragment.canonicalFingerprint && (!fragment.timeSourceFingerprint || body.timeSourceFingerprint === fragment.timeSourceFingerprint) && (body.userInputFingerprint ?? null) === (fragment.userInputFingerprint ?? null) && (!fragment.rawFingerprint || body.rawFingerprint === fragment.rawFingerprint) && body.content.length === fragment.totalCharacters));
   }
@@ -759,6 +766,7 @@ export function createTimeRuntime({ store, foundationStore, hostAdapter, session
       try {
         let source = await bodySource(), stored = await store.read(operation.chatId);
         if (!current(operation) || source.root.narrativeGeneration !== plan.narrativeGeneration) return;
+        assertCalendarUnchanged(plan.calendarKey, source.calendar);
         stored = await ensureStart(source, stored, operation.controller.signal);
         stored = await runAnnualSetting(operation, source, stored, plan);
         if (!current(operation)) return;
@@ -1000,7 +1008,7 @@ export function createTimeRuntime({ store, foundationStore, hostAdapter, session
       const annualSetting = await prepareAnnualSetting(settingSnapshot, stored.head, triggerFingerprint, false);
       if (plan.groups.length || currentReview || annualSetting.shouldRequest || annualSetting.removed?.length) {
         clearAutomaticFailure();
-        return runPlan({ ...plan, groups: plan.groups.length ? plan.groups : currentReview ? [[]] : [], currentWitness,
+        return runPlan({ ...plan, calendarKey: calendarKey(source.calendar), groups: plan.groups.length ? plan.groups : currentReview ? [[]] : [], currentWitness,
         currentReview, reviewAuthorization: historyAuthorization?.reviewAuthorization, annualSetting: { ...annualSetting, fingerprint: settingSnapshot.fingerprint, triggerFingerprint }, chatId: source.root.chatId, narrativeGeneration: source.root.narrativeGeneration }, false);
       }
       if (history && !plan.groups.length && !source.bodyFloors.some(body => body.assistantSeq <= historyAuthorization.through && !body.floorId)) historyAuthorization = null;

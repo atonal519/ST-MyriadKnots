@@ -11,6 +11,7 @@ export const DEFAULT_SETTINGS = Object.freeze({
   storyClockEnabled: true,
   timeEvolutionEnabled: false,
   storyCalendars: {},
+  storyCalendarArchives: {},
   qianchuangBasemaps: {},
   storyClockPrompt: '',
   storyClockReferenceTags: '',
@@ -67,8 +68,10 @@ const normalizeStorageCleanupProgress = value => value && typeof value === 'obje
   ? Object.fromEntries(Object.entries(value).filter(([chatId, count]) => /^[0-9a-f-]{36}$/i.test(chatId) && Number.isSafeInteger(count) && count >= 0))
   : {};
 const normalizeStoryCalendars = value => value && typeof value === 'object' && !Array.isArray(value)
-  ? Object.fromEntries(Object.entries(value).filter(([chatId, calendar]) => /^[0-9a-f-]{36}$/iu.test(chatId) && normalizeStoryCalendar(calendar))
-    .map(([chatId, calendar]) => [chatId, normalizeStoryCalendar(calendar)])) : {};
+  ? Object.fromEntries(Object.entries(value).flatMap(([chatId,raw])=>{
+      const calendar = /^[0-9a-f-]{36}$/iu.test(chatId) && normalizeStoryCalendar(raw);
+      return calendar ? [[chatId,calendar]] : [];
+    })) : {};
 export function normalizeRecallTokenLimit(value) {
   const number = Number(value);
   return Number.isInteger(number) && number >= 800 && number <= 32000 ? number : 8000;
@@ -243,6 +246,12 @@ export function createSettingsStore({ extensionSettings, save = () => {}, now, r
     if (own(patch, 'timeEvolutionEnabled')) settings.timeEvolutionEnabled = patch.timeEvolutionEnabled === true;
     if (own(patch, 'qianchuangBasemaps')) settings.qianchuangBasemaps = normalizeQianchuangBasemaps(patch.qianchuangBasemaps);
     if (own(patch, 'storyCalendars')) settings.storyCalendars = normalizeStoryCalendars(patch.storyCalendars);
+    if (own(patch,'storyCalendarArchives')) settings.storyCalendarArchives = Object.fromEntries(Object.entries(patch.storyCalendarArchives ?? {})
+      .filter(([chatId])=>/^[0-9a-f-]{36}$/iu.test(chatId))
+      .map(([chatId,modes])=>[chatId,Object.fromEntries(Object.entries(modes ?? {}).flatMap(([mode,raw])=>{
+        const calendar = normalizeStoryCalendar(raw);
+        return calendar && ['4','12','axis'].includes(mode) ? [[mode,calendar]] : [];
+      }))]));
     if (own(patch, 'storyClockEnabled')) settings.storyClockEnabled = patch.storyClockEnabled !== false;
     if (own(patch, 'storyClockPrompt')) settings.storyClockPrompt = text(patch.storyClockPrompt);
     if (own(patch, 'storyClockReferenceTags')) settings.storyClockReferenceTags = normalizeStoryClockReferenceTags(patch.storyClockReferenceTags).join(',');
