@@ -20,14 +20,14 @@ export function sameAxis(a,b) {
 function readYear(message,live,tags,historical) {
   if (message?.is_user !== false || message.is_system || message.is_hidden || message.hidden || isMemoryExcludedMessage(message)) return null;
   const snap = live.axis ? message.extra?.gouhua_snapshot : null;
-  const table = snap?.v >= 2 ? axisFromDescriptor(snap.calendar,snap.anchor) : null;
+  const table = snap?.v >= 2 ? axisFromDescriptor(snap.calendar,snap.anchor,{source:'snapshot'}) : null;
   if (historical && !table) return null;
   const selected = selectAssistantMessage(message);
   if (!selected?.rawContent) return null;
-  const calendar = table ?? live;
   const {anchor} = snap ?? {};
-  const anchored = Number.isInteger(anchor?.year) && anchor.year >= 1 && anchor.year <= 9999
-    && fixedCalendarDate(anchor.year,anchor.month,anchor.day,calendar) ? anchor.year : null;
+  const explicit = live.yearTables?.filter(entry => entry.manual);
+  const calendar = table && explicit?.length ? {...table,yearTables:explicit} : table ?? live;
+  const anchored = anchor?.year != null && fixedCalendarDate(anchor.year,anchor.month,anchor.day,calendar) ? anchor.year : null;
   const raw = selected.rawContent;
   const clock = resolveStoryClock(raw,tags,calendar);
   if (clock?.status === 'ambiguous') return null;
@@ -58,7 +58,7 @@ export function captureCalendarYears(saved,live,chat,{history=false,referenceTag
       if (latest && (active == null || latest.year > active)) {
         // 旧年使用上次确认时的完整月表。跨年后即使构画改过月长，也不能倒灌到旧年。
         if (active != null && !tables.has(active)) tables.set(active,saved.axis
-          ? {year:active,axis:saved.axis,prefix:saved.prefix,era:saved.era}
+          ? {year:active,axis:saved.axis,prefix:saved.prefix,era:saved.era,...(saved.gregorian ? {gregorian:true} : {})}
           : {year:active,days:calendarMonthDays(saved,active)});
         active = latest.year;
       }

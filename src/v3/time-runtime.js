@@ -3,7 +3,7 @@ import { stableJson } from '../memory-transfer-json.js';
 import { createActivitySignal } from '../plugin-activity.js';
 import { withBaseProcessingPrompt } from '../internal-processing-prompt.js';
 import { estimateRecallTokens } from './recall-selector.js';
-import { TIME_HEAD_ID, TIME_INPUT_TOKENS, prepareTimeBatch, compileTimeResponse, compileTimeEdits, compileTimeCreate, evaluateTimeBatches, replayTimeBatches, sanitizeTimeBatchForDeletion, sanitizeTimeHeadForDeletion, projectTime, effectiveTime, timeRecallProjection, timeFingerprint, validTimeProjection, normalizeTimeKeywords, timeBodyReads, timeItemFailures, linkedTimeFollowing, manualTimeEdits, storyTimes } from './time-engine.js';
+import { TIME_HEAD_ID, TIME_INPUT_TOKENS, prepareTimeBatch, serializeTimeRequest, estimateTimeRequestTokens, compileTimeResponse, compileTimeEdits, compileTimeCreate, evaluateTimeBatches, replayTimeBatches, sanitizeTimeBatchForDeletion, sanitizeTimeHeadForDeletion, projectTime, effectiveTime, timeRecallProjection, timeFingerprint, validTimeProjection, normalizeTimeKeywords, timeBodyReads, timeItemFailures, linkedTimeFollowing, manualTimeEdits, storyTimes } from './time-engine.js';
 import { projectRecallSource } from './recall-source.js';
 import { sanitizeTaskMetadata } from './safe-metadata.js';
 import { publicErrorMessage } from '../public-error.js';
@@ -218,10 +218,10 @@ export async function prepareTimeRequest(reachable, batches = [], options = {}) 
     });
   };
   exposeExistingQianshiLinks();
-  while (estimateRecallTokens(JSON.stringify(prepared.request) + prepared.systemPrompt) > (options.inputTokens ?? TIME_INPUT_TOKENS) && prepared.request.qianshiCandidates.length) {
+  while (estimateTimeRequestTokens(prepared.request, prepared.systemPrompt) > (options.inputTokens ?? TIME_INPUT_TOKENS) && prepared.request.qianshiCandidates.length) {
     prepared.request.qianshiCandidates.pop(); prepared.qianshiCandidateBindings.pop(); exposeExistingQianshiLinks();
   }
-  while (estimateRecallTokens(JSON.stringify(prepared.request) + prepared.systemPrompt) > (options.inputTokens ?? TIME_INPUT_TOKENS) && prepared.request.currentStates.length) prepared.request.currentStates.pop();
+  while (estimateTimeRequestTokens(prepared.request, prepared.systemPrompt) > (options.inputTokens ?? TIME_INPUT_TOKENS) && prepared.request.currentStates.length) prepared.request.currentStates.pop();
   return prepared;
 }
 
@@ -833,7 +833,7 @@ export function createTimeRuntime({ store, foundationStore, hostAdapter, session
           let result, batch;
           operation.failurePhase = 'request';
           try {
-            result = await generateTimeTask({ systemPrompt: withBaseProcessingPrompt(prepared.systemPrompt, operation.processingPrompt), taskMessages: [{ role: 'user', content: JSON.stringify(prepared.request) }],
+            result = await generateTimeTask({ systemPrompt: withBaseProcessingPrompt(prepared.systemPrompt, operation.processingPrompt), taskMessages: [{ role: 'user', content: serializeTimeRequest(prepared.request) }],
               temperature: 0, includeCharacterCard: false, worldInfoSource: 'none', parseMode: 'semantic', transportBudget, transportRetries: 0, signal: operation.controller.signal });
             if (!current(operation)) return;
             operation.phase = 'saving'; notify();

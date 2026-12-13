@@ -316,8 +316,8 @@ export function createQianshiTimelineView({ runtime, dialog = null, calendarCont
       const fields = element('div', 'qqj-qianshi-time-fields'), preview = element('p', 'qqj-qianshi-time-preview'), controls = [];
       const clearFlag = field === 'timeDraft' ? 'clearTime' : 'clearScheduledTime';
       const dirty = () => state[clearFlag] === true || Object.keys(state[initial]).some(key => state[field][key] !== state[initial][key]);
-      const valueKey = field === 'timeDraft' ? 'storyTime' : 'scheduledTime';
-      const update = () => { try { preview.textContent = dirty() ? `保存后：${formatStoryTimeFields(state[field], state.calendar) || '时间未知'}` : `${titleText}：${raw || '时间未知'}`; } catch (error) { preview.textContent = error.message; } };
+      const format = () => formatStoryTimeFields(state[field], state.calendar, state[clearFlag] ? null : { raw, fields: state[initial] });
+      const update = () => { try { preview.textContent = dirty() ? `保存后：${format() || '时间未知'}` : `${titleText}：${raw || '时间未知'}`; } catch (error) { preview.textContent = error.message; } };
       for (const [key, labelText, placeholder] of [['prefix', '前缀', '可留空'], ['year', '年', '2027'], ['month', '月', '3 / 夏月'], ['day', '日', '5'], ['clock', '时间', '07:45 / 卯正一刻']]) {
         const input = element('input', 'settings-input qqj-qianshi-time-input'); input.value = state[field][key]; input.placeholder = placeholder; input.setAttribute('aria-label', `${titleText}${labelText}`);
         input.addEventListener('input', () => { state[field][key] = input.value; update(); });
@@ -331,8 +331,8 @@ export function createQianshiTimelineView({ runtime, dialog = null, calendarCont
         fields.append(label(labelText, input)); controls.push(input);
       }
       const clear = element('button', 'secondary-action qqj-qianshi-time-clear', '清空'); clear.type = 'button';
-      clear.addEventListener('click', () => { for (const key of Object.keys(state[field])) state[field][key] = ''; state[valueKey === 'storyTime' ? 'clearTime' : 'clearScheduledTime'] = true; for (const input of controls) input.value = ''; update(); });
-      group.children[0].append(clear); group.append(fields, preview); update(); return { node: group, dirty };
+      clear.addEventListener('click', () => { for (const key of Object.keys(state[field])) state[field][key] = ''; state[clearFlag] = true; for (const input of controls) input.value = ''; update(); });
+      group.children[0].append(clear); group.append(fields, preview); update(); return { node: group, dirty, format };
     };
     const storyTimeEditor = timeFields('timeDraft', 'initialTimeDraft', event.storyTime, '发生时间'); timeGroup.append(storyTimeEditor.node);
     let scheduled = null;
@@ -380,8 +380,8 @@ export function createQianshiTimelineView({ runtime, dialog = null, calendarCont
     const peopleDirty = () => state.selectedPersonIds.size !== state.initialPersonIds.size || [...state.initialPersonIds].some(id => !state.selectedPersonIds.has(id)) || JSON.stringify(state.retainedPeople) !== JSON.stringify(state.initialRetainedPeople);
     section.submit = async () => {
       let storyTimeValue, scheduledTimeValue;
-      if (storyTimeEditor.dirty()) storyTimeValue = formatStoryTimeFields(state.timeDraft, state.calendar);
-      if (scheduled?.dirty()) scheduledTimeValue = formatStoryTimeFields(state.scheduledTimeDraft, state.calendar);
+      if (storyTimeEditor.dirty()) storyTimeValue = storyTimeEditor.format();
+      if (scheduled?.dirty()) scheduledTimeValue = scheduled.format();
       const clean = value => String(value ?? '').normalize('NFKC').replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim();
       const next = { title: clean(state.title).slice(0, 500), description: clean(state.description).slice(0, 4000), object: clean(state.object).slice(0, 1000) || null,
         status: state.status, actionStatus: state.actionStatus, ...(storyTimeValue !== undefined ? { storyTime: storyTimeValue } : {}), ...(scheduledTimeValue !== undefined ? { scheduledTime: scheduledTimeValue } : {}),

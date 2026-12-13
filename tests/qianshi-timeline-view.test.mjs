@@ -660,6 +660,42 @@ test('月格只填简称即预览完整月名，离开输入框再补全，直�
   assert.equal(submitted[0].scheduledTime,'星历30020年虹月16日');
 });
 
+test('旧日期超出现行月长时，只改钟点保留发生与约定日期，仍能校验重填和清空', async () => {
+  const scenarios = [
+    [{prefix:'星历',months:2,axis:[{name:'雪月',days:30},{name:'虹月',days:28}]}, '星历8年虹月30日', '8', '虹月', '30'],
+    [{prefix:'',months:12}, '2024年2月29日', '2024', '2', '29'],
+  ];
+  for (const [calendar,date,year,month,day] of scenarios) {
+    const initialSnapshot = fixture(), submitted = [];
+    Object.assign(initialSnapshot.events[0], {storyTime:`${date} 10:00`,scheduledTime:`${date} 12:00`});
+    const h = harness({initialSnapshot,calendarContextProvider:()=>({chatId:'chat-a',calendar}),
+      editText:async input=>{submitted.push(input);return {status:'saved'};}});
+    const open = () => byText(h.eventMenu('event-1'),'编辑详情').fire('click');
+    const set = (label,value) => {
+      const input = flatten(h.editor()).find(node=>node.attributes['aria-label']===label);
+      input.value = value; input.fire('input');
+    };
+    open();
+    set('发生时间时间','11:00');
+    set('约定 / 预计时间时间','13:00');
+    assert.ok(copy(h.editor()).includes(`保存后：${date} 11:00`));
+    await h.saveEditor();
+    assert.equal(submitted[0].storyTime,`${date} 11:00`);
+    assert.equal(submitted[0].scheduledTime,`${date} 13:00`);
+    open();
+    const groups = flatten(h.editor()).filter(node=>node.className.includes('qqj-qianshi-time-editor'));
+    byText(groups[0],'清空').fire('click');
+    set('发生时间年',year); set('发生时间月',month); set('发生时间日',day);
+    assert.match(copy(h.editor()),/只有 28 天，请核对日期/u);
+    assert.equal(await h.saveEditor(),false);
+    assert.equal(submitted.length,1);
+    for (const group of groups) byText(group,'清空').fire('click');
+    await h.saveEditor();
+    assert.equal(submitted[1].storyTime,null);
+    assert.equal(submitted[1].scheduledTime,null);
+  }
+});
+
 test('时间五格草稿保留，取消零写，保存带时间及原值校验', async () => {
   const submitted = [];
   const h = harness({ editText: async input => { submitted.push(input); return { status: 'saved' }; } });

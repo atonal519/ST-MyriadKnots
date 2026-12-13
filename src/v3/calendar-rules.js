@@ -1,4 +1,5 @@
 const TWELVE_MONTHS = Object.freeze([31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]);
+const GREGORIAN_MONTHS = Object.freeze(TWELVE_MONTHS.map((days, index) => index === 1 ? 29 : days));
 const FOUR_MONTHS = Object.freeze([30, 30, 30, 30]);
 
 export const CN_DIGITS = '零〇一二两兩三四五六七八九壹贰貳叁參叄肆伍陆陸柒捌玖';
@@ -44,35 +45,44 @@ export function axisPrefix(raw, calendar) {
       if (!name) continue;
       const rest = raw.startsWith(name) ? raw.slice(name.length) : raw.startsWith('【'+name+'】') ? raw.slice(name.length+2) : '';
       const input = rest.replace(/^[\s:：,，·]+/u, '');
-      const token = input.match(yearPart)?.[1] ?? input.match(/^(\d{1,4})[-/.]/u)?.[1];
+      const token = input.match(yearPart)?.[1] ?? input.match(/^(\d+)[-/.]/u)?.[1];
       if (token && cnNumber(token) === entry.year) labels.push(name);
     }
   }
   return labels.filter(Boolean).flatMap(label => [label, `【${label}】`])
     .sort((a,b) => b.length - a.length).find(label => raw.startsWith(label)) ?? '';
 }
-export function axisDateParts(raw, calendar) {
+export function axisDateParts(raw, calendar, { namedMonth, numberMonthsByPosition = false } = {}) {
   if (!calendar?.axis) return undefined;
   const label = axisPrefix(raw, calendar);
-  const input = label ? raw.slice(label.length).replace(/^[\s:：,，·]+/u, '') : raw;
-  const numeric = input.match(/^(?:(\d{1,4})[-/.])?(\d{1,2})[-/.](\d{1,2})$/u);
+  const input = label ? raw.slice(label.length).replace(/^[\s:：,，·]+/u, '')
+    : !calendar.prefix && calendar.gregorian ? raw.replace(/^(?:公元|公历|公曆|西历|西曆)[\s:：,，·]*/u, '') : raw;
+  const numeric = input.match(/^(?:(\d+)[-/.])?(\d{1,2})[-/.](\d{1,2})$/u);
   if (numeric) {
     const year = numeric[1] ? Number(numeric[1]) : null;
-    return [calendarForYear(calendar, year).prefix,year,Number(numeric[2]),Number(numeric[3])];
+    const table = calendarForYear(calendar, year);
+    return year !== null && (!validCalendarYear(year, table) || table.gregorian && numeric[1].length > 4)
+      ? null : [table.prefix,year,Number(numeric[2]),Number(numeric[3])];
   }
   const match = input.match(yearPart), year = match ? cnNumber(match[1]) : null;
-  if (match && year === null) return null;
   calendar = calendarForYear(calendar,year);
+  if (match && !validCalendarYear(year, calendar)) return null;
   const body = input.slice(match?.[0].length ?? 0).trim();
+  const numericToken = body.match(monthPart);
   let month = 0, length = 0;
-  for (const [index, item] of calendar.axis.entries()) {
-    if (item.name.length > length && body.startsWith(item.name)) { month = index + 1; length = item.name.length; }
+  if (!numberMonthsByPosition || !numericToken) {
+    for (const [index, item] of calendar.axis.entries()) {
+      if (item.name.length > length && body.startsWith(item.name)) { month = index + 1; length = item.name.length; }
+    }
   }
-  const token = !month && body.match(monthPart);
+  const token = !month && numericToken;
   if (token) { month = cnNumber(token[1]); length = token[0].length; }
   if (length) {
     const day = body.slice(length).trim().match(dayPart);
-    if (day) return [calendar.prefix,year,month,cnNumber(day[1])];
+    if (day) {
+      if (!token && !numericMonth.test(calendar.axis[month-1].name.replace(/月$/u, ''))) namedMonth?.(calendar.axis[month-1].name);
+      return [calendar.prefix,year,month,cnNumber(day[1])];
+    }
   }
   // 完整月名、数字月优先。简称必须能唯一地分出月和日，不靠月长猜测。
   let matchParts;
@@ -84,6 +94,7 @@ export function axisDateParts(raw, calendar) {
     if (matchParts) return null;
     matchParts = [calendar.prefix,year,index+1,cnNumber(day[1])];
   }
+  if (matchParts) namedMonth?.(calendar.axis[matchParts[2]-1].name);
   return matchParts ?? (length ? null : undefined);
 }
 
@@ -109,7 +120,9 @@ function normalizeTable(value) {
   if (total > 2000) return null;
   const era = typeof value.era === 'string' ? value.era.normalize('NFKC').trim() : '';
   if (era.length > 24 || /[<>|｜\u0000-\u001f\u007f]/u.test(era)) return null;
-  return { months: axis.length, prefix, axis, ...(era && era !== prefix ? { era } : {}) };
+  const gregorian = value.gregorian === true && axis.length === GREGORIAN_MONTHS.length
+    && axis.every((item, index) => item.name === `${index+1}月` && item.days === GREGORIAN_MONTHS[index]);
+  return { months: axis.length, prefix, axis, ...(era && era !== prefix ? { era } : {}), ...(gregorian ? {gregorian:true} : {}) };
 }
 
 // 构画按聊天解析生效月表，含未另存的内建历法。只有旧版缺少接口时才走存档兼容路径。
@@ -119,7 +132,7 @@ export function readAxisCalendar(metadata, { api, hostChatId } = {}) {
     if (!hostChatId) return null;
     const state = api.getAxisCalendar({ expectedChatId:hostChatId });
     if (state?.chatId !== hostChatId) return null;
-    return axisFromDescriptor(state.calendar, state.anchor);
+    return axisFromDescriptor(state.calendar, state.anchor, {source: state.source ?? 'saved', gregorian: state.gregorian});
   }
   const data = metadata['sp-store']?.data;
   const record = data?.['date-anchor-user'];
@@ -129,11 +142,18 @@ export function readAxisCalendar(metadata, { api, hostChatId } = {}) {
   return axisFromDescriptor(data?.['caldesc-user'], anchor);
 }
 
-export function axisFromDescriptor(descriptor, anchor) {
-  // 构画从公历开始编辑时会沿用原 kind 和 id。现表和旧楼快照都以实际保存的月份为准。
+export function axisFromDescriptor(descriptor, anchor, { source = 'saved', gregorian: indicated } = {}) {
   if (!Array.isArray(descriptor?.months)) return null;
+  // 新版构画直接返回平闰规则。旧接口仅在明确默认来源时识别公历。
+  const legacyDefault = source === 'default' && descriptor.id === 'default-gregorian' && !descriptor.title && !descriptor.era;
+  // v2 快照保留实际月表与完整描述符。标题、纪年与显示形式不改变公历月长。
+  const snapshot = source === 'snapshot' && typeof descriptor.id === 'string' && !!descriptor.id
+    && Number.isInteger(descriptor.revision) && descriptor.revision > 0 && descriptor.weekdayCycle === 7
+    && ['numeric','classical'].includes(descriptor.displayStyle) && !descriptor.absoluteCycle
+    && descriptor.epochYear == null && descriptor.epochOrdinal == null && descriptor.epochWeekday == null;
+  const gregorian = descriptor.kind === 'gregorian' && (indicated ?? (legacyDefault || snapshot)) === true;
   const prefix = String(descriptor.title ?? '').trim() || String(descriptor.era ?? '').trim();
-  const calendar = normalizeStoryCalendar({ months: descriptor.months.length, prefix, era: descriptor.era, axis: descriptor.months });
+  const calendar = normalizeStoryCalendar({ months: descriptor.months.length, prefix, era: descriptor.era, axis: descriptor.months, gregorian });
   // 未命名的月表也能有剧情纪年。只用同一份日期锚的名称，不用锚点日期替代楼内时间戳。
   if (calendar && !calendar.prefix && typeof anchor?.eraLabel === 'string') {
     const label = anchor.eraLabel.normalize('NFKC').trim();
@@ -146,29 +166,30 @@ export function axisFromDescriptor(descriptor, anchor) {
 
 // 构画保存当前月表。千千结只为已确认的年份留存独立的月表，不按间隔重复。
 const total = days => days.reduce((sum, count) => sum + count, 0);
-const validYear = (year, calendar) => Number.isSafeInteger(year) && year >= (calendar.axis ? 0 : 1);
+export const validCalendarYear = (year, table) => Number.isSafeInteger(year) && year >= (table?.axis || !table ? 0 : 1)
+  && (!table?.gregorian || year <= 9999);
 export function normalizeStoryCalendar(value) {
   const base = normalizeTable(value);
   if (!base) return null;
+  if (Object.hasOwn(value,'yearTables') && !Array.isArray(value.yearTables)) return null;
   if (value.activeYear !== undefined) {
-    if (!validYear(value.activeYear,base)) return null;
+    if (!validCalendarYear(value.activeYear,calendarForYear(value,value.activeYear))) return null;
     base.activeYear = value.activeYear;
   }
   if (!Object.hasOwn(value,'yearTables')) return base;
-  if (!Array.isArray(value.yearTables)) return null;
   const tables = [], seen = new Set();
   for (const entry of value.yearTables) {
     const year = entry?.year;
-    if (!validYear(year,base) || seen.has(year)) return null;
+    if (!validCalendarYear(year,base.axis ? entry : base) || seen.has(year)) return null;
     seen.add(year);
     const manual = entry.manual === true ? { manual:true } : {};
     if (base.axis) {
       if (!Array.isArray(entry.axis)) return null;
-      const snapshot = normalizeTable({prefix:entry.prefix,era:entry.era,axis:entry.axis,months:entry.axis.length});
+      const snapshot = normalizeTable({...entry,months:entry.axis.length});
       if (!snapshot) return null;
       if (manual.manual && entry.original) {
         const old = entry.original;
-        const original = normalizeTable({prefix:old.prefix,era:old.era,axis:old.axis,months:old.axis?.length});
+        const original = normalizeTable({...old,months:old.axis?.length});
         if (!original?.axis || old.year !== year) return null;
         manual.original = {year,...original};
       }
@@ -190,12 +211,17 @@ export function normalizeStoryCalendar(value) {
 }
 
 export function calendarForYear(calendar, year) {
-  const snapshot = calendar?.yearTables?.find(t => t.year === year);
+  const snapshot = calendar?.yearTables?.find(t => t?.year === year);
   return !snapshot ? calendar : snapshot.axis ? snapshot : { months:calendar.months,prefix:calendar.prefix,days:snapshot.days };
 }
 export const calendarMonthName = (calendar,month,year = null) => calendarForYear(calendar,year)?.axis?.[month-1]?.name ?? `${month}月`;
 export function calendarMonthDays(calendar,year = null) {
   const table = calendarForYear(calendar,year);
+  return tableMonthDays(table,year);
+}
+
+function tableMonthDays(table,year) {
+  if (table?.gregorian) return year == null || year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0) ? GREGORIAN_MONTHS : TWELVE_MONTHS;
   if (table?.axis) return table.axis.map(m => m.days);
   if (table?.days) return table.days;
   return table?.months === 4 ? FOUR_MONTHS : TWELVE_MONTHS;
@@ -204,40 +230,46 @@ export function calendarKey(calendar) {
   if (!calendar) return null;
   const key = [calendar.months,calendar.prefix];
   if (calendar.axis) key.push(calendar.era, calendar.axis.map(m=>[m.name,m.days]));
+  if (calendar.gregorian) key.push('gregorian');
   if (calendar.yearTables?.length) key.push(calendar.yearTables);
   return JSON.stringify(key);
 }
 
 // 以元年首日为 0。只加已保存年份和基准年长的差额，跨多年无需逐年遍历。
 function yearStart(calendar,year,baseLength) {
-  let day = (year-1)*baseLength;
+  const before = year-1;
+  let day = before*baseLength;
+  if (calendar.gregorian) day += Math.floor(before/4) - Math.floor(before/100) + Math.floor(before/400);
   for (const table of calendar.yearTables ?? []) {
     if (table.year >= Math.max(year,1)) break;
     // 元年首日是原点，零年只影响零年自身。
     if (table.year === 0 && year > 0) continue;
-    day += (total(calendarMonthDays(table))-baseLength)*(year === 0 ? -1 : 1);
+    day += (total(tableMonthDays(table,table.year))-total(tableMonthDays(calendar,table.year)))*(year === 0 ? -1 : 1);
   }
   return day;
 }
 
-// 年份未知时只有各种可能月表都给出同一间隔，才允许跨越可变月份。
-export function knownMonthSpan(calendar,a,b) {
+// 年份未知时，跨月间隔和未观察到的闰日都取决于可能的月表。
+export function knownMonthSpan(calendar,a,b,fromDay = null,toDay = null) {
+  if (calendar.gregorian && b === 2 && toDay === 29 && (a !== b || fromDay !== toDay)) return false;
   if (a === b) return true;
   const start = Math.min(a,b)-1, end = Math.max(a,b)-1;
+  if (calendar.gregorian && start <= 1 && end > 1) return false;
   if (!calendar.yearTables?.length) return true;
   const normal = total(calendarMonthDays(calendar).slice(start,end));
-  return calendar.yearTables.every(t => total(calendarMonthDays(t).slice(start,end)) === normal &&
+  return calendar.yearTables.every(t => !(t.gregorian && start <= 1 && end > 1)
+    && total(tableMonthDays(t,t.year).slice(start,end)) === normal &&
     (!t.axis || t.axis[start]?.name === calendar.axis[start]?.name && t.axis[end]?.name === calendar.axis[end]?.name));
 }
 
 export function fixedCalendarDate(year,month,monthDay,calendar) {
+  const table = calendarForYear(calendar, year);
   const days = calendarMonthDays(calendar,year);
   if (!Number.isInteger(month) || month < 1 || month > days.length || !Number.isInteger(monthDay) || monthDay < 1
-    || monthDay > days[month-1] || year !== null && !validYear(year,calendar)) return null;
+    || monthDay > days[month-1] || year !== null && !validCalendarYear(year,table)) return null;
   const ordinal = total(days.slice(0,month-1)) + monthDay - 1;
-  const day = year === null ? null : yearStart(calendar,year,total(calendarMonthDays(calendar))) + ordinal;
+  const day = year === null ? null : yearStart(calendar,year,calendar.gregorian ? 365 : total(tableMonthDays(calendar,null))) + ordinal;
   if (day !== null && !Number.isSafeInteger(day)) return null;
-  const table = calendarForYear(calendar, year);
   const spacer = table.axis && /\d$/u.test(table.prefix) ? ' ' : '';
   return { year,month,monthDay,day,calendar,calendarOrdinal:ordinal,
     date:`${table.prefix}${year === null ? '' : spacer+year+'年'}${calendarMonthName(table,month)}${monthDay}日${year === null ? '（年份未明）' : ''}` };
@@ -245,11 +277,11 @@ export function fixedCalendarDate(year,month,monthDay,calendar) {
 
 export function shiftCalendarDate(time,days) {
   if (!time?.calendar || !Number.isInteger(time.calendarOrdinal) || !Number.isSafeInteger(days)) return null;
-  const calendar = time.calendar, baseLength = total(calendarMonthDays(calendar));
+  const calendar = time.calendar, baseLength = calendar.gregorian && time.year !== null ? 365 : total(tableMonthDays(calendar,null));
   let ordinal = time.calendarOrdinal + days, year = time.year;
   if (year === null) {
     if (ordinal < 0 || ordinal >= baseLength) return null;
-  } else if (!calendar.yearTables?.length) {
+  } else if (!calendar.gregorian && !calendar.yearTables?.length) {
     year += Math.floor(ordinal/baseLength);
     ordinal = (ordinal % baseLength + baseLength) % baseLength;
   } else {
@@ -270,6 +302,6 @@ export function shiftCalendarDate(time,days) {
   const months = calendarMonthDays(calendar,year);
   let month = 1;
   while (ordinal >= months[month-1]) ordinal -= months[month++ - 1];
-  if (year === null && !knownMonthSpan(calendar,time.month,month)) return null;
+  if (year === null && !knownMonthSpan(calendar,time.month,month,time.monthDay,ordinal+1)) return null;
   return fixedCalendarDate(year,month,ordinal+1,calendar);
 }

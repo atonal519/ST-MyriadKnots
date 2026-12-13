@@ -1,11 +1,11 @@
-import { calendarKey, normalizeStoryCalendar, calendarMonthDays, calendarForYear } from '../../v3/calendar-rules.js';
+import { calendarKey, normalizeStoryCalendar, calendarMonthDays, calendarForYear, validCalendarYear } from '../../v3/calendar-rules.js';
 import { publicErrorMessage } from '../../public-error.js';
 import { createInlineSelect } from '../inline-select.js';
 import { createSettingsDrawer } from '../settings-drawer.js';
 
-const totalDays = calendar => calendar.axis.reduce((sum, month) => sum + month.days, 0);
-const overview = calendar => `${calendar.prefix || '构画历法'} · ${calendar.months} 个月 · 全年 ${totalDays(calendar)} 日`;
-const monthsText = calendar => calendar.axis.map(m => m.name + ' ' + m.days + ' 日').join(' · ');
+const daysText = (calendar,year,days) => calendarForYear(calendar,year).gregorian && year == null ? '365 或 366' : days.reduce((sum, day) => sum + day, 0);
+const overview = calendar => `${calendar.prefix || '构画历法'} · ${calendar.months} 个月 · 全年 ${daysText(calendar,null,calendarMonthDays(calendar))} 日`;
+const monthsText = calendar => calendar.axis.map((m,i) => m.name + ' ' + (calendar.gregorian && i === 1 ? '28 或 29' : m.days) + ' 日').join(' · ');
 
 export function createCalendarControls({ element, documentRef, open, onToggle, read, save, dialog, epoch }) {
   const initial = read();
@@ -60,7 +60,7 @@ export function createCalendarControls({ element, documentRef, open, onToggle, r
       editingYear = yearInput.value.normalize('NFKC').trim();
       if (!editingYear) return;
       const year = Number(editingYear);
-      if (!/^\d+$/u.test(editingYear) || !Number.isSafeInteger(year) || year < (cal.axis ? 0 : 1)) {
+      if (!/^\d+$/u.test(editingYear) || !validCalendarYear(year,calendarForYear(cal,year))) {
         edit.append(element('p','settings-hint','请填写有效的年份数字。')); return;
       }
       const table = calendarForYear(cal,year);
@@ -135,13 +135,14 @@ export function createCalendarControls({ element, documentRef, open, onToggle, r
       const header = element('div','qqj-calendar-summary');
       const year = calendar.activeYear;
       const active = calendarForYear(calendar,year);
+      const days = calendarMonthDays(calendar,year);
       header.append(element('strong','',(active.prefix || '构画历法')+(year == null?'':' '+year+' 年')),
-        element('span','',`${active.months} 个月，全年 ${totalDays(active)} 天`));
+        element('span','',`${active.months} 个月，全年 ${daysText(calendar,year,days)} 天`));
       const list = element('ol','qqj-calendar-months');
       list.setAttribute('aria-label','各月天数');
-      for (const month of active.axis) {
+      for (const [index,month] of active.axis.entries()) {
         const item = element('li');
-        item.append(element('span','',month.name),element('small','',month.days+' 天'));list.append(item);
+        item.append(element('span','',month.name),element('small','',(active.gregorian && year == null && index === 1 ? '28 或 29' : days[index])+' 天'));list.append(item);
       }
       info.append(header,list);
     }

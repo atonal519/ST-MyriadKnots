@@ -371,11 +371,15 @@ test('构画历法只读、逐聊天保存、拒绝不完整或未迁回的旧�
   }
 });
 
+const defaultAxisDescriptor = {
+  kind:'gregorian', id:'default-gregorian', revision:1, weekdayCycle:7, displayStyle:'numeric', title:'', era:'',
+  months:[31,29,31,30,31,30,31,31,30,31,30,31].map((days,i)=>({name:(i+1)+'月',days})),
+};
+
 test('跟随轴直接取生效历法，未单独保存月表时读取同一聊天的纪年锚点', () => {
   const hostChatId = 'host-a';
   const metadata = { 'sp-store':{ data:{ 'almanac-user':{items:[]} } } };
-  const months = [31,29,31,30,31,30,31,31,30,31,30,31].map((days,i)=>({name:(i+1)+'月',days}));
-  const calendar = { kind:'gregorian', id:'default-gregorian', title:'', era:'', months };
+  const calendar = structuredClone(defaultAxisDescriptor);
   const anchor = { eraLabel:'海晏', year:2, month:10, day:18 };
   const state = { chatId:hostChatId, calendar, anchor, source:'default' };
   let calls = 0;
@@ -383,17 +387,97 @@ test('跟随轴直接取生效历法，未单独保存月表时读取同一聊�
   const live = readAxisCalendar(metadata,{api,hostChatId});
   assert.equal(calls,1);
   assert.equal(live.prefix,'海晏');
-  assert.equal(shiftTime(read('海晏2年2月28日',live),1).date,'海晏2年2月29日');
+  assert.equal(shiftTime(read('海晏2年2月28日',live),1).date,'海晏2年3月1日');
   assert.equal(read('海晏2年10月16日 7:00',live).monthDay,16);
   assert.equal(calendar.era,'');
-  assert.notEqual(live.axis[0],months[0]);
+  assert.notEqual(live.axis[0],calendar.months[0]);
   const chat = [1,2].map(year=>({ is_user:false, mes:'<!-- SDC-end | date=海晏'+year+'年10月16日 | weekday=周一 | time=07:00 -->',
     extra:{gouhua_snapshot:{v:2,calendar,anchor:{...anchor,year}}} }));
   const saved = captureCalendarYears(live,live,chat,{history:true});
   assert.equal(saved.activeYear,2);
   assert.equal(saved.yearTables[0].prefix,'海晏');
-  assert.equal(read('海晏1年2月29日',saved).monthDay,29);
+  assert.equal(read('海晏1年2月29日',saved).date,null);
+  assert.equal(saved.yearTables[0].gregorian,true);
   assert.equal(Object.hasOwn(metadata['sp-store'].data,'caldesc-user'),false);
+});
+
+test('构画内建公历的平闰、世纪年、手填年和历史快照使用同一日期规则', () => {
+  const state = {chatId:'host', calendar:defaultAxisDescriptor, source:'default'};
+  const live = readAxisCalendar({}, {hostChatId:'host', api:{getAxisCalendar:()=>state}});
+  const annual = [{sourceKey:'annual',subjectName:'甲',items:[{category:'birthday',label:'生日',originalDate:'每年2月29日'}]}];
+  for (const [year, leap] of [[0,true],[1900,false],[2000,true],[2024,true],[2025,false],[2100,false]]) {
+    const before = read(`${year}年2月28日`,live), after = read(`${year}年3月1日`,live);
+    const leapDate = `${year}年2月29日`;
+    assert.equal(shiftTime(before,1).date,leap ? leapDate : after.date);
+    assert.equal(timeDistance(before,after),leap ? 2 : 1);
+    assert.equal(shiftTime(after,-1).date,leap ? leapDate : before.date);
+    assert.equal(parseClockFields(`date=${leapDate} | weekday=未知 | time=08:00`,live).complete,leap);
+    assert.equal(projectAnnualSettings(annual,before).items[0].status,leap ? '临近（1天后）' : '本年没有该日期');
+  }
+  assert.equal(shiftTime(read('1999年12月31日',live),1).date,'2000年1月1日');
+  assert.equal(shiftTime(read('9999年12月31日',live),1).date,null);
+  assert.equal(timeDistance(read('2月28日',live),read('3月1日',live)),null);
+  assert.equal(shiftTime(read('2月28日',live),1).date,null);
+  assert.equal(projectAnnualSettings(annual,read('2月28日',live)).items[0].distance,null);
+  assert.equal(projectAnnualSettings(annual,read('2月29日',live)).items[0].distance,0);
+  const manual = {year:2025, prefix:'', manual:true, axis:live.axis.map((month,i)=>i===1 ? {...month,days:30} : month)};
+  const saved = normalizeStoryCalendar({...live,yearTables:[manual]});
+  assert.equal(shiftTime(read('2025年2月28日',saved),2).date,'2025年2月30日');
+  assert.equal(timeDistance(read('2025年2月28日',saved),read('2026年1月1日',saved)),309);
+  const messages = [1900,2000,2025,2026].map(year=>({
+    is_user:false,mes:'当日记事。',extra:{gouhua_snapshot:{v:2,calendar:defaultAxisDescriptor,anchor:{year,month:2,day:28}}},
+  }));
+  const captured = captureCalendarYears(saved,live,messages,{history:true});
+  assert.deepEqual(captured.yearTables.map(table=>[table.year,table.gregorian ?? false]),[[1900,true],[2000,true],[2025,false]]);
+  assert.equal(captured.yearTables[2].manual,true);
+  assert.equal(shiftTime(read('1900年2月28日',captured),1).date,'1900年3月1日');
+  assert.equal(shiftTime(read('2000年2月28日',captured),1).date,'2000年2月29日');
+  assert.equal(shiftTime(read('2025年2月28日',captured),2).date,'2025年2月30日');
+  const explicit = readAxisCalendar({}, {hostChatId:'host', api:{getAxisCalendar:()=>({...state,source:'saved'})}});
+  assert.equal(shiftTime(read('2025年2月28日',explicit),1).date,'2025年2月29日','同形的明确保存月表仍使用保存天数');
+});
+
+test('构画保存公历的标题或显示风格后，千千结按公开规则和旧楼月表区分平闰', () => {
+  const descriptor = {...defaultAxisDescriptor, title:'王国历', displayStyle:'classical'};
+  const state = {chatId:'host',calendar:descriptor,anchor:{year:2025,month:2,day:28},source:'saved',gregorian:true};
+  const live = readAxisCalendar({}, {hostChatId:'host',api:{getAxisCalendar:()=>state}});
+  assert.equal(live.prefix,'王国历');
+  assert.equal(shiftTime(read('王国历2025年2月28日',live),1).date,'王国历2025年3月1日');
+  assert.equal(shiftTime(read('王国历2000年2月28日',live),1).date,'王国历2000年2月29日');
+  const messages = [1900, 2025].map(year => ({
+    is_user:false, mes:'当天记事。', extra:{gouhua_snapshot:{v:2,calendar:descriptor,anchor:{year,month:2,day:28}}},
+  }));
+  const captured = captureCalendarYears(live,live,messages,{history:true});
+  assert.equal(captured.yearTables[0].gregorian,true);
+  assert.equal(shiftTime(read('王国历1900年2月28日',captured),1).date,'王国历1900年3月1日');
+  const explicit = readAxisCalendar({}, {hostChatId:'host',api:{getAxisCalendar:()=>({
+    ...state,calendar:{...descriptor,kind:'custom'},gregorian:false,
+  })}});
+  assert.equal(shiftTime(read('王国历2025年2月28日',explicit),1).date,'王国历2025年2月29日');
+});
+
+test('构画 #22 自定义五位数年份和零年从数字、月名与楼层锚点读回', () => {
+  const descriptor = {kind:'custom', title:'王国历', months:[{name:'火月',days:28},{name:'霜月',days:30}]};
+  const custom = readAxisCalendar(axis(descriptor.months,descriptor.title));
+  const gregorian = readAxisCalendar({}, {hostChatId:'host', api:{getAxisCalendar:()=>({chatId:'host',calendar:defaultAxisDescriptor,source:'default'})}});
+  const values = ['12345-02-15','王国历12345年霜月15日'];
+  for (const date of values) {
+    assert.equal(read(date,custom).date,'王国历12345年霜月15日');
+    assert.equal(parseClockFields(`date=${date} | weekday=未知 | time=08:00`,custom).complete,true);
+  }
+  assert.equal(shiftTime(read(values[0],custom),1).date,'王国历12345年霜月16日');
+  for (const date of ['12345-02-15','12345年2月15日','公元12345年2月15日']) {
+    assert.equal(read(date,gregorian).date,null);
+    assert.equal(parseClockFields(`date=${date} | weekday=未知 | time=08:00`,gregorian).complete,false);
+  }
+  const messages = [0,12345].map(year=>({
+    is_user:false,mes:'当日记事。',extra:{gouhua_snapshot:{v:2,calendar:descriptor,anchor:{year,month:2,day:15}}},
+  }));
+  assert.equal(captureCalendarYears(custom,custom,messages.slice(0,1)).activeYear,0);
+  const saved = captureCalendarYears(custom,custom,messages,{history:true});
+  assert.equal(saved.activeYear,12345);
+  assert.equal(saved.yearTables[0].year,0);
+  assert.equal(read('王国历0年霜月15日',saved).year,0);
 });
 
 test('轴接口不可用或聊天不符时不绕过接口，旧版本只读匹配的记录', () => {

@@ -1,4 +1,4 @@
-import { axisDateParts, calendarDateText, calendarMonthDays, cnNumber, CN_NUMBER } from './v3/calendar-rules.js';
+import { axisDateParts, calendarDateText, calendarForYear, calendarMonthDays, validCalendarYear, cnNumber, CN_NUMBER } from './v3/calendar-rules.js';
 
 export const MYKNOTS_STORY_CLOCK_KEY = 'myknots_story_clock';
 export const STORY_CLOCK_DEPTH = 0;
@@ -92,7 +92,7 @@ export function parseClockFields(raw, calendar = null) {
       : gregorianYear ? new Date(Date.UTC(Number(gregorianYear), month, 0)).getUTCDate() : 31
     : 0;
   const dateValid = Boolean(date) && !/^(?:未知|未明确|未明|不详)$/u.test(date) && (!(numericDate || Array.isArray(dateParts)) || month >= 1 && day >= 1 && day <= maxDay)
-    && (!Array.isArray(dateParts) || dateParts[1] === null || Number.isSafeInteger(dateParts[1]) && dateParts[1] >= (calendar && !calendar.axis ? 1 : 0));
+    && (!Array.isArray(dateParts) || dateParts[1] === null || validCalendarYear(dateParts[1], calendarForYear(calendar,dateParts[1])));
   return Object.freeze({ raw: value, date: dateValid ? date : null, weekday: weekdayValid ? weekday : null, time: timeValid ? time : null, complete: Boolean(dateValid && (weekdayValid || weekdayUnknown) && timeValid) });
 }
 
