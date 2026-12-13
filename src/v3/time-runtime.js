@@ -3,7 +3,7 @@ import { stableJson } from '../memory-transfer-json.js';
 import { createActivitySignal } from '../plugin-activity.js';
 import { withBaseProcessingPrompt } from '../internal-processing-prompt.js';
 import { estimateRecallTokens } from './recall-selector.js';
-import { TIME_HEAD_ID, TIME_INPUT_TOKENS, prepareTimeBatch, serializeTimeRequest, estimateTimeRequestTokens, compileTimeResponse, compileTimeEdits, compileTimeCreate, evaluateTimeBatches, replayTimeBatches, sanitizeTimeBatchForDeletion, sanitizeTimeHeadForDeletion, projectTime, effectiveTime, timeRecallProjection, timeFingerprint, validTimeProjection, normalizeTimeKeywords, timeBodyReads, timeItemFailures, linkedTimeFollowing, manualTimeEdits, storyTimes } from './time-engine.js';
+import { TIME_HEAD_ID, TIME_INPUT_TOKENS, prepareTimeBatch, serializeTimeRequest, estimateTimeRequestTokens, compileTimeResponse, compileTimeEdits, compileTimeCreate, evaluateTimeBatches, replayTimeBatches, sanitizeTimeBatchForDeletion, sanitizeTimeHeadForDeletion, projectTime, effectiveTime, sameTimeValue, timeRecallProjection, timeFingerprint, validTimeProjection, normalizeTimeKeywords, timeBodyReads, timeItemFailures, linkedTimeFollowing, manualTimeEdits, storyTimes } from './time-engine.js';
 import { projectRecallSource } from './recall-source.js';
 import { sanitizeTaskMetadata } from './safe-metadata.js';
 import { publicErrorMessage } from '../public-error.js';
@@ -346,7 +346,7 @@ export function createTimeRuntime({ store, foundationStore, hostAdapter, session
     const currentTime = stableCurrentTime(source);
     clockContentChanged = hasClockContentChanges(batches, source);
     const reviewBatch = batches.findLast(batch => batch.currentReview);
-    const reviewCurrent = reviewBatch && JSON.stringify(reviewBatch.currentTime) === JSON.stringify(currentTime);
+    const reviewCurrent = reviewBatch && sameTimeValue(reviewBatch.currentTime,currentTime);
     const selectedIds = new Set(reviewBatch?.currentReview?.selectedItemIds ?? []);
     const answeredIds = new Set(reviewBatch?.changes?.map(item => item.id) ?? []);
     const failures = timeItemFailures(batches, source);
@@ -368,7 +368,7 @@ export function createTimeRuntime({ store, foundationStore, hostAdapter, session
         ...(keywords ? { keywords } : {}),
         projection: projectionIsCurrent ? item.projection.text : null,
         projectionTime: projectionIsCurrent ? effectiveTime(item.projection.applicableTime) : null,
-        assessmentReason: item.reviewAssessment?.observationKey === item.observationKey && JSON.stringify(item.reviewAssessment.applicableTime) === JSON.stringify(currentTime) ? item.reviewAssessment.reason : null,
+        assessmentReason: item.reviewAssessment?.observationKey === item.observationKey && sameTimeValue(item.reviewAssessment.applicableTime,currentTime) ? item.reviewAssessment.reason : null,
         failureReason: item.status !== 'cancelled' ? failures.get(item.id) ?? null : null,
         reviewStatus: reviewCurrent && item.status === 'active' ? !selectedIds.has(item.id) ? 'omitted' : !answeredIds.has(item.id) ? 'unanswered' : null : null,
       };

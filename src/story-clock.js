@@ -10,7 +10,7 @@ export const DEFAULT_MYKNOTS_STORY_CLOCK_PROMPT = [
   '格式示例（仅示意字段结构，不构成剧情事实；请替换为本楼实际内容）：',
   '  已知故事年份：<!-- QQJ-start | date=大陆历1686年10月4日 | weekday=周二 | time=15:30 -->正文<!-- QQJ-end | date=大陆历1686年10月4日 | weekday=周二 | time=16:00 -->',
   'start 与 end 都必须同时填写 date、weekday、time；date 包含符合世界观的年份、月份与日。已有故事日期、人工修订及世界书明确设定优先；缺失项依次参考上一楼时间戳、已发生正文、角色卡与世界书，资料仍不足时合理建立符合世界观的起始纪年与日期。建立后持续沿用同一时间锚，通常以上一楼 end 为参考按实际剧情经过推进；跨日、跨年与倒叙按本楼对应时点记录，不每楼重新设年或重置日期。不用系统或服务器现实日期填补故事日期。',
-  '采用星期制度的世界，weekday 使用周一至周日，已有故事星期优先沿用。采用公历且年月日完整、无既有故事星期依据时按该日期确定星期；架空历法若采用星期制度，沿已知星期锚按经过天数连续推进，缺少锚时可合理建立初始星期并持续承接。世界观不采用或不适用星期制度时写“未知”，不硬套现代周末。',
+  '内置历法每年 365 天，二月 28 天。有星期制度时沿既有故事星期推进，缺少参考可合理建立初始星期。世界观不采用星期时写“未知”。',
   '世界书中的日期和时间要求仍须完整执行，QQJ 不替代、不合并、不改写它们。',
   '本楼仅按本提示指定的 QQJ 格式输出一套 start/end；历史楼出现 SDC、myknots 等同类标记时，不因此重复追加。世界书自身的独立输出要求仍须完整执行。',
   'start 与 end 分别记录本楼开始与结束时的故事时间；本楼已有明确时间事实时按该时点填写。除这两个注释外，不要在正文中讨论 QQJ。',
@@ -84,6 +84,7 @@ export function parseClockFields(raw, calendar = null) {
   const numericDate = normalizedDate.match(/(?:^|\D)(\d{1,2})月(\d{1,2})(?:日|号|號)?(?:\D|$)/u)
     ?? normalizedDate.match(/(?:^|\D)\d{1,4}[-/.](\d{1,2})[-/.](\d{1,2})(?:\D|$)/u);
   const month = Array.isArray(dateParts) ? dateParts[2] : Number(numericDate?.[1]), day = Array.isArray(dateParts) ? dateParts[3] : Number(numericDate?.[2]);
+  // 未选历法时沿用日期原文的取材口径，剧情日序由时间计算处理。
   const gregorianYear = /^(\d{4})[-/.]\d{1,2}[-/.]\d{1,2}$/u.exec(normalizedDate)?.[1]
     ?? /^(\d{4})年\d{1,2}月\d{1,2}(?:日|号|號)?$/u.exec(normalizedDate)?.[1];
   const monthDays = calendar && calendarMonthDays(calendar,Array.isArray(dateParts) ? dateParts[1] : null);

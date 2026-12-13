@@ -2371,6 +2371,17 @@ test('关联图不可用不阻断普通停止项删除，也不授权删除activ
 const calendarForAxisTest = days => ({prefix:'星夜纪', months:7, axis:['无月','虹月','微月','焰月','祭月','朔月','芒月'].map((name,i)=>({name,days:i===5?days:50}))});
 const calendarStamp = date => '<!-- SDC-start | date=' + date + ' | weekday=未知 | time=08:00 -->阿岚约好见面。<!-- SDC-end | date=' + date + ' | weekday=未知 | time=09:00 -->';
 
+test('旧楼二月二十九的来源键与钟点可读回，内置历法不换成另一日期', async () => {
+  const h = await harness({count:1});
+  h.chat[0].mes = raw(0).replaceAll('2026-05-01','2024-02-29');
+  await h.seal();
+  const {bodyFloors:[floor]} = await h.body();
+  assert.equal(floor.timeSourceFingerprint,await timeFingerprint(['2024-02-29','09:00',null]));
+  assert.equal(floor.observationTime.raw,'2024-02-29 09:00');
+  assert.equal(floor.observationTime.clock,'09:00');
+  assert.equal(floor.observationTime.date,null);
+});
+
 test('推演、历史补查与当前复核共享单份紧凑月表，20楼不因15年历史拆包',async()=>{
   const days = [31,28,31,30,31,30,31,31,30,31,30,31];
   const axis = days.map((days,i)=>({name:`天${'一二三四五六七八九甲乙丙'[i]}月`,days}));

@@ -200,7 +200,7 @@ test('十二月制不套现实闰年，按手填月长校验时间戳、年度�
     assert.equal(parseClockFields('date='+y+'-02-29 | weekday=未知 | time=18:00',custom).complete,feb===29);
     const request=createTimeBodyRequest({root:{chatId:'test'}},[],{observationTime:last});
     assert.equal(request.calendarRule.monthDays[1],feb);
-    assert.equal(request.calendarRule.leapYears,false);
+    assert.equal(Object.hasOwn(request.calendarRule,'leapYears'),false);
     const anniversary=projectAnnualSettings([{sourceKey:'b',items:[{originalDate:'2月29日',label:'生日',category:'birthday'}]}],last).items[0];
     assert.equal(anniversary.distance,feb===29?0:null);
   }
@@ -337,7 +337,7 @@ test('QQJ 和 SDC 的月名和数字时间戳同日，千事、近期事项与�
   assert.equal(graph.segments[0].groups[2].period, '星夜纪7年芒月');
   const request = createTimeBodyRequest(reachable, [], { observationTime: read('7年朔月50日') });
   assert.deepEqual(request.calendarRule.monthDays, [50,50,50,50,50,50,50]);
-  assert.equal(request.calendarRule.leapYears,false);
+  assert.equal(Object.hasOwn(request.calendarRule,'leapYears'),false);
   const records = [{sourceKey:'a',items:[{originalDate:'芒月1日',label:'生日',category:'birthday'}]}];
   assert.equal(projectAnnualSettings(records, read('7年朔月50日')).items[0].distance,1);
 });
@@ -397,29 +397,28 @@ test('跟随轴直接取生效历法，未单独保存月表时读取同一聊�
   assert.equal(saved.activeYear,2);
   assert.equal(saved.yearTables[0].prefix,'海晏');
   assert.equal(read('海晏1年2月29日',saved).date,null);
-  assert.equal(saved.yearTables[0].gregorian,true);
+  assert.equal(saved.yearTables[0].axis[1].days,28);
   assert.equal(Object.hasOwn(metadata['sp-store'].data,'caldesc-user'),false);
 });
 
-test('构画内建公历的平闰、世纪年、手填年和历史快照使用同一日期规则', () => {
+test('构画内置和旧楼月表一律二月28天，手填年份按实际月长', () => {
   const state = {chatId:'host', calendar:defaultAxisDescriptor, source:'default'};
   const live = readAxisCalendar({}, {hostChatId:'host', api:{getAxisCalendar:()=>state}});
   const annual = [{sourceKey:'annual',subjectName:'甲',items:[{category:'birthday',label:'生日',originalDate:'每年2月29日'}]}];
-  for (const [year, leap] of [[0,true],[1900,false],[2000,true],[2024,true],[2025,false],[2100,false]]) {
+  for (const year of [0,1900,2000,2024,2025,2100]) {
     const before = read(`${year}年2月28日`,live), after = read(`${year}年3月1日`,live);
     const leapDate = `${year}年2月29日`;
-    assert.equal(shiftTime(before,1).date,leap ? leapDate : after.date);
-    assert.equal(timeDistance(before,after),leap ? 2 : 1);
-    assert.equal(shiftTime(after,-1).date,leap ? leapDate : before.date);
-    assert.equal(parseClockFields(`date=${leapDate} | weekday=未知 | time=08:00`,live).complete,leap);
-    assert.equal(projectAnnualSettings(annual,before).items[0].status,leap ? '临近（1天后）' : '本年没有该日期');
+    assert.equal(shiftTime(before,1).date,after.date);
+    assert.equal(timeDistance(before,after),1);
+    assert.equal(shiftTime(after,-1).date,before.date);
+    assert.equal(parseClockFields(`date=${leapDate} | weekday=未知 | time=08:00`,live).complete,false);
+    assert.equal(projectAnnualSettings(annual,before).items[0].status,'本年没有该日期');
   }
   assert.equal(shiftTime(read('1999年12月31日',live),1).date,'2000年1月1日');
-  assert.equal(shiftTime(read('9999年12月31日',live),1).date,null);
-  assert.equal(timeDistance(read('2月28日',live),read('3月1日',live)),null);
-  assert.equal(shiftTime(read('2月28日',live),1).date,null);
+  assert.equal(timeDistance(read('2月28日',live),read('3月1日',live)),1);
+  assert.equal(shiftTime(read('2月28日',live),1).date,'3月1日（年份未明）');
   assert.equal(projectAnnualSettings(annual,read('2月28日',live)).items[0].distance,null);
-  assert.equal(projectAnnualSettings(annual,read('2月29日',live)).items[0].distance,0);
+  assert.equal(read('2月29日',live).raw,'2月29日');
   const manual = {year:2025, prefix:'', manual:true, axis:live.axis.map((month,i)=>i===1 ? {...month,days:30} : month)};
   const saved = normalizeStoryCalendar({...live,yearTables:[manual]});
   assert.equal(shiftTime(read('2025年2月28日',saved),2).date,'2025年2月30日');
@@ -428,30 +427,31 @@ test('构画内建公历的平闰、世纪年、手填年和历史快照使用�
     is_user:false,mes:'当日记事。',extra:{gouhua_snapshot:{v:2,calendar:defaultAxisDescriptor,anchor:{year,month:2,day:28}}},
   }));
   const captured = captureCalendarYears(saved,live,messages,{history:true});
-  assert.deepEqual(captured.yearTables.map(table=>[table.year,table.gregorian ?? false]),[[1900,true],[2000,true],[2025,false]]);
+  assert.deepEqual(captured.yearTables.map(table=>[table.year,table.axis[1].days]),[[1900,28],[2000,28],[2025,30]]);
   assert.equal(captured.yearTables[2].manual,true);
   assert.equal(shiftTime(read('1900年2月28日',captured),1).date,'1900年3月1日');
-  assert.equal(shiftTime(read('2000年2月28日',captured),1).date,'2000年2月29日');
+  assert.equal(shiftTime(read('2000年2月28日',captured),1).date,'2000年3月1日');
   assert.equal(shiftTime(read('2025年2月28日',captured),2).date,'2025年2月30日');
-  const explicit = readAxisCalendar({}, {hostChatId:'host', api:{getAxisCalendar:()=>({...state,source:'saved'})}});
-  assert.equal(shiftTime(read('2025年2月28日',explicit),1).date,'2025年2月29日','同形的明确保存月表仍使用保存天数');
+  const previousSaved = normalizeStoryCalendar({...live,gregorian:true,axis:defaultAxisDescriptor.months});
+  assert.equal(previousSaved.axis[1].days,28);
+  assert.equal(Object.hasOwn(previousSaved,'gregorian'),false);
 });
 
-test('构画保存公历的标题或显示风格后，千千结按公开规则和旧楼月表区分平闰', () => {
+test('跟随保存过标题的构画内置表仍是365天，明确的自定义同形表可用29日', () => {
   const descriptor = {...defaultAxisDescriptor, title:'王国历', displayStyle:'classical'};
-  const state = {chatId:'host',calendar:descriptor,anchor:{year:2025,month:2,day:28},source:'saved',gregorian:true};
+  const state = {chatId:'host',calendar:descriptor,anchor:{year:2025,month:2,day:28},source:'saved'};
   const live = readAxisCalendar({}, {hostChatId:'host',api:{getAxisCalendar:()=>state}});
   assert.equal(live.prefix,'王国历');
   assert.equal(shiftTime(read('王国历2025年2月28日',live),1).date,'王国历2025年3月1日');
-  assert.equal(shiftTime(read('王国历2000年2月28日',live),1).date,'王国历2000年2月29日');
+  assert.equal(shiftTime(read('王国历2000年2月28日',live),1).date,'王国历2000年3月1日');
   const messages = [1900, 2025].map(year => ({
     is_user:false, mes:'当天记事。', extra:{gouhua_snapshot:{v:2,calendar:descriptor,anchor:{year,month:2,day:28}}},
   }));
   const captured = captureCalendarYears(live,live,messages,{history:true});
-  assert.equal(captured.yearTables[0].gregorian,true);
+  assert.equal(captured.yearTables[0].axis[1].days,28);
   assert.equal(shiftTime(read('王国历1900年2月28日',captured),1).date,'王国历1900年3月1日');
   const explicit = readAxisCalendar({}, {hostChatId:'host',api:{getAxisCalendar:()=>({
-    ...state,calendar:{...descriptor,kind:'custom'},gregorian:false,
+    ...state,calendar:{...descriptor,kind:'custom'},
   })}});
   assert.equal(shiftTime(read('王国历2025年2月28日',explicit),1).date,'王国历2025年2月29日');
 });
@@ -459,17 +459,12 @@ test('构画保存公历的标题或显示风格后，千千结按公开规则�
 test('构画 #22 自定义五位数年份和零年从数字、月名与楼层锚点读回', () => {
   const descriptor = {kind:'custom', title:'王国历', months:[{name:'火月',days:28},{name:'霜月',days:30}]};
   const custom = readAxisCalendar(axis(descriptor.months,descriptor.title));
-  const gregorian = readAxisCalendar({}, {hostChatId:'host', api:{getAxisCalendar:()=>({chatId:'host',calendar:defaultAxisDescriptor,source:'default'})}});
   const values = ['12345-02-15','王国历12345年霜月15日'];
   for (const date of values) {
     assert.equal(read(date,custom).date,'王国历12345年霜月15日');
     assert.equal(parseClockFields(`date=${date} | weekday=未知 | time=08:00`,custom).complete,true);
   }
   assert.equal(shiftTime(read(values[0],custom),1).date,'王国历12345年霜月16日');
-  for (const date of ['12345-02-15','12345年2月15日','公元12345年2月15日']) {
-    assert.equal(read(date,gregorian).date,null);
-    assert.equal(parseClockFields(`date=${date} | weekday=未知 | time=08:00`,gregorian).complete,false);
-  }
   const messages = [0,12345].map(year=>({
     is_user:false,mes:'当日记事。',extra:{gouhua_snapshot:{v:2,calendar:descriptor,anchor:{year,month:2,day:15}}},
   }));
@@ -506,6 +501,7 @@ test('轴接口不可用或聊天不符时不绕过接口，旧版本只读匹�
 test('轴从默认公历编辑并保存后，以实际月表为准，不按公历标记推算', () => {
   const fromAxis = descriptor => readAxisCalendar({ 'sp-store': { data: { 'caldesc-user': descriptor } } });
   const numeric = [31,29,31,30,31,30,31,31,30,31,30,31].map((days,i) => ({ name:(i+1)+'月', days }));
+  numeric[5].days = 33;
   const saved = { kind:'gregorian', id:'default-gregorian', title:'', era:'河历', months:numeric };
   const calendar = fromAxis(saved);
   assert.ok(calendar);

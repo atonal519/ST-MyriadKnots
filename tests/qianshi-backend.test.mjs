@@ -716,7 +716,7 @@ test('普通单楼倒叙判断保留旧的短年份解释', async () => {
   assert.equal(delta.events[0].matterId, candidate.matterId);
 });
 
-test('千事 opt-in 识别一至四位年份并拒绝非法日期，默认共享时间解析保持原样', () => {
+test('千事识别一至四位年份，二月二十九日保留原文且不归入日程', () => {
   const events = ['994年2月28日', '994-03-01', '099-02-28', '099-02-29', '2024-02-29', '2023-02-29', '994-02-30', '400-02-29']
     .map((storyTime, index) => ({ id: `date-${index}`, storyTime }));
   const timeline = projectQianshiTimeline({ events, relations: [] });
@@ -724,11 +724,11 @@ test('千事 opt-in 识别一至四位年份并拒绝非法日期，默认共享
   assert.equal(segmentFor('date-0'), 'dated');
   assert.equal(segmentFor('date-1'), 'dated');
   assert.equal(segmentFor('date-2'), 'dated');
-  assert.equal(segmentFor('date-4'), 'dated');
-  assert.equal(segmentFor('date-7'), 'dated', '400 年按普通年月日闰年规则接受二月二十九日');
-  assert.deepEqual(timeline.undatedEventIds, ['date-3', 'date-5', 'date-6'], '非法显式日期不会退化成无年同月日');
+  assert.deepEqual(timeline.undatedEventIds, ['date-3', 'date-4', 'date-5', 'date-6', 'date-7']);
+  assert.equal(events[4].storyTime, '2024-02-29');
+  assert.equal(events[7].storyTime, '400-02-29');
   assert.equal(projectTime('994年2月28日').year, null, '共享时间推演默认仍不把三位数字改判为年份');
-  assert.equal(projectTime('公历2024年2月29日').date, '2024-02-29', '具名公历和闰年合同不变');
+  assert.equal(projectTime('公历2024年2月29日').date, null);
 });
 
 test('已保存的季节历事件投影到日期组并保留事件原始时间', () => {

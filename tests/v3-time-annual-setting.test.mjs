@@ -151,7 +151,8 @@ test('年度提醒只看本年，月日可跨月，跨年不猜，旧特殊日�
   assert.match(projected.reminders[0].text, /本年没有该日期/u);
   assert.doesNotMatch(projected.reminders[0].text, /日期关系不明确/u);
   projected = projectAnnualSettings(leap, projectTime('2024-02-28'), []);
-  assert.equal(projected.items[0].nextDate, '2024-02-29');
+  assert.equal(projected.items[0].nextDate, null);
+  assert.equal(projected.items[0].status, '本年没有该日期');
   projected = projectAnnualSettings([{ ...records[0], items: [{ ...crossMonth[0].items[0], month: null, day: null }] }], projectTime('9月29日'), []);
   assert.equal(projected.items[0].distance, 3, '旧年份不明普通月日跨月可按同年区间计算');
   const duplicate = [{ type: 'deadline', subjectEntityId: PERSON, dueTime: projectTime('2026-09-20'), label: '生日提醒', observation: '生日将至' }];

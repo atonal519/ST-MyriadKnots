@@ -29,7 +29,7 @@ test('两种月制计算跨月/跨年，纪年前缀与原文保留，十二月�
   }
   assert.equal(timeDistance(date('启航2024年2月28日'), date('启航2024年3月1日')), 1);
   assert.equal(date('开元五年1月2日', { months: 12, prefix: '开元' }).year, 5);
-  assert.equal(timeDistance(projectTime('2024-02-28'), projectTime('2024-03-01')), 2, '未配置的既有公历行为保留');
+  assert.equal(timeDistance(projectTime('2024-02-28'), projectTime('2024-03-01')), 1, '未配置也按固定二月计算');
 });
 
 test('四月制每月30天，兼容省略日号和春夏秋冬；未确认纪年不套用规则', () => {

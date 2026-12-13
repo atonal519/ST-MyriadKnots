@@ -5,7 +5,7 @@ import { sha256 } from '../identity.js';
 import { buildEntityIdentityDirectory, deriveUserIdentityProjection, isIdentityDeleted, resolveIdentityEntityId } from './entity-identity.js';
 import { projectAnnualSettings } from './time-annual-setting.js';
 import { parseJsonOutput } from '../compact-api-client.js';
-import { calendarDateText, calendarForYear, knownMonthSpan, calendarKey, calendarMonthDays, fixedCalendarDate, normalizeStoryCalendar, shiftCalendarDate, validCalendarYear,
+import { BUILTIN_CALENDAR, TWELVE_MONTHS, calendarDateText, calendarForYear, knownMonthSpan, calendarKey, calendarMonthDays, fixedCalendarDate, normalizeStoryCalendar, shiftCalendarDate,
   axisDateParts, axisMonthShortName, axisPrefix, cnNumber, CN_DIGITS, CN_NUMBER } from './calendar-rules.js';
 
 export const TIME_HEAD_ID = 'v3-time-head';
@@ -13,11 +13,9 @@ const MAINLINE_TIME_PROMPT_MIN_VERSION = 33;
 export const TIME_INPUT_TOKENS = 60000;
 export const TIME_BODY_AUXILIARY_TOKENS = 1000;
 const DAY = 86400000;
-const GREGORIAN_MONTH_DAYS = Object.freeze([31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]);
 
-function yearlessGregorianOrdinal(value) {
-  if (value?.year !== null || !Number.isInteger(value?.month) || !Number.isInteger(value?.monthDay)) return null;
-  return GREGORIAN_MONTH_DAYS.slice(0, value.month - 1).reduce((sum, days) => sum + days, 0) + value.monthDay;
+function yearlessBuiltinOrdinal(value) {
+  return value?.year === null ? builtinDate(value)?.calendarOrdinal ?? null : null;
 }
 
 export function timeDistance(from, to) {
@@ -46,13 +44,10 @@ export function timeDistance(from, to) {
     return null;
   }
   if (Number.isInteger(from?.day) && Number.isInteger(to?.day)) return to.day - from.day;
-  const fromOrdinal = yearlessGregorianOrdinal(from), toOrdinal = yearlessGregorianOrdinal(to);
+  const fromOrdinal = yearlessBuiltinOrdinal(from), toOrdinal = yearlessBuiltinOrdinal(to);
   if (fromOrdinal !== null && toOrdinal !== null) {
     if (from.month === to.month) return to.monthDay - from.monthDay;
     if (from.month === 12 && to.month === 1 || from.month === 1 && to.month === 12) return null;
-    // Legacy reads without a confirmed calendar keep yearless February crossings unknown.
-    // The configured calendar branch above uses its fixed February length instead.
-    if ((from.month <= 2 && to.month >= 3) || (to.month <= 2 && from.month >= 3)) return null;
     return toOrdinal - fromOrdinal;
   }
   return null;
@@ -97,7 +92,7 @@ export function projectTimeSource(value, anchor = null) {
   const match = raw.match(/(?:^|[T\s，])([01]?\d|2[0-3]):([0-5]\d)(?:[:：]\d{2})?(?:Z)?(?:$|[\s，])/u);
   const clock = match ? { match: match[0], minute: Number(match[1]) * 60 + Number(match[2]), clock: `${match[1].padStart(2, '0')}:${match[2]}` } : null;
   const dateText = clock ? raw.replace(clock.match, ' ').trim() : raw;
-  const date = !dateText && clock && anchor?.date ? { ...anchor } : projectDateSource(dateText, anchor);
+  const date = !dateText && clock && anchor?.date ? { ...anchor } : projectDateSource(dateText, anchor,{legacySource:true});
   return { ...date, raw: raw || date.raw, minute: clock?.minute ?? null, clock: clock?.clock ?? null };
 }
 const PERIOD_TEXT = `(?:(?![0-9${CN_DIGITS}十拾百佰千仟廿卄卅卌初月日号號])\\p{L}){1,12}?`;
@@ -145,7 +140,6 @@ export function formatStoryTimeFields(fields = {}, calendar = null, previous = n
   const monthInput = completeStoryMonth(fields,calendar);
   let month = monthInput.replace(/月$/u, '').replace(/^閏/u, '闰'), monthSuffix = '';
   const table = calendarForYear(calendar,year ? Number(year) : null);
-  if (year && table?.gregorian && !validCalendarYear(Number(year),table)) throw new Error('公历年份请填写 0 至 9999。');
   const axisIndex = table?.axis?.findIndex(item => item.name === monthInput) ?? -1;
   if (axisIndex >= 0) month = monthInput;
   else if (month) {
@@ -224,9 +218,15 @@ export function effectiveTime(value, calendar = value?.calendar) {
     const parsed = projectTime(input, null, { calendar });
     return { ...parsed, raw: value.raw || input, minute: value.minute === undefined ? parsed.minute : value.minute, clock: value.clock === undefined ? parsed.clock : value.clock };
   }
+  // 已存的无历法日序曾使用 UTC。用保存的日期重取计算值，原对象与来源键保持原样。
+  if (Number.isInteger(value?.day) && value.date) {
+    const { date, day, year, month, monthDay } = projectDateSource(value.date,null,{allowShortGregorianYear:true});
+    if (date && day === value.day && year === value.year && month === value.month && monthDay === value.monthDay) return value;
+    return date ? {...value, day, year, month, monthDay} : {...value, day:null};
+  }
   return value && !value.date && value.raw ? { ...value, ...projectTime(value.raw) } : value;
 }
-export function projectTime(value, anchor = null, { allowShortGregorianYear = false, calendar = anchor?.calendar ?? null, includeMonthName = false } = {}) {
+export function projectTime(value, anchor = null, { allowShortGregorianYear = false, calendar = anchor?.calendar ?? null, includeMonthName = false, legacySource = false } = {}) {
   const raw = text(value, 500), normalized = normalizeDateDigits(raw);
   anchor = effectiveTime(anchor);
   const approximateParentheticals = [];
@@ -252,12 +252,12 @@ export function projectTime(value, anchor = null, { allowShortGregorianYear = fa
   const dateText = clock ? clockSource.replace(clock.match, ' ').trim().replace(/[T，]$/u, '').trim() : dateAndClock;
   if (approximateDateAnnotation || APPROXIMATE_DATE_PREFIX.test(dateText)
     || /(?:左右|上下|前后|前後|大约|大約|大概|约莫|约|約)\s*$/u.test(dateText)) return unknownProjectedTime(raw);
-  const date = !dateText && clock && anchor?.date ? { ...anchor } : flexibleDate(dateText, anchor, { allowShortGregorianYear, calendar, includeMonthName });
+  const date = !dateText && clock && anchor?.date ? { ...anchor } : flexibleDate(dateText, anchor, { allowShortGregorianYear, calendar, includeMonthName, legacySource });
   if (approximateTail && !approximateClock && !clock && date.date) return unknownProjectedTime(raw);
   const dateConflict = date.date && annotations.some(annotation => {
     const note = normalizeDateDigits(annotation);
     const noteClock = parseClock(note);
-    const noteDate = flexibleDate(noteClock ? note.replace(noteClock.match, ' ').trim() : note, anchor, { allowShortGregorianYear, calendar });
+    const noteDate = flexibleDate(noteClock ? note.replace(noteClock.match, ' ').trim() : note, anchor, { allowShortGregorianYear, calendar, legacySource });
     return Boolean(noteDate.date) && noteDate.date !== date.date;
   });
   if (dateConflict) return { ...unknownProjectedTime(raw), minute: approximateClock ? null : clock?.minute ?? null,
@@ -342,7 +342,7 @@ function flexibleDate(raw, anchor, options = {}) {
     && !STANDARD_DATE_PREFIXES.includes(namedMonthOnly[1])) {
     const [, era, monthText, dayText] = namedMonthOnly;
     const month = Number(monthText), monthDay = Number(dayText);
-    if (month >= 1 && month <= 12 && monthDay >= 1 && monthDay <= [31,29,31,30,31,30,31,31,30,31,30,31][month - 1]) {
+    if (month >= 1 && month <= 12 && monthDay >= 1 && monthDay <= (month === 2 ? 29 : TWELVE_MONTHS[month - 1])) {
       const monthName = `${month}月`;
       return { raw, date: `${monthName}${monthDay}日（年份未明）`, day: null, year: null, month, monthDay,
         yearIdentityKnown: false, monthIdentity: JSON.stringify([era, null, monthName]) };
@@ -419,7 +419,7 @@ function flexibleDate(raw, anchor, options = {}) {
   const namedNumericPrefix = dateText.match(/^([\p{L}]+)[^\p{L}\d]*\d/u);
   if (namedNumericPrefix && !STANDARD_DATE_PREFIXES.includes(namedNumericPrefix[1])) return unknown();
   if (/[闰閏]/u.test(dateText) || yearPrefix?.[1] && !STANDARD_DATE_PREFIXES.includes(yearPrefix[1])) return unknown();
-  // 故事历法的序号不是 Unix 日期。无法匹配的相对词不能借系统日期换算。
+  // 无法匹配所选故事历法的相对表达保留原文。
   return { ...projectDateSource(normalized, anchor?.calendar ? null : anchor, options), raw: raw || '时间未知' };
 }
 // 边界只在读时派生，不能附到会再次保存的时间对象上。
@@ -444,7 +444,7 @@ export function timeHours(from, to) {
   const range = timeHoursRange(from, to);
   return range && range.min === range.max ? range.min : null;
 }
-const sameTimeValue = (from, to) => JSON.stringify(effectiveTime(from)) === JSON.stringify(effectiveTime(to));
+export const sameTimeValue = (from, to) => JSON.stringify(effectiveTime(from)) === JSON.stringify(effectiveTime(to));
 function timeIsNotEarlier(from, to, sameObservation = false) {
   if (sameObservation && sameTimeValue(from, to)) return true;
   const range = timeHoursRange(from, to);
@@ -463,32 +463,51 @@ export function shiftTime(time, days) {
     const shifted = shiftCalendarDate(time, days);
     return shifted ? { ...shifted, raw: days < 0 ? `${-days}天前` : `${days}天后`, minute: time.minute, clock: time.clock } : unknownProjectedTime(`${days}天后`);
   }
-  if (Number.isInteger(time?.day)) return projectTime(`${new Date((time.day + days) * DAY).toISOString().slice(0, 10)}${time.clock ? ` ${time.clock}` : ''}`);
-  return projectTime(`${days}天后${time?.clock ? ` ${time.clock}` : ''}`, time);
+  const shifted = shiftCalendarDate(builtinDate(time),days);
+  if (shifted) {
+    const date = builtinDateProjection('',shifted);
+    return {...date, raw:time.clock ? `${date.date} ${time.clock}` : date.date, minute:time.minute, clock:time.clock};
+  }
+  const offset = days < 0 ? `${-days}天前` : `${days}天后`;
+  return projectTime(`${offset}${time?.clock ? ` ${time.clock}` : ''}`, time);
 }
 export function nextCycleTime(item) {
   // An unconfirmed expected cycle is still due; no automatic rollover claims it happened.
   return item.dueTime;
 }
-function projectDateSource(value, anchor = null, { allowShortGregorianYear = false } = {}) {
+function builtinDate(value) {
+  if (!value || value.monthIdentity) return null;
+  return fixedCalendarDate(value.year ?? null,value.month,value.monthDay,BUILTIN_CALENDAR);
+}
+
+function builtinDateProjection(raw, {year,month,monthDay,day}) {
+  const date = year == null ? `${month}月${monthDay}日（年份未明）`
+    : [String(year).padStart(4,'0'),String(month).padStart(2,'0'),String(monthDay).padStart(2,'0')].join('-');
+  return {raw,date,day,year,month,monthDay};
+}
+
+function projectDateSource(value, anchor = null, { allowShortGregorianYear = false, legacySource = false } = {}) {
   const raw = text(value, 500);
   const yearWidth = allowShortGregorianYear ? '{1,4}' : '{4}';
   const match = raw.match(new RegExp(`(?:^|[^\\d])(\\d${yearWidth})[-/年](\\d{1,2})[-/月](\\d{1,2})(?:日)?(?:[^\\d]|$)`, 'u'));
-  if (match) {
-    const [year, month, day] = match.slice(1).map(Number);
-    const date = new Date(0);
-    date.setUTCHours(0, 0, 0, 0);
-    date.setUTCFullYear(year, month - 1, day);
-    const stamp = date.getTime();
-    if (year >= (allowShortGregorianYear ? 1 : 1000) && year <= 9999 && date.getUTCFullYear() === year && date.getUTCMonth() === month - 1 && date.getUTCDate() === day) {
-      return { raw, date: date.toISOString().slice(0, 10), day: stamp / DAY, year, month, monthDay: day };
+  if (match && Number(match[1]) >= (allowShortGregorianYear ? 1 : 1000)) {
+    const [year, month, monthDay] = match.slice(1).map(Number);
+    if (legacySource) {
+      const date = new Date(0);
+      date.setUTCFullYear(year, month - 1, monthDay);
+      if (date.getUTCFullYear() === year && date.getUTCMonth() === month - 1 && date.getUTCDate() === monthDay) {
+        return builtinDateProjection(raw,{day:date.getTime()/DAY,year,month,monthDay});
+      }
+    } else {
+      const date = builtinDate({year,month,monthDay});
+      if (date) return builtinDateProjection(raw,date);
     }
   }
   const monthOnly = !new RegExp(`\\d${yearWidth}(?:年|[-/])`, 'u').test(raw) && raw.match(/(?:^|[^\d])(\d{1,2})[月/.-](\d{1,2})(?:日|号)?(?:[^\d]|$)/u);
   if (monthOnly) {
     const month = Number(monthOnly[1]), monthDay = Number(monthOnly[2]);
-    if (month >= 1 && month <= 12 && monthDay >= 1 && monthDay <= [31,29,31,30,31,30,31,31,30,31,30,31][month - 1]) {
-      return { raw, date: `${month}月${monthDay}日（年份未明）`, day: null, year: null, month, monthDay };
+    if (monthDay >= 1 && monthDay <= (legacySource && month === 2 ? 29 : TWELVE_MONTHS[month - 1])) {
+      return builtinDateProjection(raw,{day:null,year:null,month,monthDay});
     }
   }
   let offset = null;
@@ -499,12 +518,15 @@ function projectDateSource(value, anchor = null, { allowShortGregorianYear = fal
   if (/^(后天|後天)$/u.test(raw)) offset = 2;
   const relative = raw.match(/^(\d{1,4})\s*(天|日|周|星期)(前|后|後)$/u);
   if (relative) offset = Number(relative[1]) * (['周', '星期'].includes(relative[2]) ? 7 : 1) * (relative[3] === '前' ? -1 : 1);
-  if (offset !== null && Number.isInteger(anchor?.day)) {
+  if (offset !== null && !legacySource) {
+    const shifted = shiftCalendarDate(builtinDate(anchor),offset);
+    if (shifted) return builtinDateProjection(raw,shifted);
+  } else if (offset !== null && Number.isInteger(anchor?.day)) {
     const day = anchor.day + offset;
     return { raw, date: new Date(day * DAY).toISOString().slice(0, 10), day };
   }
-  if (offset !== null && anchor?.year === null && anchor?.month && anchor.monthDay + offset >= 1
-    && anchor.monthDay + offset <= [31,28,31,30,31,30,31,31,30,31,30,31][anchor.month - 1]) {
+  if (legacySource && offset !== null && anchor?.year === null && anchor?.month && anchor.monthDay + offset >= 1
+    && anchor.monthDay + offset <= TWELVE_MONTHS[anchor.month - 1]) {
     const monthDay = anchor.monthDay + offset;
     return { raw, date: `${anchor.month}月${monthDay}日（年份未明）`, day: null, year: null, month: anchor.month, monthDay };
   }
@@ -851,7 +873,7 @@ export function validTimeProjection(item, currentTime) {
   if (calendarKey(item.projection?.applicableTime?.calendar) !== calendarKey(currentTime?.calendar)) return false;
   currentTime = effectiveTime(currentTime);
   const applicableTime = effectiveTime(item.projection?.applicableTime);
-  if (item.reviewAssessment?.reason && item.reviewAssessment.observationKey === item.observationKey && JSON.stringify(item.reviewAssessment.applicableTime) === JSON.stringify(currentTime)) return false;
+  if (item.reviewAssessment?.reason && item.reviewAssessment.observationKey === item.observationKey && sameTimeValue(item.reviewAssessment.applicableTime,currentTime)) return false;
   const range = timeHoursRange(applicableTime, currentTime);
   const sameSavedTime = sameTimeValue(applicableTime, currentTime);
   const clockValid = sameSavedTime || (range ? range.min >= 0 && range.max < 6 : timeIsNotEarlier(applicableTime, currentTime));
@@ -866,7 +888,7 @@ export function createTimeBodyRequest(reachable, fragments, cutoff) {
   const observations = fragments.map((fragment, index) => ({ ...fragment, observationTime: effectiveTime(fragment.observationTime), sourceKey: `S${index + 1}`,
     observationElapsedDays: timeDistance(fragment.observationTime, currentTime), observationElapsedHours: timeHours(fragment.observationTime, currentTime), ...hoursRangeField('observationElapsedHoursRange', fragment.observationTime, currentTime) }));
   return { chatId: reachable.root.chatId, currentTime,
-    ...(calendar ? { calendarRule: { ...calendar, monthDays: calendarMonthDays(calendar,currentTime.year), leapYears: Boolean(calendar.gregorian),
+    ...(calendar ? { calendarRule: { ...calendar, monthDays: calendarMonthDays(calendar,currentTime.year),
       ...(calendar.yearTables ? { monthDaysYear:currentTime.year, rule:'按日期所属年份查 yearTables，未单列的年份使用基础月表。monthDays 仅对应当前年份。' } : {}) } } : {}),
     cutoffFloorId: cutoff?.floorId ?? cutoff?.id ?? null, people: [], observations, trackedItems: [], context: [], currentStates: [] };
 }
@@ -891,7 +913,7 @@ function modelCalendarRule(calendar) {
     ...(table.axis ? {monthNames:table.axis.map(month=>month.name)} : {}),
     monthDays:table.days ?? calendarMonthDays({...table,yearTables:undefined},year),
   });
-  return {...monthTable(calendar), prefix:calendar.prefix, era:calendar.era, leapYears:Boolean(calendar.gregorian),
+  return {...monthTable(calendar), prefix:calendar.prefix, era:calendar.era,
     ...(calendar.yearTables?.length ? {yearTables:calendar.yearTables.map(table => ({
       year:table.year, ...monthTable(table,table.year), prefix:table.prefix, era:table.era,
     }))} : {})};
@@ -1023,7 +1045,7 @@ const TIME_QIANSHI_LINK_CONTRACT = `qianshiCandidates仅供deadline可选同一�
 
 const TIME_KEYWORDS_CONTRACT = `keywords为可选字符串数组，仅作界面分类标签；只概括事项类型与宽泛主题（如“持续状态”“疲惫”或“约定”“出行”），依据标题和描述中的明确内容。不得摘录具体动作、部位细节、当前地点、时间、人名或“未描写”，不得把推算结论当标签。最多4个、每个不超过16字，不凑数；没有合适标签时返回[]。`;
 const TIME_PREVIOUS_ESTIMATE_CONTRACT = `previousEstimate若存在，是上次模型在applicableTime给出的未确认估计，只作参考，不是新事实；不得直接照抄为结论。`;
-const TIME_CALENDAR_CONTRACT = `calendarRule是故事历法。按日期所属年份优先查yearTables，其他年份使用基础月表。monthNames与monthDays按月序对应；leapYears为true时，基础表的二月按剧情年份的公历平闰规则处理。年份未知时不拿现实日期补齐，间隔以程序提供的结果为准。`;
+const TIME_CALENDAR_CONTRACT = `内置历法每年365天，二月28天。若提供calendarRule，按日期所属年份优先查yearTables，其他年份使用基础月表；monthNames与monthDays按月序对应。间隔以程序提供的结果为准。`;
 
 export const TIME_CURRENT_REVIEW_PROMPT = `你是虚构故事的时间事项分析员。本次只对trackedItems中每个active事项进行截至currentTime的一次集中评估，不是正文提取任务，不受每批6项限制。除本次有效归并的从项外，对每个输入itemId恰好返回一次，不新增事项，不改原观察、发生时间、周期、期限或名称。除下述窄退出情形外不改状态。只分析身体状态、周期和约定期限，排除心理、关系、动机、行为规划与露骨内容，不作临床诊断或治疗建议。
 ${TIME_CALENDAR_CONTRACT}

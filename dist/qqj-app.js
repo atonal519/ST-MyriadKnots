@@ -12815,7 +12815,10 @@ var hd = Object.freeze([
 	31,
 	30,
 	31
-]), gd = Object.freeze(hd.map((e, t) => t === 1 ? 29 : e)), _d = Object.freeze([
+]), gd = Object.freeze({
+	months: 12,
+	prefix: ""
+}), _d = Object.freeze([
 	30,
 	30,
 	30,
@@ -12894,10 +12897,10 @@ function kd(e, t) {
 }
 function Ad(e, t, { namedMonth: n, numberMonthsByPosition: r = !1 } = {}) {
 	if (!t?.axis) return;
-	let i = kd(e, t), a = i ? e.slice(i.length).replace(/^[\s:：,，·]+/u, "") : !t.prefix && t.gregorian ? e.replace(/^(?:公元|公历|公曆|西历|西曆)[\s:：,，·]*/u, "") : e, o = a.match(/^(?:(\d+)[-/.])?(\d{1,2})[-/.](\d{1,2})$/u);
+	let i = kd(e, t), a = i ? e.slice(i.length).replace(/^[\s:：,，·]+/u, "") : t.prefix ? e : e.replace(/^(?:公元|公历|公曆|西历|西曆)[\s:：,，·]*/u, ""), o = a.match(/^(?:(\d+)[-/.])?(\d{1,2})[-/.](\d{1,2})$/u);
 	if (o) {
 		let e = o[1] ? Number(o[1]) : null, n = Ld(t, e);
-		return e !== null && (!Fd(e, n) || n.gregorian && o[1].length > 4) ? null : [
+		return e !== null && !Fd(e, n) ? null : [
 			n.prefix,
 			e,
 			Number(o[2]),
@@ -12945,23 +12948,22 @@ function jd(e) {
 	if (t.length > 24 || /[<>|｜\u0000-\u001f\u007f]/u.test(e.prefix) || !Array.isArray(e.axis) || e.axis.length !== e.months || e.months < 1 || e.months > 60) return null;
 	let n = [], r = /* @__PURE__ */ new Set(), i = 0;
 	for (let t of e.axis) {
-		let e = typeof t?.name == "string" ? t.name.normalize("NFKC").trim() : "";
-		if (!e || e.length > 12 || /[<>|｜\u0000-\u001f\u007f]/u.test(e) || r.has(e) || !Number.isInteger(t.days) || t.days < 1 || t.days > 60) return null;
-		r.add(e), i += t.days, n.push({
-			name: e,
-			days: t.days
+		let a = typeof t?.name == "string" ? t.name.normalize("NFKC").trim() : "";
+		if (!a || a.length > 12 || /[<>|｜\u0000-\u001f\u007f]/u.test(a) || r.has(a) || !Number.isInteger(t.days) || t.days < 1 || t.days > 60) return null;
+		r.add(a);
+		let o = e.gregorian === !0 && !e.manual && n.length === 1 && t.days === 29 ? 28 : t.days;
+		i += o, n.push({
+			name: a,
+			days: o
 		});
 	}
 	if (i > 2e3) return null;
 	let a = typeof e.era == "string" ? e.era.normalize("NFKC").trim() : "";
-	if (a.length > 24 || /[<>|｜\u0000-\u001f\u007f]/u.test(a)) return null;
-	let o = e.gregorian === !0 && n.length === gd.length && n.every((e, t) => e.name === `${t + 1}月` && e.days === gd[t]);
-	return {
+	return a.length > 24 || /[<>|｜\u0000-\u001f\u007f]/u.test(a) ? null : {
 		months: n.length,
 		prefix: t,
 		axis: n,
-		...a && a !== t ? { era: a } : {},
-		...o ? { gregorian: !0 } : {}
+		...a && a !== t ? { era: a } : {}
 	};
 }
 function Md(e, { api: t, hostChatId: n } = {}) {
@@ -12969,30 +12971,30 @@ function Md(e, { api: t, hostChatId: n } = {}) {
 	if (typeof t?.getAxisCalendar == "function") {
 		if (!n) return null;
 		let e = t.getAxisCalendar({ expectedChatId: n });
-		return e?.chatId === n ? Nd(e.calendar, e.anchor, {
-			source: e.source ?? "saved",
-			gregorian: e.gregorian
-		}) : null;
+		return e?.chatId === n ? Nd(e.calendar, e.anchor) : null;
 	}
 	let r = e["sp-store"]?.data, i = r?.["date-anchor-user"], a = n && i?.schemaVersion === 1 && i.state === "set" && i.chatId === n && (!i.anchor?.chatId || i.anchor.chatId === n) ? i.anchor : null;
 	return Nd(r?.["caldesc-user"], a);
 }
-function Nd(e, t, { source: n = "saved", gregorian: r } = {}) {
-	if (!Array.isArray(e?.months)) return null;
-	let i = n === "default" && e.id === "default-gregorian" && !e.title && !e.era, a = n === "snapshot" && typeof e.id == "string" && !!e.id && Number.isInteger(e.revision) && e.revision > 0 && e.weekdayCycle === 7 && ["numeric", "classical"].includes(e.displayStyle) && !e.absoluteCycle && e.epochYear == null && e.epochOrdinal == null && e.epochWeekday == null, o = e.kind === "gregorian" && (r ?? (i || a)) === !0, s = String(e.title ?? "").trim() || String(e.era ?? "").trim(), c = Id({
-		months: e.months.length,
-		prefix: s,
+function Nd(e, t) {
+	let n = e?.months;
+	if (!Array.isArray(n)) return null;
+	let r = e.kind !== "custom" && (e.kind === "gregorian" || e.id === "default-gregorian") && n.length === 12 && n.every((e, t) => e?.name === `${t + 1}月` && e.days === (t === 1 ? 29 : hd[t])) ? n.map((e, t) => ({
+		...e,
+		days: hd[t]
+	})) : n, i = String(e.title ?? "").trim() || String(e.era ?? "").trim(), a = Id({
+		months: r.length,
+		prefix: i,
 		era: e.era,
-		axis: e.months,
-		gregorian: o
+		axis: r
 	});
-	if (c && !c.prefix && typeof t?.eraLabel == "string") {
+	if (a && !a.prefix && typeof t?.eraLabel == "string") {
 		let e = t.eraLabel.normalize("NFKC").trim();
-		e.length <= 24 && !/[<>|｜\u0000-\u001f\u007f]/u.test(e) && Number.isInteger(t.month) && Number.isInteger(t.day) && t.day >= 1 && t.day <= c.axis[t.month - 1]?.days && (c.prefix = e);
+		e.length <= 24 && !/[<>|｜\u0000-\u001f\u007f]/u.test(e) && Number.isInteger(t.month) && Number.isInteger(t.day) && t.day >= 1 && t.day <= a.axis[t.month - 1]?.days && (a.prefix = e);
 	}
-	return c;
+	return a;
 }
-var Pd = (e) => e.reduce((e, t) => e + t, 0), Fd = (e, t) => Number.isSafeInteger(e) && e >= (t?.axis || !t ? 0 : 1) && (!t?.gregorian || e <= 9999);
+var Pd = (e) => e.reduce((e, t) => e + t, 0), Fd = (e, t) => Number.isSafeInteger(e) && e >= (t?.axis || !t ? 0 : 1);
 function Id(e) {
 	let t = jd(e);
 	if (!t || Object.hasOwn(e, "yearTables") && !Array.isArray(e.yearTables)) return null;
@@ -13059,38 +13061,35 @@ function Ld(e, t) {
 }
 var Rd = (e, t, n = null) => Ld(e, n)?.axis?.[t - 1]?.name ?? `${t}月`;
 function zd(e, t = null) {
-	return Bd(Ld(e, t), t);
+	return Bd(Ld(e, t));
 }
-function Bd(e, t) {
-	return e?.gregorian ? t == null || t % 4 == 0 && (t % 100 != 0 || t % 400 == 0) ? gd : hd : e?.axis ? e.axis.map((e) => e.days) : e?.days ? e.days : e?.months === 4 ? _d : hd;
+function Bd(e) {
+	return e?.axis ? e.axis.map((e) => e.days) : e?.days ? e.days : e?.months === 4 ? _d : hd;
 }
 function Vd(e) {
 	if (!e) return null;
 	let t = [e.months, e.prefix];
-	return e.axis && t.push(e.era, e.axis.map((e) => [e.name, e.days])), e.gregorian && t.push("gregorian"), e.yearTables?.length && t.push(e.yearTables), JSON.stringify(t);
+	return e.axis && t.push(e.era, e.axis.map((e) => [e.name, e.days])), e.yearTables?.length && t.push(e.yearTables), JSON.stringify(t);
 }
 function Hd(e, t, n) {
-	let r = t - 1, i = r * n;
-	e.gregorian && (i += Math.floor(r / 4) - Math.floor(r / 100) + Math.floor(r / 400));
-	for (let n of e.yearTables ?? []) {
-		if (n.year >= Math.max(t, 1)) break;
-		n.year === 0 && t > 0 || (i += (Pd(Bd(n, n.year)) - Pd(Bd(e, n.year))) * (t === 0 ? -1 : 1));
+	let r = (t - 1) * n;
+	for (let i of e.yearTables ?? []) {
+		if (i.year >= Math.max(t, 1)) break;
+		i.year === 0 && t > 0 || (r += (Pd(Bd(i)) - n) * (t === 0 ? -1 : 1));
 	}
-	return i;
+	return r;
 }
-function Ud(e, t, n, r = null, i = null) {
-	if (e.gregorian && n === 2 && i === 29 && (t !== n || r !== i)) return !1;
+function Ud(e, t, n) {
 	if (t === n) return !0;
-	let a = Math.min(t, n) - 1, o = Math.max(t, n) - 1;
-	if (e.gregorian && a <= 1 && o > 1) return !1;
+	let r = Math.min(t, n) - 1, i = Math.max(t, n) - 1;
 	if (!e.yearTables?.length) return !0;
-	let s = Pd(zd(e).slice(a, o));
-	return e.yearTables.every((t) => !(t.gregorian && a <= 1 && o > 1) && Pd(Bd(t, t.year).slice(a, o)) === s && (!t.axis || t.axis[a]?.name === e.axis[a]?.name && t.axis[o]?.name === e.axis[o]?.name));
+	let a = Pd(zd(e).slice(r, i));
+	return e.yearTables.every((t) => Pd(Bd(t).slice(r, i)) === a && (!t.axis || t.axis[r]?.name === e.axis[r]?.name && t.axis[i]?.name === e.axis[i]?.name));
 }
 function Wd(e, t, n, r) {
 	let i = Ld(r, e), a = zd(r, e);
 	if (!Number.isInteger(t) || t < 1 || t > a.length || !Number.isInteger(n) || n < 1 || n > a[t - 1] || e !== null && !Fd(e, i)) return null;
-	let o = Pd(a.slice(0, t - 1)) + n - 1, s = e === null ? null : Hd(r, e, r.gregorian ? 365 : Pd(Bd(r, null))) + o;
+	let o = Pd(a.slice(0, t - 1)) + n - 1, s = e === null ? null : Hd(r, e, Pd(Bd(r))) + o;
 	if (s !== null && !Number.isSafeInteger(s)) return null;
 	let c = i.axis && /\d$/u.test(i.prefix) ? " " : "";
 	return {
@@ -13105,10 +13104,10 @@ function Wd(e, t, n, r) {
 }
 function Gd(e, t) {
 	if (!e?.calendar || !Number.isInteger(e.calendarOrdinal) || !Number.isSafeInteger(t)) return null;
-	let n = e.calendar, r = n.gregorian && e.year !== null ? 365 : Pd(Bd(n, null)), i = e.calendarOrdinal + t, a = e.year;
+	let n = e.calendar, r = Pd(Bd(n)), i = e.calendarOrdinal + t, a = e.year;
 	if (a === null) {
 		if (i < 0 || i >= r) return null;
-	} else if (!n.gregorian && !n.yearTables?.length) a += Math.floor(i / r), i = (i % r + r) % r;
+	} else if (!n.yearTables?.length) a += Math.floor(i / r), i = (i % r + r) % r;
 	else {
 		let e = Hd(n, a, r) + i, t = +!n.axis;
 		if (!Number.isSafeInteger(e) || e < Hd(n, t, r)) return null;
@@ -13122,7 +13121,7 @@ function Gd(e, t) {
 	}
 	let o = zd(n, a), s = 1;
 	for (; i >= o[s - 1];) i -= o[s++ - 1];
-	return a === null && !Ud(n, e.month, s, e.monthDay, i + 1) ? null : Wd(a, s, i + 1, n);
+	return a === null && !Ud(n, e.month, s) ? null : Wd(a, s, i + 1, n);
 }
 //#endregion
 //#region src/v3/migration-prefix.js
@@ -19846,7 +19845,7 @@ function hg({ documentRef: e = globalThis.document, title: t, className: n = "",
 }
 //#endregion
 //#region src/ui/settings/calendar-settings.js
-var gg = (e, t, n) => Ld(e, t).gregorian && t == null ? "365 或 366" : n.reduce((e, t) => e + t, 0), _g = (e) => `${e.prefix || "构画历法"} · ${e.months} 个月 · 全年 ${gg(e, null, zd(e))} 日`, vg = (e) => e.axis.map((t, n) => t.name + " " + (e.gregorian && n === 1 ? "28 或 29" : t.days) + " 日").join(" · ");
+var gg = (e) => e.reduce((e, t) => e + t, 0), _g = (e) => `${e.prefix || "构画历法"} · ${e.months} 个月 · 全年 ${gg(zd(e))} 日`, vg = (e) => e.axis.map((e) => e.name + " " + e.days + " 日").join(" · ");
 function yg({ element: e, documentRef: t, open: n, onToggle: r, read: i, save: a, dialog: o, epoch: s }) {
 	let c = i(), { drawer: l, summary: u, body: d } = hg({
 		documentRef: t,
@@ -19970,12 +19969,12 @@ function yg({ element: e, documentRef: t, open: n, onToggle: r, read: i, save: a
 		let t = i({ includeAxis: !0 }), { chatId: n, calendar: r, axisCalendar: a } = t, o = !!r?.axis, s = !n || n !== c.chatId;
 		if (p.setValue(x(r)), p.setDisabled(s || w), h.value = r?.prefix ?? "", h.disabled = s || o || w, m.hidden = o, f.textContent = s ? "" : o ? a ? "跟随构画" : "构画副本" : (r?.months ?? 12) + " 个月", g.hidden = !o, g.replaceChildren(), o) {
 			let t = e("div", "qqj-calendar-summary"), n = r.activeYear, i = Ld(r, n), a = zd(r, n);
-			t.append(e("strong", "", (i.prefix || "构画历法") + (n == null ? "" : " " + n + " 年")), e("span", "", `${i.months} 个月，全年 ${gg(r, n, a)} 天`));
+			t.append(e("strong", "", (i.prefix || "构画历法") + (n == null ? "" : " " + n + " 年")), e("span", "", `${i.months} 个月，全年 ${gg(a)} 天`));
 			let o = e("ol", "qqj-calendar-months");
 			o.setAttribute("aria-label", "各月天数");
-			for (let [t, r] of i.axis.entries()) {
-				let s = e("li");
-				s.append(e("span", "", r.name), e("small", "", (i.gregorian && n == null && t === 1 ? "28 或 29" : a[t]) + " 天")), o.append(s);
+			for (let [t, n] of i.axis.entries()) {
+				let r = e("li");
+				r.append(e("span", "", n.name), e("small", "", a[t] + " 天")), o.append(r);
 			}
 			g.append(t, o);
 		}
@@ -20107,7 +20106,7 @@ var kg = "myknots_story_clock", Ag = [
 	"格式示例（仅示意字段结构，不构成剧情事实；请替换为本楼实际内容）：",
 	"  已知故事年份：<!-- QQJ-start | date=大陆历1686年10月4日 | weekday=周二 | time=15:30 -->正文<!-- QQJ-end | date=大陆历1686年10月4日 | weekday=周二 | time=16:00 -->",
 	"start 与 end 都必须同时填写 date、weekday、time；date 包含符合世界观的年份、月份与日。已有故事日期、人工修订及世界书明确设定优先；缺失项依次参考上一楼时间戳、已发生正文、角色卡与世界书，资料仍不足时合理建立符合世界观的起始纪年与日期。建立后持续沿用同一时间锚，通常以上一楼 end 为参考按实际剧情经过推进；跨日、跨年与倒叙按本楼对应时点记录，不每楼重新设年或重置日期。不用系统或服务器现实日期填补故事日期。",
-	"采用星期制度的世界，weekday 使用周一至周日，已有故事星期优先沿用。采用公历且年月日完整、无既有故事星期依据时按该日期确定星期；架空历法若采用星期制度，沿已知星期锚按经过天数连续推进，缺少锚时可合理建立初始星期并持续承接。世界观不采用或不适用星期制度时写“未知”，不硬套现代周末。",
+	"内置历法每年 365 天，二月 28 天。有星期制度时沿既有故事星期推进，缺少参考可合理建立初始星期。世界观不采用星期时写“未知”。",
 	"世界书中的日期和时间要求仍须完整执行，QQJ 不替代、不合并、不改写它们。",
 	"本楼仅按本提示指定的 QQJ 格式输出一套 start/end；历史楼出现 SDC、myknots 等同类标记时，不因此重复追加。世界书自身的独立输出要求仍须完整执行。",
 	"start 与 end 分别记录本楼开始与结束时的故事时间；本楼已有明确时间事实时按该时点填写。除这两个注释外，不要在正文中讨论 QQJ。"
@@ -22044,7 +22043,7 @@ function gv({ fetchImpl: e, headers: t = () => ({}), retryWait: n = fv, timeoutM
 	};
 }
 //#endregion
-//#region ../../home/admin/sillytavern/public/scripts/extensions/third-party/ST-QianQianJie/node_modules/graphology/dist/graphology.mjs
+//#region ../../../../../../../home/admin/sillytavern/public/scripts/extensions/third-party/ST-QianQianJie/node_modules/graphology/dist/graphology.mjs
 var _v = (/* @__PURE__ */ k(((e, t) => {
 	var n = typeof Reflect == "object" ? Reflect : null, r = n && typeof n.apply == "function" ? n.apply : function(e, t, n) {
 		return Function.prototype.apply.call(e, t, n);
@@ -25692,7 +25691,7 @@ function ub(e) {
 }
 ub(ib), ub(ab), ub(ob), ub(sb), ub(cb), ub(lb), ib.Graph = ib, ib.DirectedGraph = ab, ib.UndirectedGraph = ob, ib.MultiGraph = sb, ib.MultiDirectedGraph = cb, ib.MultiUndirectedGraph = lb, ib.InvalidArgumentsGraphError = Av, ib.NotFoundGraphError = jv, ib.UsageGraphError = Mv;
 //#endregion
-//#region ../../home/admin/sillytavern/public/scripts/extensions/third-party/ST-QianQianJie/node_modules/graphology-utils/is-graph.js
+//#region ../../../../../../../home/admin/sillytavern/public/scripts/extensions/third-party/ST-QianQianJie/node_modules/graphology-utils/is-graph.js
 var db = /* @__PURE__ */ k(((e, t) => {
 	/**
 	* Graphology isGraph
@@ -28408,21 +28407,8 @@ function uS(e, t, n = Ab) {
 		})
 	});
 }
-var dS = (e) => (e?.semantic ?? []).reduce((t, n) => t + `R48｜${rS(n, e.entityById)}`.length + 1, 0), fS = (e, t = 4e3) => String(e ?? "").replace(/[\u0000-\u001f\u007f]/gu, " ").replace(/\s+/gu, " ").trim().slice(0, t), pS = /生日|诞辰|誕辰|忌日|周年|週年|纪念日|紀念日|每年|每逢|年年/u, mS = /(?:年|月|日|号|號|初[一二三四五六七八九十]|\d{1,2}[/.~-]\d{1,2})/u, hS = [
-	31,
-	29,
-	31,
-	30,
-	31,
-	30,
-	31,
-	31,
-	30,
-	31,
-	30,
-	31
-], gS = "你是“千千结”的年度日期设定整理器。输入仅含人物基础资料或用户人设中与年度日期有关的小段。\n逐个 sourceId 返回且只能返回一次；即使没有合格事项也返回空 items。只提取明确生日、诞辰、忌日、周年、纪念日或明确“每年此日”行动。普通历史事件只有一次日期时不创建年度事项，也不提取身体恢复、生理周期或普通承诺。\n输出浅层 JSON：{\"sources\":[{\"sourceId\":\"S1\",\"items\":[{\"category\":\"birthday|anniversary|memorial\",\"label\":\"简短名称\",\"originalDate\":\"原设定日期文本\",\"note\":\"简短年度含义\"}]}]}。\n原样保留日期文字，不换算、补年份或猜测下一次日期。不得创造数据库 ID、日期、仪式、已庆祝或已履约事实。";
-function _S(e, t = !1) {
+var dS = (e) => (e?.semantic ?? []).reduce((t, n) => t + `R48｜${rS(n, e.entityById)}`.length + 1, 0), fS = (e, t = 4e3) => String(e ?? "").replace(/[\u0000-\u001f\u007f]/gu, " ").replace(/\s+/gu, " ").trim().slice(0, t), pS = /生日|诞辰|誕辰|忌日|周年|週年|纪念日|紀念日|每年|每逢|年年/u, mS = /(?:年|月|日|号|號|初[一二三四五六七八九十]|\d{1,2}[/.~-]\d{1,2})/u, hS = "你是“千千结”的年度日期设定整理器。输入仅含人物基础资料或用户人设中与年度日期有关的小段。\n逐个 sourceId 返回且只能返回一次；即使没有合格事项也返回空 items。只提取明确生日、诞辰、忌日、周年、纪念日或明确“每年此日”行动。普通历史事件只有一次日期时不创建年度事项，也不提取身体恢复、生理周期或普通承诺。\n输出浅层 JSON：{\"sources\":[{\"sourceId\":\"S1\",\"items\":[{\"category\":\"birthday|anniversary|memorial\",\"label\":\"简短名称\",\"originalDate\":\"原设定日期文本\",\"note\":\"简短年度含义\"}]}]}。\n原样保留日期文字，不换算、补年份或猜测下一次日期。不得创造数据库 ID、日期、仪式、已庆祝或已履约事实。";
+function gS(e, t = !1) {
 	let n = String(e ?? "").trim();
 	if (!n) return "";
 	let r = n.split(/\n+|(?<=[。！？!?；;])\s*/u).map((e) => fS(e, 1e6)).filter(Boolean);
@@ -28435,9 +28421,9 @@ function _S(e, t = !1) {
 		}
 	}), [...i].join("\n");
 }
-function vS({ people: e = [], userPersona: t = null } = {}) {
+function _S({ people: e = [], userPersona: t = null } = {}) {
 	let n = [], r = (e, t, r, i = !1) => {
-		let a = _S(r, i);
+		let a = gS(r, i);
 		!a || !e?.entityId || n.push({
 			sourceKey: `${e.kind}:${e.entityId}:${t}`,
 			subjectEntityId: e.entityId,
@@ -28467,12 +28453,12 @@ function vS({ people: e = [], userPersona: t = null } = {}) {
 		name: t.name
 	}, "description", t.description), n;
 }
-var yS = (e, t) => Number.isInteger(e) && e >= 1 && e <= 12 && Number.isInteger(t) && t >= 1 && t <= hS[e - 1];
-function bS(e, t = null, n = null) {
+var vS = (e, t) => Number.isInteger(e) && Number.isInteger(t) && t >= 1 && t <= (e === 2 ? 29 : hd[e - 1]);
+function yS(e, t = null, n = null) {
 	let r = fS(e, 300).normalize("NFKC").replace(/^每年\s*/u, "").trim();
 	if (t) {
 		let e = Vd(t), i = (n) => {
-			let r = $S(n, null, {
+			let r = ZS(n, null, {
 				calendar: t,
 				includeMonthName: !0
 			});
@@ -28482,21 +28468,25 @@ function bS(e, t = null, n = null) {
 			let e = t.axis ? kd(r, t) : t.prefix && r.startsWith(t.prefix) ? t.prefix : "", o = r.slice(e.length).replace(/^[\s:：,，·]+/u, ""), s = /\d$/u.test(e) ? " " : "", c = /^\d{1,2}[-/.]\d{1,2}$/u.test(o) ? "-" : "年";
 			for (let r of /* @__PURE__ */ new Set([n, ...t.yearTables.map((e) => e.year)])) if (r != null && (a = i(`${e}${s}${r}${c}${o}`), a)) break;
 		}
-		return a ? {
+		if (!a) {
+			let e = yS(r);
+			return e?.month === 2 && e.day === 29 ? e : null;
+		}
+		return {
 			month: (a.monthName ? Ld(t, n).axis.findIndex((e) => e.name === a.monthName) + 1 : a.month) || null,
 			day: a.monthDay
-		} : null;
+		};
 	}
 	if (/[历曆紀纪闰閏]/u.test(r.replace(/^(?:公元|公历|公曆|西历|西曆)\s*/u, ""))) return null;
 	let i = r.match(/^(?:(?:公元|公历|公曆|西历|西曆)\s*)?(?:\d{1,4}[-/.年])?(\d{1,2})[-/.月](\d{1,2})(?:日|号)?$/u);
 	if (!i) return null;
 	let a = Number(i[1]), o = Number(i[2]);
-	return yS(a, o) ? {
+	return vS(a, o) ? {
 		month: a,
 		day: o
 	} : null;
 }
-function xS(e, t) {
+function bS(e, t) {
 	let n = e?.jsonData ?? e?.textData ?? e;
 	if (typeof n == "string" && (n = sv(n, { finishReason: e?.taskMetadata?.finishReason })), !n || !Array.isArray(n.sources)) throw Error("年度设定结果格式无效。");
 	let r = /* @__PURE__ */ new Map(), i = /* @__PURE__ */ new Set();
@@ -28513,7 +28503,7 @@ function xS(e, t) {
 					"anniversary",
 					"memorial"
 				].includes(n) || !r || !i) throw Error(`第${t + 1}项字段无效。`);
-				let { month: o = null, day: s = null } = bS(i) ?? {};
+				let { month: o = null, day: s = null } = yS(i) ?? {};
 				return {
 					category: n,
 					label: r,
@@ -28544,12 +28534,12 @@ function xS(e, t) {
 		errors: o
 	};
 }
-function SS(e, t, n) {
+function xS(e, t, n) {
 	let r = e.calendar;
 	if (r && r !== "gregorian" && !t?.calendar || t?.monthIdentity) return { reason: "unknown-date" };
 	let i = fS(e.originalDate, 300).normalize("NFKC");
 	if (!t?.calendar && /[历曆紀纪闰閏]/u.test(i.replace(/^(?:公元|公历|公曆|西历|西曆)\s*/u, ""))) return { reason: "unknown-date" };
-	let a = n ?? (!t?.calendar && r === "gregorian" && yS(e.month, e.day) ? {
+	let a = n ?? (!t?.calendar && r === "gregorian" && vS(e.month, e.day) ? {
 		month: e.month,
 		day: e.day
 	} : null);
@@ -28558,7 +28548,7 @@ function SS(e, t, n) {
 	if (t?.calendar) {
 		let e = Wd(t.year, o, s, t.calendar);
 		if (!e && Number.isInteger(t.year)) return { reason: "no-date-this-year" };
-		if (t.year == null && e && !Ud(t.calendar, t.month, o, t.monthDay, s)) return { reason: "unknown-year" };
+		if (t.year == null && e && !Ud(t.calendar, t.month, o)) return { reason: "unknown-year" };
 		let n = e && Number.isInteger(t.calendarOrdinal) ? e.calendarOrdinal - t.calendarOrdinal : null;
 		return n === null ? { reason: "unknown-date" } : n < 0 ? { reason: t.year === null ? "unknown-year" : "past-this-year" } : {
 			year: e.year,
@@ -28568,31 +28558,36 @@ function SS(e, t, n) {
 		};
 	}
 	if (!Number.isInteger(t?.year) || !Number.isInteger(t?.day)) {
-		if (!Number.isInteger(t?.month) || !Number.isInteger(t?.monthDay) || o < t.month || o === t.month && s < t.monthDay) return { reason: "unknown-year" };
-		let e = hS.slice(0, t.month - 1).reduce((e, t) => e + t, 0) + t.monthDay, n = hS.slice(0, o - 1).reduce((e, t) => e + t, 0) + s;
-		return t.month <= 2 && o >= 3 ? { reason: "unknown-year" } : {
+		if (t?.year !== null) return { reason: "unknown-year" };
+		let e = Wd(null, t.month, t.monthDay, gd), n = Wd(null, o, s, gd);
+		return !e || !n || n.calendarOrdinal < e.calendarOrdinal ? { reason: "unknown-year" } : {
 			year: null,
 			day: null,
-			date: `${o}月${s}日（年份未明）`,
-			distance: n - e
+			date: n.date,
+			distance: n.calendarOrdinal - e.calendarOrdinal
 		};
 	}
 	{
-		let e = t.year, n = Date.UTC(e, o - 1, s), r = new Date(n);
-		if (r.getUTCFullYear() !== e || r.getUTCMonth() !== o - 1 || r.getUTCDate() !== s) return { reason: "no-date-this-year" };
-		let i = n / 864e5;
-		return i >= t.day ? {
+		let e = t.year, n = Wd(e, o, s, gd);
+		if (!n) return { reason: "no-date-this-year" };
+		let r = [
+			String(e).padStart(4, "0"),
+			String(o).padStart(2, "0"),
+			String(s).padStart(2, "0")
+		].join("-");
+		return n.day >= t.day ? {
 			year: e,
-			day: i,
-			date: r.toISOString().slice(0, 10),
-			distance: i - t.day
+			day: n.day,
+			date: r,
+			distance: n.day - t.day
 		} : { reason: "past-this-year" };
 	}
 }
-function CS(e = [], t = null, n = []) {
+function SS(e = [], t = null, n = []) {
+	t = XS(t);
 	let r = [], i = [];
 	for (let a of e) for (let [e, o] of (a.items ?? []).entries()) {
-		let s = bS(o.originalDate, t?.calendar, t?.year), c = SS(o, t, s), { calendar: l, ...u } = o, d = c && n.some((e) => e.type === "deadline" && e.subjectEntityId === a.subjectEntityId && Vd(e.dueTime?.calendar) === Vd(t?.calendar) && (Number.isInteger(c.day) ? Number.isInteger(e.dueTime?.day) && e.dueTime.day === c.day : c.year === null && e.dueTime?.year == null && e.dueTime?.month === s?.month && e.dueTime?.monthDay === s?.day) && (o.category === "birthday" ? /生日|诞辰|誕辰/u : /周年|週年|纪念|紀念|忌日/u).test(`${e.label ?? ""} ${e.observation ?? ""}`)), f = `annual:${a.sourceKey}:${e}`, p = Number.isInteger(c?.distance) ? c.distance <= 7 ? c.distance === 0 ? "今天" : `临近（${c.distance}天后）` : "休眠" : c?.reason === "past-this-year" ? "本年日期已过" : c?.reason === "no-date-this-year" ? "本年没有该日期" : "日期或年份未明确";
+		let s = yS(o.originalDate, t?.calendar, t?.year), c = xS(o, t, s), { calendar: l, ...u } = o, d = c && n.some((e) => e.type === "deadline" && e.subjectEntityId === a.subjectEntityId && Vd(e.dueTime?.calendar) === Vd(t?.calendar) && (Number.isInteger(c.day) ? XS(e.dueTime)?.day === c.day : c.year === null && e.dueTime?.year == null && e.dueTime?.month === s?.month && e.dueTime?.monthDay === s?.day) && (o.category === "birthday" ? /生日|诞辰|誕辰/u : /周年|週年|纪念|紀念|忌日/u).test(`${e.label ?? ""} ${e.observation ?? ""}`)), f = `annual:${a.sourceKey}:${e}`, p = Number.isInteger(c?.distance) ? c.distance <= 7 ? c.distance === 0 ? "今天" : `临近（${c.distance}天后）` : "休眠" : c?.reason === "past-this-year" ? "本年日期已过" : c?.reason === "no-date-this-year" ? "本年没有该日期" : "日期或年份未明确";
 		r.push({
 			id: f,
 			sourceKey: a.sourceKey,
@@ -28638,36 +28633,23 @@ function CS(e = [], t = null, n = []) {
 }
 //#endregion
 //#region src/v3/time-engine.js
-var wS = "v3-time-head", TS = 33, ES = 6e4, DS = 864e5, OS = Object.freeze([
-	31,
-	28,
-	31,
-	30,
-	31,
-	30,
-	31,
-	31,
-	30,
-	31,
-	30,
-	31
-]);
-function kS(e) {
-	return e?.year !== null || !Number.isInteger(e?.month) || !Number.isInteger(e?.monthDay) ? null : OS.slice(0, e.month - 1).reduce((e, t) => e + t, 0) + e.monthDay;
+var CS = "v3-time-head", wS = 33, TS = 6e4, ES = 864e5;
+function DS(e) {
+	return e?.year === null ? dC(e)?.calendarOrdinal ?? null : null;
 }
-function AS(e, t) {
+function OS(e, t) {
 	let n = t?.calendar ?? e?.calendar;
-	if (n) return e?.calendar && t?.calendar && (e.calendar.axis || t.calendar.axis || e.calendar.yearTables || t.calendar.yearTables) && Vd(e.calendar) !== Vd(t.calendar) || (e = QS(e, n), t = QS(t, n), !e?.calendar || Vd(e.calendar) !== Vd(t?.calendar)) ? null : Number.isInteger(e.day) && Number.isInteger(t.day) ? t.day - e.day : e.year === null && t.year === null && Number.isInteger(e.calendarOrdinal) && Number.isInteger(t.calendarOrdinal) ? !Ud(n, e.month, t.month) || n.months > 1 && (e.month === n.months && t.month === 1 || e.month === 1 && t.month === n.months) ? null : t.calendarOrdinal - e.calendarOrdinal : null;
-	if (e = QS(e), t = QS(t), e?.monthIdentity || t?.monthIdentity) {
+	if (n) return e?.calendar && t?.calendar && (e.calendar.axis || t.calendar.axis || e.calendar.yearTables || t.calendar.yearTables) && Vd(e.calendar) !== Vd(t.calendar) || (e = XS(e, n), t = XS(t, n), !e?.calendar || Vd(e.calendar) !== Vd(t?.calendar)) ? null : Number.isInteger(e.day) && Number.isInteger(t.day) ? t.day - e.day : e.year === null && t.year === null && Number.isInteger(e.calendarOrdinal) && Number.isInteger(t.calendarOrdinal) ? !Ud(n, e.month, t.month) || n.months > 1 && (e.month === n.months && t.month === 1 || e.month === 1 && t.month === n.months) ? null : t.calendarOrdinal - e.calendarOrdinal : null;
+	if (e = XS(e), t = XS(t), e?.monthIdentity || t?.monthIdentity) {
 		let n = (e) => Number.isInteger(e?.year) || e?.yearIdentityKnown === !0 || /纪元年|紀元年/u.test(String(e?.raw ?? e?.date ?? "")), r = n(e) && n(t);
 		return !e?.monthIdentity || e.monthIdentity !== t?.monthIdentity || !r ? null : Number.isInteger(e.monthDay) && Number.isInteger(t.monthDay) ? t.monthDay - e.monthDay : e.weekday === t.weekday && Number.isInteger(e.weekOrdinal) && Number.isInteger(t.weekOrdinal) ? (t.weekOrdinal - e.weekOrdinal) * 7 : null;
 	}
 	if (Number.isInteger(e?.day) && Number.isInteger(t?.day)) return t.day - e.day;
-	let r = kS(e), i = kS(t);
-	return r !== null && i !== null ? e.month === t.month ? t.monthDay - e.monthDay : e.month === 12 && t.month === 1 || e.month === 1 && t.month === 12 || e.month <= 2 && t.month >= 3 || t.month <= 2 && e.month >= 3 ? null : i - r : null;
+	let r = DS(e), i = DS(t);
+	return r !== null && i !== null ? e.month === t.month ? t.monthDay - e.monthDay : e.month === 12 && t.month === 1 || e.month === 1 && t.month === 12 ? null : i - r : null;
 }
-var jS = (e, t = 2e3) => String(e ?? "").replace(/[\u0000-\u001f\u007f]/g, " ").trim().slice(0, t);
-function MS(e) {
+var kS = (e, t = 2e3) => String(e ?? "").replace(/[\u0000-\u001f\u007f]/g, " ").trim().slice(0, t);
+function AS(e) {
 	if (Array.isArray(e) && e.length === 0) return [];
 	let t = Array.isArray(e) ? e.slice(0, 32) : typeof e == "string" && e.length <= 512 ? e.split(/[、,，;；\n]+/u) : [], n = [], r = /* @__PURE__ */ new Set();
 	for (let e of t) {
@@ -28677,11 +28659,11 @@ function MS(e) {
 	}
 	return n.length ? n : null;
 }
-var NS = (e) => MS(e?.keywords) ?? MS(e?.tags), PS = (e) => Object.assign(Error(e), { code: "QQJ_TIME_INVALID" }), FS = (e) => Object.assign(PS(e), { timeItemInvalid: !0 }), IS = async (e) => `sha256:${await N(JSON.stringify(e))}`, LS = N_;
-function RS(e) {
-	return !!LS(e)?.traditional || /(?:\d{1,4}年\s*)?\d{1,2}月\s*\d{1,2}(?:日|号|號)?|\d{4}[-/.]\d{1,2}[-/.]\d{1,2}|\d{1,2}:\d{2}/u.test(e);
+var jS = (e) => AS(e?.keywords) ?? AS(e?.tags), MS = (e) => Object.assign(Error(e), { code: "QQJ_TIME_INVALID" }), NS = (e) => Object.assign(MS(e), { timeItemInvalid: !0 }), PS = async (e) => `sha256:${await N(JSON.stringify(e))}`, FS = N_;
+function IS(e) {
+	return !!FS(e)?.traditional || /(?:\d{1,4}年\s*)?\d{1,2}月\s*\d{1,2}(?:日|号|號)?|\d{4}[-/.]\d{1,2}[-/.]\d{1,2}|\d{1,2}:\d{2}/u.test(e);
 }
-function zS(e) {
+function LS(e) {
 	return [
 		/(?:→|->|⟶)/u,
 		/(?:至|到)/u,
@@ -28690,10 +28672,10 @@ function zS(e) {
 		/(?<=\d)-(?=\s*(?:\d{4}[-/.]|\d{1,2}月|(?:[01]?\d|2[0-3]):[0-5]\d))/u
 	].some((t) => {
 		let n = new RegExp(t.source, "gu");
-		return [...e.matchAll(n)].some((t) => RS(e.slice(0, t.index)) && RS(e.slice(t.index + t[0].length)));
+		return [...e.matchAll(n)].some((t) => IS(e.slice(0, t.index)) && IS(e.slice(t.index + t[0].length)));
 	});
 }
-var BS = (e) => ({
+var RS = (e) => ({
 	raw: e,
 	date: null,
 	day: null,
@@ -28703,12 +28685,12 @@ var BS = (e) => ({
 	minute: null,
 	clock: null
 });
-function VS(e, t = null) {
-	let n = jS(e, 500), r = n.match(/(?:^|[T\s，])([01]?\d|2[0-3]):([0-5]\d)(?:[:：]\d{2})?(?:Z)?(?:$|[\s，])/u), i = r ? {
+function zS(e, t = null) {
+	let n = kS(e, 500), r = n.match(/(?:^|[T\s，])([01]?\d|2[0-3]):([0-5]\d)(?:[:：]\d{2})?(?:Z)?(?:$|[\s，])/u), i = r ? {
 		match: r[0],
 		minute: Number(r[1]) * 60 + Number(r[2]),
 		clock: `${r[1].padStart(2, "0")}:${r[2]}`
-	} : null, a = i ? n.replace(i.match, " ").trim() : n, o = !a && i && t?.date ? { ...t } : pC(a, t);
+	} : null, a = i ? n.replace(i.match, " ").trim() : n, o = !a && i && t?.date ? { ...t } : pC(a, t, { legacySource: !0 });
 	return {
 		...o,
 		raw: n || o.raw,
@@ -28716,7 +28698,7 @@ function VS(e, t = null) {
 		clock: i?.clock ?? null
 	};
 }
-var HS = `(?:(?![0-9${vd}十拾百佰千仟廿卄卅卌初月日号號])\\p{L}){1,12}?`, US = RegExp(`^(?:大约|大約|大概|约莫|约|約)(?=\\s|[0-9${vd}]|(?:公元|公历|公曆|西历|西曆|闰|閏|正月|冬月|腊月|臘月|今天|当日|当天|今日|昨天|昨日|前一天|前天|前日|明天|明日|次日|翌日|后天|後天|去年|今年|明年|前年|后年|後年))`, "u"), WS = /* @__PURE__ */ new Set([
+var BS = `(?:(?![0-9${vd}十拾百佰千仟廿卄卅卌初月日号號])\\p{L}){1,12}?`, VS = RegExp(`^(?:大约|大約|大概|约莫|约|約)(?=\\s|[0-9${vd}]|(?:公元|公历|公曆|西历|西曆|闰|閏|正月|冬月|腊月|臘月|今天|当日|当天|今日|昨天|昨日|前一天|前天|前日|明天|明日|次日|翌日|后天|後天|去年|今年|明年|前年|后年|後年))`, "u"), HS = /* @__PURE__ */ new Set([
 	"今天",
 	"当日",
 	"当天",
@@ -28738,8 +28720,8 @@ var HS = `(?:(?![0-9${vd}十拾百佰千仟廿卄卅卌初月日号號])\\p{L}){
 	"前年",
 	"后年",
 	"後年"
-]), GS = (e) => e.replace(/[０-９]/gu, (e) => String(e.charCodeAt(0) - 65296)).replace(/：/gu, ":");
-function KS(e, t) {
+]), US = (e) => e.replace(/[０-９]/gu, (e) => String(e.charCodeAt(0) - 65296)).replace(/：/gu, ":");
+function WS(e, t) {
 	let n = String(e.month ?? "").normalize("NFKC").trim();
 	if (!t?.axis || !n) return n;
 	let r = String(e.year ?? "").normalize("NFKC").trim().replace(/年$/u, ""), i = r ? xd(r) : null;
@@ -28749,14 +28731,14 @@ function KS(e, t) {
 	let o = a.filter((e) => Od(e.name) === n);
 	return o.length === 1 ? o[0].name : n;
 }
-function qS(e = {}, t = null, n = null) {
-	let r = (t) => String(e[t] ?? "").normalize("NFKC").trim(), i = JS(r("clock")), a = n?.raw?.trim();
+function GS(e = {}, t = null, n = null) {
+	let r = (t) => String(e[t] ?? "").normalize("NFKC").trim(), i = KS(r("clock")), a = n?.raw?.trim();
 	if (a && !/^(?:时间未知|未知|未明确)$/u.test(a) && [
 		"prefix",
 		"year",
 		"month",
 		"day"
-	].every((t) => e[t] === n.fields[t]) && !$S(a, null, {
+	].every((t) => e[t] === n.fields[t]) && !ZS(a, null, {
 		allowShortGregorianYear: !0,
 		calendar: t
 	}).date) {
@@ -28769,9 +28751,7 @@ function qS(e = {}, t = null, n = null) {
 		if (n === "年份" && t?.axis && r === 0) return "0";
 		if (!Number.isSafeInteger(r) || r < 1) throw Error(`${n}请填写正整数或中文数字。`);
 		return String(r);
-	}, s = r("prefix"), c = o(r("year").replace(/年$/u, ""), "年份"), l = KS(e, t), u = l.replace(/月$/u, "").replace(/^閏/u, "闰"), d = "", f = Ld(t, c ? Number(c) : null);
-	if (c && f?.gregorian && !Fd(Number(c), f)) throw Error("公历年份请填写 0 至 9999。");
-	let p = f?.axis?.findIndex((e) => e.name === l) ?? -1;
+	}, s = r("prefix"), c = o(r("year").replace(/年$/u, ""), "年份"), l = WS(e, t), u = l.replace(/月$/u, "").replace(/^閏/u, "闰"), d = "", f = Ld(t, c ? Number(c) : null), p = f?.axis?.findIndex((e) => e.name === l) ?? -1;
 	if (p >= 0) u = l;
 	else if (u) {
 		let e = u.startsWith("闰") ? "闰" : "", t = u.slice(e.length);
@@ -28796,19 +28776,19 @@ function qS(e = {}, t = null, n = null) {
 	}
 	return `${s}${c ? `${t?.axis && /\d$/u.test(s) ? " " : ""}${c}年` : ""}${u ? `${u}${d}` : ""}${m ? `${m}日` : ""}${i ? ` ${i}` : ""}`.trim() || null;
 }
-function JS(e) {
+function KS(e) {
 	if (!e) return "";
 	let t = e.replace(/\s*(?:~|～|-|–|—|至|到)\s*/gu, "~").split("~"), n = () => /* @__PURE__ */ Error("时间请填写 HH:mm、HH:mm~HH:mm 或时辰（如卯正一刻）。");
 	if (t.length > 2) throw n();
 	return t.map((e) => {
-		if (F_(e) && LS(e)?.traditional) return e;
+		if (F_(e) && FS(e)?.traditional) return e;
 		let t = e.match(/^(\d{1,2}):(\d{1,2})$/u);
 		if (!t || Number(t[1]) > 23 || Number(t[2]) > 59) throw n();
 		return `${t[1].padStart(2, "0")}:${t[2].padStart(2, "0")}`;
 	}).join("~");
 }
-function YS(e, t = null) {
-	let n = String(e ?? "").normalize("NFKC").trim(), r = XS(n).body, i = I_(n) ?? I_(r), a = i ? n.replace(i.match, "").trim() : n, o = $S(a, null, {
+function qS(e, t = null) {
+	let n = String(e ?? "").normalize("NFKC").trim(), r = JS(n).body, i = I_(n) ?? I_(r), a = i ? n.replace(i.match, "").trim() : n, o = ZS(a, null, {
 		allowShortGregorianYear: !0,
 		calendar: t
 	}), [s, , c] = o.monthIdentity ? JSON.parse(o.monthIdentity) : [];
@@ -28828,7 +28808,7 @@ function YS(e, t = null) {
 		})()
 	};
 }
-function XS(e) {
+function JS(e) {
 	let t = e, n = [], r = /(?:\([^()（）]*\)|（[^()（）]*）)\s*$/u;
 	for (;;) {
 		let e = t.match(r);
@@ -28841,10 +28821,10 @@ function XS(e) {
 		annotations: n
 	};
 }
-var ZS = /(?:\(\s*(?:左右|上下|前后|前後|大约|大約|大概|约莫|约|約)\s*\)|（\s*(?:左右|上下|前后|前後|大约|大約|大概|约莫|约|約)\s*）)/gu;
-function QS(e, t = e?.calendar) {
+var YS = /(?:\(\s*(?:左右|上下|前后|前後|大约|大約|大概|约莫|约|約)\s*\)|（\s*(?:左右|上下|前后|前後|大约|大約|大概|约莫|约|約)\s*）)/gu;
+function XS(e, t = e?.calendar) {
 	if (e && t) {
-		let n = eC(e.raw) || e.date && F_(e.raw) ? e.date : e.raw || e.date, r = $S(n, null, { calendar: t });
+		let n = QS(e.raw) || e.date && F_(e.raw) ? e.date : e.raw || e.date, r = ZS(n, null, { calendar: t });
 		return {
 			...r,
 			raw: e.raw || n,
@@ -28852,66 +28832,81 @@ function QS(e, t = e?.calendar) {
 			clock: e.clock === void 0 ? r.clock : e.clock
 		};
 	}
+	if (Number.isInteger(e?.day) && e.date) {
+		let { date: t, day: n, year: r, month: i, monthDay: a } = pC(e.date, null, { allowShortGregorianYear: !0 });
+		return t && n === e.day && r === e.year && i === e.month && a === e.monthDay ? e : t ? {
+			...e,
+			day: n,
+			year: r,
+			month: i,
+			monthDay: a
+		} : {
+			...e,
+			day: null
+		};
+	}
 	return e && !e.date && e.raw ? {
 		...e,
-		...$S(e.raw)
+		...ZS(e.raw)
 	} : e;
 }
-function $S(e, t = null, { allowShortGregorianYear: n = !1, calendar: r = t?.calendar ?? null, includeMonthName: i = !1 } = {}) {
-	let a = jS(e, 500), o = GS(a);
-	t = QS(t);
-	let s = [], c = o.replace(ZS, (e, t) => (s.push({
+function ZS(e, t = null, { allowShortGregorianYear: n = !1, calendar: r = t?.calendar ?? null, includeMonthName: i = !1, legacySource: a = !1 } = {}) {
+	let o = kS(e, 500), s = US(o);
+	t = XS(t);
+	let c = [], l = s.replace(YS, (e, t) => (c.push({
 		start: t,
 		end: t + e.length
-	}), " ".repeat(e.length))), { body: l, annotations: u } = XS(c);
-	if (zS(l)) return BS(a);
-	let d = l.match(/(?:左右|上下|前后|前後|约|約|大约|大約|大概|约莫)\s*$/u), f = d ? l.slice(0, d.index).trimEnd() : l, p = LS(f), m = p ? p.index + p.match.length : -1, h = p && s.some((e) => e.start >= m && /^\s*$/u.test(c.slice(m, e.start))), g = s.some((e) => !p || e.end <= p.clockIndex), _ = p && /(?:大约|大約|大概|约莫|约|約)\s*$/u.test(f.slice(0, p.index)), v = !!(p && (h || _ || d && f.slice(p.index + p.match.length).trim() === "")), y = _ ? `${f.slice(0, p.index).replace(/(?:大约|大約|大概|约莫|约|約)\s*$/u, " ")}${f.slice(p.index)}` : f, b = p ? y.replace(p.match, " ").trim().replace(/[T，]$/u, "").trim() : f;
-	if (g || US.test(b) || /(?:左右|上下|前后|前後|大约|大約|大概|约莫|约|約)\s*$/u.test(b)) return BS(a);
-	let x = !b && p && t?.date ? { ...t } : iC(b, t, {
+	}), " ".repeat(e.length))), { body: u, annotations: d } = JS(l);
+	if (LS(u)) return RS(o);
+	let f = u.match(/(?:左右|上下|前后|前後|约|約|大约|大約|大概|约莫)\s*$/u), p = f ? u.slice(0, f.index).trimEnd() : u, m = FS(p), h = m ? m.index + m.match.length : -1, g = m && c.some((e) => e.start >= h && /^\s*$/u.test(l.slice(h, e.start))), _ = c.some((e) => !m || e.end <= m.clockIndex), v = m && /(?:大约|大約|大概|约莫|约|約)\s*$/u.test(p.slice(0, m.index)), y = !!(m && (g || v || f && p.slice(m.index + m.match.length).trim() === "")), b = v ? `${p.slice(0, m.index).replace(/(?:大约|大約|大概|约莫|约|約)\s*$/u, " ")}${p.slice(m.index)}` : p, x = m ? b.replace(m.match, " ").trim().replace(/[T，]$/u, "").trim() : p;
+	if (_ || VS.test(x) || /(?:左右|上下|前后|前後|大约|大約|大概|约莫|约|約)\s*$/u.test(x)) return RS(o);
+	let S = !x && m && t?.date ? { ...t } : nC(x, t, {
 		allowShortGregorianYear: n,
 		calendar: r,
-		includeMonthName: i
+		includeMonthName: i,
+		legacySource: a
 	});
-	return d && !v && !p && x.date ? BS(a) : x.date && u.some((e) => {
-		let i = GS(e), a = LS(i), o = iC(a ? i.replace(a.match, " ").trim() : i, t, {
+	return f && !y && !m && S.date ? RS(o) : S.date && d.some((e) => {
+		let i = US(e), o = FS(i), s = nC(o ? i.replace(o.match, " ").trim() : i, t, {
 			allowShortGregorianYear: n,
-			calendar: r
+			calendar: r,
+			legacySource: a
 		});
-		return !!o.date && o.date !== x.date;
+		return !!s.date && s.date !== S.date;
 	}) ? {
-		...BS(a),
-		minute: v ? null : p?.minute ?? null,
-		clock: v ? null : p?.clock ?? null
+		...RS(o),
+		minute: y ? null : m?.minute ?? null,
+		clock: y ? null : m?.clock ?? null
 	} : {
-		...x,
-		raw: a || x.raw,
-		minute: v ? null : p?.minute ?? null,
-		clock: v ? null : p?.clock ?? null
+		...S,
+		raw: o || S.raw,
+		minute: y ? null : m?.minute ?? null,
+		clock: y ? null : m?.clock ?? null
 	};
 }
-function eC(e) {
-	let t = GS(jS(typeof e == "string" ? e : e?.raw, 500)), n = LS(t), r = (n ? t.replace(n.match, " ").trim().replace(/[T，]$/u, "").trim() : t).replace(/[\s，,]*(?:凌晨|清晨|拂晓|黎明|早晨|早上|上午|中午|正午|下午|傍晚|黄昏|晚上|夜晚|夜间|夜里|午夜|深夜)$/u, "").trim();
-	return WS.has(r) || RegExp(`^${yd}\\s*(?:天|日|周|星期)\\s*(?:前|后|後)$`, "u").test(r);
+function QS(e) {
+	let t = US(kS(typeof e == "string" ? e : e?.raw, 500)), n = FS(t), r = (n ? t.replace(n.match, " ").trim().replace(/[T，]$/u, "").trim() : t).replace(/[\s，,]*(?:凌晨|清晨|拂晓|黎明|早晨|早上|上午|中午|正午|下午|傍晚|黄昏|晚上|夜晚|夜间|夜里|午夜|深夜)$/u, "").trim();
+	return HS.has(r) || RegExp(`^${yd}\\s*(?:天|日|周|星期)\\s*(?:前|后|後)$`, "u").test(r);
 }
-function tC(e, t) {
-	if (!Number.isInteger(t)) return !!LS(e)?.traditional;
-	let n = GS(String(e)).matchAll(/(?<!\d)([01]?\d|2[0-3]):([0-5]\d)(?:[:：]\d{2})?(?:Z)?(?!\d)/gu);
+function $S(e, t) {
+	if (!Number.isInteger(t)) return !!FS(e)?.traditional;
+	let n = US(String(e)).matchAll(/(?<!\d)([01]?\d|2[0-3]):([0-5]\d)(?:[:：]\d{2})?(?:Z)?(?!\d)/gu);
 	for (let e of n) if (Number(e[1]) * 60 + Number(e[2]) === t) return !0;
 	return !1;
 }
-function nC(e, t = "") {
+function eC(e, t = "") {
 	if (!e) return "时间未知";
-	let n = jS(t || e.raw, 500), r = eC(n), i = r ? e.date || n || "时间未知" : n || e.date || "时间未知", a = r ? i : String(i).replace(/(?<=日)(?=(?:[01]?\d|2[0-3]):[0-5]\d(?:$|\s))/u, " ");
-	return `${a}${e.clock && !tC(a, e.minute) ? ` ${e.clock}` : ""}`;
+	let n = kS(t || e.raw, 500), r = QS(n), i = r ? e.date || n || "时间未知" : n || e.date || "时间未知", a = r ? i : String(i).replace(/(?<=日)(?=(?:[01]?\d|2[0-3]):[0-5]\d(?:$|\s))/u, " ");
+	return `${a}${e.clock && !$S(a, e.minute) ? ` ${e.clock}` : ""}`;
 }
-var rC = [
+var tC = [
 	"公元",
 	"公历",
 	"公曆",
 	"西历",
 	"西曆"
 ];
-function iC(e, t, n = {}) {
+function nC(e, t, n = {}) {
 	let r = (n.calendar ? Cd(e) : e).replace(/(?:[\s，,]+|(?<=[日号]))(?:星期|周|週)[一二三四五六日天]\s*$|[\s，,]*[（(](?:星期|周|週)[一二三四五六日天][）)]\s*$/u, "").trim(), i = () => ({
 		raw: e || "时间未知",
 		date: null,
@@ -28978,7 +28973,7 @@ function iC(e, t, n = {}) {
 		if (c) return i();
 	}
 	let o = r.match(/^([\p{L}]+)[\s:：,，·]*?(\d{1,4})[-/.](\d{1,2})[-/.](\d{1,3})$/u);
-	if (o && !rC.includes(o[1])) {
+	if (o && !tC.includes(o[1])) {
 		let [, t, n, a, s] = o, c = Number(n), l = Number(a), u = Number(s);
 		return c < 1 || c > 9999 || l < 1 || l > 12 || u < 1 ? i() : {
 			raw: e,
@@ -28996,22 +28991,9 @@ function iC(e, t, n = {}) {
 		};
 	}
 	let s = r.match(/^([\p{L}]+?)(\d{1,2})\s*月\s*(?:初)?(\d{1,2})(?:日|号)?$/u);
-	if (s && !s[1].includes("年") && !/[闰閏]/u.test(s[1]) && !rC.includes(s[1])) {
+	if (s && !s[1].includes("年") && !/[闰閏]/u.test(s[1]) && !tC.includes(s[1])) {
 		let [, t, n, r] = s, i = Number(n), a = Number(r);
-		if (i >= 1 && i <= 12 && a >= 1 && a <= [
-			31,
-			29,
-			31,
-			30,
-			31,
-			30,
-			31,
-			31,
-			30,
-			31,
-			30,
-			31
-		][i - 1]) {
+		if (i >= 1 && i <= 12 && a >= 1 && a <= (i === 2 ? 29 : hd[i - 1])) {
 			let n = `${i}月`;
 			return {
 				raw: e,
@@ -29086,7 +29068,7 @@ function iC(e, t, n = {}) {
 			])
 		};
 	}
-	let f = r.match(RegExp(`^([\\p{L}]*?)(${yd})\\s*年\\s*(${HS})\\s*(?:初(${yd})(?:日|号|號)?|(${yd})(?:日|号|號))$`, "u"));
+	let f = r.match(RegExp(`^([\\p{L}]*?)(${yd})\\s*年\\s*(${BS})\\s*(?:初(${yd})(?:日|号|號)?|(${yd})(?:日|号|號))$`, "u"));
 	if (f) {
 		let [, t, n, r, a, o] = f, s = xd(n), c = xd(a ?? o);
 		return !Number.isInteger(s) || s < 1 || !Number.isInteger(c) || c < 1 ? i() : {
@@ -29104,7 +29086,7 @@ function iC(e, t, n = {}) {
 			])
 		};
 	}
-	let p = r.match(RegExp(`^(${HS})\\s*(?:初(${yd})(?:日|号|號)?|(${yd})(?:日|号|號))$`, "u"));
+	let p = r.match(RegExp(`^(${BS})\\s*(?:初(${yd})(?:日|号|號)?|(${yd})(?:日|号|號))$`, "u"));
 	if (p) {
 		let [, t, n, r] = p, a = xd(n ?? r);
 		return !Number.isInteger(a) || a < 1 ? i() : {
@@ -29131,7 +29113,7 @@ function iC(e, t, n = {}) {
 			冬: 11,
 			腊: 12,
 			臘: 12
-		}[s] ?? (s ? xd(s) : null), u = !!(r && !rC.includes(r) || o || l === null || h);
+		}[s] ?? (s ? xd(s) : null), u = !!(r && !tC.includes(r) || o || l === null || h);
 		if (a && c === null) return i();
 		if (u) {
 			let t = `${o ? "闰" : ""}${l ?? s ?? ""}月`, n = a ? `${r}${c}年` : "", u = JSON.stringify([
@@ -29179,16 +29161,16 @@ function iC(e, t, n = {}) {
 		return l === null || d === null ? i() : pC(`${a ? `${c}年` : ""}${l}月${d}日`, t, n);
 	}
 	let g = r.match(RegExp(`^([\\p{L}]*?)(${yd})\\s*年`, "u")), _ = r.match(/^([\p{L}]+)[^\p{L}\d]*\d/u);
-	return _ && !rC.includes(_[1]) || /[闰閏]/u.test(r) || g?.[1] && !rC.includes(g[1]) ? i() : {
+	return _ && !tC.includes(_[1]) || /[闰閏]/u.test(r) || g?.[1] && !tC.includes(g[1]) ? i() : {
 		...pC(l, t?.calendar ? null : t, n),
 		raw: e || "时间未知"
 	};
 }
-function aC(e) {
+function rC(e) {
 	if (!e) return null;
-	let t = String(e.raw ?? ""), n = LS(t), r = n ? $S(t, null, { calendar: e.calendar ?? null }) : null;
+	let t = String(e.raw ?? ""), n = FS(t), r = n ? ZS(t, null, { calendar: e.calendar ?? null }) : null;
 	if (n && !r.clock) return null;
-	let i = LS(r?.clock ?? e.clock);
+	let i = FS(r?.clock ?? e.clock);
 	return i?.traditional ? i.ambiguousDate || i.min === null || i.max === null ? null : {
 		min: i.min,
 		max: i.max,
@@ -29199,114 +29181,122 @@ function aC(e) {
 		kind: "point"
 	} : null;
 }
-function oC(e, t) {
-	e = QS(e), t = QS(t);
-	let n = AS(e, t), r = aC(e), i = aC(t);
+function iC(e, t) {
+	e = XS(e), t = XS(t);
+	let n = OS(e, t), r = rC(e), i = rC(t);
 	return n !== null && r && i ? {
 		min: n * 24 + (i.min - r.max) / 60,
 		max: n * 24 + (i.max - r.min) / 60
 	} : null;
 }
-function sC(e, t) {
-	let n = oC(e, t);
+function aC(e, t) {
+	let n = iC(e, t);
 	return n && n.min === n.max ? n.min : null;
 }
-var cC = (e, t) => JSON.stringify(QS(e)) === JSON.stringify(QS(t));
-function lC(e, t, n = !1) {
-	if (n && cC(e, t)) return !0;
-	let r = oC(e, t);
+var oC = (e, t) => JSON.stringify(XS(e)) === JSON.stringify(XS(t));
+function sC(e, t, n = !1) {
+	if (n && oC(e, t)) return !0;
+	let r = iC(e, t);
 	if (r) return r.min >= 0;
-	if (LS(e?.raw)?.traditional || LS(t?.raw)?.traditional) return !1;
-	let i = AS(e, t);
+	if (FS(e?.raw)?.traditional || FS(t?.raw)?.traditional) return !1;
+	let i = OS(e, t);
 	return i !== null && i >= 0;
 }
-var uC = (e, t, n) => {
-	let r = oC(t, n);
+var cC = (e, t, n) => {
+	let r = iC(t, n);
 	return r && r.min !== r.max ? { [e]: r } : {};
 };
-function dC(e, t) {
-	if (e = QS(e), e?.calendar) {
+function lC(e, t) {
+	if (e = XS(e), e?.calendar) {
 		let n = Gd(e, t);
 		return n ? {
 			...n,
 			raw: t < 0 ? `${-t}天前` : `${t}天后`,
 			minute: e.minute,
 			clock: e.clock
-		} : BS(`${t}天后`);
+		} : RS(`${t}天后`);
 	}
-	return Number.isInteger(e?.day) ? $S(`${(/* @__PURE__ */ new Date((e.day + t) * DS)).toISOString().slice(0, 10)}${e.clock ? ` ${e.clock}` : ""}`) : $S(`${t}天后${e?.clock ? ` ${e.clock}` : ""}`, e);
-}
-function fC(e) {
-	return e.dueTime;
-}
-function pC(e, t = null, { allowShortGregorianYear: n = !1 } = {}) {
-	let r = jS(e, 500), i = n ? "{1,4}" : "{4}", a = r.match(RegExp(`(?:^|[^\\d])(\\d${i})[-/年](\\d{1,2})[-/月](\\d{1,2})(?:日)?(?:[^\\d]|$)`, "u"));
-	if (a) {
-		let [e, t, i] = a.slice(1).map(Number), o = /* @__PURE__ */ new Date(0);
-		o.setUTCHours(0, 0, 0, 0), o.setUTCFullYear(e, t - 1, i);
-		let s = o.getTime();
-		if (e >= (n ? 1 : 1e3) && e <= 9999 && o.getUTCFullYear() === e && o.getUTCMonth() === t - 1 && o.getUTCDate() === i) return {
-			raw: r,
-			date: o.toISOString().slice(0, 10),
-			day: s / DS,
-			year: e,
-			month: t,
-			monthDay: i
+	let n = Gd(dC(e), t);
+	if (n) {
+		let t = fC("", n);
+		return {
+			...t,
+			raw: e.clock ? `${t.date} ${e.clock}` : t.date,
+			minute: e.minute,
+			clock: e.clock
 		};
 	}
-	let o = !RegExp(`\\d${i}(?:年|[-/])`, "u").test(r) && r.match(/(?:^|[^\d])(\d{1,2})[月/.-](\d{1,2})(?:日|号)?(?:[^\d]|$)/u);
-	if (o) {
-		let e = Number(o[1]), t = Number(o[2]);
-		if (e >= 1 && e <= 12 && t >= 1 && t <= [
-			31,
-			29,
-			31,
-			30,
-			31,
-			30,
-			31,
-			31,
-			30,
-			31,
-			30,
-			31
-		][e - 1]) return {
-			raw: r,
-			date: `${e}月${t}日（年份未明）`,
+	return ZS(`${t < 0 ? `${-t}天前` : `${t}天后`}${e?.clock ? ` ${e.clock}` : ""}`, e);
+}
+function uC(e) {
+	return e.dueTime;
+}
+function dC(e) {
+	return !e || e.monthIdentity ? null : Wd(e.year ?? null, e.month, e.monthDay, gd);
+}
+function fC(e, { year: t, month: n, monthDay: r, day: i }) {
+	return {
+		raw: e,
+		date: t == null ? `${n}月${r}日（年份未明）` : [
+			String(t).padStart(4, "0"),
+			String(n).padStart(2, "0"),
+			String(r).padStart(2, "0")
+		].join("-"),
+		day: i,
+		year: t,
+		month: n,
+		monthDay: r
+	};
+}
+function pC(e, t = null, { allowShortGregorianYear: n = !1, legacySource: r = !1 } = {}) {
+	let i = kS(e, 500), a = n ? "{1,4}" : "{4}", o = i.match(RegExp(`(?:^|[^\\d])(\\d${a})[-/年](\\d{1,2})[-/月](\\d{1,2})(?:日)?(?:[^\\d]|$)`, "u"));
+	if (o && Number(o[1]) >= (n ? 1 : 1e3)) {
+		let [e, t, n] = o.slice(1).map(Number);
+		if (r) {
+			let r = /* @__PURE__ */ new Date(0);
+			if (r.setUTCFullYear(e, t - 1, n), r.getUTCFullYear() === e && r.getUTCMonth() === t - 1 && r.getUTCDate() === n) return fC(i, {
+				day: r.getTime() / ES,
+				year: e,
+				month: t,
+				monthDay: n
+			});
+		} else {
+			let r = dC({
+				year: e,
+				month: t,
+				monthDay: n
+			});
+			if (r) return fC(i, r);
+		}
+	}
+	let s = !RegExp(`\\d${a}(?:年|[-/])`, "u").test(i) && i.match(/(?:^|[^\d])(\d{1,2})[月/.-](\d{1,2})(?:日|号)?(?:[^\d]|$)/u);
+	if (s) {
+		let e = Number(s[1]), t = Number(s[2]);
+		if (t >= 1 && t <= (r && e === 2 ? 29 : hd[e - 1])) return fC(i, {
 			day: null,
 			year: null,
 			month: e,
 			monthDay: t
-		};
+		});
 	}
-	let s = null;
-	/^(今天|当日|当天|今日)$/u.test(r) && (s = 0), /^(昨天|昨日|前一天)$/u.test(r) && (s = -1), /^(前天|前日)$/u.test(r) && (s = -2), /^(明天|明日|次日|翌日)$/u.test(r) && (s = 1), /^(后天|後天)$/u.test(r) && (s = 2);
-	let c = r.match(/^(\d{1,4})\s*(天|日|周|星期)(前|后|後)$/u);
-	if (c && (s = Number(c[1]) * (["周", "星期"].includes(c[2]) ? 7 : 1) * (c[3] === "前" ? -1 : 1)), s !== null && Number.isInteger(t?.day)) {
-		let e = t.day + s;
+	let c = null;
+	/^(今天|当日|当天|今日)$/u.test(i) && (c = 0), /^(昨天|昨日|前一天)$/u.test(i) && (c = -1), /^(前天|前日)$/u.test(i) && (c = -2), /^(明天|明日|次日|翌日)$/u.test(i) && (c = 1), /^(后天|後天)$/u.test(i) && (c = 2);
+	let l = i.match(/^(\d{1,4})\s*(天|日|周|星期)(前|后|後)$/u);
+	if (l && (c = Number(l[1]) * (["周", "星期"].includes(l[2]) ? 7 : 1) * (l[3] === "前" ? -1 : 1)), c !== null && !r) {
+		let e = Gd(dC(t), c);
+		if (e) return fC(i, e);
+	} else if (c !== null && Number.isInteger(t?.day)) {
+		let e = t.day + c;
 		return {
-			raw: r,
-			date: (/* @__PURE__ */ new Date(e * DS)).toISOString().slice(0, 10),
+			raw: i,
+			date: (/* @__PURE__ */ new Date(e * ES)).toISOString().slice(0, 10),
 			day: e
 		};
 	}
-	if (s !== null && t?.year === null && t?.month && t.monthDay + s >= 1 && t.monthDay + s <= [
-		31,
-		28,
-		31,
-		30,
-		31,
-		30,
-		31,
-		31,
-		30,
-		31,
-		30,
-		31
-	][t.month - 1]) {
-		let e = t.monthDay + s;
+	if (r && c !== null && t?.year === null && t?.month && t.monthDay + c >= 1 && t.monthDay + c <= hd[t.month - 1]) {
+		let e = t.monthDay + c;
 		return {
-			raw: r,
+			raw: i,
 			date: `${t.month}月${e}日（年份未明）`,
 			day: null,
 			year: null,
@@ -29315,7 +29305,7 @@ function pC(e, t = null, { allowShortGregorianYear: n = !1 } = {}) {
 		};
 	}
 	return {
-		raw: r || "时间未知",
+		raw: i || "时间未知",
 		date: null,
 		day: null,
 		year: null,
@@ -29323,7 +29313,7 @@ function pC(e, t = null, { allowShortGregorianYear: n = !1 } = {}) {
 		monthDay: null
 	};
 }
-function mC(e, t, n = $S) {
+function mC(e, t, n = ZS) {
 	let r = new Map(e.filter((e) => e.recordStatus === "active").map((e) => [e.floorId, e])), i = /* @__PURE__ */ new Map(), a = null;
 	for (let e of t) {
 		let t = r.get(e.id);
@@ -29344,14 +29334,14 @@ function mC(e, t, n = $S) {
 }
 function hC(e) {
 	let t = /(?:^|\/)qqj-v3-extractor-prompt-(\d+)/u.exec(String(e?.extractorVersion ?? ""));
-	return Number(t?.[1]) >= TS;
+	return Number(t?.[1]) >= wS;
 }
 function gC(e) {
 	if (!hC(e)) return "";
 	let t = (e?.chronology ?? []).at(-1)?.time;
 	if (!t || t.kind === "sequenceOnly" || t.kind === "unknown") return "";
 	let n = String(t.sourceText ?? "").trim(), r = String(t.normalized ?? "").trim();
-	return LS(n)?.traditional ? n : t.precision === "exact" && r ? r : n;
+	return FS(n)?.traditional ? n : t.precision === "exact" && r ? r : n;
 }
 function _C(e, t) {
 	let n = new Map((t.floors ?? []).map((e) => [e.id, e])), r = new Set(n.keys()), i = /* @__PURE__ */ new Map(), a = /* @__PURE__ */ new Set(), o = /* @__PURE__ */ new Map(), s = [];
@@ -29383,13 +29373,13 @@ function _C(e, t) {
 		items: [...i.values()].map((e) => {
 			let n = t.calendar;
 			if (!n) return e;
-			let r = QS(e.observationTime, n), i = (t) => {
-				if ((n.axis || n.yearTables || t?.calendar?.yearTables) && r?.calendar && eC(t?.raw) && Vd(t?.calendar) !== Vd(n)) {
-					let i = $S(t.raw, e.observationTime);
-					if (!t.date || i.date === t.date) return $S(t.raw, r, { calendar: n });
+			let r = XS(e.observationTime, n), i = (t) => {
+				if ((n.axis || n.yearTables || t?.calendar?.yearTables) && r?.calendar && QS(t?.raw) && Vd(t?.calendar) !== Vd(n)) {
+					let i = ZS(t.raw, e.observationTime);
+					if (!t.date || i.date === t.date) return ZS(t.raw, r, { calendar: n });
 				}
-				return QS(t, n);
-			}, a = i(e.occurrenceTime), o = (n.axis || n.yearTables || e.dueTime?.calendar?.yearTables) && e.type === "cycle" && e.periodDays > 0 && a?.calendar && e.dueTime?.raw === `${e.periodDays}天后` ? dC(a, e.periodDays) : i(e.dueTime);
+				return XS(t, n);
+			}, a = i(e.occurrenceTime), o = (n.axis || n.yearTables || e.dueTime?.calendar?.yearTables) && e.type === "cycle" && e.periodDays > 0 && a?.calendar && e.dueTime?.raw === `${e.periodDays}天后` ? lC(a, e.periodDays) : i(e.dueTime);
 			return {
 				...e,
 				observationTime: r,
@@ -29514,9 +29504,9 @@ async function kC(e, t, n, r, i = []) {
 	if (t.subjectEntityId !== void 0 && (!l || !d && !f)) throw a("请选择已有的人物归属。");
 	if (u && e.mergedItemIds?.length) throw a("请先在“停止项”中恢复追踪所有归并成员，再修改主项人物。");
 	if (u && e.mergedInto && c !== "active") throw a("请先恢复追踪并解除归并，再修改人物归属。");
-	let p = d?.displayName ?? f?.subjectName ?? e.subjectName, m = t.observationTime === void 0 ? e.observationTime : $S(t.observationTime, null, { calendar: n.calendar }), h = t.occurrenceTime === void 0 ? e.occurrenceTime : $S(t.occurrenceTime, m, { calendar: n.calendar ?? m?.calendar }), g = t.periodDays === void 0 ? e.periodDays : t.periodDays === "" || t.periodDays === null ? null : Number(t.periodDays);
+	let p = d?.displayName ?? f?.subjectName ?? e.subjectName, m = t.observationTime === void 0 ? e.observationTime : ZS(t.observationTime, null, { calendar: n.calendar }), h = t.occurrenceTime === void 0 ? e.occurrenceTime : ZS(t.occurrenceTime, m, { calendar: n.calendar ?? m?.calendar }), g = t.periodDays === void 0 ? e.periodDays : t.periodDays === "" || t.periodDays === null ? null : Number(t.periodDays);
 	if (g != null && (!Number.isInteger(g) || g <= 0 || g > 3660)) throw a("周期天数需为1到3660的整数，或留空。");
-	let _ = t.occurrenceTime === void 0 && t.periodDays === void 0 && t.dueTime === void 0 ? e.dueTime : e.type === "cycle" && g && QS(h)?.date ? dC(h, g) : t.dueTime === void 0 ? e.dueTime : $S(t.dueTime, m, { calendar: n.calendar ?? m?.calendar }), v = o !== e.label || s !== e.observation || c !== e.status || JSON.stringify([
+	let _ = t.occurrenceTime === void 0 && t.periodDays === void 0 && t.dueTime === void 0 ? e.dueTime : e.type === "cycle" && g && XS(h)?.date ? lC(h, g) : t.dueTime === void 0 ? e.dueTime : ZS(t.dueTime, m, { calendar: n.calendar ?? m?.calendar }), v = o !== e.label || s !== e.observation || c !== e.status || JSON.stringify([
 		m,
 		h,
 		_,
@@ -29526,10 +29516,10 @@ async function kC(e, t, n, r, i = []) {
 		e.occurrenceTime,
 		e.dueTime,
 		e.periodDays ?? null
-	]), y = n.floors.at(-1), b = n.bodyTimes ?? mC(n.floorMemories, n.floors), x = b.get(y.id) ?? $S(""), S = e.status === "active" && e.type !== "deadline" && PC(e, x), C = t.projectionText !== void 0, w = C ? String(t.projectionText).trim() : e.projection?.text ?? "";
+	]), y = n.floors.at(-1), b = n.bodyTimes ?? mC(n.floorMemories, n.floors), x = b.get(y.id) ?? ZS(""), S = e.status === "active" && e.type !== "deadline" && PC(e, x), C = t.projectionText !== void 0, w = C ? String(t.projectionText).trim() : e.projection?.text ?? "";
 	if (C && (w && !S || w.length > 2e3)) throw a(S ? "当前推测不能超过2000字。" : "当前没有可修订的有效推测，请刷新事项后重试。");
 	if (C && v && w !== (e.projection?.text ?? "")) throw a("修改事实、时间或状态会清除旧推测；请撤销推测文字修改后，再保存事项。");
-	let T = !v && (u || C) && S && !!w, E = await IS([
+	let T = !v && (u || C) && S && !!w, E = await PS([
 		e.observationKey,
 		o,
 		s,
@@ -29540,7 +29530,7 @@ async function kC(e, t, n, r, i = []) {
 		c,
 		l,
 		T ? w : null
-	]), D = u && e.sourceIdentity ? await IS([
+	]), D = u && e.sourceIdentity ? await PS([
 		l,
 		e.type,
 		[...new Set((e.sourceRefs ?? []).map((e) => e.sourceKey).filter(Boolean))].sort(),
@@ -29596,7 +29586,7 @@ async function kC(e, t, n, r, i = []) {
 			mergeEvidenceKey: null,
 			stateRefs: n ? (t.stateRefs ?? []).filter((t) => !(e.stateRefs ?? []).some((e) => e.stateId === t.stateId && e.sourceFloorId === t.sourceFloorId)) : t.stateRefs,
 			previousObservationKey: t.observationKey,
-			observationKey: await IS([
+			observationKey: await PS([
 				n ? "detach" : "member-edit",
 				t.observationKey,
 				e.id,
@@ -29611,12 +29601,12 @@ async function kC(e, t, n, r, i = []) {
 		chatId: n.root.chatId,
 		id: r,
 		manualEdit: !0,
-		signature: await IS([
+		signature: await PS([
 			"edit",
 			e.id,
 			E
 		]),
-		currentTime: b.get(y.id) ?? $S(""),
+		currentTime: b.get(y.id) ?? ZS(""),
 		cutoffFloorId: y.id,
 		cutoffAssistantSeq: y.assistantSeq,
 		sourceKeys: [],
@@ -29638,11 +29628,11 @@ async function AC(e, t, n, r, i = []) {
 		type: e.type,
 		label: "",
 		observation: "",
-		observationKey: await IS(["manual", r]),
+		observationKey: await PS(["manual", r]),
 		status: "active",
-		observationTime: $S(""),
-		occurrenceTime: $S(""),
-		dueTime: $S(""),
+		observationTime: ZS(""),
+		occurrenceTime: ZS(""),
+		dueTime: ZS(""),
 		periodDays: null,
 		sourceIdentity: null,
 		sourceRefs: [],
@@ -29686,8 +29676,8 @@ async function jC(e, t, n, r = []) {
 		chatId: t.root.chatId,
 		id: n,
 		manualEdit: !0,
-		signature: await IS(["edit-many", u.map((e) => [e.id, e.observationKey])]),
-		currentTime: f.get(d.id) ?? $S(""),
+		signature: await PS(["edit-many", u.map((e) => [e.id, e.observationKey])]),
+		currentTime: f.get(d.id) ?? ZS(""),
 		cutoffFloorId: d.id,
 		cutoffAssistantSeq: d.assistantSeq,
 		sourceKeys: [],
@@ -29697,29 +29687,29 @@ async function jC(e, t, n, r = []) {
 	};
 }
 function MC(e, t, n = !1) {
-	return e = QS(e), t = QS(t), !e?.date || !t?.date ? !1 : AS(e, t) !== null && lC(e, t, n);
+	return e = XS(e), t = XS(t), !e?.date || !t?.date ? !1 : OS(e, t) !== null && sC(e, t, n);
 }
 function NC(e, t) {
-	if (e = QS(e), t = QS(t), !e?.date || !t?.date) return !1;
-	let n = oC(e, t);
-	return n ? n.min >= 6 : lC(e, t) && AS(e, t) >= 1;
+	if (e = XS(e), t = XS(t), !e?.date || !t?.date) return !1;
+	let n = iC(e, t);
+	return n ? n.min >= 6 : sC(e, t) && OS(e, t) >= 1;
 }
 function PC(e, t) {
 	if (Vd(e.projection?.applicableTime?.calendar) !== Vd(t?.calendar)) return !1;
-	t = QS(t);
-	let n = QS(e.projection?.applicableTime);
-	if (e.reviewAssessment?.reason && e.reviewAssessment.observationKey === e.observationKey && JSON.stringify(e.reviewAssessment.applicableTime) === JSON.stringify(t)) return !1;
-	let r = oC(n, t), i = cC(n, t) || (r ? r.min >= 0 && r.max < 6 : lC(n, t));
+	t = XS(t);
+	let n = XS(e.projection?.applicableTime);
+	if (e.reviewAssessment?.reason && e.reviewAssessment.observationKey === e.observationKey && oC(e.reviewAssessment.applicableTime, t)) return !1;
+	let r = iC(n, t), i = oC(n, t) || (r ? r.min >= 0 && r.max < 6 : sC(n, t));
 	return !!(e.projection?.observationKey === e.observationKey && t?.date && n?.date === t.date && i);
 }
 function FC(e, t, n) {
-	let r = QS(n?.observationTime ?? e.bodyTimes?.get(n?.id) ?? mC(e.floorMemories ?? [], e.floors ?? [], (t, n) => $S(t, n, { calendar: e.calendar })).get(n?.id) ?? $S(""), e.calendar), i = r.calendar ?? e.calendar, a = t.map((e, t) => ({
+	let r = XS(n?.observationTime ?? e.bodyTimes?.get(n?.id) ?? mC(e.floorMemories ?? [], e.floors ?? [], (t, n) => ZS(t, n, { calendar: e.calendar })).get(n?.id) ?? ZS(""), e.calendar), i = r.calendar ?? e.calendar, a = t.map((e, t) => ({
 		...e,
-		observationTime: QS(e.observationTime),
+		observationTime: XS(e.observationTime),
 		sourceKey: `S${t + 1}`,
-		observationElapsedDays: AS(e.observationTime, r),
-		observationElapsedHours: sC(e.observationTime, r),
-		...uC("observationElapsedHoursRange", e.observationTime, r)
+		observationElapsedDays: OS(e.observationTime, r),
+		observationElapsedHours: aC(e.observationTime, r),
+		...cC("observationElapsedHoursRange", e.observationTime, r)
 	}));
 	return {
 		chatId: e.root.chatId,
@@ -29727,7 +29717,6 @@ function FC(e, t, n) {
 		...i ? { calendarRule: {
 			...i,
 			monthDays: zd(i, r.year),
-			leapYears: !!i.gregorian,
 			...i.yearTables ? {
 				monthDaysYear: r.year,
 				rule: "按日期所属年份查 yearTables，未单列的年份使用基础月表。monthDays 仅对应当前年份。"
@@ -29782,7 +29771,6 @@ function RC(e) {
 		...t(e),
 		prefix: e.prefix,
 		era: e.era,
-		leapYears: !!e.gregorian,
 		...e.yearTables?.length ? { yearTables: e.yearTables.map((e) => ({
 			year: e.year,
 			...t(e, e.year),
@@ -29863,7 +29851,7 @@ function UC(e, t) {
 		"occurred"
 	].includes(n.status) : r && !n ? !1 : null;
 }
-async function WC(e, t = [], { fragments: n = [], cutoffBody: r = null, inputTokens: i = ES, allowInitialProjection: a = !1, currentReview: o = !1, qianshiProjection: s = null } = {}) {
+async function WC(e, t = [], { fragments: n = [], cutoffBody: r = null, inputTokens: i = TS, allowInitialProjection: a = !1, currentReview: o = !1, qianshiProjection: s = null } = {}) {
 	let c = n.at(-1) ?? r ?? e.bodyFloors?.filter((e) => e.floorId).at(-1) ?? e.floors.at(-1), l = FC(e, n, c), { currentTime: u, observations: d } = l, f = Object.fromEntries((e.entities ?? []).filter((e) => e.status === "merged" && (e.recordStatus === void 0 || e.recordStatus === "active") && e.mergedIntoEntityId).map((e) => [e.id, e.mergedIntoEntityId])), p = Vi({
 		...e,
 		identityProjection: {
@@ -29892,7 +29880,7 @@ async function WC(e, t = [], { fragments: n = [], cutoffBody: r = null, inputTok
 	let b = [];
 	for (let e of d) b.push({
 		...e,
-		sourceKey: await IS([
+		sourceKey: await PS([
 			e.floorId,
 			e.canonicalFingerprint,
 			e.from,
@@ -29905,17 +29893,17 @@ async function WC(e, t = [], { fragments: n = [], cutoffBody: r = null, inputTok
 	let S = [];
 	for (let e of _) {
 		if (o && S.length >= 40) continue;
-		let t = v.get(e.projection?.applicableFloorId), n = QS(e.projection?.applicableTime), r = n?.date ? AS(n, u) : null, a = e.projection?.observationKey === e.observationKey && e.projection?.text && n?.date && Number.isInteger(t) && t <= (c?.assistantSeq ?? 0) && (r === null || r >= 0) && lC(n, u, t === c?.assistantSeq) ? {
-			text: jS(e.projection.text, 120),
+		let t = v.get(e.projection?.applicableFloorId), n = XS(e.projection?.applicableTime), r = n?.date ? OS(n, u) : null, a = e.projection?.observationKey === e.observationKey && e.projection?.text && n?.date && Number.isInteger(t) && t <= (c?.assistantSeq ?? 0) && (r === null || r >= 0) && sC(n, u, t === c?.assistantSeq) ? {
+			text: kS(e.projection.text, 120),
 			applicableTime: n
 		} : null, d = {
 			...e,
 			...UC(e, s) === !1 ? { following: !1 } : {},
 			keywords: void 0,
 			tags: void 0,
-			observationTime: QS(e.observationTime),
-			occurrenceTime: QS(e.occurrenceTime),
-			dueTime: QS(e.dueTime),
+			observationTime: XS(e.observationTime),
+			occurrenceTime: XS(e.occurrenceTime),
+			dueTime: XS(e.dueTime),
 			sourceRefs: void 0,
 			stateRefs: void 0,
 			projection: void 0,
@@ -29924,23 +29912,23 @@ async function WC(e, t = [], { fragments: n = [], cutoffBody: r = null, inputTok
 			reviewAssessment: void 0,
 			mergeEvidenceKey: void 0,
 			qianshiRef: void 0,
-			elapsedDays: AS(e.occurrenceTime, u),
-			elapsedHours: sC(e.occurrenceTime, u),
-			...uC("elapsedHoursRange", e.occurrenceTime, u),
-			observationElapsedDays: AS(e.observationTime, u),
-			observationElapsedHours: sC(e.observationTime, u),
-			...uC("observationElapsedHoursRange", e.observationTime, u)
+			elapsedDays: OS(e.occurrenceTime, u),
+			elapsedHours: aC(e.occurrenceTime, u),
+			...cC("elapsedHoursRange", e.occurrenceTime, u),
+			observationElapsedDays: OS(e.observationTime, u),
+			observationElapsedHours: aC(e.observationTime, u),
+			...cC("observationElapsedHoursRange", e.observationTime, u)
 		};
 		if (e.mergedItemIds?.length && (d.mergedObservations = e.mergedItemIds.map((t) => g.find((n) => n.id === t && n.mergedInto === e.id)).filter(Boolean).map((e) => ({
 			itemId: e.id,
 			label: e.label,
 			observation: e.observation,
-			observationTime: QS(e.observationTime),
-			occurrenceTime: QS(e.occurrenceTime),
-			dueTime: QS(e.dueTime),
-			observationElapsedDays: AS(e.observationTime, u),
-			observationElapsedHours: sC(e.observationTime, u),
-			...uC("observationElapsedHoursRange", e.observationTime, u)
+			observationTime: XS(e.observationTime),
+			occurrenceTime: XS(e.occurrenceTime),
+			dueTime: XS(e.dueTime),
+			observationElapsedDays: OS(e.observationTime, u),
+			observationElapsedHours: aC(e.observationTime, u),
+			...cC("observationElapsedHoursRange", e.observationTime, u)
 		}))), l.trackedItems.push(d), BC(l, y) > i - 300) {
 			l.trackedItems.pop();
 			continue;
@@ -29950,16 +29938,16 @@ async function WC(e, t = [], { fragments: n = [], cutoffBody: r = null, inputTok
 	for (let t of e.floorMemories ?? []) if (t.recordStatus === "active" && n.some((e) => e.floorId === t.floorId)) {
 		let e = {
 			floorId: t.floorId,
-			summary: jS(t.summary?.effectiveSource === "user" ? t.summary.userText : t.summary?.aiText, 300)
+			summary: kS(t.summary?.effectiveSource === "user" ? t.summary.userText : t.summary?.aiText, 300)
 		};
 		l.context.push(e), BC(l, y) > i - 300 && l.context.pop();
 	}
 	for (; x.length && BC(l, y) > i - 300;) x.pop();
-	if (BC(l, y) > i) throw PS("本批正文超过输入预算，请缩小批次。");
+	if (BC(l, y) > i) throw MS("本批正文超过输入预算，请缩小批次。");
 	let C = new Set(S.map((e) => e.id)), w = h.validBatches.filter((e) => e.cutoffAssistantSeq > (c?.assistantSeq ?? 0) && (e.changes ?? []).some((e) => C.has(e.id))).flatMap((t) => [...t.dependencies, {
 		floorId: t.cutoffFloorId,
 		canonicalFingerprint: e.floors.find((e) => e.id === t.cutoffFloorId)?.canonicalFingerprint
-	}]), T = await IS([
+	}]), T = await PS([
 		...o ? ["currentReview"] : [],
 		b.map((e) => [e.sourceKey, e.timeSourceFingerprint]),
 		u,
@@ -30002,7 +29990,7 @@ async function WC(e, t = [], { fragments: n = [], cutoffBody: r = null, inputTok
 		omitted: _.length - S.length
 	};
 }
-var GC = "每次先检查同人物同类型事项是否来自同一场景、相近时间与共同原因；优先把共同经历造成的多部位同类轻微影响归成一项跟进，不按每个部位拆条，不强凑数量。不同原因（如亲密接触影响与之后碎杯划伤）、明显不同程度、处理或恢复过程必须独立；反复不同日期保留分期，不能把旧起点刷新成当前。以trackedItems实际已保存版本（含人工修订）为准，不凭旧材料撤销纠正；mergeDescription/mergedObservations供跟进共同经历和差异，主项progression必须评估该共同经历的全部相关影响并保必要差异，不能只更新原主项一个部位；已归并成员不再重复登记。manualMergeRestored表示手动解除过归并，无新观察时不要重新归并。\n同一JSON回复可选merges数组，每组形状{\"itemId\":\"输入主项ID\",\"mergedItemIds\":[\"其他输入事项ID\"],\"description\":\"共同经历、部位与时间/程度必要区别，200字以内\"}。只用明确输入的同人物同类型ID；选一现主项继续，其余仅因归并退出追踪，绝不等于痊愈或履约。每项最多属于一组，不自归并；已有归并成员算主项的一部分。新来源先关联或更新已有itemId；当前收尾只需返回各主项的当前估计或不足原因，被归并成员不必重复回答。", KC = "qianshiCandidates仅供deadline可选同一事项：change可写qianshiCandidateKey，措辞不必逐字相同；无合适项就省略（保留旧关联），确认旧关联错误可写null。不得据此改状态、造事实或新增change。", qC = "keywords为可选字符串数组，仅作界面分类标签；只概括事项类型与宽泛主题（如“持续状态”“疲惫”或“约定”“出行”），依据标题和描述中的明确内容。不得摘录具体动作、部位细节、当前地点、时间、人名或“未描写”，不得把推算结论当标签。最多4个、每个不超过16字，不凑数；没有合适标签时返回[]。", JC = "previousEstimate若存在，是上次模型在applicableTime给出的未确认估计，只作参考，不是新事实；不得直接照抄为结论。", YC = "calendarRule是故事历法。按日期所属年份优先查yearTables，其他年份使用基础月表。monthNames与monthDays按月序对应；leapYears为true时，基础表的二月按剧情年份的公历平闰规则处理。年份未知时不拿现实日期补齐，间隔以程序提供的结果为准。", XC = `你是虚构故事的时间事项分析员。本次只对trackedItems中每个active事项进行截至currentTime的一次集中评估，不是正文提取任务，不受每批6项限制。除本次有效归并的从项外，对每个输入itemId恰好返回一次，不新增事项，不改原观察、发生时间、周期、期限或名称。除下述窄退出情形外不改状态。只分析身体状态、周期和约定期限，排除心理、关系、动机、行为规划与露骨内容，不作临床诊断或治疗建议。
+var GC = "每次先检查同人物同类型事项是否来自同一场景、相近时间与共同原因；优先把共同经历造成的多部位同类轻微影响归成一项跟进，不按每个部位拆条，不强凑数量。不同原因（如亲密接触影响与之后碎杯划伤）、明显不同程度、处理或恢复过程必须独立；反复不同日期保留分期，不能把旧起点刷新成当前。以trackedItems实际已保存版本（含人工修订）为准，不凭旧材料撤销纠正；mergeDescription/mergedObservations供跟进共同经历和差异，主项progression必须评估该共同经历的全部相关影响并保必要差异，不能只更新原主项一个部位；已归并成员不再重复登记。manualMergeRestored表示手动解除过归并，无新观察时不要重新归并。\n同一JSON回复可选merges数组，每组形状{\"itemId\":\"输入主项ID\",\"mergedItemIds\":[\"其他输入事项ID\"],\"description\":\"共同经历、部位与时间/程度必要区别，200字以内\"}。只用明确输入的同人物同类型ID；选一现主项继续，其余仅因归并退出追踪，绝不等于痊愈或履约。每项最多属于一组，不自归并；已有归并成员算主项的一部分。新来源先关联或更新已有itemId；当前收尾只需返回各主项的当前估计或不足原因，被归并成员不必重复回答。", KC = "qianshiCandidates仅供deadline可选同一事项：change可写qianshiCandidateKey，措辞不必逐字相同；无合适项就省略（保留旧关联），确认旧关联错误可写null。不得据此改状态、造事实或新增change。", qC = "keywords为可选字符串数组，仅作界面分类标签；只概括事项类型与宽泛主题（如“持续状态”“疲惫”或“约定”“出行”），依据标题和描述中的明确内容。不得摘录具体动作、部位细节、当前地点、时间、人名或“未描写”，不得把推算结论当标签。最多4个、每个不超过16字，不凑数；没有合适标签时返回[]。", JC = "previousEstimate若存在，是上次模型在applicableTime给出的未确认估计，只作参考，不是新事实；不得直接照抄为结论。", YC = "内置历法每年365天，二月28天。若提供calendarRule，按日期所属年份优先查yearTables，其他年份使用基础月表；monthNames与monthDays按月序对应。间隔以程序提供的结果为准。", XC = `你是虚构故事的时间事项分析员。本次只对trackedItems中每个active事项进行截至currentTime的一次集中评估，不是正文提取任务，不受每批6项限制。除本次有效归并的从项外，对每个输入itemId恰好返回一次，不新增事项，不改原观察、发生时间、周期、期限或名称。除下述窄退出情形外不改状态。只分析身体状态、周期和约定期限，排除心理、关系、动机、行为规划与露骨内容，不作临床诊断或治疗建议。
 ${YC}
 ${JC}
 elapsedHoursRange与observationElapsedHoursRange若存在，min/max是可能间隔的上下界；保留范围，不取中点或把同一时辰写成已过0小时。\n程序已给出发生后与观察后经过时间，按elapsedHours/elapsedDays和observationElapsedHours/observationElapsedDays使用，不重算日期。发生时间未知时仍可使用已知的观察后经过时间。没有新观察本身不构成依据不足：应根据已有观察、实际经过时间和一般自然过程，给出宽泛、带条件且保留不确定性的当前估计；程度不同不强制相同恢复速度。不能把估计写成已确认恢复，也不制造护理、服药、赴约、履约或再次受伤等新事实。
@@ -30029,7 +30017,7 @@ ${KC}
 ${GC}`;
 async function QC(e, t, n = []) {
 	let r = e?.jsonData ?? e?.textData ?? e;
-	if (typeof r == "string" && (r = sv(r, { finishReason: e?.taskMetadata?.finishReason })), !r || !Array.isArray(r.changes) || r.changes.length > 40 || r.merges !== void 0 && (!Array.isArray(r.merges) || r.merges.length > 40)) throw PS("时间事项结果格式无效。");
+	if (typeof r == "string" && (r = sv(r, { finishReason: e?.taskMetadata?.finishReason })), !r || !Array.isArray(r.changes) || r.changes.length > 40 || r.merges !== void 0 && (!Array.isArray(r.merges) || r.merges.length > 40)) throw MS("时间事项结果格式无效。");
 	let i = t.sourceObservations ?? t.request.observations, a = new Map(i.map((e) => [e.sourceKey, e]));
 	i.forEach((e, t) => a.set(`S${t + 1}`, e));
 	let o = new Set(t.request.trackedItems.flatMap((e) => [e.id, ...(e.mergedObservations ?? []).map((e) => e.itemId)])), s = new Map([
@@ -30041,8 +30029,8 @@ async function QC(e, t, n = []) {
 		let e = n?.itemId && l.has(n.itemId) ? {
 			...n,
 			itemId: l.get(n.itemId)
-		} : n, r = jS(n?.retirementReason, 150), i = f ? s.get(e?.itemId) : null;
-		if (f && (!i || i.status !== "active" || e.sourceKeys?.length)) throw FS("当前评估只能更新选入的活跃事项。");
+		} : n, r = kS(n?.retirementReason, 150), i = f ? s.get(e?.itemId) : null;
+		if (f && (!i || i.status !== "active" || e.sourceKeys?.length)) throw NS("当前评估只能更新选入的活跃事项。");
 		let o = e && (f ? {
 			...i,
 			...e,
@@ -30052,7 +30040,7 @@ async function QC(e, t, n = []) {
 			type: i.type,
 			status: i.status
 		} : { ...e });
-		if (f && !jS(o.progression) && !jS(o.assessmentReason) && !r) throw FS("当前评估缺少推测、无法判断原因或退出理由。");
+		if (f && !kS(o.progression) && !kS(o.assessmentReason) && !r) throw NS("当前评估缺少推测、无法判断原因或退出理由。");
 		if (!o || ![
 			"body",
 			"cycle",
@@ -30062,17 +30050,17 @@ async function QC(e, t, n = []) {
 			"completed",
 			"cancelled",
 			"paused"
-		].includes(o.status) || !Array.isArray(o.sourceKeys)) throw FS("时间事项身份或字段无效。");
+		].includes(o.status) || !Array.isArray(o.sourceKeys)) throw NS("时间事项身份或字段无效。");
 		let h = o.sourceKeys.map((e) => a.get(e));
-		if (h.some((e) => !e)) throw FS("来源编号未在本次请求中出现。");
+		if (h.some((e) => !e)) throw NS("来源编号未在本次请求中出现。");
 		o.sourceKeys = [...new Set(h.map((e) => e.sourceKey))];
-		let _ = o.itemId ? s.get(o.itemId) : null, v = Ui(o.subjectEntityId, t.identityProjection), y = jS(o.subjectName, 100), b = y ? u.filter((e) => [e.name, ...e.aliases ?? []].includes(y)) : [], x = d.has(v) ? u.find((e) => e.entityId === v) : null;
-		if (x && y && ![x.name, ...x.aliases ?? []].includes(y)) throw FS("时间事项人物归属不明确。");
+		let _ = o.itemId ? s.get(o.itemId) : null, v = Ui(o.subjectEntityId, t.identityProjection), y = kS(o.subjectName, 100), b = y ? u.filter((e) => [e.name, ...e.aliases ?? []].includes(y)) : [], x = d.has(v) ? u.find((e) => e.entityId === v) : null;
+		if (x && y && ![x.name, ...x.aliases ?? []].includes(y)) throw NS("时间事项人物归属不明确。");
 		if (_?.subjectName && (v === _.subjectEntityId || !v && !y || y === _.subjectName || b.length === 1 && b[0].entityId === v && [b[0].name, ...b[0].aliases ?? []].includes(_.subjectName))) v = _.subjectEntityId, y = _.subjectName;
 		else if (!d.has(v)) {
-			if (b.length > 1) throw FS("时间事项人物归属不明确。");
+			if (b.length > 1) throw NS("时间事项人物归属不明确。");
 			let e = [...s.values(), ...t.existingRecords ?? []].filter((e) => e.subjectName === y);
-			if (new Set(e.map((e) => e.subjectEntityId)).size > 1) throw FS("时间事项人物归属不明确。");
+			if (new Set(e.map((e) => e.subjectEntityId)).size > 1) throw NS("时间事项人物归属不明确。");
 			if (e.length) v = e[0].subjectEntityId;
 			else if (b.length === 1) v = b[0].entityId;
 			else {
@@ -30086,28 +30074,28 @@ async function QC(e, t, n = []) {
 					"陌生人",
 					"男人",
 					"女人"
-				].includes(y) || String(o.subjectName ?? "").trim().length > 100 || !h.some((e) => e && String(e.description).includes(y))) throw FS("时间事项人物未在正文明确出现。");
-				v = `time-person-${(await IS([t.request.chatId, y])).slice(7, 39)}`;
+				].includes(y) || String(o.subjectName ?? "").trim().length > 100 || !h.some((e) => e && String(e.description).includes(y))) throw NS("时间事项人物未在正文明确出现。");
+				v = `time-person-${(await PS([t.request.chatId, y])).slice(7, 39)}`;
 			}
 		}
 		o.subjectEntityId = v;
-		let S = o.itemId ? null : `time-${(await IS([
+		let S = o.itemId ? null : `time-${(await PS([
 			o.subjectEntityId,
 			o.type,
 			o.sourceKeys,
 			o.label
-		])).slice(7, 39)}`, C = h.length ? await IS([
+		])).slice(7, 39)}`, C = h.length ? await PS([
 			v,
 			o.type,
 			[...o.sourceKeys].sort(),
 			o.label
 		]) : null;
-		if (!_ && S && (_ = s.get(S) ?? (t.existingRecords ?? []).find((e) => e.id === S || e.sourceIdentity === C || !e.sourceIdentity && e.subjectEntityId === v && e.type === o.type && e.label === jS(o.label, 150) && JSON.stringify([...new Set((e.sourceRefs ?? []).map((e) => e.sourceKey).filter(Boolean))].sort()) === JSON.stringify([...o.sourceKeys].sort())) ?? null), _?.mergedInto && s.has(_.mergedInto) && (_ = s.get(_.mergedInto), o.itemId = _.id), h.some((e) => !e || e.subjectEntityId && e.subjectEntityId !== o.subjectEntityId) || o.itemId && (!_ || _.subjectEntityId !== o.subjectEntityId || _.type !== o.type) || !_ && !h.length) throw FS("时间事项来源无效。");
-		let w = [...h].sort((e, t) => t.assistantSeq - e.assistantSeq)[0], T = _ ? Math.max(0, ...(_.sourceRefs ?? []).filter((e) => e.sourceKey).map((e) => t.floorSequences?.get(e.floorId) ?? 0)) : 0, E = _ && w && (_.sourceRefs ?? []).some((e) => e.sourceKey && e.floorId === w.floorId && (!e.canonicalFingerprint || e.canonicalFingerprint === w.canonicalFingerprint && e.sourceKey === w.sourceKey)), D = !!(w && w.assistantSeq >= T && !E), O = D ? w.observationTime : _.observationTime, k = O?.calendar ?? t.request.currentTime?.calendar ?? t.request.calendarRule, A = $S(o.occurrenceTime, O, { calendar: k }), j = _ && !(o.type === "cycle" && D && A.date) ? _.occurrenceTime : A, M = D && Number.isInteger(o.periodDays) && o.periodDays > 0 && o.periodDays <= 3660 ? o.periodDays : _?.periodDays ?? null, N = D ? o.type === "cycle" && M && QS(j)?.date ? dC(j, M) : $S(o.dueTime, O, { calendar: k }) : _.dueTime, P = _?.id ?? S;
-		if (g.has(P)) throw FS("时间事项重复。");
-		if (D && !jS(o.observation)) throw FS("时间事项缺少原观察。");
-		if (r && (typeof n?.itemId != "string" || n.itemId !== e.itemId || !_ || _.status !== "active" || _.type !== "body" || o.type !== "body" || jS(o.progression) || jS(o.assessmentReason))) throw FS("退出跟进只允许已有活跃身体事项，并需单独提供退出理由。");
-		let F = D ? await IS([o.sourceKeys, o.observation]) : _.observationKey, I = new Map((t.request.currentStates ?? []).filter((e) => e.origin !== "manual" && e.subjectEntityId === o.subjectEntityId).map((e) => [`${e.stateId}|${e.sourceFloorId}`, e])), L = D ? (Array.isArray(o.stateRefs) ? o.stateRefs : []).filter((e) => e && I.has(`${e.stateId}|${e.sourceFloorId}`) && h.some((t) => t.floorId === e.sourceFloorId)).map((e) => ({
+		if (!_ && S && (_ = s.get(S) ?? (t.existingRecords ?? []).find((e) => e.id === S || e.sourceIdentity === C || !e.sourceIdentity && e.subjectEntityId === v && e.type === o.type && e.label === kS(o.label, 150) && JSON.stringify([...new Set((e.sourceRefs ?? []).map((e) => e.sourceKey).filter(Boolean))].sort()) === JSON.stringify([...o.sourceKeys].sort())) ?? null), _?.mergedInto && s.has(_.mergedInto) && (_ = s.get(_.mergedInto), o.itemId = _.id), h.some((e) => !e || e.subjectEntityId && e.subjectEntityId !== o.subjectEntityId) || o.itemId && (!_ || _.subjectEntityId !== o.subjectEntityId || _.type !== o.type) || !_ && !h.length) throw NS("时间事项来源无效。");
+		let w = [...h].sort((e, t) => t.assistantSeq - e.assistantSeq)[0], T = _ ? Math.max(0, ...(_.sourceRefs ?? []).filter((e) => e.sourceKey).map((e) => t.floorSequences?.get(e.floorId) ?? 0)) : 0, E = _ && w && (_.sourceRefs ?? []).some((e) => e.sourceKey && e.floorId === w.floorId && (!e.canonicalFingerprint || e.canonicalFingerprint === w.canonicalFingerprint && e.sourceKey === w.sourceKey)), D = !!(w && w.assistantSeq >= T && !E), O = D ? w.observationTime : _.observationTime, k = O?.calendar ?? t.request.currentTime?.calendar ?? t.request.calendarRule, A = ZS(o.occurrenceTime, O, { calendar: k }), j = _ && !(o.type === "cycle" && D && A.date) ? _.occurrenceTime : A, M = D && Number.isInteger(o.periodDays) && o.periodDays > 0 && o.periodDays <= 3660 ? o.periodDays : _?.periodDays ?? null, N = D ? o.type === "cycle" && M && XS(j)?.date ? lC(j, M) : ZS(o.dueTime, O, { calendar: k }) : _.dueTime, P = _?.id ?? S;
+		if (g.has(P)) throw NS("时间事项重复。");
+		if (D && !kS(o.observation)) throw NS("时间事项缺少原观察。");
+		if (r && (typeof n?.itemId != "string" || n.itemId !== e.itemId || !_ || _.status !== "active" || _.type !== "body" || o.type !== "body" || kS(o.progression) || kS(o.assessmentReason))) throw NS("退出跟进只允许已有活跃身体事项，并需单独提供退出理由。");
+		let F = D ? await PS([o.sourceKeys, o.observation]) : _.observationKey, I = new Map((t.request.currentStates ?? []).filter((e) => e.origin !== "manual" && e.subjectEntityId === o.subjectEntityId).map((e) => [`${e.stateId}|${e.sourceFloorId}`, e])), L = D ? (Array.isArray(o.stateRefs) ? o.stateRefs : []).filter((e) => e && I.has(`${e.stateId}|${e.sourceFloorId}`) && h.some((t) => t.floorId === e.sourceFloorId)).map((e) => ({
 			stateId: e.stateId,
 			sourceFloorId: e.sourceFloorId,
 			stateText: I.get(`${e.stateId}|${e.sourceFloorId}`).text,
@@ -30116,14 +30104,14 @@ async function QC(e, t, n = []) {
 		if (Object.hasOwn(n ?? {}, "qianshiCandidateKey")) {
 			if (n.qianshiCandidateKey === null) z = null;
 			else if (o.type === "deadline") {
-				let e = Array.isArray(n.qianshiCandidateKey) && n.qianshiCandidateKey.length === 1 ? n.qianshiCandidateKey[0] : n.qianshiCandidateKey, t = typeof e == "string" ? c.get(jS(e, 160)) : null;
+				let e = Array.isArray(n.qianshiCandidateKey) && n.qianshiCandidateKey.length === 1 ? n.qianshiCandidateKey[0] : n.qianshiCandidateKey, t = typeof e == "string" ? c.get(kS(e, 160)) : null;
 				t && (z = {
 					matterId: t.matterId,
 					originEventId: t.originEventId
 				});
 			}
 		}
-		let B = (D ? h : _?.sourceRefs ?? []).some((e) => e.floorId === t.cutoffFloorId), V = f ? jS(o.assessmentReason, 150) || (!t.request.currentTime?.date || !QS(O)?.date ? "缺少明确时间，无法可靠判断当前进展。" : AS(O, t.request.currentTime) === null ? "时间间隔无法确认，不能可靠判断当前进展。" : lC(O, t.request.currentTime, B) ? "" : "当前时点早于原观察或范围先后未明，无法推算。") : "", H = MS(n?.keywords) ?? MS(n?.tags) ?? NS(_);
+		let B = (D ? h : _?.sourceRefs ?? []).some((e) => e.floorId === t.cutoffFloorId), V = f ? kS(o.assessmentReason, 150) || (!t.request.currentTime?.date || !XS(O)?.date ? "缺少明确时间，无法可靠判断当前进展。" : OS(O, t.request.currentTime) === null ? "时间间隔无法确认，不能可靠判断当前进展。" : sC(O, t.request.currentTime, B) ? "" : "当前时点早于原观察或范围先后未明，无法推算。") : "", H = AS(n?.keywords) ?? AS(n?.tags) ?? jS(_);
 		g.add(P);
 		let U = {
 			id: P,
@@ -30138,9 +30126,9 @@ async function QC(e, t, n = []) {
 			subjectEntityId: o.subjectEntityId,
 			subjectName: y || _?.subjectName || null,
 			type: o.type,
-			label: D ? jS(o.label, 150) : _.label,
+			label: D ? kS(o.label, 150) : _.label,
 			status: R,
-			observation: D ? jS(o.observation) : _.observation,
+			observation: D ? kS(o.observation) : _.observation,
 			observationKey: F,
 			periodDays: M,
 			previousObservationKey: _?.observationKey ?? null,
@@ -30161,8 +30149,8 @@ async function QC(e, t, n = []) {
 				applicableFloorId: t.cutoffFloorId,
 				observationKey: F
 			} : null } : _?.reviewAssessment ? { reviewAssessment: _.reviewAssessment } : {},
-			projection: V ? _?.projection ?? null : _ && (t.floorSequences?.get(_.projection?.applicableFloorId) ?? 0) > t.cutoffAssistantSeq ? _.projection : jS(o.progression) && R === "active" && !V && (f || !D && _ && (_.type === "body" ? MC(O, t.request.currentTime, B) : NC(O, t.request.currentTime)) || D && o.type === "body" && MC(O, t.request.currentTime, B)) ? {
-				text: jS(o.progression),
+			projection: V ? _?.projection ?? null : _ && (t.floorSequences?.get(_.projection?.applicableFloorId) ?? 0) > t.cutoffAssistantSeq ? _.projection : kS(o.progression) && R === "active" && !V && (f || !D && _ && (_.type === "body" ? MC(O, t.request.currentTime, B) : NC(O, t.request.currentTime)) || D && o.type === "body" && MC(O, t.request.currentTime, B)) ? {
+				text: kS(o.progression),
 				applicableTime: t.request.currentTime,
 				applicableFloorId: t.cutoffFloorId,
 				observationKey: F
@@ -30174,9 +30162,9 @@ async function QC(e, t, n = []) {
 				let i = t.floorSequences?.get(r);
 				D && Number.isInteger(i) && w.assistantSeq > i && delete e[n];
 			}
-			Object.assign(U, e), U.type === "cycle" && !Object.hasOwn(W.fields, "dueTime") && U.periodDays && (Object.hasOwn(W.fields, "periodDays") || Object.hasOwn(W.fields, "occurrenceTime")) && (U.dueTime = QS(U.occurrenceTime)?.date ? dC(U.occurrenceTime, U.periodDays) : U.dueTime), D && (U.observationKey = await IS([o.sourceKeys, U.observation])), U.projection && (U.projection.observationKey = U.observationKey);
+			Object.assign(U, e), U.type === "cycle" && !Object.hasOwn(W.fields, "dueTime") && U.periodDays && (Object.hasOwn(W.fields, "periodDays") || Object.hasOwn(W.fields, "occurrenceTime")) && (U.dueTime = XS(U.occurrenceTime)?.date ? lC(U.occurrenceTime, U.periodDays) : U.dueTime), D && (U.observationKey = await PS([o.sourceKeys, U.observation])), U.projection && (U.projection.observationKey = U.observationKey);
 			let n = t.floorSequences?.get(W.projection?.floorId), r = Number.isInteger(n) && U.sourceRefs.some((e) => (t.floorSequences?.get(e.floorId) ?? 0) > n);
-			W.projection && !r && cC(W.projection.applicableTime, t.request.currentTime) && (U.projection = W.projection.text ? {
+			W.projection && !r && oC(W.projection.applicableTime, t.request.currentTime) && (U.projection = W.projection.text ? {
 				text: W.projection.text,
 				applicableTime: W.projection.applicableTime,
 				applicableFloorId: t.cutoffFloorId,
@@ -30196,21 +30184,21 @@ async function QC(e, t, n = []) {
 	let _ = [], v = /* @__PURE__ */ new Set(), y = r.merges ?? [], b = /* @__PURE__ */ new Map();
 	for (let e of y) for (let t of [e?.itemId, ...Array.isArray(e?.mergedItemIds) ? e.mergedItemIds : []]) b.set(t, (b.get(t) ?? 0) + 1);
 	for (let [e, t] of y.entries()) try {
-		if (!t || !Array.isArray(t.mergedItemIds) || !t.mergedItemIds.length || t.mergedItemIds.length > 39 || !jS(t.description, 1e3)) throw FS("归并组字段无效。");
+		if (!t || !Array.isArray(t.mergedItemIds) || !t.mergedItemIds.length || t.mergedItemIds.length > 39 || !kS(t.description, 1e3)) throw NS("归并组字段无效。");
 		let e = [t.itemId, ...t.mergedItemIds];
-		if (new Set(e).size !== e.length || e.some((e) => b.get(e) !== 1)) throw FS("归并组存在重复、自归并或交叉事项。");
+		if (new Set(e).size !== e.length || e.some((e) => b.get(e) !== 1)) throw NS("归并组存在重复、自归并或交叉事项。");
 		let n = e.map((e) => s.get(e)), i = n[0];
-		if (!i || i.status !== "active" || i.mergedInto || n.some((t) => !t || t.subjectEntityId !== i.subjectEntityId || t.type !== i.type || t.status !== "active" && !e.includes(t.mergedInto))) throw FS("归并组必须使用输入的同人物同类型事项。");
+		if (!i || i.status !== "active" || i.mergedInto || n.some((t) => !t || t.subjectEntityId !== i.subjectEntityId || t.type !== i.type || t.status !== "active" && !e.includes(t.mergedInto))) throw NS("归并组必须使用输入的同人物同类型事项。");
 		let a = [.../* @__PURE__ */ new Set([...e.slice(1), ...n.flatMap((e) => e.mergedItemIds ?? [])])].filter((e) => e !== i.id), o = a.map((e) => s.get(e));
-		if (o.some((e) => !e || e.subjectEntityId !== i.subjectEntityId || e.type !== i.type)) throw FS("归并成员来源不完整。");
+		if (o.some((e) => !e || e.subjectEntityId !== i.subjectEntityId || e.type !== i.type)) throw NS("归并成员来源不完整。");
 		let c = new Map(m.map((e) => [e.id, e]));
-		if ([i, ...o].some((e) => r.changes.some((t) => t?.itemId === e.id) && !c.has(l.get(e.id) ?? e.id))) throw FS("归并组含无效事项更新。");
+		if ([i, ...o].some((e) => r.changes.some((t) => t?.itemId === e.id) && !c.has(l.get(e.id) ?? e.id))) throw NS("归并组含无效事项更新。");
 		let u = c.get(i.id) ?? i;
-		if (f && !c.has(i.id)) throw FS("归并主项缺少当前评估。");
+		if (f && !c.has(i.id)) throw NS("归并主项缺少当前评估。");
 		let d = o.map((e) => c.get(e.id) ?? e);
-		if ([u, ...d].some((e) => e.mergeRestoredObservationKey === e.observationKey)) throw FS("已手动解除归并，缺少新观察不能重新归并。");
-		if (u.status !== "active" || d.some((t) => t.status !== "active" && !e.includes(t.mergedInto))) throw FS("归并组不能撤销已停止或结束的事项。");
-		let p = await IS(d.map((e) => [e.id, e.observationKey]).sort((e, t) => e[0].localeCompare(t[0]))), h = i.mergeEvidenceKey === p && u.observationKey === i.observationKey ? i.observationKey : await IS([
+		if ([u, ...d].some((e) => e.mergeRestoredObservationKey === e.observationKey)) throw NS("已手动解除归并，缺少新观察不能重新归并。");
+		if (u.status !== "active" || d.some((t) => t.status !== "active" && !e.includes(t.mergedInto))) throw NS("归并组不能撤销已停止或结束的事项。");
+		let p = await PS(d.map((e) => [e.id, e.observationKey]).sort((e, t) => e[0].localeCompare(t[0]))), h = i.mergeEvidenceKey === p && u.observationKey === i.observationKey ? i.observationKey : await PS([
 			"merge",
 			u.observationKey,
 			p
@@ -30221,7 +30209,7 @@ async function QC(e, t, n = []) {
 			sourceRefs: v,
 			stateRefs: y,
 			mergedItemIds: a,
-			mergeDescription: jS(t.description, 1e3),
+			mergeDescription: kS(t.description, 1e3),
 			mergeEvidenceKey: p,
 			projection: c.has(i.id) && u.projection ? {
 				...u.projection,
@@ -30269,7 +30257,7 @@ async function QC(e, t, n = []) {
 		reason: "本次未返回该事项的有效当前评估。",
 		itemIds: [n.id]
 	});
-	if (h.length && !m.length) throw Object.assign(PS("本批时间事项均无效。"), { itemErrors: h });
+	if (h.length && !m.length) throw Object.assign(MS("本批时间事项均无效。"), { itemErrors: h });
 	let x = (t.trackedRecords ?? []).flatMap((e) => e.sourceRefs ?? []).filter((e) => e.sourceKey && (t.floorSequences?.get(e.floorId) ?? 0) > t.cutoffAssistantSeq), S = [...new Map([
 		...m.flatMap((e) => e.sourceRefs),
 		...t.bodyReads ?? [],
@@ -30280,7 +30268,7 @@ async function QC(e, t, n = []) {
 	return {
 		schemaVersion: 1,
 		chatId: t.request.chatId,
-		id: `v3-time-batch-${(await IS([t.signature, n.length])).slice(7, 39)}`,
+		id: `v3-time-batch-${(await PS([t.signature, n.length])).slice(7, 39)}`,
 		signature: t.signature,
 		currentTime: t.request.currentTime,
 		cutoffFloorId: t.cutoffFloorId,
@@ -30317,12 +30305,12 @@ function $C(e, t, n, r = [], i = null) {
 		subjectEntityId: e.subjectEntityId
 	})))), l = {}, u = [], d = e.map((e) => ({
 		...e,
-		observationTime: QS(e.observationTime),
-		occurrenceTime: QS(e.occurrenceTime),
-		dueTime: QS(e.dueTime),
+		observationTime: XS(e.observationTime),
+		occurrenceTime: XS(e.occurrenceTime),
+		dueTime: XS(e.dueTime),
 		...e.projection ? { projection: {
 			...e.projection,
-			applicableTime: QS(e.projection.applicableTime)
+			applicableTime: XS(e.projection.applicableTime)
 		} } : {},
 		subjectEntityId: Ui(e.subjectEntityId, t.identityProjection)
 	}));
@@ -30345,7 +30333,7 @@ function $C(e, t, n, r = [], i = null) {
 			e.observationKey,
 			e.sourceRefs ?? [],
 			p
-		]), h = AS(e.occurrenceTime, n), g = (e) => nC(e), _ = (e, t, n) => n && n.min !== n.max ? n.min >= 0 ? `约${Math.round(n.min * 10) / 10}–${Math.round(n.max * 10) / 10}小时` : null : e !== null && e >= 1 ? `${e}天` : t !== null && t >= 0 ? `${Math.round(t * 10) / 10}小时` : e === 0 ? "0天" : null, v = g(e.observationTime), y = e.occurrenceTime?.date || e.occurrenceTime?.raw && e.occurrenceTime.raw !== "时间未知" ? g(e.occurrenceTime) : null, b = `${e.label}${e.mergeDescription ? `（归并：${e.mergeDescription}）` : ""}`, x = sC(e.occurrenceTime, n), S = AS(e.observationTime, n), C = sC(e.observationTime, n), w = _(h, x, oC(e.occurrenceTime, n)), T = _(S, C, oC(e.observationTime, n)), E = y ? `${y === v ? `观察/发生于${v}` : `观察于${v}；发生于${y}`}；${w ? `距发生${w}` : "距发生时长未知"}` : `观察于${v}；发生时间未知；${T ? `距观察${T}` : "观察后时长未知"}`, D = PC(e, n), O = `${b}：${E}；${D ? `当前推测（${g(e.projection.applicableTime)}）：${e.projection.text}` : "当前状态待新观察确认"}`;
+		]), h = OS(e.occurrenceTime, n), g = (e) => eC(e), _ = (e, t, n) => n && n.min !== n.max ? n.min >= 0 ? `约${Math.round(n.min * 10) / 10}–${Math.round(n.max * 10) / 10}小时` : null : e !== null && e >= 1 ? `${e}天` : t !== null && t >= 0 ? `${Math.round(t * 10) / 10}小时` : e === 0 ? "0天" : null, v = g(e.observationTime), y = e.occurrenceTime?.date || e.occurrenceTime?.raw && e.occurrenceTime.raw !== "时间未知" ? g(e.occurrenceTime) : null, b = `${e.label}${e.mergeDescription ? `（归并：${e.mergeDescription}）` : ""}`, x = aC(e.occurrenceTime, n), S = OS(e.observationTime, n), C = aC(e.observationTime, n), w = _(h, x, iC(e.occurrenceTime, n)), T = _(S, C, iC(e.observationTime, n)), E = y ? `${y === v ? `观察/发生于${v}` : `观察于${v}；发生于${y}`}；${w ? `距发生${w}` : "距发生时长未知"}` : `观察于${v}；发生时间未知；${T ? `距观察${T}` : "观察后时长未知"}`, D = PC(e, n), O = `${b}：${E}；${D ? `当前推测（${g(e.projection.applicableTime)}）：${e.projection.text}` : "当前状态待新观察确认"}`;
 		for (let t of e.stateRefs ?? []) c.find((n) => n.stateId === t.stateId && n.sourceFloorId === t.sourceFloorId && n.subjectEntityId === e.subjectEntityId && (t.stateText === void 0 || n.text === t.stateText) && (t.sourceDeltaId === void 0 || (n.sourceDeltaId ?? null) === t.sourceDeltaId)) && (l[`${t.stateId}|${e.subjectEntityId}|${t.sourceFloorId}`] = {
 			itemId: e.id,
 			text: O,
@@ -30360,7 +30348,7 @@ function $C(e, t, n, r = [], i = null) {
 			text: `时间状态参考 / ${t} / ${O}`,
 			sourceSignature: m
 		});
-		let k = fC(e, n), A = AS(n, k);
+		let k = uC(e, n), A = OS(n, k);
 		if (!(e.type === "deadline" && d && !f) && ["cycle", "deadline"].includes(e.type) && A !== null && A <= 7) {
 			let n = d ? `${d.origin.title}${d.object ? `（${d.object}）` : ""}${d.title === d.origin.title ? "" : `；当前进展：${d.title}`}` : null;
 			u.push({
@@ -30378,7 +30366,7 @@ function $C(e, t, n, r = [], i = null) {
 			});
 		}
 	}
-	return u.push(...CS(r.map((e) => ({
+	return u.push(...SS(r.map((e) => ({
 		...e,
 		subjectEntityId: Ui(e.subjectEntityId, t.identityProjection)
 	})), n, u).reminders), u.sort((e, t) => (Number.isFinite(e.distance) ? Math.abs(e.distance) : Infinity) - (Number.isFinite(t.distance) ? Math.abs(t.distance) : Infinity)), {
@@ -30547,7 +30535,7 @@ function Aw(e, t, n) {
 	}
 	return !1;
 }
-var jw = (e, t = null, n = t?.calendar ?? null) => $S(e, t, {
+var jw = (e, t = null, n = t?.calendar ?? null) => ZS(e, t, {
 	allowShortGregorianYear: !0,
 	calendar: n
 }), Mw = [
@@ -30622,7 +30610,7 @@ function Pw(e) {
 function Fw(e, t, n) {
 	let r = t.map((e) => ({
 		event: e,
-		bounds: aC(e.parsedStoryTime)
+		bounds: rC(e.parsedStoryTime)
 	})).filter((e) => e.bounds), i = [...new Set(r.flatMap((e) => [e.bounds.min, e.bounds.max]))].sort((e, t) => e - t), a = (e) => `clock-before:${e}`, o = (e) => `clock-after:${e}`;
 	for (let [t, n] of i.entries()) e.addNode(a(n), { kind: "time-boundary" }), e.addNode(o(n), { kind: "time-boundary" }), t && e.addDirectedEdge(o(i[t - 1]), a(n));
 	let s = /* @__PURE__ */ new Map();
@@ -30683,7 +30671,7 @@ function Iw(e, t) {
 				s = e;
 				continue;
 			}
-			let n = s.events, i = e.events, a = AS(n[0].parsedStoryTime, i[0].parsedStoryTime);
+			let n = s.events, i = e.events, a = OS(n[0].parsedStoryTime, i[0].parsedStoryTime);
 			if (a === null) {
 				t === "yearless-day" && Number.isInteger(i[0].parsedStoryTime?.month) && (s = e);
 				continue;
@@ -30710,10 +30698,10 @@ function zw(e, t, { aggregate: n = !1, calendar: r = t?.calendar ?? null } = {})
 			rangeText: t
 		} : i;
 	}
-	return n ? jw(e.storyTime ?? "", null, r) : e.storyTime ? jw(e.storyTime, t ?? null, r) : t ?? $S("");
+	return n ? jw(e.storyTime ?? "", null, r) : e.storyTime ? jw(e.storyTime, t ?? null, r) : t ?? ZS("");
 }
 function Bw(e, t) {
-	let n = AS(e, t);
+	let n = OS(e, t);
 	return n !== null && n > 0;
 }
 function Vw(e) {
@@ -31178,7 +31166,7 @@ function Yw(e, t, n = 5) {
 }
 var Xw = /[\s，,]*(?:凌晨|清晨|拂晓|黎明|早晨|早上|上午|中午|正午|下午|傍晚|黄昏|晚上|夜晚|夜间|夜里|午夜|深夜)$/u, Zw = /^(?:(?:凌晨|清晨|拂晓|黎明|早晨|早上|上午|中午|正午|下午|傍晚|黄昏|晚上|夜晚|夜间|夜里|午夜|深夜)\s*)?(?:[01]?\d|2[0-3])[:：][0-5]\d(?:[:：][0-5]\d)?(?:Z)?$/u, Qw = /(?:→|->|⟶|至|到|～|~|—|–|\s+-\s+|(?<=日)\s*-\s*(?=\d)|(?<=:\d{2})\s*-\s*(?=\d{1,2}:[0-5]\d))/u, $w = /(?<!\d)(?:[01]?\d|2[0-3]):[0-5]\d[:：]([0-5]\d)(?:Z)?(?=$|[\s，])/u;
 function eT(e, t = null) {
-	let n = String(e.storyTime || e.parsedStoryTime?.rangeText || e.parsedStoryTime?.raw || "").normalize("NFKC").trim().replace(Xw, "").trim(), r = Qw.exec(n), i = r ? n.slice(0, r.index).trim() : n, a = !!r, o = eC(i), s = e.parsedStoryTime?.calendar ?? t, c = !r && (Zw.test(n) || F_(n)) && e.parsedStoryTime?.date ? e.parsedStoryTime : null, l = a ? r && i ? jw(i, null, s) : null : o && !e.parsedStoryTime?.date ? null : o ? e.parsedStoryTime : c ?? (n ? jw(n, null, s) : e.parsedStoryTime);
+	let n = String(e.storyTime || e.parsedStoryTime?.rangeText || e.parsedStoryTime?.raw || "").normalize("NFKC").trim().replace(Xw, "").trim(), r = Qw.exec(n), i = r ? n.slice(0, r.index).trim() : n, a = !!r, o = QS(i), s = e.parsedStoryTime?.calendar ?? t, c = !r && (Zw.test(n) || F_(n)) && e.parsedStoryTime?.date ? e.parsedStoryTime : null, l = a ? r && i ? jw(i, null, s) : null : o && !e.parsedStoryTime?.date ? null : o ? e.parsedStoryTime : c ?? (n ? jw(n, null, s) : e.parsedStoryTime);
 	return {
 		time: l,
 		kind: l?.calendar ? `calendar:${Vd(l.calendar)}:${l.year === null ? "yearless" : "dated"}` : l?.monthIdentity ? `special:${l.monthIdentity}` : Number.isInteger(l?.day) ? "dated" : Number.isInteger(l?.month) && Number.isInteger(l?.monthDay) ? "month-day" : "unknown",
@@ -31191,13 +31179,13 @@ function tT(e) {
 		let t = eT(e);
 		return [e.id, {
 			...t,
-			bounds: aC(t.time)
+			bounds: rC(t.time)
 		}];
 	}));
 	return (e, n) => {
 		let r = t.get(e.id), i = t.get(n.id);
 		if (!r?.time || !i?.time || r.kind !== i.kind) return 0;
-		let a = AS(r.time, i.time);
+		let a = OS(r.time, i.time);
 		if (a !== null && a !== 0) return a > 0 ? -1 : 1;
 		let o = r.bounds, s = i.bounds;
 		return a !== 0 || !o || !s ? 0 : o.max <= s.min && (o.min !== s.min || o.kind !== "point") ? -1 : +(s.max <= o.min && (s.min !== o.min || s.kind !== "point"));
@@ -31232,7 +31220,7 @@ var rT = (e) => {
 	return 0;
 };
 function aT(e, t) {
-	let n = e.time, r = nC(n, t || n?.raw || n?.date) || "时间未明", i = Number.isInteger(n?.monthDay) ? n.monthDay : Number.isInteger(n?.day) ? (/* @__PURE__ */ new Date(n.day * 864e5)).getUTCDate() : null, a = Number.isInteger(i) ? `${i}日` : r, o = "";
+	let n = e.time, r = eC(n, t || n?.raw || n?.date) || "时间未明", i = n?.monthDay, a = Number.isInteger(i) ? `${i}日` : r, o = "";
 	if (n?.monthIdentity) try {
 		let [e, t, r] = JSON.parse(n.monthIdentity);
 		o = `${e || ""}${Number.isInteger(t) ? `${t}年` : ""}${r || ""}`;
@@ -31392,9 +31380,9 @@ var uT = (e, t = null, n = 0) => gw({
 	assistantSeq: e.assistantSeq,
 	matterStatus: t,
 	order: n,
-	line: `- ${nC(e.parsedStoryTime, e.storyTime)}：${e.title}`
+	line: `- ${eC(e.parsedStoryTime, e.storyTime)}：${e.title}`
 }), dT = (e) => {
-	let t = Number.isSafeInteger(e.narrativeSourceAssistantSeq) ? `（AI #${e.narrativeSourceAssistantSeq}）` : "", n = nC(e.parsedStoryTime, e.storyTime), r = nC(e.origin?.parsedStoryTime, e.origin?.storyTime), i = r === n ? "" : `。起始记录：${r}（AI #${e.origin.sourceAssistantSeq}）`;
+	let t = Number.isSafeInteger(e.narrativeSourceAssistantSeq) ? `（AI #${e.narrativeSourceAssistantSeq}）` : "", n = eC(e.parsedStoryTime, e.storyTime), r = eC(e.origin?.parsedStoryTime, e.origin?.storyTime), i = r === n ? "" : `。起始记录：${r}（AI #${e.origin.sourceAssistantSeq}）`;
 	return `- ${e.title}${e.object ? `（${e.object}）` : ""}。最近剧情记录：${n}${t}${i}${e.scheduledTime ? `。计划时间：${e.scheduledTime}` : ""}。记录状态：${{
 		planned: "待办",
 		inProgress: "进行中",
@@ -31512,8 +31500,8 @@ function vT(e, { queryContext: t = null, identityProjection: n = null, character
 				object: e.object,
 				originDescription: e.origin.description,
 				description: e.description,
-				storyTime: nC(e.parsedStoryTime, e.storyTime),
-				originStoryTime: nC(e.origin.parsedStoryTime, e.origin.storyTime),
+				storyTime: eC(e.parsedStoryTime, e.storyTime),
+				originStoryTime: eC(e.origin.parsedStoryTime, e.origin.storyTime),
 				narrativeSourceAssistantSeq: e.narrativeSourceAssistantSeq,
 				scheduledTime: e.scheduledTime,
 				tracking: e.trackingOverride === !0 ? "manual" : "automatic",
@@ -36618,7 +36606,10 @@ async function lD(e) {
 function uD(e, { allowOpeningFallback: t = !0, calendar: n = null } = {}) {
 	let r = String(e ?? "").replace(/<!--[\s\S]*?-->/gu, " "), i = "[0-9零〇一二两兩三四五六七八九十拾百佰千仟廿卄卅卌]+", a = `(?:(?:[\\p{L}]{0,12}?${i}年\\s*)?(?:闰|閏)?(?:${i}|正|冬|腊|臘|[\\p{L}]{1,12}?)月\\s*(?:初)?${i}(?:日|号|號)?|(?:\\d{4}[-/.]\\d{1,2}[-/.]\\d{1,2}|(?:(?<![\\p{L}\\p{N}])|(?<=[至到]))(?:\\d{2,4}年\\s*)?\\d{1,2}月\\s*\\d{1,2}日|(?:(?<![\\p{L}\\p{N}])|(?<=[至到]))(?:[\\p{L}]{1,12})?\\d{1,4}年\\s*(?:(?![0-9零〇一二两兩三四五六七八九壹贰貳叁參叄肆伍陆陸柒捌玖十拾百佰千仟廿卄卅卌初月日号號])\\p{L}){1,12}?\\s*(?:初)?[0-9零〇一二两兩三四五六七八九十拾廿卄卅卌]+日))`, o = `(?:(?:(?:上午|下午|中午|正午|晚上|凌晨|清晨|早晨|早上|夜里|夜间|夜間|午夜|AM|PM)?\\s*\\d{1,2}[：:]\\d{2}\\s*(?:AM|PM)?)|${`(?:[（(]\\s*)?(?:(?:大约|大約|大概|约莫|约|約)\\s*)?${k_}(?:\\s*(?:左右|前后|前後|上下|[（(]\\s*(?:左右|前后|前後|上下|约|約)\\s*[）)]))?(?:[）)])?`}|(?<![\\p{L}\\p{N}])[子丑寅卯辰巳午未申酉戌亥](?![\\p{L}\\p{N}]))`, s = "(?:→|->|⟶|至|到|[~～—–－]|\\s-\\s|(?<=\\d)-(?=\\d))", c = `(?:${a})(?:\\s*(?:周|星期)[一二三四五六日天])?`, l = `(?:${c})(?:\\s*${o})?(?:\\s*${s}\\s*(?:${c}|${o}))?|${o}(?:\\s*${s}\\s*${o})?`, u = new RegExp(l, "u"), d = new RegExp(a, "iu"), f = (e) => {
 		let t = d.exec(String(e ?? ""))?.[0];
-		return !!(t && $S(t, null, { calendar: n }).date);
+		return !!(t && ZS(t, null, {
+			calendar: n,
+			legacySource: !n
+		}).date);
 	}, p = F_, m = (e) => {
 		let t = [...String(e).matchAll(new RegExp(a, "giu"))].map((e) => e[0].trim()), n = [...String(e).matchAll(new RegExp(o, "giu"))].map((e) => e[0].trim()).filter(p), r = [...String(e).matchAll(/(?:周|星期)[一二三四五六日天]/gu)].map((e) => e[0]);
 		return t.length === 1 && !f(t[0]) ? null : t.length > 1 || n.length > 1 || r.length > 1 ? {
@@ -39722,8 +39713,8 @@ var tk = "千千结使用说明", nk = [
 			"“世界书排除”用于搜索并勾选不让千千结读取的世界书，只改变千千结的资料来源，不会删除世界书。召回会在内部总预算内选材；“最近召回”可查看本次实际投入。",
 			"“自动隐藏”默认开启，可在“设置 → 记忆设置”调整开关和后续保留的最近 AI 楼数；系统会另留当前回复，供重生成移除后仍有这 N 楼历史。它不会删除正文或记忆。",
 			"“时间推演”在“设置 → 记忆设置”中开启，默认关闭，只处理身体状态、周期与约定期限，心理和关系仍交给 CSE。开启后使用召回 API 独立后台处理，每批最多一次请求，不并入正文生成前的召回选材；召回若选择“跟随摘要 API”，会沿用摘要配置，要隔离摘要额度需为召回单独选择预设；关闭后不调用、不注入，已有时间记录保留。与【构画】的【刻度】用途重叠，建议只保留一方注入；检测到构画注入开启时会先确认。事项与“补查历史”位于“千结 → 近期事项”。实时处理、正文补查、当前事项复核与年度设定均走召回 API；完全重构会另行授权历史正文分批独立补查。",
-			"“历法选择”只影响当前聊天。4 个月制默认春、夏、秋、冬各 30 天，兼容“春1日”“春月1日”。12 个月制默认使用普通大小月，二月固定 28 天。选择“跟随构画「轴」”时，直接读取当前聊天生效的月表。月表未命名时，从同一聊天的日期锚点读取纪年。旧版构画只支持读取已保存的月表。暂时无法读取时沿用上次的副本。",
-			"三种模式都会在确认剧情进入更晚年份时保留上一年月表。展开“分年历法”，可选择已存年份，也可以输入年份并手填各月天数。点“保存该年”后只影响所填年份，点“撤销指定”恢复原表。跟随构画的公历时，二月按剧情年份区分平闰，只改公历标题或显示形式也适用。自定义历法按保存的月长计算。能从旧楼快照确认的年份会自动找回，其他年份使用基础规则。",
+			"“历法选择”只影响当前聊天。4 个月制默认春、夏、秋、冬各 30 天。未设置历法、独立十二月制和跟随构画内置历法均按每年 365 天、二月 28 天计算。“跟随构画「轴」”读取当前聊天生效的月表，未命名时可从同一聊天的日期锚点读取纪年。暂时无法读取时沿用上次副本。",
+			"三种模式都会在剧情进入更晚年份时保留上一年月表。“分年历法”可手填指定年份的月长，撤销指定可恢复原表。自定义历法按保存的月长计算。能从旧楼快照确认的年份会自动找回，其他年份使用基础规则。",
 			"“纪年名称”只填紧挨年份数字前的完整名称，不填数字、年份后的“年”或整段日期。例如故事写“启航387年1月2日”，这里填“启航”；“开元5年”填“开元”，“启航历387年”填“启航历”，不要只填最后一个字。选择 4 或 12 时可以手填，跟随构画时请在「轴」中修改。插件保留原日期文字，只按所选规则计算时间间隔。年份明确时可跨月、跨年；缺少年份时不猜跨年，其他未确认历法仍保留原文。",
 			"历法用于千事时间轴排序与时间间隔计算，不需要开启时间推演；开启时间推演后，也用于周期、期限与年度日期的计算。保存历法不会调用模型、重新提取旧楼或改写已有摘要和事件。时间推演开关控制是否追踪与推算事项，历法选择控制日期怎样计算，两者可分别设置。",
 			"“保留包裹符”默认是 content：它会去掉匹配的成对标签外壳并留下内部内容；其他完整成对标签里的普通文字可能被排除。“清洗包裹符”里的普通标签名不会覆盖保留名单；其中形如 [[...]] 的字面规则会删除配对符号之间的内容。比如正文都在 <story>…</story> 中，而保留名单仍是 content，清洗后可能没有正文。排查摘要缺内容时，到“设置 → 通用设置 → 提示词与包裹符 → 包裹符”核对实际标签及保留名单；未闭合标签不会一概导致正文丢失。改规则后回到千结或记忆管理刷新状态，再按页面提示确认是否补齐；不要先盲目完全重构。故事时间默认读取千千结时间戳，也能兼容构画和旧千千结的既有时间信息。",
@@ -42335,7 +42326,7 @@ function tj({ runtime: e, recallRuntime: t = null, vectorRuntime: n = null, onOp
 				paused: "已暂停",
 				cancelled: "已移除"
 			}[e.status], n = e.mergedInto ? "已归并" : e.following === !1 ? "随关联待办停止跟进" : t, r = [];
-			e.occurrenceTime?.date && r.push(`发生：${nC(e.occurrenceTime)}`), e.dueTime?.date && r.push(`${e.type === "cycle" ? "预计周期日" : e.type === "deadline" ? "约定时间" : "预计节点"}：${nC(e.dueTime)}`);
+			e.occurrenceTime?.date && r.push(`发生：${eC(e.occurrenceTime)}`), e.dueTime?.date && r.push(`${e.type === "cycle" ? "预计周期日" : e.type === "deadline" ? "约定时间" : "预计节点"}：${eC(e.dueTime)}`);
 			let i = [];
 			e.status === "active" && e.type !== "deadline" && e.projection ? i.push({
 				text: `当前推测：${e.projection}`,
@@ -42343,7 +42334,7 @@ function tj({ runtime: e, recallRuntime: t = null, vectorRuntime: n = null, onOp
 			}) : e.status === "active" && e.type !== "deadline" && e.assessmentReason && i.push({
 				text: `依据不足：${e.assessmentReason}`,
 				error: !0
-			}), e.status === "active" && e.type !== "deadline" && e.projection && e.projectionTime?.date && r.push(`推算至：${nC(e.projectionTime)}`), e.failureReason && i.push({
+			}), e.status === "active" && e.type !== "deadline" && e.projection && e.projectionTime?.date && r.push(`推算至：${eC(e.projectionTime)}`), e.failureReason && i.push({
 				text: "更新失败",
 				error: !0
 			});
@@ -45544,7 +45535,7 @@ function kj({ runtime: e, dialog: t = null, calendarContextProvider: n = () => n
 		let u = (e, t, r, a) => {
 			let o = I("fieldset", "qqj-qianshi-time-editor");
 			o.append(I("legend", "", a));
-			let s = I("div", "qqj-qianshi-time-fields"), c = I("p", "qqj-qianshi-time-preview"), l = [], u = e === "timeDraft" ? "clearTime" : "clearScheduledTime", d = () => n[u] === !0 || Object.keys(n[t]).some((r) => n[e][r] !== n[t][r]), f = () => qS(n[e], n.calendar, n[u] ? null : {
+			let s = I("div", "qqj-qianshi-time-fields"), c = I("p", "qqj-qianshi-time-preview"), l = [], u = e === "timeDraft" ? "clearTime" : "clearScheduledTime", d = () => n[u] === !0 || Object.keys(n[t]).some((r) => n[e][r] !== n[t][r]), f = () => GS(n[e], n.calendar, n[u] ? null : {
 				raw: r,
 				fields: n[t]
 			}), p = () => {
@@ -45585,7 +45576,7 @@ function kj({ runtime: e, dialog: t = null, calendarContextProvider: n = () => n
 				c.value = n[e][t], c.placeholder = o, c.setAttribute("aria-label", `${a}${r}`), c.addEventListener("input", () => {
 					n[e][t] = c.value, p();
 				}), t === "month" && n.calendar?.axis && (c.placeholder = "月名或序号", c.addEventListener("blur", () => {
-					let t = KS(n[e], n.calendar);
+					let t = WS(n[e], n.calendar);
 					t !== c.value && (c.value = n[e].month = t, p());
 				})), s.append(i(r, c)), l.push(c);
 			}
@@ -45822,7 +45813,7 @@ function kj({ runtime: e, dialog: t = null, calendarContextProvider: n = () => n
 		let f = I("div", "qqj-profile-menu-pop"), p = r.matterId ? c?.matters?.find((e) => e.matterId === r.matterId) : null, m = I("button", "qqj-profile-menu-action", "编辑详情");
 		m.type = "button", m.disabled = typeof t?.custom != "function", m.addEventListener("click", () => {
 			l.open = !1, (c?.timeline?.undatedEventIds ?? []).includes(r.id) && (F = !0);
-			let i = n(), o = i?.chatId === u ? i.calendar : null, s = YS(r.storyTime, o), d = YS(r.scheduledTime, o), f = typeof e.getQianshiEditPeople == "function" ? e.getQianshiEditPeople() : [], p = new Set(f.map((e) => e.entityId)), m = new Set((r.people ?? []).map((e) => e.entityId).filter((e) => p.has(e))), h = (r.people ?? []).filter((e) => !e.entityId || !p.has(e.entityId)).map((e) => ({
+			let i = n(), o = i?.chatId === u ? i.calendar : null, s = qS(r.storyTime, o), d = qS(r.scheduledTime, o), f = typeof e.getQianshiEditPeople == "function" ? e.getQianshiEditPeople() : [], p = new Set(f.map((e) => e.entityId)), m = new Set((r.people ?? []).map((e) => e.entityId).filter((e) => p.has(e))), h = (r.people ?? []).filter((e) => !e.entityId || !p.has(e.entityId)).map((e) => ({
 				entityId: e.entityId ?? null,
 				name: e.name
 			})), g = {
@@ -55220,7 +55211,7 @@ async function NF(e, t = "") {
 			r !== void 0 && o.push([t, n.slice(r, e.index).replace(/<!--[\s\S]*?-->/gu, "").replace(/<\s*br\s*\/?>/giu, "\n").replace(/<[^>]*>/gu, "").trim()]);
 		}
 	}
-	return IS([r, o]);
+	return PS([r, o]);
 }
 function PF(e, t, n, r = null) {
 	let i = Ug(e, n, r);
@@ -55266,7 +55257,7 @@ async function FF(e, { reachable: t = null, sanitizerOptions: n = {}, storyClock
 			...e.hostLocator,
 			messageIndex: e.hostLocator.messageIndex + s
 		}
-	})), u = pd(t?.floors ?? [], l), d = mC(t?.floorMemories ?? [], t?.floors ?? [], (e, t) => $S(e, t, { calendar: a })), f = new Map((t?.floorMemories ?? []).filter((e) => e.recordStatus === "active").map((e) => [e.floorId, e])), p = $d(t), m = l.map((e, t) => ({
+	})), u = pd(t?.floors ?? [], l), d = mC(t?.floorMemories ?? [], t?.floors ?? [], (e, t) => ZS(e, t, { calendar: a })), f = new Map((t?.floorMemories ?? []).filter((e) => e.recordStatus === "active").map((e) => [e.floorId, e])), p = $d(t), m = l.map((e, t) => ({
 		candidate: e,
 		match: u.candidateMatches.get(t)
 	})).filter(({ candidate: e }) => {
@@ -55276,7 +55267,7 @@ async function FF(e, { reachable: t = null, sanitizerOptions: n = {}, storyClock
 	for (let { candidate: e, match: t } of m) {
 		let n = e.hostLocator.messageIndex, i = t?.floor.id;
 		if (i && p[i]?.timeEdited === !0) {
-			let e = d.get(i) ?? $S("");
+			let e = d.get(i) ?? ZS("");
 			g = e.date || Number.isInteger(e.minute) ? e : null, h.push({
 				messageIndex: n,
 				floorId: i,
@@ -55291,12 +55282,12 @@ async function FF(e, { reachable: t = null, sanitizerOptions: n = {}, storyClock
 			g = null, h.push({
 				messageIndex: n,
 				floorId: i ?? null,
-				observationTime: $S(""),
+				observationTime: ZS(""),
 				ambiguous: !0
 			});
 			continue;
 		}
-		let c = $S((o?.text ?? s).split(/\s*(?:→|->|⟶)\s*/u).at(-1), o?.meta && !o.meta.date ? null : g, { calendar: a });
+		let c = ZS((o?.text ?? s).split(/\s*(?:→|->|⟶)\s*/u).at(-1), o?.meta && !o.meta.date ? null : g, { calendar: a });
 		!c.date && !Number.isInteger(c.minute) || (g = c, h.push({
 			messageIndex: n,
 			floorId: i ?? null,
@@ -55340,13 +55331,13 @@ async function IF(e, t, { sanitizerOptions: n = {}, storyClockReferenceTags: r =
 		captureRawContent: !0
 	}), c = nf(e, t.chat ?? [], e.root.chatId, s).live, l = pd(a.liveFloors, c);
 	if (l.issue) throw Object.assign(/* @__PURE__ */ Error("正文楼绑定不唯一，未完成检查。"), { code: "QQJ_TIME_BINDING" });
-	let u = mC(e.floorMemories ?? [], e.floors ?? [], (e, t) => $S(e, t, { calendar: i })), d = mC(e.floorMemories ?? [], e.floors ?? [], VS), f = $d(e), p = (e) => !!(e && f[e]?.timeEdited === !0), m = new Map((e.floorMemories ?? []).filter((e) => e.recordStatus === "active").map((e) => [e.floorId, e])), h = fr(e.floorMemories), g = [], _ = [], v = null, y = null, b = null, x = null;
+	let u = mC(e.floorMemories ?? [], e.floors ?? [], (e, t) => ZS(e, t, { calendar: i })), d = mC(e.floorMemories ?? [], e.floors ?? [], zS), f = $d(e), p = (e) => !!(e && f[e]?.timeEdited === !0), m = new Map((e.floorMemories ?? []).filter((e) => e.recordStatus === "active").map((e) => [e.floorId, e])), h = fr(e.floorMemories), g = [], _ = [], v = null, y = null, b = null, x = null;
 	for (let [a, o] of c.entries()) {
 		let s = l.candidateMatches.get(a), c = t.chat?.[o.hostLocator?.messageIndex];
 		if (o.memoryExcluded === !0 || Gt(c)) continue;
-		let f = c && c.is_system !== !0 && c.is_hidden !== !0 && c.hidden !== !0, S = f ? y : v, C = f ? x : b, w = PF(o.rawContent, o.canonicalContent, r, i), T = i ? PF(o.rawContent, o.canonicalContent, r) : w, E = T?.text ?? "", D = p(s?.floor.id), O = !D && w?.status === "ambiguous" && !w.text, k = !D && !O && !w?.text ? gC(m.get(s?.floor.id)) : "", A = w?.text ?? k, j = E || (!D && T?.status !== "ambiguous" ? gC(m.get(s?.floor.id)) : ""), M = D ? u.get(s?.floor.id) ?? $S("") : O ? $S("") : A ? $S(A.split(/\s*(?:→|->|⟶)\s*/u).at(-1), w?.meta && !w.meta.date ? null : S, { calendar: i }) : $S(""), N = D ? d.get(s?.floor.id) ?? VS("") : T?.status === "ambiguous" && !T.text ? VS("") : j ? VS(j.split(/\s*(?:→|->|⟶)\s*/u).at(-1), T?.meta && !T.meta.date ? null : C) : VS("");
+		let f = c && c.is_system !== !0 && c.is_hidden !== !0 && c.hidden !== !0, S = f ? y : v, C = f ? x : b, w = PF(o.rawContent, o.canonicalContent, r, i), T = i ? PF(o.rawContent, o.canonicalContent, r) : w, E = T?.text ?? "", D = p(s?.floor.id), O = !D && w?.status === "ambiguous" && !w.text, k = !D && !O && !w?.text ? gC(m.get(s?.floor.id)) : "", A = w?.text ?? k, j = E || (!D && T?.status !== "ambiguous" ? gC(m.get(s?.floor.id)) : ""), M = D ? u.get(s?.floor.id) ?? ZS("") : O ? ZS("") : A ? ZS(A.split(/\s*(?:→|->|⟶)\s*/u).at(-1), w?.meta && !w.meta.date ? null : S, { calendar: i }) : ZS(""), N = D ? d.get(s?.floor.id) ?? zS("") : T?.status === "ambiguous" && !T.text ? zS("") : j ? zS(j.split(/\s*(?:→|->|⟶)\s*/u).at(-1), T?.meta && !T.meta.date ? null : C) : zS("");
 		v = M, b = N, f && (y = M, x = N);
-		let P = await IS(D ? [
+		let P = await PS(D ? [
 			N.date,
 			N.clock,
 			N.date ? null : N.raw
@@ -55357,7 +55348,7 @@ async function IF(e, t, { sanitizerOptions: n = {}, storyClockReferenceTags: r =
 		] : ["no-body-time"]), F = h.get(s?.floor.id), I = F ? dr(F, s.floor.id) : ur(t, {
 			chatId: e.root.chatId,
 			hostLocator: o.hostLocator
-		}, n), L = I?.messages ?? [], R = L.length ? await IS(["time-user-source-v1", I]) : null, z = o.canonicalContent, B = null;
+		}, n), L = I?.messages ?? [], R = L.length ? await PS(["time-user-source-v1", I]) : null, z = o.canonicalContent, B = null;
 		if (L.length) {
 			B = [], z = "";
 			let e = (e, t) => {
@@ -55409,7 +55400,7 @@ async function IF(e, t, { sanitizerOptions: n = {}, storyClockReferenceTags: r =
 		liveFloors: _,
 		bodyFloors: g,
 		bodyTimes: new Map(g.filter((e) => e.floorId).map((e) => [e.floorId, e.observationTime])),
-		bodySignature: await IS(g.map((e) => [
+		bodySignature: await PS(g.map((e) => [
 			e.floorId,
 			e.hostLocator,
 			e.rawFingerprint,
@@ -55458,7 +55449,7 @@ async function zF(e, t, n, { sanitizerOptions: r = {} } = {}) {
 	}], p)]), g = m[0], _ = h[0];
 	return g && _ && g.rawFingerprint === c.rawFingerprint && g.canonicalFingerprint === c.canonicalFingerprint && _.rawFingerprint === e.rawFingerprint && _.canonicalFingerprint === e.canonicalFingerprint ? c : null;
 }
-function BF(e, t, { start: n = null, history: r = !1, inputTokens: i = ES } = {}) {
+function BF(e, t, { start: n = null, history: r = !1, inputTokens: i = TS } = {}) {
 	let a = yC(t, e), o = RF(n, e), s = e.bodyFloors.filter((e) => e.floorId && (r || o && e.assistantSeq >= o.assistantSeq)), c = [], l = [], u = (t) => new Set(t.map((e) => e.floorId)).size <= 20 && BC(FC(e, t, t.at(-1)), ZC) <= i - 1e3, d = (e, t, n) => {
 		let r = e.sourceParts?.filter((e) => e.to > t && e.from < n).map((r) => {
 			let i = Math.max(t, r.from), a = Math.min(n, r.to);
@@ -55575,7 +55566,7 @@ function HF({ client: e }) {
 		}
 	};
 	async function o(r) {
-		let o = n, s = await a(r, wS);
+		let o = n, s = await a(r, CS);
 		if (!s.data) return t?.chatId === r && o === n && (t = null), {
 			head: null,
 			revision: 0,
@@ -55665,10 +55656,10 @@ function HF({ client: e }) {
 	}
 	let p = (t, n, r, o) => f(t, async () => {
 		try {
-			return await e.put(i(t), wS, n, r, { signal: o });
+			return await e.put(i(t), CS, n, r, { signal: o });
 		} catch (e) {
 			try {
-				let e = await a(t, wS);
+				let e = await a(t, CS);
 				if (e.revision === r + 1 && Yr(e.data) === Yr(n)) return e;
 			} catch {}
 			throw e;
@@ -55886,8 +55877,8 @@ function WF({ store: e, foundationStore: t, hostAdapter: n, session: r, generate
 			sources: [],
 			fingerprint: null
 		};
-		let t = vS(e).sort((e, t) => e.sourceKey.localeCompare(t.sourceKey));
-		for (let e of t) e.fingerprint = await IS([
+		let t = _S(e).sort((e, t) => e.sourceKey.localeCompare(t.sourceKey));
+		for (let e of t) e.fingerprint = await PS([
 			e.sourceKey,
 			e.subjectEntityId,
 			e.subjectName,
@@ -55897,7 +55888,7 @@ function WF({ store: e, foundationStore: t, hostAdapter: n, session: r, generate
 		return {
 			ready: !0,
 			sources: t,
-			fingerprint: await IS(t.map((e) => [e.sourceKey, e.fingerprint]))
+			fingerprint: await PS(t.map((e) => [e.sourceKey, e.fingerprint]))
 		};
 	}
 	async function ee() {
@@ -55939,7 +55930,7 @@ function WF({ store: e, foundationStore: t, hostAdapter: n, session: r, generate
 				...e,
 				id: `S${c.length + 1}`
 			}];
-			if (Rb(gS + JSON.stringify({
+			if (Rb(hS + JSON.stringify({
 				task: "annual-settings",
 				sources: t.map(({ id: e, subjectName: t, field: n, content: r }) => ({
 					sourceId: e,
@@ -55980,12 +55971,12 @@ function WF({ store: e, foundationStore: t, hostAdapter: n, session: r, generate
 		let { automaticFailure: e, automaticFailureMessage: t, ...n } = b;
 		b = n;
 	}, ie = (e) => {
-		if (!e.bodyFloors?.length) return e.bodyTimes?.get(e.floors.at(-1)?.id) ?? $S("");
+		if (!e.bodyFloors?.length) return e.bodyTimes?.get(e.floors.at(-1)?.id) ?? ZS("");
 		let t = n.snapshot();
 		return e.bodyFloors?.filter((e) => {
 			let n = t.chat?.[e.hostLocator?.messageIndex];
 			return n && n.is_user !== !0 && n.is_system !== !0 && n.is_hidden !== !0 && n.hidden !== !0;
-		}).at(-1)?.observationTime ?? $S("");
+		}).at(-1)?.observationTime ?? ZS("");
 	}, ae = (e, t) => {
 		let n = /* @__PURE__ */ new Map();
 		for (let r of _C(e, t).validBatches) for (let e of r.clockWitnesses ?? []) t.bodyFloors.some((t) => t.floorId === e.floorId) && n.set(e.floorId, e.clockContentFingerprint);
@@ -56008,7 +55999,7 @@ function WF({ store: e, foundationStore: t, hostAdapter: n, session: r, generate
 	function se(e, t, n = []) {
 		let r = ie(t);
 		N = ae(e, t);
-		let i = e.findLast((e) => e.currentReview), a = i && JSON.stringify(i.currentTime) === JSON.stringify(r), o = new Set(i?.currentReview?.selectedItemIds ?? []), s = new Set(i?.changes?.map((e) => e.id) ?? []), c = TC(e, t), l = new Map((t.entities ?? []).map((e) => [e.id, e.displayName])), u = bC(e, t);
+		let i = e.findLast((e) => e.currentReview), a = i && oC(i.currentTime, r), o = new Set(i?.currentReview?.selectedItemIds ?? []), s = new Set(i?.changes?.map((e) => e.id) ?? []), c = TC(e, t), l = new Map((t.entities ?? []).map((e) => [e.id, e.displayName])), u = bC(e, t);
 		k = u.filter((e) => e.qianshiRef?.matterId && e.qianshiRef?.originEventId).map((e) => ({
 			id: e.id,
 			qianshiRef: { ...e.qianshiRef }
@@ -56018,7 +56009,7 @@ function WF({ store: e, foundationStore: t, hostAdapter: n, session: r, generate
 			d = Gw(t);
 		} catch {}
 		let p = u.map((e) => {
-			let t = PC(e, r), n = MS(e.keywords) ?? MS(e.tags);
+			let t = PC(e, r), n = AS(e.keywords) ?? AS(e.tags);
 			return {
 				id: e.id,
 				subjectEntityId: e.subjectEntityId,
@@ -56033,19 +56024,19 @@ function WF({ store: e, foundationStore: t, hostAdapter: n, session: r, generate
 				type: e.type,
 				...e.status === "active" && UC(e, d) === !1 ? { following: !1 } : {},
 				observation: e.observation,
-				observationTime: QS(e.observationTime),
-				occurrenceTime: QS(e.occurrenceTime),
-				dueTime: QS(e.dueTime),
+				observationTime: XS(e.observationTime),
+				occurrenceTime: XS(e.occurrenceTime),
+				dueTime: XS(e.dueTime),
 				periodDays: e.periodDays,
 				...n ? { keywords: n } : {},
 				projection: t ? e.projection.text : null,
-				projectionTime: t ? QS(e.projection.applicableTime) : null,
-				assessmentReason: e.reviewAssessment?.observationKey === e.observationKey && JSON.stringify(e.reviewAssessment.applicableTime) === JSON.stringify(r) ? e.reviewAssessment.reason : null,
+				projectionTime: t ? XS(e.projection.applicableTime) : null,
+				assessmentReason: e.reviewAssessment?.observationKey === e.observationKey && oC(e.reviewAssessment.applicableTime, r) ? e.reviewAssessment.reason : null,
 				failureReason: e.status === "cancelled" ? null : c.get(e.id) ?? null,
 				reviewStatus: a && e.status === "active" ? o.has(e.id) ? s.has(e.id) ? null : "unanswered" : "omitted" : null
 			};
 		});
-		return E = p.filter((e) => e.status === "active" && e.following !== !1), D = p.filter((e) => e.status !== "active" || e.following === !1), n !== null && (O = CS(n, r).items), A = J(t), w = J(f()) === A ? A : null, E.length;
+		return E = p.filter((e) => e.status === "active" && e.following !== !1), D = p.filter((e) => e.status !== "active" || e.following === !1), n !== null && (O = SS(n, r).items), A = J(t), w = J(f()) === A ? A : null, E.length;
 	}
 	let ce = () => {
 		let e = V() ? m() : null, t = V() ? f() : null, n = le(e, t), r = V() && t?.root?.chatId === H().chatId && A !== null && A === J(t);
@@ -56180,7 +56171,7 @@ function WF({ store: e, foundationStore: t, hostAdapter: n, session: r, generate
 			return ue();
 		})(), c.promise;
 	}
-	let _e = (e, t) => IS([e.root.narrativeGeneration, t.floorId]);
+	let _e = (e, t) => PS([e.root.narrativeGeneration, t.floorId]);
 	function ve(...e) {
 		return L += 1, z.notifyActivity(), ye(...e).finally(() => {
 			--L, z.notifyActivity();
@@ -56197,7 +56188,7 @@ function WF({ store: e, foundationStore: t, hostAdapter: n, session: r, generate
 			cutoffBody: a,
 			allowInitialProjection: !0,
 			currentReview: !0
-		}), s = await X(), c = await IS([n.root.narrativeGeneration, a?.floorId ?? null]), l = await ne(s, r.head, c, !0), u = a && r.head?.currentReviewAttempt?.cutoffFloorId === a.floorId, f = !!(u && [
+		}), s = await X(), c = await PS([n.root.narrativeGeneration, a?.floorId ?? null]), l = await ne(s, r.head, c, !0), u = a && r.head?.currentReviewAttempt?.cutoffFloorId === a.floorId, f = !!(u && [
 			"running",
 			"failed",
 			"partial"
@@ -56228,10 +56219,10 @@ function WF({ store: e, foundationStore: t, hostAdapter: n, session: r, generate
 		return !e || e.epoch !== v || e.chatId !== H().chatId || q() ? ue() : Ne(e, !0);
 	}
 	function xe(e, t) {
-		let n = c(e.root.chatId), r = mC(e.floorMemories ?? [], e.floors ?? [], (e, t) => $S(e, t, { calendar: n })), i = new Map(t.map((e) => [e.cutoffFloorId, e.currentTime]));
+		let n = c(e.root.chatId), r = mC(e.floorMemories ?? [], e.floors ?? [], (e, t) => ZS(e, t, { calendar: n })), i = new Map(t.map((e) => [e.cutoffFloorId, e.currentTime]));
 		for (let [t, a] of i) {
 			let i = e.run?.diagnostics?.floorProvenance?.[t]?.timeEdited === !0;
-			!r.get(t)?.date && !i && r.set(t, n ? QS(a, n) : a);
+			!r.get(t)?.date && !i && r.set(t, n ? XS(a, n) : a);
 		}
 		return {
 			...e,
@@ -56526,7 +56517,7 @@ function WF({ store: e, foundationStore: t, hostAdapter: n, session: r, generate
 			};
 			n.requests += 1;
 			let o = await i({
-				systemPrompt: Sl(gS, n.processingPrompt),
+				systemPrompt: Sl(hS, n.processingPrompt),
 				taskMessages: [{
 					role: "user",
 					content: JSON.stringify(s.request)
@@ -56540,7 +56531,7 @@ function WF({ store: e, foundationStore: t, hostAdapter: n, session: r, generate
 				signal: n.controller.signal
 			});
 			if (!await l()) return a;
-			let f = xS(o, { sources: s.sources });
+			let f = bS(o, { sources: s.sources });
 			if (!await l()) return a;
 			let p = c(d);
 			for (let e of f.succeeded) p[e.sourceKey] = e;
@@ -57014,7 +57005,7 @@ function WF({ store: e, foundationStore: t, hostAdapter: n, session: r, generate
 				let e = await UF(o, s.batches, { fragments: u.groups[0] });
 				if (!l && s.head.lastAttemptSignature === e.signature && ["running", "failed"].includes(s.head.lastRun?.status)) return he();
 			}
-			let d = l ? o.bodyFloors.filter((e) => e.floorId && e.assistantSeq <= P.through).at(-1) : null, p = !!(d && !o.bodyFloors.some((e) => e.assistantSeq <= P.through && !e.floorId) && s.head?.currentReviewAttempt?.cutoffFloorId !== d.floorId), h = await X(), g = o.bodyFloors.filter((e) => e.floorId).at(-1), _ = await IS([o.root.narrativeGeneration, g?.floorId ?? null]), y = await ne(h, s.head, _, !1);
+			let d = l ? o.bodyFloors.filter((e) => e.floorId && e.assistantSeq <= P.through).at(-1) : null, p = !!(d && !o.bodyFloors.some((e) => e.assistantSeq <= P.through && !e.floorId) && s.head?.currentReviewAttempt?.cutoffFloorId !== d.floorId), h = await X(), g = o.bodyFloors.filter((e) => e.floorId).at(-1), _ = await PS([o.root.narrativeGeneration, g?.floorId ?? null]), y = await ne(h, s.head, _, !1);
 			return u.groups.length || p || y.shouldRequest || y.removed?.length ? (re(), Ne({
 				...u,
 				calendarKey: Vd(o.calendar),
@@ -57114,7 +57105,7 @@ function WF({ store: e, foundationStore: t, hostAdapter: n, session: r, generate
 				...b,
 				manualTimeItems: x,
 				presentItemIds: [...new Set(l.batches.flatMap((e) => (e.changes ?? []).map((e) => e.id)))],
-				fingerprint: await IS([
+				fingerprint: await PS([
 					l.head?.batchIds ?? [],
 					o.fingerprint,
 					b
@@ -76536,7 +76527,7 @@ function LH(e, t) {
 }
 function RH(e, t, n, r) {
 	if (e?.is_user !== !1 || e.is_system || e.is_hidden || e.hidden || Gt(e)) return null;
-	let i = t.axis ? e.extra?.gouhua_snapshot : null, a = i?.v >= 2 ? Nd(i.calendar, i.anchor, { source: "snapshot" }) : null;
+	let i = t.axis ? e.extra?.gouhua_snapshot : null, a = i?.v >= 2 ? Nd(i.calendar, i.anchor) : null;
 	if (r && !a) return null;
 	let o = tr(e);
 	if (!o?.rawContent) return null;
@@ -76554,7 +76545,7 @@ function RH(e, t, n, r) {
 		if (e?.kind === "ambiguous") return null;
 		p = e?.text?.split(/\s*(?:→|->|⟶)\s*/u).at(-1)?.replace(/\s+\d{1,2}[:：]\d{2}.*$/u, "");
 	}
-	let m = p && $S(p, null, { calendar: l });
+	let m = p && ZS(p, null, { calendar: l });
 	if (p && !m?.calendar || u != null && m?.year != null && u !== m.year) return null;
 	let h = m?.year ?? u;
 	return h == null ? null : {
@@ -76573,8 +76564,7 @@ function zH(e, t, n, { history: r = !1, referenceTags: i = "", newFloor: a = !1 
 				year: c,
 				axis: e.axis,
 				prefix: e.prefix,
-				era: e.era,
-				...e.gregorian ? { gregorian: !0 } : {}
+				era: e.era
 			} : {
 				year: c,
 				days: zd(e, c)

@@ -2078,7 +2078,8 @@ export function inferCanonicalCurrentTime(canonicalContent, { allowOpeningFallba
   const dateValue = new RegExp(datePattern, 'iu');
   const hasDate = value => {
     const date = dateValue.exec(String(value ?? ''))?.[0];
-    return Boolean(date && projectTime(date, null, { calendar }).date);
+    // 未配置历法时保留以往可识别的原文字面，实际时间计算再按月表。
+    return Boolean(date && projectTime(date, null, { calendar, legacySource:!calendar }).date);
   };
   const isClock = isStoryClockOnly;
   const parts = value => {

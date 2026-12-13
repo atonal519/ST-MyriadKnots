@@ -3,9 +3,9 @@ import { publicErrorMessage } from '../../public-error.js';
 import { createInlineSelect } from '../inline-select.js';
 import { createSettingsDrawer } from '../settings-drawer.js';
 
-const daysText = (calendar,year,days) => calendarForYear(calendar,year).gregorian && year == null ? '365 或 366' : days.reduce((sum, day) => sum + day, 0);
-const overview = calendar => `${calendar.prefix || '构画历法'} · ${calendar.months} 个月 · 全年 ${daysText(calendar,null,calendarMonthDays(calendar))} 日`;
-const monthsText = calendar => calendar.axis.map((m,i) => m.name + ' ' + (calendar.gregorian && i === 1 ? '28 或 29' : m.days) + ' 日').join(' · ');
+const daysText = days => days.reduce((sum, day) => sum + day, 0);
+const overview = calendar => `${calendar.prefix || '构画历法'} · ${calendar.months} 个月 · 全年 ${daysText(calendarMonthDays(calendar))} 日`;
+const monthsText = calendar => calendar.axis.map(m => m.name + ' ' + m.days + ' 日').join(' · ');
 
 export function createCalendarControls({ element, documentRef, open, onToggle, read, save, dialog, epoch }) {
   const initial = read();
@@ -137,12 +137,12 @@ export function createCalendarControls({ element, documentRef, open, onToggle, r
       const active = calendarForYear(calendar,year);
       const days = calendarMonthDays(calendar,year);
       header.append(element('strong','',(active.prefix || '构画历法')+(year == null?'':' '+year+' 年')),
-        element('span','',`${active.months} 个月，全年 ${daysText(calendar,year,days)} 天`));
+        element('span','',`${active.months} 个月，全年 ${daysText(days)} 天`));
       const list = element('ol','qqj-calendar-months');
       list.setAttribute('aria-label','各月天数');
       for (const [index,month] of active.axis.entries()) {
         const item = element('li');
-        item.append(element('span','',month.name),element('small','',(active.gregorian && year == null && index === 1 ? '28 或 29' : days[index])+' 天'));list.append(item);
+        item.append(element('span','',month.name),element('small','',days[index]+' 天'));list.append(item);
       }
       info.append(header,list);
     }
