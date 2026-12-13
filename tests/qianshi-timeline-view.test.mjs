@@ -67,7 +67,7 @@ function fixture() {
     history: { status: 'idle', processedFloors: 0, totalFloors: 0, calls: 0, message: '' } };
 }
 
-function harness({ confirm = false, choose = null, custom = null, initialSnapshot = fixture(), cloneSnapshots = true, plan = null, startResult = { status: 'completed', message: '' }, rejudgeStartResult = { status: 'running' }, canEdit = true, editText = null, editPeople = [], manualActions = false, promptValues = ['12~18'], nodeFactory = tag => new Node(tag) } = {}) {
+function harness({ confirm = false, choose = null, custom = null, initialSnapshot = fixture(), calendarContextProvider, cloneSnapshots = true, plan = null, startResult = { status: 'completed', message: '' }, rejudgeStartResult = { status: 'running' }, canEdit = true, editText = null, editPeople = [], manualActions = false, promptValues = ['12~18'], nodeFactory = tag => new Node(tag) } = {}) {
   let snapshot = cloneSnapshots ? structuredClone(initialSnapshot) : initialSnapshot, state = { status: 'ready', memoryWorkBusy: false, qianshiHistoryActive: false }, prepareCalls = 0, prepareOptions = null, startCalls = 0, rejudgePrepareCalls = 0, rejudgeStartCalls = 0, rejudgeRange = null, promptIndex = 0;
   let snapshotReads = 0, editPeopleReads = 0;
   const listeners = new Set(), confirms = [];
@@ -101,7 +101,7 @@ function harness({ confirm = false, choose = null, custom = null, initialSnapsho
     activeCustomDialog = { options, cancel: () => finish(null), submit: async () => { try { const result = await options.submit(); finish(result); return result; } catch { return false; } } };
     return promise;
   };
-  const view = createQianshiTimelineView({ runtime, documentRef, dialog: { cancelTop() { return activeCustomDialog?.cancel() ?? false; }, async confirm(options) { confirms.push(options); return typeof confirm === 'function' ? confirm(options) : confirm; },
+  const view = createQianshiTimelineView({ runtime, documentRef, calendarContextProvider, dialog: { cancelTop() { return activeCustomDialog?.cancel() ?? false; }, async confirm(options) { confirms.push(options); return typeof confirm === 'function' ? confirm(options) : confirm; },
     async choose(options) { confirms.push(options); return typeof choose === 'function' ? choose(options) : choose; },
     async custom(options) { confirms.push(options); return dialogCustom(options); },
     async prompt(options) { confirms.push(options); return promptValues[promptIndex++] ?? null; } } });
@@ -620,6 +620,80 @@ test('千事编辑弹窗四组使用原生独立折叠，折叠组草稿仍进�
   await h.saveEditor();
   assert.equal(saved.title, '折叠状态下保留草稿');
   assert.deepEqual(saved.people, [{ entityId: 'person', name: '沈棠' }, { entityId: 'npc', name: '阿澈' }], '人物查询和勾选状态随编辑草稿保存');
+});
+
+test('轴历法旧事件按简称入年表，编辑回填五格，只改钟点保留完整日期', async () => {
+  const calendar = {prefix:'星历', months:2, axis:[{name:'雪月',days:30},{name:'虹月',days:20}]};
+  const initialSnapshot = fixture(), submitted = [];
+  const raw = '星历30020年虹15日 22:30';
+  initialSnapshot.events = [{...initialSnapshot.events[0],storyTime:raw,scheduledTime:null,matterId:null}];
+  initialSnapshot.matters = [];
+  initialSnapshot.timeline = projectQianshiTimeline(initialSnapshot,calendar);
+  const h = harness({initialSnapshot,calendarContextProvider:()=>({chatId:'chat-a',calendar}),
+    editText: async input => { submitted.push(input); return {status:'saved'}; }});
+  assert.doesNotMatch(copy(h.container),/无法确定单一发生时间/u);
+  byText(h.eventMenu('event-1'),'编辑详情').fire('click');
+  const fields = flatten(h.editor()).filter(node=>node.className.includes('qqj-qianshi-time-input'));
+  assert.deepEqual(fields.map(n=>n.value),['星历','30020','虹月','15','22:30']);
+  fields[4].value = '22:45'; fields[4].fire('input');
+  await h.saveEditor();
+  assert.equal(submitted[0].expected.storyTime,raw);
+  assert.equal(submitted[0].storyTime,'星历30020年虹月15日 22:45');
+});
+
+test('月格只填简称即预览完整月名，离开输入框再补全，直接保存约定时间也生效',async()=>{
+  const calendar = {prefix:'星历',months:2,axis:[{name:'雪月',days:30},{name:'虹月',days:20}]};
+  const initialSnapshot = fixture(), submitted = [];
+  Object.assign(initialSnapshot.events[0],{storyTime:'星历30020年雪月15日 22:30',scheduledTime:'星历30020年雪月16日'});
+  const h = harness({initialSnapshot,calendarContextProvider:()=>({chatId:'chat-a',calendar}),
+    editText:async input=>{submitted.push(input);return {status:'saved'};}});
+  byText(h.eventMenu('event-1'),'编辑详情').fire('click');
+  const form=h.editor(),[month,scheduled]=flatten(form).filter(n=>n.attributes['aria-label']?.endsWith('时间月'));
+  month.value='虹';month.fire('input');
+  assert.equal(month.value,'虹','输入过程中不改写输入法内容');
+  assert.match(copy(form),/保存后：星历30020年虹月15日 22:30/u);
+  month.fire('blur');
+  assert.equal(month.value,'虹月');
+  scheduled.value='虹';scheduled.fire('input');
+  await h.saveEditor();
+  assert.equal(submitted[0].storyTime,'星历30020年虹月15日 22:30');
+  assert.equal(submitted[0].scheduledTime,'星历30020年虹月16日');
+});
+
+test('旧日期超出现行月长时，只改钟点保留发生与约定日期，仍能校验重填和清空', async () => {
+  const scenarios = [
+    [{prefix:'星历',months:2,axis:[{name:'雪月',days:30},{name:'虹月',days:28}]}, '星历8年虹月30日', '8', '虹月', '30'],
+    [{prefix:'',months:12}, '2024年2月29日', '2024', '2', '29'],
+  ];
+  for (const [calendar,date,year,month,day] of scenarios) {
+    const initialSnapshot = fixture(), submitted = [];
+    Object.assign(initialSnapshot.events[0], {storyTime:`${date} 10:00`,scheduledTime:`${date} 12:00`});
+    const h = harness({initialSnapshot,calendarContextProvider:()=>({chatId:'chat-a',calendar}),
+      editText:async input=>{submitted.push(input);return {status:'saved'};}});
+    const open = () => byText(h.eventMenu('event-1'),'编辑详情').fire('click');
+    const set = (label,value) => {
+      const input = flatten(h.editor()).find(node=>node.attributes['aria-label']===label);
+      input.value = value; input.fire('input');
+    };
+    open();
+    set('发生时间时间','11:00');
+    set('约定 / 预计时间时间','13:00');
+    assert.ok(copy(h.editor()).includes(`保存后：${date} 11:00`));
+    await h.saveEditor();
+    assert.equal(submitted[0].storyTime,`${date} 11:00`);
+    assert.equal(submitted[0].scheduledTime,`${date} 13:00`);
+    open();
+    const groups = flatten(h.editor()).filter(node=>node.className.includes('qqj-qianshi-time-editor'));
+    byText(groups[0],'清空').fire('click');
+    set('发生时间年',year); set('发生时间月',month); set('发生时间日',day);
+    assert.match(copy(h.editor()),/只有 28 天，请核对日期/u);
+    assert.equal(await h.saveEditor(),false);
+    assert.equal(submitted.length,1);
+    for (const group of groups) byText(group,'清空').fire('click');
+    await h.saveEditor();
+    assert.equal(submitted[1].storyTime,null);
+    assert.equal(submitted[1].scheduledTime,null);
+  }
 });
 
 test('时间五格草稿保留，取消零写，保存带时间及原值校验', async () => {

@@ -2124,6 +2124,29 @@ test('manual error marking is preserved by transfer without regenerating or dele
   assert.deepEqual({ ...reexported.graph.floorMemories.find(item => item.floorId === floorId), chatId: sourceChatId }, sourceMemory);
 });
 
+test('轴历法随记忆导出、导入、再导出和撤销，不覆盖原聊天或构画月表', async () => {
+  const sourceRule = {months:7, prefix:'星夜纪', axis:['无月','虹月','微月','焰月','祭月','朔月','芒月'].map(name => ({name,days:50}))};
+  sourceRule.activeYear=17;
+  sourceRule.yearTables=[{year:16,months:7,prefix:'星夜纪',axis:sourceRule.axis.map((m,i)=>i===5?{...m,days:51}:m)}];
+  const calendars = new Map([[SOURCE,structuredClone(sourceRule)],[TARGET,{months:12,prefix:'旧历'}]]);
+  const f = await fixture({transferOptions:{
+    captureCalendar:id => calendars.get(id) ?? null, persistCalendar:async (id,rule)=>calendars.set(id,structuredClone(rule))
+  }});
+  const exported = await f.runtime.exportCurrent();
+  const target = await f.target();
+  const metadata = {'caldesc-user':{kind:'custom',months:[{name:'霜月',days:22}]}};
+  target.chatMetadata['sp-store'] = {data:structuredClone(metadata)};
+  f.api.reloadFromContext();
+  await f.runtime.importPreview(await f.runtime.preview(exported.text));
+  assert.deepEqual((await parseMemoryPackage((await f.runtime.exportCurrent()).text)).value.calendar, sourceRule);
+  assert.deepEqual(target.chatMetadata['sp-store'].data,metadata);
+  await f.runtime.undo();
+  assert.equal(target.chatMetadata.qianqianjie.chatId,TARGET);
+  assert.deepEqual(calendars.get(SOURCE),sourceRule);
+  assert.deepEqual(calendars.get(TARGET),{months:12,prefix:'旧历'});
+  assert.deepEqual(target.chatMetadata['sp-store'].data,metadata);
+});
+
 test('manual prequel calendar and explicit clears survive transfer and undo without changing other chats', async t => {
   for (const prequel of ['人工前情：旧案已结，钥匙仍在木盒。', '', null]) await t.test(String(prequel), async () => {
     const calendars = new Map([[SOURCE, { months: 4, prefix: '启航' }], [TARGET, { months: 12, prefix: '旧历' }]]);

@@ -150,7 +150,27 @@
 @media(max-width:340px){.qqj-qianshi-segment{--qqj-date-width:46px}}
 
 #qqj-settings-time,#qqj-settings-auto-hide,#qqj-settings-core-cache{justify-content:space-between}
-.qqj-calendar-row{display:flex;align-items:center;justify-content:space-between;gap:10px;min-height:30px;color:var(--ink);font-size:var(--qqj-font-body)}.qqj-calendar-choices{display:flex;gap:14px;flex:0 0 auto}.qqj-calendar-choices .setting-switch{gap:5px}.qqj-calendar-prefix{flex:0 1 100px;width:100px;height:auto;min-height:var(--qqj-compact-height);padding:var(--qqj-compact-pad-y) var(--qqj-compact-pad-x);font-size:var(--qqj-font-caption);line-height:var(--qqj-compact-line);font-weight:500;border-radius:var(--qqj-radius-compact)}
+#qqj-settings-calendar [hidden],#qqj-settings-calendar[open] .qqj-calendar-current{display:none!important}
+.qqj-calendar-current{margin-inline-start:auto;font-size:var(--qqj-font-caption);color:var(--soft);font-weight:400}
+.qqj-calendar-era .qqj-calendar-prefix{width:60%;min-width:7em;padding:var(--qqj-compact-pad-y) var(--qqj-compact-pad-x);min-height:var(--qqj-compact-height);font-size:var(--qqj-font-body)}
+.qqj-axis-info{min-width:0;display:grid;gap:var(--qqj-space-small);font-size:var(--qqj-font-body);color:var(--ink)}
+.qqj-calendar-summary{display:flex;flex-wrap:wrap;align-items:baseline;justify-content:space-between;gap:4px 8px;overflow-wrap:anywhere}
+.qqj-calendar-summary strong{font-weight:600}
+.qqj-calendar-summary span,.qqj-calendar-months small{font-size:var(--qqj-font-caption);color:var(--soft)}
+.qqj-calendar-months{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(7em,100%),1fr));gap:4px 20px;list-style:none;padding:0;margin:0}
+.qqj-calendar-months li{display:flex;align-items:baseline;justify-content:space-between;gap:4px;overflow-wrap:anywhere;min-width:0}
+.qqj-calendar-months small{white-space:nowrap;font-variant-numeric:tabular-nums}
+.qqj-year-tables,.qqj-year-editor{min-width:0}
+.qqj-year-tables .settings-sub-body{padding-left:0;min-width:0}
+.qqj-year-count{margin-inline-start:auto;font-size:var(--qqj-font-caption);font-weight:400;color:var(--soft)}
+.qqj-year-editor{display:grid;gap:var(--qqj-space-small)}
+.qqj-year-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(7em,100%),1fr));gap:var(--qqj-space-small) var(--qqj-space-group)}
+.qqj-year-grid label{display:flex;align-items:center;justify-content:space-between;gap:4px;min-width:0;font-size:var(--qqj-font-body);overflow-wrap:anywhere}
+.qqj-year-grid .settings-num{flex:none;padding:var(--qqj-compact-pad-y) 2px;min-height:var(--qqj-compact-height)}
+.qqj-year-choices{display:flex;align-items:center;gap:var(--qqj-space-small);flex-wrap:wrap}
+.qqj-year-choices:empty,.qqj-year-editor:empty{display:none}
+.qqj-year-grid{column-gap:20px}
+@media(pointer:coarse){.qqj-year-grid .settings-num,.qqj-year-choices button,.qqj-year-tables .qqj-calendar-prefix,.qqj-year-tables summary{min-height:44px}}
 #qqj-recent-items[hidden]{display:none}
 #qqj-recent-items>.v3-foundation>.settings-field+.settings-field{padding-top:11px;border-top:1px solid var(--line)}
 .qqj-recent-list-actions,.qqj-recent-batch-controls{display:flex;align-items:center;flex-wrap:wrap;gap:6px}.qqj-recent-batch-controls[hidden]{display:none}.qqj-recent-item-head{display:flex;align-items:center;gap:8px}.qqj-recent-item-head>span{flex:1;min-width:0;overflow-wrap:anywhere}.qqj-recent-item-title{font-size:var(--qqj-font-body);line-height:1.45;font-weight:700;color:var(--ink)}.qqj-recent-item-title.error{color:var(--crimson)}.qqj-recent-item-description{margin:0;color:var(--soft);font-size:var(--qqj-font-body);line-height:1.55;white-space:pre-wrap;overflow-wrap:anywhere}.qqj-recent-item-result,.qqj-recent-item-readonly{margin:0;color:var(--soft);font-size:var(--qqj-font-caption);line-height:1.45;overflow-wrap:anywhere}.qqj-recent-item-result.error{color:var(--crimson)}.qqj-recent-item-times{margin:0;color:var(--soft);font-size:var(--qqj-font-meta);line-height:1.45;overflow-wrap:anywhere}.settings-field input.qqj-recent-item-select{padding:0;margin:0;width:calc(16px * var(--qqj-ui-scale,1));min-width:calc(16px * var(--qqj-ui-scale,1));height:calc(16px * var(--qqj-ui-scale,1));min-height:0;flex:0 0 calc(16px * var(--qqj-ui-scale,1))}.qqj-recent-item-head>.qqj-profile-menu{flex:0 0 auto}

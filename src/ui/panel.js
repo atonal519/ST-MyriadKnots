@@ -4,6 +4,7 @@ import { scrollbarCss } from './scrollbar-style.js';
 import { createPanelGeometryController } from './layout.js';
 import { createAppearanceController } from './appearance.js';
 import { createSettingsDrawer, createSettingsDrawerState } from './settings-drawer.js';
+import { createCalendarControls } from './settings/calendar-settings.js';
 import { createApiSettings } from './settings/api-settings.js';
 import { createVectorApiSettings } from './settings/vector-api-settings.js';
 import { createPromptsSettings } from './settings/prompts-settings.js';
@@ -437,52 +438,8 @@ export function createPanel({
     });
     recallRow.append(recallInput);
     const recallHint = element('p', 'settings-hint', '所有聊天共用，默认 8000，可填 800–32000。下次新计算召回时生效；前情与千事共用估算预算，实际注入量也受上下文限制。已冻结回执继续复用。');
-    const calendarContext = calendarContextProvider();
-    const calendarRow = element('div', 'qqj-calendar-row'); calendarRow.id = 'qqj-settings-calendar';
-    calendarRow.append(element('span', '', '历法选择'));
-    const choices = element('div', 'qqj-calendar-choices'); choices.setAttribute('role', 'group'); choices.setAttribute('aria-label', '历法选择');
-    const calendarInputs = [4, 12].map(months => {
-      const label = element('label', 'setting-switch'), input = element('input'); input.type = 'checkbox';
-      input.setAttribute('aria-label', `${months}个月`); input.checked = (calendarContext.calendar?.months ?? 12) === months;
-      input.disabled = !calendarContext.chatId; label.append(element('span', '', String(months)), input); choices.append(label);
-      return { months, input };
-    });
-    calendarRow.append(choices);
-    const prefixRow = element('label', 'qqj-calendar-row'); prefixRow.append(element('span', '', '特殊年'));
-    const prefixInput = element('input', 'settings-input qqj-calendar-prefix'); prefixInput.type = 'text'; prefixInput.maxLength = 40;
-    prefixInput.placeholder = '如：启航'; prefixInput.value = calendarContext.calendar?.prefix ?? ''; prefixInput.disabled = !calendarContext.chatId;
-    prefixInput.setAttribute('aria-label', '特殊纪年名称'); prefixRow.append(prefixInput);
-    const calendarResult = element('p', 'settings-result'); calendarResult.hidden = true;
-    const syncCalendarInputs = () => {
-      const saved = calendarContextProvider().calendar;
-      for (const { months, input } of calendarInputs) input.checked = (saved?.months ?? 12) === months;
-      prefixInput.value = saved?.prefix ?? '';
-    };
-    const changeCalendar = async months => {
-      const prefix = prefixInput.value.normalize('NFKC').trim();
-      const saved = calendarContextProvider();
-      if (saved.chatId !== calendarContext.chatId) { syncCalendarInputs(); return; }
-      if (saved.calendar?.months === months && saved.calendar.prefix === prefix) { syncCalendarInputs(); return; }
-      const confirmationEpoch = activationEpoch;
-      for (const { input } of calendarInputs) input.disabled = true;
-      prefixInput.disabled = true; calendarResult.hidden = true;
-      try {
-        const confirmed = await dialog?.confirm?.({ title: '确认历法', body: '仅当前聊天生效，仅影响间隔计算。', confirmText: '确认', cancelText: '取消' });
-        if (!confirmed || confirmationEpoch !== activationEpoch || calendarContextProvider().chatId !== calendarContext.chatId) return;
-        await onCalendarChange?.({ chatId: calendarContext.chatId, calendar: { months, prefix } });
-      } catch (error) {
-        if (confirmationEpoch === activationEpoch) { calendarResult.hidden = false; calendarResult.className = 'settings-result error'; calendarResult.textContent = publicErrorMessage(error, { fallback: '历法未保存，请重试。' }); }
-      } finally {
-        syncCalendarInputs();
-        for (const { input } of calendarInputs) input.disabled = !calendarContextProvider().chatId;
-        prefixInput.disabled = !calendarContextProvider().chatId;
-      }
-    };
-    for (const { months, input } of calendarInputs) input.addEventListener('change', () => {
-      for (const choice of calendarInputs) choice.input.checked = choice.months === months;
-      return changeCalendar(months);
-    });
-    prefixInput.addEventListener('change', () => changeCalendar(calendarInputs.find(({ input }) => input.checked)?.months ?? 12));
+    const calendarControls = createCalendarControls({ element, documentRef, open: subOpen('calendar'), onToggle: subToggle('calendar'), read: calendarContextProvider,
+      save: onCalendarChange, dialog, epoch: () => activationEpoch });
     const coreCacheToggle = element('label', 'setting-switch');
     coreCacheToggle.id = 'qqj-settings-core-cache';
     const coreCacheInput = element('input'); coreCacheInput.type = 'checkbox'; coreCacheInput.checked = settings.get().coreCacheEnabled !== false;
@@ -509,9 +466,7 @@ export function createPanel({
     memoryTransferView = memoryTransferViewFactory?.({ open: settingsDrawerState.isOpen('memory-transfer', false),
       onToggle: open => settingsDrawerState.set('memory-transfer', open) }) ?? null;
     if (memoryTransferView) storageDrawer.body.append(memoryTransferView.node);
-    memoryBody.append(autoHideToggle, keepRow, autoHideResult, recallRow, recallHint, recallResult, calendarRow, prefixRow,
-      element('p', 'settings-hint', '历法用于推算时间间隔，仅当前聊天生效。特殊年只填年份前的完整纪年名称，不填数字或“年”。'),
-      element('p', 'settings-hint', '例：启航387年，填启航。'), calendarResult, storageGroup);
+    memoryBody.append(autoHideToggle, keepRow, autoHideResult, recallRow, recallHint, recallResult, ...calendarControls, storageGroup);
     page.append(memoryGroup);
 
     page.append(managementMount, settingsManagementError);

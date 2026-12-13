@@ -1,6 +1,7 @@
 const CHINESE_TEXT = /[\u3400-\u9fff]/u;
 
 const CODE_COPY = Object.freeze({
+  QQJ_TIME_CALENDAR_CHANGED: '历法已变化，未采用旧月表的推演结果。请按当前历法重新补查。',
   QQJ_DISABLED: '千千结当前已关闭。',
   QQJ_CONFIG: 'API 配置不完整，请检查 URL、Key 和模型。',
   QQJ_PRESET_INVALID: '所选 API 预设已失效。',

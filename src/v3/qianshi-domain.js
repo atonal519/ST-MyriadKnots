@@ -4,7 +4,7 @@ import { topologicalSort } from 'graphology-dag';
 import { deterministicUuid } from './foundation-domain.js';
 import { isStoryClockOnly } from '../story-time-clock.js';
 import { storyTimeBounds, formatStoryTime, isRelativeStoryTime, projectTime, storyTimes, timeDistance } from './time-engine.js';
-import { calendarKey } from './calendar-rules.js';
+import { calendarForYear, calendarKey, calendarMonthName } from './calendar-rules.js';
 import { buildEntityIdentityDirectory, normalizeIdentityProjection } from './entity-identity.js';
 import { rankRecallDocuments, tokenizeRecallText } from './recall-ranking.js';
 import { QIANSHI_SCHEMA_VERSION, validateQianshiDelta } from './qianshi-schema.js';
@@ -832,8 +832,10 @@ function timelineDateCopy(view, raw) {
     const [era, year, month] = JSON.parse(time.monthIdentity);
     period = `${era || ''}${Number.isInteger(year) ? `${year}年` : ''}${month || ''}`;
   } catch { /* Persisted invalid identities keep the original label. */ }
-  else if (Number.isInteger(time?.year) && Number.isInteger(time?.month)) period = `${time.calendar?.prefix ?? ''}${time.year}年${time.month}月`;
-  else if (Number.isInteger(time?.month)) period = `${time.calendar?.prefix ?? ''}${time.month}月`;
+  else if (Number.isInteger(time?.month)) {
+    const year = Number.isInteger(time.year) ? `${time.year}年` : '';
+    period = `${calendarForYear(time.calendar,time.year)?.prefix ?? ''}${year}${calendarMonthName(time.calendar,time.month,time.year)}`;
+  }
   return { day, period, full };
 }
 
@@ -907,7 +909,7 @@ export function projectQianshiTimeline(projection, calendar = null) {
     } else if (Number.isInteger(view.time?.year)) segment.hasKnownYear = true;
     if (segment.yearless) {
       segment.hasFirstMonth ||= view.time.month === 1;
-      segment.hasLastMonth ||= view.time.month === (view.time.calendar?.months ?? 12);
+      segment.hasLastMonth ||= view.time.calendar?.months !== 1 && view.time.month === (view.time.calendar?.months ?? 12);
     }
     let group = segment.groups.get(groupKey);
     if (!group) {

@@ -2025,7 +2025,7 @@ export async function normalizeExtractorResponse(options) {
   const pairs = (Array.isArray(clock?.pairs) && clock.pairs.length ? clock.pairs : complete ? [{ start: clock.start, end: clock.end }] : [])
     .filter(pair => [pair.start, pair.end].some(value => value?.date || value?.time));
   const singleEnd = clock?.singleEnd === true && clock.end?.date && clock.end?.time;
-  const inferredTime = inferCanonicalCurrentTime(options.floor?.content?.canonicalContent);
+  const inferredTime = inferCanonicalCurrentTime(options.floor?.content?.canonicalContent, { calendar: options.calendar });
   // 正文推断有冲突时只有诊断信息，沿用已归一的模型时间或原有兜底。
   const canonicalTime = inferredTime?.text ? inferredTime : null;
   const referenceText = typeof clock?.referenceText === 'string' ? clock.referenceText.trim().slice(0, 500) : '';
@@ -2061,7 +2061,7 @@ export async function normalizeExtractorResponse(options) {
   return Object.freeze({ ...withQianshi, memory, storyClockSource: clock?.namespace ?? null });
 }
 
-export function inferCanonicalCurrentTime(canonicalContent, { allowOpeningFallback = true } = {}) {
+export function inferCanonicalCurrentTime(canonicalContent, { allowOpeningFallback = true, calendar = null } = {}) {
   const source = String(canonicalContent ?? '');
   const safeSource = source.replace(/<!--[\s\S]*?-->/gu, ' ');
   const numericDatePattern = '(?:\\d{4}[-/.]\\d{1,2}[-/.]\\d{1,2}|(?:(?<![\\p{L}\\p{N}])|(?<=[至到]))(?:\\d{2,4}年\\s*)?\\d{1,2}月\\s*\\d{1,2}日|(?:(?<![\\p{L}\\p{N}])|(?<=[至到]))(?:[\\p{L}]{1,12})?\\d{1,4}年\\s*(?:(?![0-9零〇一二两兩三四五六七八九壹贰貳叁參叄肆伍陆陸柒捌玖十拾百佰千仟廿卄卅卌初月日号號])\\p{L}){1,12}?\\s*(?:初)?[0-9零〇一二两兩三四五六七八九十拾廿卄卅卌]+日)';
@@ -2078,7 +2078,7 @@ export function inferCanonicalCurrentTime(canonicalContent, { allowOpeningFallba
   const dateValue = new RegExp(datePattern, 'iu');
   const hasDate = value => {
     const date = dateValue.exec(String(value ?? ''))?.[0];
-    return Boolean(date && projectTime(date).date);
+    return Boolean(date && projectTime(date, null, { calendar }).date);
   };
   const isClock = isStoryClockOnly;
   const parts = value => {
@@ -2167,7 +2167,7 @@ export function inferCanonicalCurrentTime(canonicalContent, { allowOpeningFallba
   return relative ? Object.freeze({ text: relative, kind: 'relative' }) : null;
 }
 
-export async function runExtractorRequest({ generateUtilityTask, envelope, floor, existingEntities = [], now, supersedes = null, preservedSummary = null, expectedScope, promptGuidance = '', processingPrompt = '', aggregate = false, signal, transportBudget = { remaining: 3, used: 0 } }) {
+export async function runExtractorRequest({ generateUtilityTask, envelope, floor, calendar = null, existingEntities = [], now, supersedes = null, preservedSummary = null, expectedScope, promptGuidance = '', processingPrompt = '', aggregate = false, signal, transportBudget = { remaining: 3, used: 0 } }) {
   if (typeof generateUtilityTask !== 'function') throw new TypeError('V3 Extractor utility route unavailable');
   if (!expectedScope) throw extractorError('V3_EXTRACTOR_LOCAL_SCOPE_INVALID', 'expectedScope');
   const validationErrors = [];
@@ -2182,7 +2182,7 @@ export async function runExtractorRequest({ generateUtilityTask, envelope, floor
       candidate = result?.jsonData ?? result?.textData ?? result;
       metadata = sanitizeTaskMetadata(result?.taskMetadata);
       responseFingerprint = `sha256:${await sha256(JSON.stringify(candidate))}`;
-      const normalized = await normalizeExtractorResponse({ response: candidate, finishReason: result?.taskMetadata?.finishReason, envelope, floor, existingEntities, now, supersedes, preservedSummary, expectedScope });
+      const normalized = await normalizeExtractorResponse({ response: candidate, finishReason: result?.taskMetadata?.finishReason, envelope, floor, calendar, existingEntities, now, supersedes, preservedSummary, expectedScope });
       const successfulIssues = normalized.isolated.map(item => ({ code: item.code, path: item.path, field: item.field, index: item.index }));
       return Object.freeze({ ...normalized, attempts, transportAttempts: transportBudget.used || metadata.transportAttempts, metadata, responseFingerprint, validationErrors: Object.freeze([...validationErrors, ...successfulIssues].slice(-20)) });
     } catch (error) {
