@@ -532,7 +532,7 @@ export function createTimeRuntime({ store, foundationStore, hostAdapter, session
       return { ...edit, observationKey: item.observationKey };
     });
   }
-  async function saveItems(edits, createFields = null) {
+  async function saveItems(edits, createFields = null, expected = null) {
     const blocked = manualBlock({ storedItems: true }); if (blocked) throw new Error(blocked);
     if (!Array.isArray(edits) || !createFields && !edits.length || new Set(edits.map(edit => edit?.itemId)).size !== edits.length) throw new Error('请选择有效且不重复的时间事项。');
     const operation = { epoch, chatId: identity().chatId, controller: new AbortController(), phase: 'saving', promise: null, manual: true };
@@ -545,6 +545,9 @@ export function createTimeRuntime({ store, foundationStore, hostAdapter, session
       for (let attempt = 0; attempt < 4; attempt++) {
         let stored = await store.read(operation.chatId);
         if (!valid()) throw new Error('当前聊天记忆已变化，请刷新事项后重试。');
+        if (expected && (expected.chatId !== operation.chatId || expected.revision !== stored.revision || expected.epoch !== epoch)) {
+          throw new Error('近期事项已变化，请重新查找。');
+        }
         reachable = storedTimeSource(reachable, stored.batches);
         const currentItems = replayTimeBatches(stored.batches, reachable);
         const mergedEdits = mergeTimeEdits(edits, stored.batches, currentItems);
@@ -1111,7 +1114,16 @@ export function createTimeRuntime({ store, foundationStore, hostAdapter, session
     return replayTimeBatches(stored.batches, reachable).filter(item => item.qianshiRef?.matterId && item.qianshiRef?.originEventId)
       .map(item => ({ id: item.id, qianshiRef: { ...item.qianshiRef } }));
   }
+  async function readReplacementItems(source) {
+    if (!enabled()) return null;
+    const chatId = source.root.chatId, token = epoch;
+    if (manualBlock({ storedItems: true }) || identity().chatId !== chatId) throw new Error('请等待近期事项读取就绪。');
+    const stored = await store.read(chatId);
+    if (epoch !== token || identity().chatId !== chatId || active) throw new Error('近期事项已变化，请重新查找。');
+    return { chatId, epoch: token, revision: stored.revision, items: replayTimeBatches(stored.batches, source) };
+  }
   return Object.freeze({ subscribeActivity: activity.subscribeActivity, runBatch, prepareHistoryPlan, organize, authorizeHistory, createItem, editItem, editItems, deleteItems, refreshStatus, recallProjection, currentStoryContext,
+    readReplacementItems, replaceItems: (edits, expected) => saveItems(edits, null, expected),
     // Status reads and waiting for an existing summary do not start time writes.
     hasStudioBlockingActivity: () => Boolean(active || (startingController && startingController !== summaryWaitController)),
     getQianshiReferences: () => qianshiReferences === null ? null : structuredClone(qianshiReferences), getQianshiReferencesForChat, getState, getActivityState, invalidate, stop, bind,

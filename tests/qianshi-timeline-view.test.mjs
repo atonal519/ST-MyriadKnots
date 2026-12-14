@@ -5,6 +5,28 @@ import { createQianshiTimelineView } from '../src/ui/qianshi-timeline-view.js';
 import { createQianshiSnapshotMemo, createQianshiEventLookup } from '../src/v3/memory-runtime.js';
 import { compileQianshiDelta, projectQianshiGraph, projectQianshiTimeline, publicQianshiSnapshot } from '../src/v3/qianshi-domain.js';
 
+test('千事全部替换跟随搜索重绘保留输入，只修改千事，重复点击只提交一次', async () => {
+  const h = harness({ confirm: true });
+  const calls = [], commits = [];
+  h.runtime.previewTextReplacement = async options => { calls.push(options); return { status: 'ready', events: 9, occurrences: 17 }; };
+  h.runtime.applyTextReplacement = async plan => { commits.push(plan); return { status: 'saved' }; };
+  h.view.mount(h.container);
+  const get = selector => h.container.querySelector(selector);
+  assert.ok(get('.qqj-replace-row').hidden);
+  get('.qqj-replace-toggle').fire('click');
+  const input = get('.qqj-replace-input');
+  input.value = '九月月考'; input.fire('input');
+  const search = get('.qqj-history-search-input'); search.value = '十月月考'; search.fire('input', { target: search });
+  assert.equal(get('.qqj-replace-input').value, '九月月考');
+  const apply = get('.qqj-replace-apply');
+  await Promise.all([apply.fire('click'), apply.fire('click')]);
+  assert.deepEqual(calls, [{ scope: 'qianshi', find: '十月月考', replace: '九月月考' }]);
+  assert.match(h.confirms.at(-1).body, /9 条事件，共 17 处/);
+  assert.equal(commits.length, 1);
+  assert.equal(get('.qqj-history-search-input').value, '九月月考');
+  assert.match(get('.qqj-replace-note').textContent, /已替换/);
+});
+
 let activeCustomDialog = null;
 class Node {
   constructor(tag = 'div') { this.tag = tag; this.children = []; this.listeners = {}; this.attributes = {}; this.dataset = {}; this.className = ''; this.textContent = ''; this.hidden = false; this.open = false; this.disabled = false; this.value = ''; this.scrollTop = 0; this.style = {}; }

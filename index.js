@@ -369,6 +369,8 @@ const v3MemoryRuntime = createV3MemoryRuntime({
   },
   storeForIdentity: targetFoundationStore,
   onQianshiEventDeleted: () => v3RecallRuntime?.invalidate('qianshiManuallyDeleted'),
+  historyTimeRuntime: timeRuntime,
+  onHistoryReplaced: () => v3RecallRuntime?.invalidate('historyReplaced'),
   qianshiExternalReferenceProvider: (targetChatId, targetReachable) => {
     if (!settings.get().timeEvolutionEnabled) return [];
     return targetChatId ? timeRuntime.getQianshiReferencesForChat(targetChatId, targetReachable) : timeRuntime.getQianshiReferences();

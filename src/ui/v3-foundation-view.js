@@ -8,6 +8,7 @@ import { createInlineSelect } from './inline-select.js';
 import { createOperationMenuController } from './operation-menu-controller.js';
 import { bindHorizontalStrip, openPeopleOrderDialog } from './people-interactions.js';
 import { publicErrorMessage, sameErrorDetails } from '../public-error.js';
+import { createHistoryReplace } from './history-replace.js';
 import { formatStoryTime, mainlineTimeText } from '../v3/time-engine.js';
 
 function text(value, fallback = '—') { return value === null || value === undefined || value === '' ? fallback : String(value); }
@@ -416,8 +417,10 @@ export function createV3FoundationView({ runtime, recallRuntime = null, vectorRu
     node.addEventListener('toggle', () => openState.set(key, node.open === true));
     return node;
   };
+  const memoryReplace = createHistoryReplace({ scope: 'memories', runtime, element, confirm: confirmImpl });
   const resetForChat = nextChatId => {
     if (nextChatId === chatId) return false;
+    memoryReplace.reset();
     showStoppedItems = false; recentItemDraft = null; recentBatchMode = false; selectedRecentItems.clear();
     if (chatId !== null) { prequelDraft = null; prequelFeedback = ''; }
     chatId = nextChatId;
@@ -1761,7 +1764,7 @@ export function createV3FoundationView({ runtime, recallRuntime = null, vectorRu
           result.append(titleNode, element('p', 'qqj-history-search-snippet', searchSnippet(floor.summary, query)));
           if (floor.frozen && floor.sourceOrigin?.sourceHostChatId) result.setAttribute('title', floor.sourceOrigin.sourceHostChatId);
           result.setAttribute('role', 'button'); result.setAttribute('tabindex', '0'); result.setAttribute('aria-label', `打开${title}完整摘要`);
-          const openResult = () => { memorySearchQuery = ''; memoryListPage = Math.max(0, Math.floor(rows.findIndex(row => row.kind === 'registered' && row.value.floorId === floor.floorId) / pageSize)); memorySearch.children[0].value = ''; memorySearch.children[1].hidden = true; openState.set(`memory:${state.chatId ?? 'no-chat'}:${floor.floorId}`, true); fillList(); list.querySelector?.(`[data-qqj-floor-id="${floor.floorId}"]`)?.scrollIntoView?.({ block: 'nearest' }); };
+          const openResult = () => { memorySearchQuery = ''; memoryReplace.queryChanged(); memoryListPage = Math.max(0, Math.floor(rows.findIndex(row => row.kind === 'registered' && row.value.floorId === floor.floorId) / pageSize)); memorySearch.children[0].value = ''; memorySearch.children[1].hidden = true; openState.set(`memory:${state.chatId ?? 'no-chat'}:${floor.floorId}`, true); fillList(); list.querySelector?.(`[data-qqj-floor-id="${floor.floorId}"]`)?.scrollIntoView?.({ block: 'nearest' }); };
           result.addEventListener('click', openResult); result.addEventListener('keydown', event => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); openResult(); } });
           list.append(result);
         }
@@ -1772,7 +1775,14 @@ export function createV3FoundationView({ runtime, recallRuntime = null, vectorRu
       for (const item of rows.slice(memoryListPage * pageSize, (memoryListPage + 1) * pageSize)) list.append(item.kind === 'registered' ? renderMemoryFloor(item.value, state, locationLabelsByFloor, issuesByFloor.get(item.value.floorId)) : renderWaitingMemoryFloor(item.value, state));
       if (!rows.length) list.append(element('div', 'qqj-inline-empty', state.autoMemoryEnabled === false ? '这里还没有已保存摘要。自动摘要已关闭，可到记忆管理中点击“补齐缺失”。' : '这里还没有已保存摘要。最新 AI 楼将在下一条用户消息发出后开始摘要。'));
     };
-    const memorySearch = searchControl({ value: memorySearchQuery, placeholder: '搜索全部摘要', ariaLabel: '搜索当前聊天的全部摘要', onInput: value => { if (value !== memorySearchQuery) memoryListPage = 0; memorySearchQuery = value; fillList(); }, onClear: () => { memorySearchQuery = ''; memoryListPage = 0; fillList(); } });
+    const memorySearch = searchControl({ value: memorySearchQuery, placeholder: '搜索全部摘要', ariaLabel: '搜索当前聊天的全部摘要',
+      onInput: value => { if (value !== memorySearchQuery) memoryListPage = 0; memorySearchQuery = value; memoryReplace.queryChanged(); fillList(); },
+      onClear: () => { memorySearchQuery = ''; memoryListPage = 0; memoryReplace.queryChanged(); fillList(); } });
+    const owner = chatId;
+    memoryReplace.attach(memorySearch, { query: () => memorySearchQuery,
+      current: () => active && page === 'memories' && chatId === owner && runtime.getState().chatId === owner,
+      blocked: () => drafts.size > 0 || Boolean(recentItemDraft) || workBusy(runtime.getState()),
+      saved: value => { memorySearchQuery = value; memoryListPage = 0; render(runtime.getState()); } });
     const toolbar = element('div', 'qqj-memory-toolbar'); toolbar.append(paginationSlot);
     if (timeRuntime) toolbar.append(renderRecentItems());
     pageNode.append(memorySearch, toolbar);
