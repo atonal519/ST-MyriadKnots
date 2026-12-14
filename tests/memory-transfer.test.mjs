@@ -986,7 +986,7 @@ test('hidden messages, local time records, vector cache and arbitrary non-QQJ me
   f.ctx.chat[1].extra.variables = { home: 'new home' }; f.ctx.chatMetadata.otherPlugin = { enabled: true };
   await f.backend.client.put(`chat-${SOURCE}`, 'v3-time-head', { schemaVersion: 1, chatId: SOURCE, batchIds: [], bodyStart: 0 }, 0);
   await f.backend.client.put(`chat-${SOURCE}`, 'qqj-vector-index', { schemaVersion: 1, recordType: 'vectorCache', chatId: SOURCE,
-    narrativeGeneration: f.graph.root.narrativeGeneration, modelKey: `sha256:${'a'.repeat(64)}`, dimensions: 1024, shardIds: [], chunkCount: 0 }, 0);
+    narrativeGeneration: f.graph.root.narrativeGeneration, modelKey: `sha256:${'a'.repeat(64)}`, rebuildId: 'test-rebuild', dimensions: 1024, shardIds: [], chunkCount: 0 }, 0);
   const file = await f.runtime.exportCurrent(); const target = await f.target();
   target.chatMetadata.otherPlugin = { targetValue: true }; f.api.reloadFromContext();
   await f.runtime.importPreview(await f.runtime.preview(file.text));
@@ -994,6 +994,7 @@ test('hidden messages, local time records, vector cache and arbitrary non-QQJ me
   assert.deepEqual(target.chat[1].extra.variables, { home: 'new home' }); assert.deepEqual(target.chatMetadata.otherPlugin, { targetValue: true });
   assert.equal(f.backend.records.get(`chat-${IMPORTED}/v3-time-head`).data.chatId, IMPORTED);
   assert.equal(f.backend.records.get(`chat-${IMPORTED}/qqj-vector-index`).data.modelKey, `sha256:${'a'.repeat(64)}`);
+  assert.equal(f.backend.records.get(`chat-${IMPORTED}/qqj-vector-index`).data.rebuildId, 'test-rebuild');
 });
 
 test('import finishes without rereading a populated collection and keeps returned auxiliary revisions', async () => {

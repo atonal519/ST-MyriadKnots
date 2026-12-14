@@ -198,6 +198,73 @@ async function rawFloor(source, seq, content = `第${seq}楼的原文苹果内�
     memoryAssistantSeq: seq, canonicalContent: content, fingerprint: await hash(content) };
 }
 
+test('全部重建不复用热缓存或磁盘分片，重复执行仍逐段请求，之后普通续建和增量继续复用', async () => {
+  const source = await sourceFixture();
+  source.rawSources = await Promise.all(Array.from({ length: 17 }, (_, i) => rawFloor(source, i + 1)));
+  const sent = [];
+  let generation = 0;
+  const api = { embed: async (_, texts) => { sent.push(...texts); return texts.map(() => generation ? [0, 1] : [1, 0]); } };
+  const h = harness(source, { api });
+  const freshIndex = () => createVectorIndex({ client: h.client, api, configProvider: () => config,
+    identityProvider: () => ({ chatId: source.chatId }), sourceProvider: async () => source });
+  const manifest = () => h.records.get(VECTOR_INDEX_ID).data;
+  await h.index.build();
+  let prior = manifest();
+  for (const index of [h.index, freshIndex()]) {
+    sent.length = 0; generation++;
+    assert.deepEqual(await index.rebuild(), { status: 'ready', chunkCount: 17 });
+    assert.deepEqual(sent, source.rawSources.map(row => row.canonicalContent));
+    assert.equal(index.getState().buildDiagnostic.reusedChunks, 0);
+    assert.equal(index.getState().buildDiagnostic.newChunks, 17);
+    assert.ok(manifest().shardIds.every(id => !prior.shardIds.includes(id)));
+    assert.notEqual(manifest().rebuildId, prior.rebuildId);
+    prior = manifest();
+    sent.length = 0;
+    assert.equal((await freshIndex().updateIncrementally()).status, 'unchanged');
+    await freshIndex().build();
+    assert.deepEqual(sent, []);
+    assert.deepEqual(manifest().shardIds, prior.shardIds);
+  }
+  source.rawSources.push(await rawFloor(source, 18));
+  await freshIndex().updateIncrementally();
+  assert.deepEqual(sent, [source.rawSources.at(-1).canonicalContent]);
+  assert.equal(manifest().rebuildId, prior.rebuildId);
+  assert.equal(manifest().shardIds[0], prior.shardIds[0]);
+});
+
+test('重建途中取消、断网、换聊、来源增减、提交冲突或无正文均不改动上版分片', async t => {
+  for (const mode of ['cancel', 'disconnect', 'switch', 'edit', 'add', 'delete', 'conflict', 'empty']) await t.test(mode, async () => {
+    const source = await sourceFixture();
+    source.rawSources = await Promise.all(Array.from({ length: 17 }, (_, i) => rawFloor(source, i + 1)));
+    let rebuilding = false, batch = 0;
+    const h = harness(source, { api: { embed: async (_, texts) => {
+      if (rebuilding && ++batch === 2) {
+        if (mode === 'cancel') h.index.abortAll({ userInitiated: true });
+        if (mode === 'disconnect') throw new Error('offline');
+        if (mode === 'switch') h.setIdentity({ chatId: 'other' });
+        if (mode === 'edit') h.setSource({ ...source, rawSources: [await rawFloor(source, 1, '迟到的修改'), ...source.rawSources.slice(1)] });
+        if (mode === 'add') h.setSource({ ...source, rawSources: [...source.rawSources, await rawFloor(source, 18)] });
+        if (mode === 'delete') h.setSource({ ...source, rawSources: source.rawSources.slice(1) });
+      }
+      return texts.map(() => rebuilding ? [0, 1] : [1, 0]);
+    } } });
+    await h.index.build();
+    const previous = structuredClone(h.records);
+    if (mode === 'empty') h.setSource({ ...source, rawSources: [] });
+    if (mode === 'conflict') {
+      const put = h.client.put;
+      h.client.put = async (...args) => { if (args[1] === VECTOR_INDEX_ID) throw Object.assign(new Error('conflict'), { status: 409 }); return put(...args); };
+    }
+    rebuilding = true;
+    const expected = { cancel: 'VECTOR_ABORTED', disconnect: 'VECTOR_EMBEDDING_FAILED', switch: 'VECTOR_ABORTED',
+      conflict: 'VECTOR_SAVE_FAILED', empty: 'VECTOR_SOURCE_EMPTY' }[mode] ?? 'VECTOR_SOURCE_CHANGED';
+    await assert.rejects(h.index.rebuild(), { code: expected });
+    assert.equal(batch, mode === 'empty' ? 0 : 2);
+    for (const [id, row] of previous) assert.deepEqual(h.records.get(id), row);
+    assert.equal(h.index.getState().active, false);
+  });
+});
+
 async function vectorReachableFixture() {
   const content1 = '林在第一楼说苹果烘焙计划。';
   const content2 = '第二楼继续记录配方和实际准备。';

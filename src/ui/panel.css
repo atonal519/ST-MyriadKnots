@@ -237,6 +237,13 @@
 .qqj-window-points{z-index:3}.qqj-window-marker:hover{z-index:2}.qqj-window-marker[aria-pressed="true"],.qqj-window-marker:focus-visible{z-index:3}.qqj-window-marker[data-label-align="start"] .qqj-window-marker-label{left:50%;transform:none}.qqj-window-marker[data-label-align="end"] .qqj-window-marker-label{left:auto;right:50%;transform:none}
 .qqj-window-marker[data-label-above="true"] .qqj-window-marker-label{top:auto;bottom:40px}.qqj-window-marker[data-label-above="true"] .qqj-window-current-pin{transform:translate(-50%,-100%)}
 .qqj-window-navigation[hidden]{display:none}
+.qqj-history-search[data-replace]{flex-wrap:wrap}
+.qqj-history-search[data-replace]>.qqj-history-search-input{flex-basis:0}
+.qqj-replace-row{display:flex;gap:5px;align-items:center;min-width:0;flex:1 0 100%}
+.qqj-replace-row>.qqj-replace-input{width:0;min-width:0;flex:1 1 0}
+.qqj-replace-toggle,.qqj-replace-apply{white-space:nowrap;min-height:var(--qqj-compact-height);padding:var(--qqj-compact-pad-y) var(--qqj-compact-pad-x);font-size:var(--qqj-font-caption);line-height:var(--qqj-compact-line);font-weight:500;border-radius:var(--qqj-radius-compact)}
+.qqj-replace-note{flex:1 0 100%;min-width:0;margin:0;color:var(--soft);font-size:var(--qqj-font-caption);line-height:1.55;overflow-wrap:anywhere}
+.qqj-replace-row[hidden],.qqj-replace-note[hidden]{display:none}
 .qqj-window-marker:not([data-user-position]):not([aria-pressed="true"]):not(:focus-visible):not(:hover) .qqj-window-marker-label{display:none}
 
 .qqj-window-navigation-actions{display:flex;align-items:center;flex:0 0 auto;margin-inline-start:auto;padding-inline-end:calc(var(--qqj-space-group) + 1px)}.qqj-window-top-level{margin:0;padding:0;border:1px solid var(--line);border-radius:var(--qqj-radius-card);background:var(--panel)}.qqj-window-top-level>.qqj-window-summary{padding:var(--qqj-space-group);font-size:var(--qqj-font-subheading);font-weight:600;border-radius:var(--qqj-radius-card)}.qqj-window-top-level>.qqj-window-children{margin:0 0 var(--qqj-space-small) var(--qqj-space-group)}.qqj-window-summary::before{content:"";color:var(--soft);transition:transform var(--qqj-motion-fast) ease-out}.qqj-window-has-content>.qqj-window-summary::before{content:"›"}.qqj-window-entry[open]>.qqj-window-summary::before{transform:rotate(90deg)}.qqj-window-entry[hidden]{display:none}

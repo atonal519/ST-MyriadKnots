@@ -901,7 +901,8 @@ test('native/Luker分支跟随宿主回复与消息状态，保留其它字段�
 });
 
 test('普通分支 prepare经native/Luker正式入口保存后继承前缀向量并可查询', async () => {
-  for (const hostKind of ['SillyTavern', 'Luker']) {
+  const { readVectorSource } = await import('../src/v3/vector-source-reader.js');
+  for (const hostKind of ['SillyTavern', 'Luker']) for (const rebuilt of [false, true]) {
     const backend = backendHarness();
     const sourceChat = [user('开场'), assistant('前缀楼记录苹果饼的配方。'), user('继续前缀'), assistant('未来楼记录烘焙后的结果。'), user('未来楼之后')];
     const sourceContext = context(`vector-source-${hostKind}`, SOURCE, sourceChat);
@@ -933,8 +934,10 @@ test('普通分支 prepare经native/Luker正式入口保存后继承前缀向量
     const api = { embed: async (_config, texts) => { embedCalls++; return texts.map(() => [1, 0]); } };
     const vectorConfig = { url: 'https://vector.invalid/v1', model: 'neutral-test-embedding', key: 'test-only', dimensions: null };
     const vectorIndex = createVectorIndex({ client: backend.client, api, configProvider: () => vectorConfig,
-      identityProvider: () => sourceIdentity, sourceProvider: async () => sourceVectorSource });
-    assert.equal((await vectorIndex.build()).status, 'ready');
+      identityProvider: () => sourceIdentity, sourceProvider: async ({ currentBody }) => currentBody
+        ? readVectorSource({ store: sourceStore, targetIdentity: sourceIdentity, currentBody, getHostSnapshot: () => sourceAdapter.snapshot() }) : sourceVectorSource });
+    if (rebuilt) sourceChat[1].mes = sourceChat[1].swipes[0] = '前缀楼改为苹果饼的新配方。';
+    assert.equal((await (rebuilt ? vectorIndex.rebuild() : vectorIndex.build())).status, 'ready');
     assert.equal(embedCalls, 1);
     const sourceBefore = chatRecords(backend.records, SOURCE);
 
@@ -969,12 +972,15 @@ test('普通分支 prepare经native/Luker正式入口保存后继承前缀向量
     assert.equal(targetApi.saves, 1, 'branch metadata通过实际目标保存合同持久化');
     assert.equal(embedCalls, 1, '分支复制没有重新embedding');
     const manifest = backend.records.get(`chat-${targetChatId}/${VECTOR_INDEX_ID}`)?.data;
+    assert.equal(Boolean(manifest?.rebuildId), rebuilt);
     assert.equal(manifest?.chatId, targetChatId);
     assert.equal(manifest?.narrativeGeneration, targetReachable.root.narrativeGeneration);
     const targetSelected = selectRecallMemories(targetReachable);
     const targetProjection = await projectVectorSources(targetSelected.activeMemories, targetSelected.floors, { includeSummaries: false });
-    const targetVectorSource = { status: 'ready', chatId: targetChatId, narrativeGeneration: targetReachable.root.narrativeGeneration,
+    const targetVectorSource = rebuilt ? await readVectorSource({ store: targetStore, targetIdentity: identity(targetHostChatId, targetChatId),
+      currentBody: true, getHostSnapshot: () => hostAdapter.snapshot() }) : { status: 'ready', chatId: targetChatId, narrativeGeneration: targetReachable.root.narrativeGeneration,
       rawSources: targetProjection.rawSources };
+    if (rebuilt) assert.match(targetVectorSource.rawSources[0].canonicalContent, /新配方/u);
     const targetIndex = createVectorIndex({ client: backend.client, api, configProvider: () => vectorConfig,
       identityProvider: () => identity(targetHostChatId, targetChatId), sourceProvider: async () => targetVectorSource });
     const result = await targetIndex.query({ source: targetVectorSource, queryContext: { text: '苹果饼配方' } });

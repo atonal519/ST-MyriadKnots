@@ -10827,6 +10827,62 @@ test('主动重提root响应丢失沿既有冷读确认，不重复已保存摘�
   assert.equal(h.calls.length, 1);
 });
 
+test('批量改楼后按当前正文全部重建，重提过的楼也可冷召回，保留已有摘要和人物记忆', async t => {
+  const { createVectorIndex, VECTOR_INDEX_ID } = await import('../src/v3/vector-index.js');
+  const { readVectorSource } = await import('../src/v3/vector-source-reader.js');
+  const { rawWitnessValid } = await import('../src/v3/vector-source.js');
+  let context;
+  const persistAnchors = async ({ chatId, bindings }) => {
+    for (const { messageIndex, floorId } of bindings) context.chat[messageIndex].extra = { qianqianjie_floor: { schemaVersion: 1, chatId, floorId } };
+  };
+  const h = harness({ modernAnchors: true, persistAnchors,
+    initialChat: [assistant('原文一'), user('甲'), assistant('原文二'), user('乙'), assistant('保留三'), user('丙'), assistant('待确认尾楼')],
+    utility: options => options.systemPrompt === EXTRACTOR_SYSTEM_PROMPT
+      ? { jsonData: { summary: '摘要-' + JSON.parse(options.taskMessages[0].content).payload.canonicalContent } }
+      : { jsonData: reviewedCsePacket(options) } });
+  context = h.context;
+  t.after(() => h.runtime.dispose?.());
+  await h.runtime.start(); await h.runtime.startHistoricalRebuild();
+  await waitFor(() => registeredGraphCaughtUp(h.runtime.getState()));
+  const sent = [], snapshot = () => h.hostAdapter.snapshot();
+  const makeIndex = () => createVectorIndex({ client: h.backend.client, identityProvider: () => ({ chatId: CHAT }),
+    configProvider: () => ({ url: 'https://mock.invalid', model: 'test', key: 'mock' }),
+    api: { embed: async (_, texts) => { sent.push(...texts); return texts.map(() => [1, 0]); } },
+    sourceProvider: ({ targetIdentity, currentBody }) => readVectorSource({ store: h.store, targetIdentity, currentBody,
+      getReachable: () => h.foundationRuntime.getReachable(), getHostSnapshot: snapshot }) });
+  const index = makeIndex();
+  await index.build();
+  assert.deepEqual(sent.splice(0), ['原文一', '原文二', '保留三']);
+  context.chat[0].mes = context.chat[0].swipes[0] = '改后第一楼';
+  context.chat[2].mes = context.chat[2].swipes[0] = '改后第二楼';
+  await h.foundationRuntime.refreshStatus(); await h.runtime.refreshStatus();
+  await h.runtime.extractFloor(h.runtime.getState().floors[1].floorId);
+  const before = await h.store.readReachable({ mode: 'full' }), calls = h.calls.length;
+  const expected = ['改后第一楼', '改后第二楼', '保留三'];
+  assert.equal((await index.rebuild()).chunkCount, 3);
+  assert.deepEqual(sent.splice(0), expected);
+  const after = await h.store.readReachable({ mode: 'full' });
+  for (const field of ['root', 'floors', 'floorMemories', 'stateDeltas']) assert.deepEqual(after[field], before[field]);
+  assert.equal(h.calls.length, calls);
+  assert.equal((await makeIndex().updateIncrementally()).status, 'unchanged');
+  assert.deepEqual(sent, []);
+  const source = await readRecallSource({ store: h.store, hostSnapshot: snapshot(), now: () => new Date(NOW) });
+  for (const reader of [index, makeIndex()]) {
+    const { candidates } = await reader.query({ source, queryContext: { text: '查询' } });
+    assert.deepEqual(candidates.map(row => row.text), expected);
+    for (const row of candidates) assert.ok(await rawWitnessValid(row.witness, source));
+  }
+  const manifest = () => h.backend.records.get(`chat-${CHAT}/${VECTOR_INDEX_ID}`);
+  const saved = structuredClone(manifest());
+  context.chat.push(structuredClone(context.chat[0]));
+  await assert.rejects(index.rebuild(), { code: 'VECTOR_SOURCE_UNMATCHED' });
+  assert.deepEqual(manifest(), saved);
+  context.chat.pop();
+  context.chatMetadata.qianqianjie.chatId = GENERATION;
+  await assert.rejects(index.rebuild(), { code: 'VECTOR_SOURCE_UNAVAILABLE' });
+  assert.deepEqual(manifest(), saved);
+});
+
 test('正文编辑后的明确摘要重提不碰 CSE，显式 CSE 重分析只换本楼', async () => {
   let context;
   const persistAnchors = async ({ chatId, bindings }) => {
@@ -12963,6 +13019,76 @@ test('旧 partial 有事件按已存档冷读，正文普通编辑后不回算�
   assert.deepEqual(editedMemory.qianshiDelta.relations, oldRelations, '普通编辑保留旧事件关系和端点 ID');
   assert.equal(coldHarness.calls.length, callsBeforeEdit, '普通编辑不调用模型');
   assert.equal((await coldHarness.runtime.prepareQianshiHistory()).status, 'empty', '刷新后的旧档仍跳过历史补齐');
+});
+
+test('全部替换分开保存千结和千事，跨楼同词多处、关联关系和原文独立，重提保留人工字段', async t => {
+  const utility = () => ({ jsonData: { summary: '十月月考之后讨论十月月考。', qianshi: { events: [
+    { key: 'start', title: '十月月考', description: '十月月考前准备十月月考。', object: '十月月考准考证', matter: true, status: 'planned', following: true },
+    { key: 'read', title: '讨论', description: '讨论十月月考。', matter: false, status: 'occurred' },
+  ], order: [{ before: 'start', after: 'read' }] } } });
+  const h = harness({ initialChat: [assistant('十月月考。'), user('继续'), assistant('讨论十月月考。'), user('稳定')], utility });
+  t.after(() => h.runtime.dispose?.());
+  await h.runtime.start();
+  for (const floor of h.runtime.getState().floors) await h.runtime.extractFloor(floor.floorId, { analyzeState: false });
+  const [first] = h.runtime.getState().floors;
+  await h.runtime.editMemory(first.floorId, { summary: first.summary, timeChanged: false, locations: [{ name: '十月月考考场' }],
+    exactAnchors: [{ anchorId: null, carrier: '十月月考卷', exactText: '十月月考原题', knownEntityIds: [] }] });
+  const read = () => h.store.readReachable({ mode: 'runtime' });
+  const before = await read(), chatBefore = structuredClone(h.context.chat), callsBefore = h.calls.length;
+  assert.equal(before.floorMemories.length, 2);
+  const request = { find: '十月月考', replace: '九月月考' };
+  const plan = await h.runtime.previewTextReplacement({ ...request, scope: 'memories' });
+  assert.equal(plan.memories, 2); assert.equal(plan.occurrences, 7);
+  assert.equal((await read()).rootRevision, before.rootRevision);
+  assert.equal((await h.runtime.applyTextReplacement(plan)).status, 'saved');
+  await assert.rejects(h.runtime.applyTextReplacement(plan), { code: 'V3_MEMORY_REPLACEMENT_STALE' });
+  const edited = await read();
+  assert.equal(edited.rootRevision, before.rootRevision + 1);
+  for (const [i, memory] of edited.floorMemories.entries()) {
+    assert.equal(memory.summary.userText, '九月月考之后讨论九月月考。');
+    assert.equal(memory.summary.aiText, before.floorMemories[i].summary.aiText);
+    assert.deepEqual(memory.qianshiDelta, before.floorMemories[i].qianshiDelta);
+    assert.equal(memory.sourceCanonicalContent, before.floorMemories[i].sourceCanonicalContent);
+  }
+  assert.equal(edited.floorMemories[0].locations[0].name, '九月月考考场');
+  assert.equal(edited.floorMemories[0].exactAnchors[0].exactText, '九月月考原题');
+  const events = await h.runtime.previewTextReplacement({ ...request, scope: 'qianshi', replace: '八月月考' });
+  assert.equal(events.events, 4); assert.equal(events.occurrences, 10);
+  await h.runtime.applyTextReplacement(events);
+  const saved = await read();
+  assert.equal(saved.rootRevision, edited.rootRevision + 1);
+  for (const [i, memory] of saved.floorMemories.entries()) {
+    assert.deepEqual(memory.summary, edited.floorMemories[i].summary);
+    assert.deepEqual(memory.qianshiDelta.relations, edited.floorMemories[i].qianshiDelta.relations);
+    assert.equal(memory.qianshiDelta.events[0].id, before.floorMemories[i].qianshiDelta.events[0].id);
+    assert.equal(memory.qianshiDelta.events[0].description, '八月月考前准备八月月考。');
+    assert.equal(memory.qianshiDelta.manualEventOverrides[0].object, '八月月考准考证');
+  }
+  assert.ok(h.runtime.getQianshiSnapshot().matters.some(item => item.title === '八月月考'));
+  assert.deepEqual(h.context.chat, chatBefore);
+  assert.equal(h.calls.length, callsBefore);
+  await h.runtime.extractFloor(first.floorId, { analyzeState: false });
+  const fresh = (await read()).floorMemories[0];
+  assert.equal(fresh.summary.userText, '九月月考之后讨论九月月考。');
+  assert.equal(fresh.qianshiDelta.events[0].title, '八月月考');
+});
+
+test('全部替换按字面匹配，拦住空值、超长、过期确认、切聊天与并发覆盖', async t => {
+  const h = harness({ utility: options => ({ jsonData: options.systemPrompt === EXTRACTOR_SYSTEM_PROMPT ? { summary: '试题.*试题' } : reviewedCsePacket(options) }) });
+  t.after(() => h.runtime.dispose?.());
+  await h.runtime.start(); await h.runtime.extractFloor(h.runtime.getState().floors[0].floorId, { analyzeState: false });
+  const plan = (find, replace) => h.runtime.previewTextReplacement({ scope: 'memories', find, replace });
+  for (const [find, replace] of [[' ', '删'], ['试题.*试题', ''], ['试题', '试题'], ['试题', '字'.repeat(3000)]]) {
+    assert.equal((await plan(find, replace)).status, 'invalid');
+  }
+  assert.equal((await plan('没有这个词', '改')).status, 'empty');
+  const stale = await plan('试题', '题');
+  await h.runtime.applyTextReplacement(await plan('.*', '$&'));
+  await assert.rejects(h.runtime.applyTextReplacement(stale), { code: 'V3_MEMORY_REPLACEMENT_STALE' });
+  assert.equal(h.runtime.getState().floors[0].summary, '试题$&试题');
+  const next = await plan('试题', '题');
+  h.context.chatMetadata.qianqianjie.chatId = 'another';
+  await assert.rejects(h.runtime.applyTextReplacement(next), { code: 'V3_MEMORY_REPLACEMENT_STALE' });
 });
 
 test('千事事件物品编辑只改 object，保留文字、楼档其他字段与关系并进入后续检索召回', async () => {
@@ -17697,6 +17823,13 @@ test('含非空复核的CAS返回与独立full读取等价，热投影保同一�
   assert.equal(h.backend.calls.length, readsBefore, 'CAS返回的热投影不再整图回读');
   assert.equal(snapshot.events.filter(event => event.followingReviewOfEventId).length, 1);
   assert.equal(snapshot.events.find(event => event.followingReviewOfEventId).id, fresh.followingReviewEventIds[0]);
+  const changes = await h.runtime.previewTextReplacement({ scope: 'qianshi', find: '核对清单', replace: '确认名单' });
+  assert.equal(changes.events, 2);
+  await h.runtime.applyTextReplacement(changes);
+  const reread = await h.store.readReachable();
+  assert.deepEqual(reread.followingReviewEventIds, fresh.followingReviewEventIds);
+  assert.ok(reread.floorMemories[0].qianshiDelta.events.every(event => event.title === '确认名单'));
+  assert.equal(h.runtime.getQianshiSnapshot().events.find(event => event.followingReviewOfEventId).followingReviewOfEventId, snapshot.events[0].id);
 });
 
 

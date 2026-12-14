@@ -441,7 +441,8 @@ export function createChatBranchInitializer({
         }
         if (sourceReachable?.status === 'ready') {
           await vectorRuntimeProvider()?.copyPrefix?.(sourceIdentity, targetIdentity, target.root.narrativeGeneration,
-            sourceReachable, { retainedFloorIds, targetReachable: target, onProgress: report });
+            sourceReachable, { retainedFloorIds, targetReachable: target, onProgress: report,
+              targetSnapshot: { chat: savedMessages.chat, context: { chatMetadata: savedMessages.header.chat_metadata } } });
         }
       } catch { /* Vector indexes are derived caches; their failure must not block branch readiness. */ }
     }

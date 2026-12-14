@@ -59,6 +59,21 @@ async function harness({ count=2, unstable=false, generate=()=>({changes:[]}), s
   return {source,chat,store,back,seal,hostAdapter,foundationStore:options.foundationStore,get runtime(){return runtime;},reload(){runtime=createTimeRuntime(options);return runtime;},calls:()=>calls,setChat:value=>chatId=value,setEnabled:value=>on=value,setSync:value=>sync=value,body:()=>readTimeBody(source,hostAdapter.snapshot(),{sanitizerOptions:sanitizer,storyClockReferenceTags:tags})};
 }
 
+test('千结全部替换近期事项的名称和描述，冷读可见，旧确认不得覆盖新编辑', async () => {
+  const h = await harness({ generate: bodyModel });
+  await h.runtime.organize(await h.runtime.prepareHistoryPlan());
+  const calls = h.calls();
+  const snapshot = await h.runtime.readReplacementItems(h.source);
+  const [item] = snapshot.items;
+  const edits = [{ itemId: item.id, observationKey: item.observationKey, fields: { label: '右手擦伤', observation: '右手擦伤仍疼痛' } }];
+  await h.runtime.replaceItems(edits, snapshot);
+  await assert.rejects(h.runtime.replaceItems(edits, snapshot), /近期事项已变化/u);
+  h.reload(); await h.runtime.refreshStatus();
+  const [saved] = h.runtime.getState().trackedItems;
+  assert.equal(saved.label, '右手擦伤'); assert.equal(saved.observation, '右手擦伤仍疼痛');
+  assert.equal(h.calls(), calls);
+});
+
 test('Studio can overlap an earlier summary while time waits, then waits for time preparation', { timeout: 5000 }, async () => {
   const summaryWait = Promise.withResolvers(), finishSummaryWait = Promise.withResolvers();
   const networkEntered = Promise.withResolvers(), networkReply = Promise.withResolvers();

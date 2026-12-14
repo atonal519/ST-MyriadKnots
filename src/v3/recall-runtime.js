@@ -9,6 +9,7 @@ import { projectRecallSource, readRecallSource, isolateRecallAuxiliarySources, s
 import { buildRecallQueryContext, buildRecallQueryFrame, formatRecallInjection, estimateRecallTokens, recallBudget, groupRecallPlaces, historySelectionContext, projectSelectedRecallPlaces, placeRecallBlocks, CSE_RECALL_KNOWLEDGE_BOUNDARY, LEGACY_CSE_RECALL_KNOWLEDGE_BOUNDARY } from './recall-selector.js';
 import { selectRecallWithLlm } from './recall-llm-selector.js';
 import { selectAssistantMessage } from './foundation-domain.js';
+import { memoryCoverageHostBindings } from './memory-coverage.js';
 import { inspectMessageFloorAnchor } from './message-floor-anchor.js';
 import { sanitizeMemoryContent } from '../memory-content-sanitizer.js';
 import { PREQUEL_METADATA_KEY, PREQUEL_PROMPT_SLOT, selectPrequel } from './recall-prequel.js';
@@ -259,6 +260,8 @@ function selectedSourceFloorIds({ selectedFloors = [], selectedStates = [], sele
 async function captureSelectedSourceGuards(receipt, source, snapshot) {
   if (source?.readiness?.hostConfirmed !== true) return Object.freeze([]);
   const expectedFloorIds = selectedSourceFloorIds(receipt, source);
+  const vectorFloors = new Set(receipt.selectedFloors.flatMap(item => (item.rawWitnesses ?? []).map(witness => witness.floorId)));
+  const candidates = memoryCoverageHostBindings(source.readiness)?.candidateByFloorId;
   if (!expectedFloorIds.size) return Object.freeze([]);
   if (!Array.isArray(snapshot?.chat)) return null;
   const sourceRefs = new Map((source.bodyMatchRefs ?? []).map(ref => [ref.floorId, ref]));
@@ -279,10 +282,13 @@ async function captureSelectedSourceGuards(receipt, source, snapshot) {
     if (!ref || !selected || selected.swipeId !== ref.hostLocator.swipeId
       || selected.selectedSwipeIndex !== ref.hostLocator.selectedSwipeIndex) return null;
     const anchor = inspectMessageFloorAnchor(message, source.chatId);
+    // 选中的原文向量额外核对正文；单纯的摘要召回继续沿用永久楼标。
+    const vectorBody = vectorFloors.has(floorId) ? candidates?.get(floorId)?.rawContent : undefined;
+    if (vectorBody !== undefined && selected.rawContent !== vectorBody) return null;
     if (anchor.status === 'valid' && anchor.anchor.floorId === floorId) {
-      guards.push(Object.freeze({ mode: 'marker', floorId, message }));
+      guards.push(Object.freeze({ mode: 'marker', floorId, message, vectorBody }));
     } else if (anchor.status === 'none') {
-      guards.push(Object.freeze({ mode: 'locator', floorId, message, hostLocator: ref.hostLocator }));
+      guards.push(Object.freeze({ mode: 'locator', floorId, message, hostLocator: ref.hostLocator, vectorBody }));
     } else return null;
   }
   const markedFloorIds = new Set(guards.filter(guard => guard.mode === 'marker').map(guard => guard.floorId));
@@ -310,6 +316,7 @@ function selectedSourceGuardsCurrent(guards, chatId, snapshot) {
     }
   }
   return guards.every(guard => {
+    if (guard.vectorBody !== undefined && selectAssistantMessage(guard.message)?.rawContent !== guard.vectorBody) return false;
     if (guard.mode === 'alias') {
       const matches = snapshot.chat.filter(message => message?.extra?.[MIGRATION_ALIAS_KEY] === guard.aliasId);
       return matches.length === 1 && matches[0] === guard.message

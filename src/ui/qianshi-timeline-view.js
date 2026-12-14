@@ -1,5 +1,6 @@
 import { REDACTED, sanitizeSensitiveText } from '../v3/safe-metadata.js';
 import { publicErrorMessage } from '../public-error.js';
+import { createHistoryReplace } from './history-replace.js';
 import { hasUnfinishedQianshiHistory } from '../v3/qianshi-domain.js';
 import { createOperationMenuController } from './operation-menu-controller.js';
 import { createInlineSelect } from './inline-select.js';
@@ -145,8 +146,10 @@ export function createQianshiTimelineView({ runtime, dialog = null, calendarCont
       value: allowed.includes(value) ? value : '', ariaLabel, onChange: next => onChange?.(next || value) });
     picker.node.className += ' qqj-qianshi-status-select'; picker.setDisabled(disabled); return picker.node;
   };
+  const eventReplace = createHistoryReplace({ scope: 'qianshi', runtime, element, confirm: dialog?.confirm && (options => dialog.confirm(options)) });
   const resetForChat = nextChatId => {
     if (chatId === nextChatId) return;
+    eventReplace.reset();
     epoch += 1; chatId = nextChatId; query = ''; feedback = ''; textEditors.clear(); statusSaves.clear(); editableEvents.clear(); openIds.clear(); nestedOpenIds.clear(); matterOpenIds.clear(); openDayStates.clear(); undatedOpenState = false; anomalyOpenFloorIds.clear();
     if (anomalyContent || todoDialog) dialog?.cancelTop?.();
   };
@@ -1111,12 +1114,16 @@ export function createQianshiTimelineView({ runtime, dialog = null, calendarCont
     const search = element('div', 'qqj-history-search');
     const input = element('input', 'settings-input qqj-history-search-input'); input.type = 'search'; input.value = query; input.placeholder = '搜索事件、说明、人物、涉及物品或时间'; input.setAttribute('aria-label', input.placeholder);
     input.addEventListener('input', event => {
-      query = event.target.value; const cursor = event.target.selectionStart; render();
+      query = event.target.value; eventReplace.queryChanged(); const cursor = event.target.selectionStart; render();
       const next = container.querySelector?.('.qqj-history-search-input'); next?.focus?.(); next?.setSelectionRange?.(cursor, cursor);
     });
     const clear = element('button', 'secondary-action qqj-history-search-clear', '清除'); clear.type = 'button'; clear.hidden = !query;
-    clear.addEventListener('click', () => { query = ''; render(); container.querySelector?.('.qqj-history-search-input')?.focus?.(); });
+    clear.addEventListener('click', () => { query = ''; eventReplace.queryChanged(); render(); container.querySelector?.('.qqj-history-search-input')?.focus?.(); });
     search.append(input, clear); page.append(search);
+    const owner = chatId, mine = epoch;
+    eventReplace.attach(search, { query: () => query, current: () => active && chatId === owner && epoch === mine,
+      blocked: () => historyBusy() || otherWorkBusy() || textEditors.size > 0,
+      saved: value => { query = value; snapshot = runtime.getQianshiSnapshot(); runtimeState = runtime.getState(); render(); } });
     feedbackNode = null;
     if (feedback) { feedbackNode = element('p', 'qqj-qianshi-feedback', feedback); feedbackNode.setAttribute('role', 'status'); page.append(feedbackNode); }
     const visible = visibleEvents(), renderedTimeline = snapshot?.status === 'ready' ? timelineContent(visible) : null;

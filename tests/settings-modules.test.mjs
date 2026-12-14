@@ -297,6 +297,34 @@ test('共享预设更新保留宿主未知字段，清空温度后回显未设�
   assert.equal(settings.sharedPresets()[0].qqjTemperature, undefined, '清空后回显为空');
 });
 
+test('全部重建与建立索引各自独立，明确确认后才启动，切页或取消未确认的操作不发请求', async () => {
+  const settings = createSettingsStore({ extensionSettings: {}, save() {} });
+  const calls = [];
+  let confirmed = false, state = { status: 'idle' }, sync, chatId = 'first';
+  const vectorIndex = { abortAll() {}, getCurrentChatId: () => chatId, getState: () => state, subscribe(fn) { sync = fn; return () => {}; },
+    async build() { calls.push('build'); }, async rebuild() { calls.push('rebuild'); } };
+  const view = createVectorApiSettings({ settings, vectorIndex, documentRef,
+    confirmImpl: async options => { assert.match(options.body, /所有片段.*向量 API.*费用/); return confirmed; } });
+  const button = text => view.node.find(n => n.tagName === 'button' && n.textContent === text);
+  const rebuild = button('全部重建');
+  assert.equal(rebuild.disabled, true);
+  const enable = view.node.find(n => n.attributes['aria-label'] === '开启向量召回');
+  enable.checked = true; await enable.fire('change');
+  await rebuild.fire('click'); assert.deepEqual(calls, []);
+  confirmed = true;
+  const switching = rebuild.fire('click'); chatId = 'second'; await switching;
+  assert.deepEqual(calls, []); assert.match(view.node.textContent, /已切换聊天/);
+  await rebuild.fire('click'); await button('建立索引').fire('click');
+  assert.deepEqual(calls, ['rebuild', 'build']);
+  state = { status: 'building', active: true, rebuilding: true, completed: 16, total: 17 }; sync();
+  assert.equal(rebuild.disabled, true); assert.match(view.node.textContent, /正在全部重建 16\/17/);
+  await rebuild.fire('click');
+  state = { ...state, status: 'error', active: false, error: '请求失败' }; sync();
+  assert.doesNotMatch(view.node.textContent, /可继续/);
+  const pending = rebuild.fire('click'); view.dispose(); await pending;
+  assert.deepEqual(calls, ['rebuild', 'build']);
+});
+
 test('独立向量区开关靠右，默认地址模型直接回填，只保存向量配置且仅手动建立', async () => {
   const settings = createSettingsStore({ extensionSettings: {}, save: () => {} });
   settings.saveMainConfig({ url: 'https://analysis.invalid/v1', key: 'analysis-key', model: 'analysis' });
