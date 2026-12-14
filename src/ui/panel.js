@@ -339,6 +339,7 @@ export function createPanel({
     });
     apiSettingsView = api;
     const vector = createVectorApiSettings({ settings, vectorApi, vectorIndex, documentRef,
+      confirmImpl: options => dialog?.confirm?.(options) ?? false,
       open: subOpen('vector'), onToggle: subToggle('vector') });
     vectorSettingsView = vector;
     const worldbook = sourcePermissionView?.renderSettings?.({

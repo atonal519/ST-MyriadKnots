@@ -304,9 +304,12 @@ const vectorIndex = createVectorIndex({
   client: backendClient, api: vectorApi, configProvider: () => resolveVectorConfig(settings),
   identityProvider: () => session.identity(),
   isEnabled: settings.isEnabled,
-  sourceProvider: ({ targetIdentity }) => readVectorSource({
+  newUuid, sanitizerOptions,
+  sourceProvider: ({ targetIdentity, currentBody, incremental, stage }) => readVectorSource({
     store: createFoundationStore({ client: backendClient, contextProvider: () => targetIdentity, isEnabled: settings.isEnabled, coreRecordCache }),
     targetIdentity, getReachable: () => foundationRuntime.getReachable(),
+    currentBody, getHostSnapshot: () => hostAdapter.snapshot(), sanitizerOptions: currentBody ? sanitizerOptions() : {},
+    getCoverage: incremental && stage === 'source' ? source => v3MemoryRuntime.getVectorCoverage(source) : null,
   }),
 });
 let v3RecallRuntime;

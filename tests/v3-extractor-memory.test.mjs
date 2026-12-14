@@ -10827,6 +10827,62 @@ test('主动重提root响应丢失沿既有冷读确认，不重复已保存摘�
   assert.equal(h.calls.length, 1);
 });
 
+test('批量改楼后按当前正文全部重建，重提过的楼也可冷召回，保留已有摘要和人物记忆', async t => {
+  const { createVectorIndex, VECTOR_INDEX_ID } = await import('../src/v3/vector-index.js');
+  const { readVectorSource } = await import('../src/v3/vector-source-reader.js');
+  const { rawWitnessValid } = await import('../src/v3/vector-source.js');
+  let context;
+  const persistAnchors = async ({ chatId, bindings }) => {
+    for (const { messageIndex, floorId } of bindings) context.chat[messageIndex].extra = { qianqianjie_floor: { schemaVersion: 1, chatId, floorId } };
+  };
+  const h = harness({ modernAnchors: true, persistAnchors,
+    initialChat: [assistant('原文一'), user('甲'), assistant('原文二'), user('乙'), assistant('保留三'), user('丙'), assistant('待确认尾楼')],
+    utility: options => options.systemPrompt === EXTRACTOR_SYSTEM_PROMPT
+      ? { jsonData: { summary: '摘要-' + JSON.parse(options.taskMessages[0].content).payload.canonicalContent } }
+      : { jsonData: reviewedCsePacket(options) } });
+  context = h.context;
+  t.after(() => h.runtime.dispose?.());
+  await h.runtime.start(); await h.runtime.startHistoricalRebuild();
+  await waitFor(() => registeredGraphCaughtUp(h.runtime.getState()));
+  const sent = [], snapshot = () => h.hostAdapter.snapshot();
+  const makeIndex = () => createVectorIndex({ client: h.backend.client, identityProvider: () => ({ chatId: CHAT }),
+    configProvider: () => ({ url: 'https://mock.invalid', model: 'test', key: 'mock' }),
+    api: { embed: async (_, texts) => { sent.push(...texts); return texts.map(() => [1, 0]); } },
+    sourceProvider: ({ targetIdentity, currentBody }) => readVectorSource({ store: h.store, targetIdentity, currentBody,
+      getReachable: () => h.foundationRuntime.getReachable(), getHostSnapshot: snapshot }) });
+  const index = makeIndex();
+  await index.build();
+  assert.deepEqual(sent.splice(0), ['原文一', '原文二', '保留三']);
+  context.chat[0].mes = context.chat[0].swipes[0] = '改后第一楼';
+  context.chat[2].mes = context.chat[2].swipes[0] = '改后第二楼';
+  await h.foundationRuntime.refreshStatus(); await h.runtime.refreshStatus();
+  await h.runtime.extractFloor(h.runtime.getState().floors[1].floorId);
+  const before = await h.store.readReachable({ mode: 'full' }), calls = h.calls.length;
+  const expected = ['改后第一楼', '改后第二楼', '保留三'];
+  assert.equal((await index.rebuild()).chunkCount, 3);
+  assert.deepEqual(sent.splice(0), expected);
+  const after = await h.store.readReachable({ mode: 'full' });
+  for (const field of ['root', 'floors', 'floorMemories', 'stateDeltas']) assert.deepEqual(after[field], before[field]);
+  assert.equal(h.calls.length, calls);
+  assert.equal((await makeIndex().updateIncrementally()).status, 'unchanged');
+  assert.deepEqual(sent, []);
+  const source = await readRecallSource({ store: h.store, hostSnapshot: snapshot(), now: () => new Date(NOW) });
+  for (const reader of [index, makeIndex()]) {
+    const { candidates } = await reader.query({ source, queryContext: { text: '查询' } });
+    assert.deepEqual(candidates.map(row => row.text), expected);
+    for (const row of candidates) assert.ok(await rawWitnessValid(row.witness, source));
+  }
+  const manifest = () => h.backend.records.get(`chat-${CHAT}/${VECTOR_INDEX_ID}`);
+  const saved = structuredClone(manifest());
+  context.chat.push(structuredClone(context.chat[0]));
+  await assert.rejects(index.rebuild(), { code: 'VECTOR_SOURCE_UNMATCHED' });
+  assert.deepEqual(manifest(), saved);
+  context.chat.pop();
+  context.chatMetadata.qianqianjie.chatId = GENERATION;
+  await assert.rejects(index.rebuild(), { code: 'VECTOR_SOURCE_UNAVAILABLE' });
+  assert.deepEqual(manifest(), saved);
+});
+
 test('正文编辑后的明确摘要重提不碰 CSE，显式 CSE 重分析只换本楼', async () => {
   let context;
   const persistAnchors = async ({ chatId, bindings }) => {

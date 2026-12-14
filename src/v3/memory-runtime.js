@@ -6630,6 +6630,8 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
   return Object.freeze({ subscribeActivity: activity.subscribeActivity, bind, start, setEnabled, refreshAutomation, startHistoricalRebuild, resetLiveMigrationMemoriesForRebuild, pauseHistoricalRebuild, retryAutomation, rebuildCse, resumeCseRebuild, pauseCseRebuild, invalidate, refreshStatus, prepareCurrent, confirmLatest, confirmConsecutiveAssistants, confirmExcludedFloor, setMemoryExcluded, extractNext, captureExtractionTarget, extractFloor, analyzeNextState, retryStateAnalysis, correctSubjectState, editSummary, editMemory, restoreAi, markError, copySafeDiagnostic, copyFullDiagnostic, shouldBlockMainGeneration, allowsRealtimeTailFromEmpty, setIdentityProjection, captureBusinessIdentity: captureTargetIdentity,
     getCurrentSubjectStates: entityIds => cseRuntime.getCurrentSubjectStates(entityIds),
     getQianchuangSnapshot, getPlaceEditContext, savePlace, attachPlaceChildren, createPlace, organizePlaces, deletePlace: (entityId, context) => savePlace(entityId, {}, context, { remove: true }),
+    // 后台向量补齐可复用同一已提交图的楼层对位。手动重建和提交前核验始终重读宿主。
+    getVectorCoverage: source => source === reachable && memorySyncStatus === 'idle' && memorySnapshotStatus === 'ready' ? coverage : null,
     getQianshiSnapshot: () => structuredClone(qianshiSnapshot()), getQianshiStatus: qianshiStatus,
     getQianshiSnapshotVersion: qianshiSnapshotVersion, getQianshiEditPeople, canEditQianshiEventText, createQianshiTodo, editQianshiEventText, deleteQianshiEvent,
     // Deletion identities need the current Core only, without people/place directory preparation.
