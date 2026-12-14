@@ -1,11 +1,10 @@
 import { parseJsonOutput } from '../compact-api-client.js';
-import { calendarKey, fixedCalendarDate, knownMonthSpan } from './calendar-rules.js';
-import { projectTime } from './time-engine.js';
+import { axisPrefix, BUILTIN_CALENDAR, TWELVE_MONTHS, calendarForYear, calendarKey, fixedCalendarDate, knownMonthSpan } from './calendar-rules.js';
+import { effectiveTime, projectTime } from './time-engine.js';
 
 const clean = (value, maximum = 4000) => String(value ?? '').replace(/[\u0000-\u001f\u007f]/gu, ' ').replace(/\s+/gu, ' ').trim().slice(0, maximum);
 const ANNUAL_WORDS = /生日|诞辰|誕辰|忌日|周年|週年|纪念日|紀念日|每年|每逢|年年/u;
 const DATE_CONTEXT = /(?:年|月|日|号|號|初[一二三四五六七八九十]|\d{1,2}[/.~-]\d{1,2})/u;
-const DAYS = [31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
 
 export const ANNUAL_SETTING_SYSTEM_PROMPT = `你是“千千结”的年度日期设定整理器。输入仅含人物基础资料或用户人设中与年度日期有关的小段。
 逐个 sourceId 返回且只能返回一次；即使没有合格事项也返回空 items。只提取明确生日、诞辰、忌日、周年、纪念日或明确“每年此日”行动。普通历史事件只有一次日期时不创建年度事项，也不提取身体恢复、生理周期或普通承诺。
@@ -45,27 +44,37 @@ export function buildAnnualSettingSources({ people = [], userPersona = null } = 
   return sources;
 }
 
-const validMonthDay = (month, day) => Number.isInteger(month) && month >= 1 && month <= 12 && Number.isInteger(day) && day >= 1 && day <= DAYS[month - 1];
+// 旧年度设定仍可把二月二十九日作为原始文字保留下来。
+const validMonthDay = (month, day) => Number.isInteger(month) && Number.isInteger(day) && day >= 1 && day <= (month === 2 ? 29 : TWELVE_MONTHS[month - 1]);
 function ordinaryMonthDay(value, calendar = null, year = null) {
   const raw = clean(value, 300).normalize('NFKC').replace(/^每年\s*/u, '').trim();
   if (calendar) {
     // 已确认历法与正文共用日期解析，保留原文；不借当前锚点把相对词当年度日期。
-    const selected = projectTime(raw,null,{calendar});
-    const monthDay = date => calendarKey(date.calendar) === calendarKey(calendar) && Number.isInteger(date.month) && Number.isInteger(date.monthDay)
-      ? {month:date.month,day:date.monthDay} : null;
-    if (selected.year != null || !calendar.yearTables) return monthDay(selected);
-    // 每年重复的无年日期先按照目标年解释。仅特殊年份存在的日期也要能标注“本年没有”。
-    const inYear = y => monthDay(projectTime(y + (/^\d{1,2}[-/.]\d{1,2}$/u.test(raw) ? '-' : '年') + raw,null,{calendar}));
-    if (Number.isInteger(year)) {
-      const current = inYear(year);
-      if (current) return current;
+    const key = calendarKey(calendar);
+    const parse = input => {
+      const date = projectTime(input,null,{calendar,includeMonthName:true});
+      return calendarKey(date.calendar) === key ? date : null;
+    };
+    let date = parse(raw);
+    if (!date && calendar.yearTables) {
+      // 仅个别年份才出现的无年日期也要识别，以便说明目标年没有该日。
+      const prefix = calendar.axis ? axisPrefix(raw,calendar) : calendar.prefix && raw.startsWith(calendar.prefix) ? calendar.prefix : '';
+      const rest = raw.slice(prefix.length).replace(/^[\s:：,，·]+/u,'');
+      const spacer = /\d$/u.test(prefix) ? ' ' : '';
+      const separator = /^\d{1,2}[-/.]\d{1,2}$/u.test(rest) ? '-' : '年';
+      for (const candidate of new Set([year,...calendar.yearTables.map(table=>table.year)])) {
+        if (candidate == null) continue;
+        date = parse(`${prefix}${spacer}${candidate}${separator}${rest}`);
+        if (date) break;
+      }
     }
-    if (monthDay(selected)) return monthDay(selected);
-    for (const table of calendar.yearTables) {
-      const historical = inYear(table.year);
-      if (historical) return historical;
+    if (!date) {
+      const original = ordinaryMonthDay(raw);
+      return original?.month === 2 && original.day === 29 ? original : null;
     }
-    return null;
+    // 带年份的原设定用于识别原月名；年度重复时按目标年的同名月份定位。
+    const month = date.monthName ? calendarForYear(calendar,year).axis.findIndex(item => item.name === date.monthName) + 1 : date.month;
+    return {month:month || null,day:date.monthDay};
   }
   if (/[历曆紀纪闰閏]/u.test(raw.replace(/^(?:公元|公历|公曆|西历|西曆)\s*/u, ''))) return null;
   const full = raw.match(/^(?:(?:公元|公历|公曆|西历|西曆)\s*)?(?:\d{1,4}[-/.年])?(\d{1,2})[-/.月](\d{1,2})(?:日|号)?$/u);
@@ -103,51 +112,51 @@ export function compileAnnualSettingResponse(response, prepared) {
   return { succeeded, errors };
 }
 
-function occurrence(item, currentTime) {
+function occurrence(item, currentTime, monthDay) {
   const legacyCalendar = item.calendar;
   if (legacyCalendar && legacyCalendar !== 'gregorian' && !currentTime?.calendar) return { reason: 'unknown-date' };
   if (currentTime?.monthIdentity) return { reason: 'unknown-date' };
   const raw = clean(item.originalDate, 300).normalize('NFKC');
   if (!currentTime?.calendar && /[历曆紀纪闰閏]/u.test(raw.replace(/^(?:公元|公历|公曆|西历|西曆)\s*/u, ''))) return { reason: 'unknown-date' };
-  const parsed = ordinaryMonthDay(raw, currentTime?.calendar,currentTime?.year) ?? (!currentTime?.calendar && legacyCalendar === 'gregorian' && validMonthDay(item.month, item.day) ? { month: item.month, day: item.day } : null);
+  const parsed = monthDay ?? (!currentTime?.calendar && legacyCalendar === 'gregorian' && validMonthDay(item.month, item.day) ? { month: item.month, day: item.day } : null);
   if (!parsed) return { reason: 'unknown-date' };
   const { month, day } = parsed;
   if (currentTime?.calendar) {
     const next = fixedCalendarDate(currentTime.year, month, day, currentTime.calendar);
     if (!next && Number.isInteger(currentTime.year)) return { reason: 'no-date-this-year' };
-    if (currentTime.year == null && !knownMonthSpan(currentTime.calendar,currentTime.month,month)) return { reason:'unknown-year' };
+    if (currentTime.year == null && next && !knownMonthSpan(currentTime.calendar,currentTime.month,month)) return { reason:'unknown-year' };
     const distance = next && Number.isInteger(currentTime.calendarOrdinal) ? next.calendarOrdinal - currentTime.calendarOrdinal : null;
     if (distance === null) return { reason: 'unknown-date' };
     if (distance < 0) return { reason: currentTime.year === null ? 'unknown-year' : 'past-this-year' };
     return { year: next.year, day: next.day, date: next.date, distance };
   }
   if (!Number.isInteger(currentTime?.year) || !Number.isInteger(currentTime?.day)) {
-    if (!Number.isInteger(currentTime?.month) || !Number.isInteger(currentTime?.monthDay)) return { reason: 'unknown-year' };
-    if (month < currentTime.month || month === currentTime.month && day < currentTime.monthDay) return { reason: 'unknown-year' };
-    const before = DAYS.slice(0, currentTime.month - 1).reduce((sum, value) => sum + value, 0) + currentTime.monthDay;
-    const after = DAYS.slice(0, month - 1).reduce((sum, value) => sum + value, 0) + day;
-    if (currentTime.month <= 2 && month >= 3) return { reason: 'unknown-year' };
-    return { year: null, day: null, date: `${month}月${day}日（年份未明）`, distance: after - before };
+    if (currentTime?.year !== null) return { reason: 'unknown-year' };
+    const before = fixedCalendarDate(null,currentTime.month,currentTime.monthDay,BUILTIN_CALENDAR);
+    const after = fixedCalendarDate(null,month,day,BUILTIN_CALENDAR);
+    if (!before || !after || after.calendarOrdinal < before.calendarOrdinal) return { reason: 'unknown-year' };
+    return { year:null,day:null,date:after.date,distance:after.calendarOrdinal-before.calendarOrdinal };
   }
   {
     const year = currentTime.year;
-    const stamp = Date.UTC(year, month - 1, day), date = new Date(stamp);
-    if (date.getUTCFullYear() !== year || date.getUTCMonth() !== month - 1 || date.getUTCDate() !== day) return { reason: 'no-date-this-year' };
-    const dayNumber = stamp / 86400000;
-    if (dayNumber >= currentTime.day) return { year, day: dayNumber, date: date.toISOString().slice(0, 10), distance: dayNumber - currentTime.day };
+    const next = fixedCalendarDate(year,month,day,BUILTIN_CALENDAR);
+    if (!next) return { reason: 'no-date-this-year' };
+    const date = [String(year).padStart(4,'0'),String(month).padStart(2,'0'),String(day).padStart(2,'0')].join('-');
+    if (next.day >= currentTime.day) return { year, day:next.day, date, distance:next.day-currentTime.day };
     return { reason: 'past-this-year' };
   }
 }
 
 export function projectAnnualSettings(records = [], currentTime = null, bodyReminders = []) {
+  currentTime = effectiveTime(currentTime);
   const items = [], reminders = [];
   for (const record of records) for (const [index, item] of (record.items ?? []).entries()) {
-    const next = occurrence(item, currentTime);
     const monthDay = ordinaryMonthDay(item.originalDate, currentTime?.calendar,currentTime?.year);
+    const next = occurrence(item, currentTime, monthDay);
     const { calendar: _legacyCalendar, ...currentItem } = item;
     const duplicate = next && bodyReminders.some(body => body.type === 'deadline' && body.subjectEntityId === record.subjectEntityId
       && calendarKey(body.dueTime?.calendar) === calendarKey(currentTime?.calendar)
-      && (Number.isInteger(next.day) ? Number.isInteger(body.dueTime?.day) && body.dueTime.day === next.day
+      && (Number.isInteger(next.day) ? effectiveTime(body.dueTime)?.day === next.day
         : next.year === null && body.dueTime?.year == null && body.dueTime?.month === monthDay?.month && body.dueTime?.monthDay === monthDay?.day)
       && (item.category === 'birthday' ? /生日|诞辰|誕辰/u : /周年|週年|纪念|紀念|忌日/u).test(`${body.label ?? ''} ${body.observation ?? ''}`));
     const id = `annual:${record.sourceKey}:${index}`;
@@ -155,8 +164,8 @@ export function projectAnnualSettings(records = [], currentTime = null, bodyRemi
       : next?.reason === 'no-date-this-year' ? '本年没有该日期' : '日期或年份未明确'
       : next.distance <= 7 ? next.distance === 0 ? '今天' : `临近（${next.distance}天后）` : '休眠';
     items.push({ id, sourceKey: record.sourceKey, subjectEntityId: record.subjectEntityId, person: record.subjectName,
-      ...currentItem, month: monthDay?.month ?? item.month ?? null,
-      day: monthDay?.day ?? item.day ?? null,
+      ...currentItem, month: monthDay ? monthDay.month : item.month ?? null,
+      day: monthDay ? monthDay.day : item.day ?? null,
       nextDate: Number.isInteger(next?.distance) ? next.date : null, distance: Number.isInteger(next?.distance) ? next.distance : null, status });
     if (next && Number.isInteger(next.distance) && next.distance <= 7 && !duplicate) reminders.push({ itemId: id, type: 'annual', subjectEntityId: record.subjectEntityId,
       rankText: `${record.subjectName} ${item.label} ${item.note}`, distance: next.distance, sourceSignature: JSON.stringify([record.sourceKey, record.fingerprint, item]),

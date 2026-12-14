@@ -24,10 +24,10 @@ function readYear(message,live,tags,historical) {
   if (historical && !table) return null;
   const selected = selectAssistantMessage(message);
   if (!selected?.rawContent) return null;
-  const calendar = table ?? live;
   const {anchor} = snap ?? {};
-  const anchored = Number.isInteger(anchor?.year) && anchor.year >= 1 && anchor.year <= 9999
-    && fixedCalendarDate(anchor.year,anchor.month,anchor.day,calendar) ? anchor.year : null;
+  const explicit = live.yearTables?.filter(entry => entry.manual);
+  const calendar = table && explicit?.length ? {...table,yearTables:explicit} : table ?? live;
+  const anchored = anchor?.year != null && fixedCalendarDate(anchor.year,anchor.month,anchor.day,calendar) ? anchor.year : null;
   const raw = selected.rawContent;
   const clock = resolveStoryClock(raw,tags,calendar);
   if (clock?.status === 'ambiguous') return null;

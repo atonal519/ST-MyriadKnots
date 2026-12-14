@@ -824,8 +824,7 @@ const compareTuple = (left, right) => {
 function timelineDateCopy(view, raw) {
   const time = view.time;
   const full = formatStoryTime(time, raw || time?.raw || time?.date) || '时间未明';
-  const monthDay = Number.isInteger(time?.monthDay) ? time.monthDay
-    : Number.isInteger(time?.day) ? new Date(time.day * 86400000).getUTCDate() : null;
+  const monthDay = time?.monthDay;
   const day = Number.isInteger(monthDay) ? `${monthDay}日` : full;
   let period = '';
   if (time?.monthIdentity) try {

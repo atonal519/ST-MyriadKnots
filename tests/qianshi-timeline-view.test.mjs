@@ -5,6 +5,28 @@ import { createQianshiTimelineView } from '../src/ui/qianshi-timeline-view.js';
 import { createQianshiSnapshotMemo, createQianshiEventLookup } from '../src/v3/memory-runtime.js';
 import { compileQianshiDelta, projectQianshiGraph, projectQianshiTimeline, publicQianshiSnapshot } from '../src/v3/qianshi-domain.js';
 
+test('千事全部替换跟随搜索重绘保留输入，只修改千事，重复点击只提交一次', async () => {
+  const h = harness({ confirm: true });
+  const calls = [], commits = [];
+  h.runtime.previewTextReplacement = async options => { calls.push(options); return { status: 'ready', events: 9, occurrences: 17 }; };
+  h.runtime.applyTextReplacement = async plan => { commits.push(plan); return { status: 'saved' }; };
+  h.view.mount(h.container);
+  const get = selector => h.container.querySelector(selector);
+  assert.ok(get('.qqj-replace-row').hidden);
+  get('.qqj-replace-toggle').fire('click');
+  const input = get('.qqj-replace-input');
+  input.value = '九月月考'; input.fire('input');
+  const search = get('.qqj-history-search-input'); search.value = '十月月考'; search.fire('input', { target: search });
+  assert.equal(get('.qqj-replace-input').value, '九月月考');
+  const apply = get('.qqj-replace-apply');
+  await Promise.all([apply.fire('click'), apply.fire('click')]);
+  assert.deepEqual(calls, [{ scope: 'qianshi', find: '十月月考', replace: '九月月考' }]);
+  assert.match(h.confirms.at(-1).body, /9 条事件，共 17 处/);
+  assert.equal(commits.length, 1);
+  assert.equal(get('.qqj-history-search-input').value, '九月月考');
+  assert.match(get('.qqj-replace-note').textContent, /已替换/);
+});
+
 let activeCustomDialog = null;
 class Node {
   constructor(tag = 'div') { this.tag = tag; this.children = []; this.listeners = {}; this.attributes = {}; this.dataset = {}; this.className = ''; this.textContent = ''; this.hidden = false; this.open = false; this.disabled = false; this.value = ''; this.scrollTop = 0; this.style = {}; }
@@ -658,6 +680,42 @@ test('月格只填简称即预览完整月名，离开输入框再补全，直�
   await h.saveEditor();
   assert.equal(submitted[0].storyTime,'星历30020年虹月15日 22:30');
   assert.equal(submitted[0].scheduledTime,'星历30020年虹月16日');
+});
+
+test('旧日期超出现行月长时，只改钟点保留发生与约定日期，仍能校验重填和清空', async () => {
+  const scenarios = [
+    [{prefix:'星历',months:2,axis:[{name:'雪月',days:30},{name:'虹月',days:28}]}, '星历8年虹月30日', '8', '虹月', '30'],
+    [{prefix:'',months:12}, '2024年2月29日', '2024', '2', '29'],
+  ];
+  for (const [calendar,date,year,month,day] of scenarios) {
+    const initialSnapshot = fixture(), submitted = [];
+    Object.assign(initialSnapshot.events[0], {storyTime:`${date} 10:00`,scheduledTime:`${date} 12:00`});
+    const h = harness({initialSnapshot,calendarContextProvider:()=>({chatId:'chat-a',calendar}),
+      editText:async input=>{submitted.push(input);return {status:'saved'};}});
+    const open = () => byText(h.eventMenu('event-1'),'编辑详情').fire('click');
+    const set = (label,value) => {
+      const input = flatten(h.editor()).find(node=>node.attributes['aria-label']===label);
+      input.value = value; input.fire('input');
+    };
+    open();
+    set('发生时间时间','11:00');
+    set('约定 / 预计时间时间','13:00');
+    assert.ok(copy(h.editor()).includes(`保存后：${date} 11:00`));
+    await h.saveEditor();
+    assert.equal(submitted[0].storyTime,`${date} 11:00`);
+    assert.equal(submitted[0].scheduledTime,`${date} 13:00`);
+    open();
+    const groups = flatten(h.editor()).filter(node=>node.className.includes('qqj-qianshi-time-editor'));
+    byText(groups[0],'清空').fire('click');
+    set('发生时间年',year); set('发生时间月',month); set('发生时间日',day);
+    assert.match(copy(h.editor()),/只有 28 天，请核对日期/u);
+    assert.equal(await h.saveEditor(),false);
+    assert.equal(submitted.length,1);
+    for (const group of groups) byText(group,'清空').fire('click');
+    await h.saveEditor();
+    assert.equal(submitted[1].storyTime,null);
+    assert.equal(submitted[1].scheduledTime,null);
+  }
 });
 
 test('时间五格草稿保留，取消零写，保存带时间及原值校验', async () => {

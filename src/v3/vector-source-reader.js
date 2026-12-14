@@ -1,5 +1,7 @@
 import { projectVectorSources } from './vector-source.js';
 import { selectRecallMemories } from './recall-source.js';
+import { assessMemoryCoverageFromHost, memoryCoverageHostBindings } from './memory-coverage.js';
+import { memorySourceFloorIds } from './memory-schema.js';
 
 function sameRootVersion(rootResult, reachable, targetChatId) {
   const root = rootResult?.data, cachedRoot = reachable?.root;
@@ -12,7 +14,8 @@ function sameRootVersion(rootResult, reachable, targetChatId) {
 }
 
 // A fresh root read is cheap; only borrow a graph already validated for that exact root.
-export async function readVectorSource({ store, targetIdentity, cachedReachable = null, getReachable = () => cachedReachable } = {}) {
+export async function readVectorSource({ store, targetIdentity, cachedReachable = null, getReachable = () => cachedReachable,
+  currentBody = false, getHostSnapshot, sanitizerOptions = {}, getCoverage } = {}) {
   if (!store || typeof store.readRoot !== 'function' || typeof store.readReachable !== 'function') {
     throw new TypeError('V3 vector source store 无效');
   }
@@ -36,7 +39,21 @@ export async function readVectorSource({ store, targetIdentity, cachedReachable 
     return Object.freeze({ status: source?.status === 'stale' ? 'stale' : 'unavailable', sourceReadAttempts });
   }
   const { floors, activeMemories } = selectRecallMemories(source);
-  const { rawSources } = await projectVectorSources(activeMemories, floors, { includeSummaries: false });
+  let currentCandidates = null;
+  if (currentBody) {
+    const snapshot = getHostSnapshot?.();
+    if (snapshot?.context?.chatMetadata?.qianqianjie?.chatId !== chatId || !Array.isArray(snapshot.chat)) {
+      return Object.freeze({ status: 'stale', sourceReadAttempts });
+    }
+    const bindings = memoryCoverageHostBindings(getCoverage?.(source))
+      ?? memoryCoverageHostBindings(await assessMemoryCoverageFromHost({ reachable: source, snapshot, sanitizerOptions }));
+    currentCandidates = bindings?.candidateByFloorId;
+    // 部分加载或重复标记时不能把未对上的记忆当成删楼，更不能退回旧正文。
+    if (!currentCandidates || activeMemories.some(memory => memorySourceFloorIds(memory).some(id => !currentCandidates.has(id)))) {
+      return Object.freeze({ status: 'unmatched', sourceReadAttempts });
+    }
+  }
+  const { rawSources } = await projectVectorSources(activeMemories, floors, { includeSummaries: false, currentCandidates });
   return Object.freeze({ status: 'ready', chatId: source.root.chatId,
     narrativeGeneration: source.root.narrativeGeneration, headCheckpointId: source.root.headCheckpointId,
     rootRevision: source.rootRevision, sourceSnapshotFingerprint: source.root.sourceSnapshotFingerprint,

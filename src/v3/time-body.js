@@ -3,9 +3,8 @@ import { scanAssistantCandidates, selectAssistantMessage } from './foundation-do
 import { matchFloorCandidates } from './floor-binding.js';
 import { floorProvenanceForReachable, migrationPartition, partitionScannedCandidates } from './migration-prefix.js';
 import { resolveStoryClock } from '../story-clock.js';
-import { projectTime, projectTimeSource, storyTimes, timeFingerprint, timeBodyReads, createTimeBodyRequest, TIME_INPUT_TOKENS, TIME_BODY_AUXILIARY_TOKENS, TIME_SYSTEM_PROMPT, mainlineTimeText } from './time-engine.js';
+import { projectTime, projectTimeSource, storyTimes, timeFingerprint, timeBodyReads, createTimeBodyRequest, estimateTimeRequestTokens, TIME_INPUT_TOKENS, TIME_BODY_AUXILIARY_TOKENS, TIME_SYSTEM_PROMPT, mainlineTimeText } from './time-engine.js';
 import { inferCanonicalCurrentTime } from './extractor.js';
-import { estimateRecallTokens } from './recall-selector.js';
 import { normalizeStoryClockReferenceTags } from '../story-clock.js';
 import { stripMemoryTagBlocks } from '../memory-content-sanitizer.js';
 import { isMemoryExcludedMessage } from './memory-exclusion.js';
@@ -224,7 +223,7 @@ export function planTimeBody(source, batches, { start = null, history = false, i
   const eligible = source.bodyFloors.filter(body => body.floorId && (history || startBody && body.assistantSeq >= startBody.assistantSeq));
   const fragments = [], groups = [];
   const fits = rows => new Set(rows.map(row => row.floorId)).size <= 20
-    && estimateRecallTokens(JSON.stringify(createTimeBodyRequest(source, rows, rows.at(-1))) + TIME_SYSTEM_PROMPT) <= inputTokens - TIME_BODY_AUXILIARY_TOKENS;
+    && estimateTimeRequestTokens(createTimeBodyRequest(source, rows, rows.at(-1)), TIME_SYSTEM_PROMPT) <= inputTokens - TIME_BODY_AUXILIARY_TOKENS;
   const fragment = (body, from, to) => {
     const parts = body.sourceParts?.filter(part => part.to > from && part.from < to).map(part => {
       const start = Math.max(from, part.from), end = Math.min(to, part.to);

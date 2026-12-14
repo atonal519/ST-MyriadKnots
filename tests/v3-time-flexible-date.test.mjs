@@ -16,12 +16,31 @@ test('汉字/全角日期、初廿卅、省略日号和紧邻时钟，仍守公�
   assert.equal(projectTime('七月廿三').monthDay,23);
   assert.equal(projectTime('七月卅一').monthDay,31);
   for (const value of ['2026-02-30','二〇二六年二月三十','四月卅一','十三月初一','任意叙述','时间未知','木叶历七年霜月']) assert.equal(projectTime(value).date,null,value);
-  assert.equal(projectTime('2024-02-29').date,'2024-02-29');
+  assert.equal(projectTime('2024-02-29').date,null);
+  assert.equal(projectTime('2024-02-29').raw,'2024-02-29');
+  assert.equal(projectTimeSource('2024-02-29').date,'2024-02-29','旧来源键仍按既有取材口径读取');
   assert.equal(projectTime('公元2026年7月17日').date,'2026-07-17');
   const anchor=projectTime('2026-07-17 10:30');
   assert.equal(projectTime('三天后',anchor).date,'2026-07-20');
   assert.equal(projectTime('两星期前',anchor).date,'2026-07-03');
   assert.equal(projectTime('昨天',anchor).date,'2026-07-16');
+});
+
+test('未设历法的旧 UTC 日序与新日期使用同一个 365 天尺度', () => {
+  const saved = projectTimeSource('2024-02-28 08:00'), current = projectTime('2024-03-01 08:00');
+  const before = structuredClone(saved);
+  assert.notEqual(saved.day,effectiveTime(saved).day);
+  assert.equal(timeDistance(saved,current),1);
+  assert.equal(timeHours(saved,current),24);
+  assert.equal(shiftTime(saved,1).date,'2024-03-01');
+  assert.equal(shiftTime(current,-1).date,'2024-02-28');
+  assert.equal(projectTime('明天',projectTime('2月28日')).date,'3月1日（年份未明）');
+  assert.equal(timeDistance(projectTime('2月28日'),projectTime('3月1日')),1);
+  assert.equal(timeDistance(projectTimeSource('2024-02-29'),current),null);
+  const item = {observationKey:'saved', projection:{observationKey:'saved',applicableTime:saved,text:'旧推测'},
+    reviewAssessment:{observationKey:'saved',applicableTime:saved,reason:'近期观察不足'}};
+  assert.equal(validTimeProjection(item,projectTime('2024-02-28 08:00')),false,'同一时点的旧复核继续遮住旧推测');
+  assert.deepEqual(saved,before);
 });
 
 test('命名月、纪年与闰月独立身份，只算确认的同月日序', () => {

@@ -309,7 +309,8 @@ export async function projectRecallSource(first, now, sourceReadAttempts = null,
     memoryComplete,
     cseCurrent,
   });
-  const vectors = await projectVectorSources(activeMemories, floors);
+  // 召回与重建共用同一楼标、选中回复和清洗正文，直接复用本轮已核对的候选。
+  const vectors = await projectVectorSources(activeMemories, floors, { currentCandidates: hostBindings?.candidateByFloorId });
   const projectedMemories = activeMemories.map(memory => projectFloorMemoryIdentityReferences(memory, identityProjection));
   if (projectedMemories.some(memory => memory.unavailableSources?.includes('places'))) identityProjection = { ...identityProjection,
     unavailableSources: [...new Set([...(identityProjection.unavailableSources ?? []), 'places'])] };

@@ -2,6 +2,7 @@ import { BASE_PROCESSING_PROMPT } from '../src/internal-processing-prompt.js';
 import test from 'node:test';
 import { processingTransport } from './fixtures/processing-transport.mjs';
 import assert from 'node:assert/strict';
+import { normalizeStoryCalendar } from '../src/v3/calendar-rules.js';
 import { ANNUAL_SETTING_SYSTEM_PROMPT, buildAnnualSettingSources, compileAnnualSettingResponse, projectAnnualSettings } from '../src/v3/time-annual-setting.js';
 import { createTimeRuntime, createTimeStore } from '../src/v3/time-runtime.js';
 import { projectTime, timeRecallProjection } from '../src/v3/time-engine.js';
@@ -71,6 +72,35 @@ test('确认历法后年度中文日期与正文共用解析，原文、去重�
   assert.equal(unconfirmed.items[0].distance, null, '没有确认四月制时不猜季节的月长');
 });
 
+test('年度具名月份按目标年同名重定位，纯数字日期沿用编号', () => {
+  const axis = names => names.map(name=>({name,days:30}));
+  const calendar = normalizeStoryCalendar({months:2,prefix:'星历',axis:axis(['春月','夏月']),
+    yearTables:[{year:8,prefix:'旧历',axis:axis(['春月','虹月','夏月'])}]});
+  const records = [{sourceKey:'person:birthday',subjectName:'甲',items:[
+    {category:'birthday',label:'虹月生日',originalDate:'每年虹月1日'},
+    {category:'anniversary',label:'具名夏月',originalDate:'旧历8年夏月1日'},
+    {category:'anniversary',label:'数字第二月',originalDate:'旧历8年2月1日'},
+    {category:'anniversary',label:'数字第三月',originalDate:'8-03-01'},
+    {category:'anniversary',label:'带前缀的简称',originalDate:'每年星历夏1日'},
+  ]}];
+  const now = projectTime('星历9年春月29日',null,{calendar});
+  const result = projectAnnualSettings(records,now);
+  assert.deepEqual(result.items.map(item=>[item.month,item.nextDate,item.status]),[
+    [null,null,'本年没有该日期'],
+    [2,'星历9年夏月1日','临近（2天后）'],
+    [2,'星历9年夏月1日','临近（2天后）'],
+    [3,null,'本年没有该日期'],
+    [2,'星历9年夏月1日','临近（2天后）'],
+  ]);
+  assert.deepEqual(result.reminders.filter(item=>item.distance===2).map(item=>item.itemId),
+    ['annual:person:birthday:1','annual:person:birthday:2','annual:person:birthday:4']);
+  const previous = projectAnnualSettings(records,projectTime('旧历8年春月29日',null,{calendar}));
+  assert.equal(previous.items[0].nextDate,'旧历8年虹月1日');
+  const numbered = normalizeStoryCalendar({months:2,prefix:'',axis:axis(['2月','1月'])});
+  const literal = [{sourceKey:'person:numbered',subjectName:'甲',items:[{category:'birthday',label:'第二个月',originalDate:'每年2月1日'}]}];
+  assert.equal(projectAnnualSettings(literal,projectTime('9-01-29',null,{calendar:numbered})).items[0].nextDate,'9年1月1日');
+});
+
 test('年度设定接受唯一 JSON 前导说明与单一代码栅栏', () => {
   const prepared = { sources: [{ id: 'S1', sourceKey: 'one', fingerprint: 'fp1', subjectEntityId: PERSON, subjectName: '阿岚', field: 'birthday' }] };
   const response = { textData: 'Here is the JSON:\n```json\n{"sources":[{"sourceId":"S1","items":[]}]}\n```' };
@@ -121,7 +151,8 @@ test('年度提醒只看本年，月日可跨月，跨年不猜，旧特殊日�
   assert.match(projected.reminders[0].text, /本年没有该日期/u);
   assert.doesNotMatch(projected.reminders[0].text, /日期关系不明确/u);
   projected = projectAnnualSettings(leap, projectTime('2024-02-28'), []);
-  assert.equal(projected.items[0].nextDate, '2024-02-29');
+  assert.equal(projected.items[0].nextDate, null);
+  assert.equal(projected.items[0].status, '本年没有该日期');
   projected = projectAnnualSettings([{ ...records[0], items: [{ ...crossMonth[0].items[0], month: null, day: null }] }], projectTime('9月29日'), []);
   assert.equal(projected.items[0].distance, 3, '旧年份不明普通月日跨月可按同年区间计算');
   const duplicate = [{ type: 'deadline', subjectEntityId: PERSON, dueTime: projectTime('2026-09-20'), label: '生日提醒', observation: '生日将至' }];

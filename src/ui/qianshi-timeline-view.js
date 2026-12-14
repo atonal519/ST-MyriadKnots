@@ -1,5 +1,6 @@
 import { REDACTED, sanitizeSensitiveText } from '../v3/safe-metadata.js';
 import { publicErrorMessage } from '../public-error.js';
+import { createHistoryReplace } from './history-replace.js';
 import { hasUnfinishedQianshiHistory } from '../v3/qianshi-domain.js';
 import { createOperationMenuController } from './operation-menu-controller.js';
 import { createInlineSelect } from './inline-select.js';
@@ -145,8 +146,10 @@ export function createQianshiTimelineView({ runtime, dialog = null, calendarCont
       value: allowed.includes(value) ? value : '', ariaLabel, onChange: next => onChange?.(next || value) });
     picker.node.className += ' qqj-qianshi-status-select'; picker.setDisabled(disabled); return picker.node;
   };
+  const eventReplace = createHistoryReplace({ scope: 'qianshi', runtime, element, confirm: dialog?.confirm && (options => dialog.confirm(options)) });
   const resetForChat = nextChatId => {
     if (chatId === nextChatId) return;
+    eventReplace.reset();
     epoch += 1; chatId = nextChatId; query = ''; feedback = ''; textEditors.clear(); statusSaves.clear(); editableEvents.clear(); openIds.clear(); nestedOpenIds.clear(); matterOpenIds.clear(); openDayStates.clear(); undatedOpenState = false; anomalyOpenFloorIds.clear();
     if (anomalyContent || todoDialog) dialog?.cancelTop?.();
   };
@@ -316,8 +319,8 @@ export function createQianshiTimelineView({ runtime, dialog = null, calendarCont
       const fields = element('div', 'qqj-qianshi-time-fields'), preview = element('p', 'qqj-qianshi-time-preview'), controls = [];
       const clearFlag = field === 'timeDraft' ? 'clearTime' : 'clearScheduledTime';
       const dirty = () => state[clearFlag] === true || Object.keys(state[initial]).some(key => state[field][key] !== state[initial][key]);
-      const valueKey = field === 'timeDraft' ? 'storyTime' : 'scheduledTime';
-      const update = () => { try { preview.textContent = dirty() ? `保存后：${formatStoryTimeFields(state[field], state.calendar) || '时间未知'}` : `${titleText}：${raw || '时间未知'}`; } catch (error) { preview.textContent = error.message; } };
+      const format = () => formatStoryTimeFields(state[field], state.calendar, state[clearFlag] ? null : { raw, fields: state[initial] });
+      const update = () => { try { preview.textContent = dirty() ? `保存后：${format() || '时间未知'}` : `${titleText}：${raw || '时间未知'}`; } catch (error) { preview.textContent = error.message; } };
       for (const [key, labelText, placeholder] of [['prefix', '前缀', '可留空'], ['year', '年', '2027'], ['month', '月', '3 / 夏月'], ['day', '日', '5'], ['clock', '时间', '07:45 / 卯正一刻']]) {
         const input = element('input', 'settings-input qqj-qianshi-time-input'); input.value = state[field][key]; input.placeholder = placeholder; input.setAttribute('aria-label', `${titleText}${labelText}`);
         input.addEventListener('input', () => { state[field][key] = input.value; update(); });
@@ -331,8 +334,8 @@ export function createQianshiTimelineView({ runtime, dialog = null, calendarCont
         fields.append(label(labelText, input)); controls.push(input);
       }
       const clear = element('button', 'secondary-action qqj-qianshi-time-clear', '清空'); clear.type = 'button';
-      clear.addEventListener('click', () => { for (const key of Object.keys(state[field])) state[field][key] = ''; state[valueKey === 'storyTime' ? 'clearTime' : 'clearScheduledTime'] = true; for (const input of controls) input.value = ''; update(); });
-      group.children[0].append(clear); group.append(fields, preview); update(); return { node: group, dirty };
+      clear.addEventListener('click', () => { for (const key of Object.keys(state[field])) state[field][key] = ''; state[clearFlag] = true; for (const input of controls) input.value = ''; update(); });
+      group.children[0].append(clear); group.append(fields, preview); update(); return { node: group, dirty, format };
     };
     const storyTimeEditor = timeFields('timeDraft', 'initialTimeDraft', event.storyTime, '发生时间'); timeGroup.append(storyTimeEditor.node);
     let scheduled = null;
@@ -380,8 +383,8 @@ export function createQianshiTimelineView({ runtime, dialog = null, calendarCont
     const peopleDirty = () => state.selectedPersonIds.size !== state.initialPersonIds.size || [...state.initialPersonIds].some(id => !state.selectedPersonIds.has(id)) || JSON.stringify(state.retainedPeople) !== JSON.stringify(state.initialRetainedPeople);
     section.submit = async () => {
       let storyTimeValue, scheduledTimeValue;
-      if (storyTimeEditor.dirty()) storyTimeValue = formatStoryTimeFields(state.timeDraft, state.calendar);
-      if (scheduled?.dirty()) scheduledTimeValue = formatStoryTimeFields(state.scheduledTimeDraft, state.calendar);
+      if (storyTimeEditor.dirty()) storyTimeValue = storyTimeEditor.format();
+      if (scheduled?.dirty()) scheduledTimeValue = scheduled.format();
       const clean = value => String(value ?? '').normalize('NFKC').replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim();
       const next = { title: clean(state.title).slice(0, 500), description: clean(state.description).slice(0, 4000), object: clean(state.object).slice(0, 1000) || null,
         status: state.status, actionStatus: state.actionStatus, ...(storyTimeValue !== undefined ? { storyTime: storyTimeValue } : {}), ...(scheduledTimeValue !== undefined ? { scheduledTime: scheduledTimeValue } : {}),
@@ -1111,12 +1114,16 @@ export function createQianshiTimelineView({ runtime, dialog = null, calendarCont
     const search = element('div', 'qqj-history-search');
     const input = element('input', 'settings-input qqj-history-search-input'); input.type = 'search'; input.value = query; input.placeholder = '搜索事件、说明、人物、涉及物品或时间'; input.setAttribute('aria-label', input.placeholder);
     input.addEventListener('input', event => {
-      query = event.target.value; const cursor = event.target.selectionStart; render();
+      query = event.target.value; eventReplace.queryChanged(); const cursor = event.target.selectionStart; render();
       const next = container.querySelector?.('.qqj-history-search-input'); next?.focus?.(); next?.setSelectionRange?.(cursor, cursor);
     });
     const clear = element('button', 'secondary-action qqj-history-search-clear', '清除'); clear.type = 'button'; clear.hidden = !query;
-    clear.addEventListener('click', () => { query = ''; render(); container.querySelector?.('.qqj-history-search-input')?.focus?.(); });
+    clear.addEventListener('click', () => { query = ''; eventReplace.queryChanged(); render(); container.querySelector?.('.qqj-history-search-input')?.focus?.(); });
     search.append(input, clear); page.append(search);
+    const owner = chatId, mine = epoch;
+    eventReplace.attach(search, { query: () => query, current: () => active && chatId === owner && epoch === mine,
+      blocked: () => historyBusy() || otherWorkBusy() || textEditors.size > 0,
+      saved: value => { query = value; snapshot = runtime.getQianshiSnapshot(); runtimeState = runtime.getState(); render(); } });
     feedbackNode = null;
     if (feedback) { feedbackNode = element('p', 'qqj-qianshi-feedback', feedback); feedbackNode.setAttribute('role', 'status'); page.append(feedbackNode); }
     const visible = visibleEvents(), renderedTimeline = snapshot?.status === 'ready' ? timelineContent(visible) : null;

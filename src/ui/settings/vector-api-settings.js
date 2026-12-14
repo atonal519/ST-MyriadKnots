@@ -3,7 +3,7 @@ import { normalizeVectorConfig, usesNativeXfyunProxy, VECTOR_DEFAULT_MODEL, VECT
 import { publicErrorMessage } from '../../public-error.js';
 
 // 向量配置独立保存；旧显式预设只用于回填，用户保存后复制配置并解除共享引用。
-export function createVectorApiSettings({ settings, vectorApi, vectorIndex, documentRef = globalThis.document, open = false, onToggle } = {}) {
+export function createVectorApiSettings({ settings, vectorApi, vectorIndex, documentRef = globalThis.document, open = false, onToggle, confirmImpl } = {}) {
   const { element, field, button, subDrawer } = createSettingsKit(documentRef);
   const { drawer: node, body } = subDrawer({ title: '向量配置', id: 'qqj-settings-vector-api', open, onToggle });
   node.classList.add('qqj-vector-api-settings');
@@ -27,7 +27,7 @@ export function createVectorApiSettings({ settings, vectorApi, vectorIndex, docu
   url.addEventListener('input', syncXfyunHint);
   const result = element('p', 'settings-result');
   const progress = element('p', 'settings-result qqj-vector-progress');
-  let testing = false;
+  let testing = false, confirming = false, disposed = false;
   const draft = () => ({ url: url.value.trim() || VECTOR_DEFAULT_URL, key: key.value.trim() || savedConfig().key, model: model.value.trim() || VECTOR_DEFAULT_MODEL });
   const updateKeyHint = () => { key.placeholder = savedConfig().key ? '已保存，留空保持不变' : '输入向量 API Key'; };
   const saveConfig = () => {
@@ -50,25 +50,48 @@ export function createVectorApiSettings({ settings, vectorApi, vectorIndex, docu
     catch (error) { result.textContent = publicErrorMessage(error, { fallback: '向量连接测试失败，请重试。' }); result.className = 'settings-result error'; }
     finally { testing = false; sync(); }
   });
-  const build = button('建立索引', 'secondary-action', async () => {
-    if (build.disabled) return;
+  async function runBuild(full) {
     saveConfig(); result.textContent = ''; result.className = 'settings-result';
-    try { await vectorIndex.build(); }
+    try {
+      const outcome = await (full ? vectorIndex.rebuild() : vectorIndex.build());
+      if (outcome?.status === 'busy') result.textContent = '索引正在更新，请稍后重试。';
+    }
     catch (error) { if (!vectorIndex.getState().error) { result.textContent = publicErrorMessage(error, { fallback: '索引建立失败，请重试。' }); result.className = 'settings-result error'; } }
+  }
+  const build = button('建立索引', 'secondary-action', () => { if (!build.disabled) return runBuild(false); });
+  const rebuild = button('全部重建', 'secondary-action', async () => {
+    if (rebuild.disabled) return;
+    confirming = true; sync();
+    try {
+      const chatId = vectorIndex.getCurrentChatId?.();
+      const confirmed = await confirmImpl({ title: '全部重建当前聊天的向量索引？',
+        body: '将重新读取已记忆楼层的当前正文，所有片段都会重新发送给向量 API，可能产生费用。摘要和人物记忆保持不变。',
+        note: '重建完成后才替换旧索引。中途取消或失败，再次重建会从头开始。',
+        confirmText: '全部重建', cancelText: '取消' });
+      if (!confirmed || disposed || !enabled.checked || vectorIndex.getState().active || vectorIndex.getState().updating) return;
+      if (chatId !== vectorIndex.getCurrentChatId?.()) {
+        result.textContent = '已切换聊天，请在目标聊天重新确认。'; result.className = 'settings-result'; return;
+      }
+      await runBuild(true);
+    } catch (error) {
+      result.textContent = publicErrorMessage(error, { fallback: '当前聊天尚未准备好，请稍后再试。' });
+      result.className = 'settings-result error';
+    } finally { confirming = false; if (!disposed) sync(); }
   });
   const cancel = button('取消', 'secondary-action', () => vectorIndex?.abortAll({ userInitiated: true }));
-  const actions = element('div', 'settings-actions qqj-vector-actions'); actions.append(save, test, build, cancel);
+  const actions = element('div', 'settings-actions qqj-vector-actions'); actions.append(save, test, build, rebuild, cancel);
   function sync() {
     const state = vectorIndex?.getState(), busy = state?.active === true || state?.status === 'building';
-    build.disabled = !enabled.checked || busy || !vectorIndex;
+    build.disabled = !enabled.checked || busy || confirming || !vectorIndex;
+    rebuild.disabled = build.disabled || state?.updating === true || typeof vectorIndex?.rebuild !== 'function' || !confirmImpl;
     test.disabled = !enabled.checked || testing || !vectorApi;
     cancel.hidden = !busy;
     const diagnostic = state?.buildDiagnostic;
     const counts = diagnostic && Number.isSafeInteger(diagnostic.reusedChunks) && Number.isSafeInteger(diagnostic.newChunks)
       ? ` · 本轮复用 ${diagnostic.reusedChunks} · 新算 ${diagnostic.newChunks}` : '';
-    const saved = state?.total > 0 && diagnostic?.errorCode !== 'VECTOR_SOURCE_CHANGED' ? `本轮已核对 ${state.completed}/${state.total} 段，可继续` : '';
+    const saved = !state?.rebuilding && state?.total > 0 && diagnostic?.errorCode !== 'VECTOR_SOURCE_CHANGED' ? `本轮已核对 ${state.completed}/${state.total} 段，可继续` : '';
     progress.textContent = busy ? state.total > 0
-      ? `${state.background ? '后台补齐，已核对' : counts ? '正在核对并续建' : '建立中'} ${state.completed}/${state.total}${counts}`
+      ? `${state.rebuilding ? '正在全部重建' : state.background ? '后台补齐，已核对' : counts ? '正在核对并续建' : '建立中'} ${state.completed}/${state.total}${counts}`
       : state.background ? '正在读取已建索引…' : '正在读取原文…'
       : state?.error ? `${diagnostic?.status === 'cancelled' ? '已取消。' : state.error}${saved ? ` ${saved}` : ''}${counts}`
       : state?.status === 'ready' ? `${state.total > 0 ? `已索引 ${state.total} 个片段` : '当前没有可索引的原文。'}${counts}`
@@ -78,9 +101,9 @@ export function createVectorApiSettings({ settings, vectorApi, vectorIndex, docu
     progress.hidden = !progress.textContent;
   }
   body.append(enabledRow, field('URL', url), field('Key', key), field('模型', model), xfyunHint,
-    element('p', 'settings-hint', '索引仅当前聊天；首次手动建立后，稳定新楼会自动补齐，删除的来源会自动退出索引。'), actions, result, progress);
+    element('p', 'settings-hint', '仅处理当前聊天。首次建库或中断续建用「建立索引」，后续新楼自动补齐。修改旧楼正文后，可用「全部重建」按当前正文重新计算所有向量。'), actions, result, progress);
   updateKeyHint(); syncXfyunHint(); sync();
   // 订阅属于设置界面；切页只释放监听，返回恢复运行时进度，不取消后台任务。
   const releaseProgress = vectorIndex?.subscribe(() => sync());
-  return { node, dispose: () => releaseProgress?.() };
+  return { node, dispose() { disposed = true; releaseProgress?.(); } };
 }

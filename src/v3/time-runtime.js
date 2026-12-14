@@ -3,7 +3,7 @@ import { stableJson } from '../memory-transfer-json.js';
 import { createActivitySignal } from '../plugin-activity.js';
 import { withBaseProcessingPrompt } from '../internal-processing-prompt.js';
 import { estimateRecallTokens } from './recall-selector.js';
-import { TIME_HEAD_ID, TIME_INPUT_TOKENS, prepareTimeBatch, compileTimeResponse, compileTimeEdits, compileTimeCreate, evaluateTimeBatches, replayTimeBatches, sanitizeTimeBatchForDeletion, sanitizeTimeHeadForDeletion, projectTime, effectiveTime, timeRecallProjection, timeFingerprint, validTimeProjection, normalizeTimeKeywords, timeBodyReads, timeItemFailures, linkedTimeFollowing, manualTimeEdits, storyTimes } from './time-engine.js';
+import { TIME_HEAD_ID, TIME_INPUT_TOKENS, prepareTimeBatch, serializeTimeRequest, estimateTimeRequestTokens, compileTimeResponse, compileTimeEdits, compileTimeCreate, evaluateTimeBatches, replayTimeBatches, sanitizeTimeBatchForDeletion, sanitizeTimeHeadForDeletion, projectTime, effectiveTime, sameTimeValue, timeRecallProjection, timeFingerprint, validTimeProjection, normalizeTimeKeywords, timeBodyReads, timeItemFailures, linkedTimeFollowing, manualTimeEdits, storyTimes } from './time-engine.js';
 import { projectRecallSource } from './recall-source.js';
 import { sanitizeTaskMetadata } from './safe-metadata.js';
 import { publicErrorMessage } from '../public-error.js';
@@ -218,10 +218,10 @@ export async function prepareTimeRequest(reachable, batches = [], options = {}) 
     });
   };
   exposeExistingQianshiLinks();
-  while (estimateRecallTokens(JSON.stringify(prepared.request) + prepared.systemPrompt) > (options.inputTokens ?? TIME_INPUT_TOKENS) && prepared.request.qianshiCandidates.length) {
+  while (estimateTimeRequestTokens(prepared.request, prepared.systemPrompt) > (options.inputTokens ?? TIME_INPUT_TOKENS) && prepared.request.qianshiCandidates.length) {
     prepared.request.qianshiCandidates.pop(); prepared.qianshiCandidateBindings.pop(); exposeExistingQianshiLinks();
   }
-  while (estimateRecallTokens(JSON.stringify(prepared.request) + prepared.systemPrompt) > (options.inputTokens ?? TIME_INPUT_TOKENS) && prepared.request.currentStates.length) prepared.request.currentStates.pop();
+  while (estimateTimeRequestTokens(prepared.request, prepared.systemPrompt) > (options.inputTokens ?? TIME_INPUT_TOKENS) && prepared.request.currentStates.length) prepared.request.currentStates.pop();
   return prepared;
 }
 
@@ -346,7 +346,7 @@ export function createTimeRuntime({ store, foundationStore, hostAdapter, session
     const currentTime = stableCurrentTime(source);
     clockContentChanged = hasClockContentChanges(batches, source);
     const reviewBatch = batches.findLast(batch => batch.currentReview);
-    const reviewCurrent = reviewBatch && JSON.stringify(reviewBatch.currentTime) === JSON.stringify(currentTime);
+    const reviewCurrent = reviewBatch && sameTimeValue(reviewBatch.currentTime,currentTime);
     const selectedIds = new Set(reviewBatch?.currentReview?.selectedItemIds ?? []);
     const answeredIds = new Set(reviewBatch?.changes?.map(item => item.id) ?? []);
     const failures = timeItemFailures(batches, source);
@@ -368,7 +368,7 @@ export function createTimeRuntime({ store, foundationStore, hostAdapter, session
         ...(keywords ? { keywords } : {}),
         projection: projectionIsCurrent ? item.projection.text : null,
         projectionTime: projectionIsCurrent ? effectiveTime(item.projection.applicableTime) : null,
-        assessmentReason: item.reviewAssessment?.observationKey === item.observationKey && JSON.stringify(item.reviewAssessment.applicableTime) === JSON.stringify(currentTime) ? item.reviewAssessment.reason : null,
+        assessmentReason: item.reviewAssessment?.observationKey === item.observationKey && sameTimeValue(item.reviewAssessment.applicableTime,currentTime) ? item.reviewAssessment.reason : null,
         failureReason: item.status !== 'cancelled' ? failures.get(item.id) ?? null : null,
         reviewStatus: reviewCurrent && item.status === 'active' ? !selectedIds.has(item.id) ? 'omitted' : !answeredIds.has(item.id) ? 'unanswered' : null : null,
       };
@@ -532,7 +532,7 @@ export function createTimeRuntime({ store, foundationStore, hostAdapter, session
       return { ...edit, observationKey: item.observationKey };
     });
   }
-  async function saveItems(edits, createFields = null) {
+  async function saveItems(edits, createFields = null, expected = null) {
     const blocked = manualBlock({ storedItems: true }); if (blocked) throw new Error(blocked);
     if (!Array.isArray(edits) || !createFields && !edits.length || new Set(edits.map(edit => edit?.itemId)).size !== edits.length) throw new Error('请选择有效且不重复的时间事项。');
     const operation = { epoch, chatId: identity().chatId, controller: new AbortController(), phase: 'saving', promise: null, manual: true };
@@ -545,6 +545,9 @@ export function createTimeRuntime({ store, foundationStore, hostAdapter, session
       for (let attempt = 0; attempt < 4; attempt++) {
         let stored = await store.read(operation.chatId);
         if (!valid()) throw new Error('当前聊天记忆已变化，请刷新事项后重试。');
+        if (expected && (expected.chatId !== operation.chatId || expected.revision !== stored.revision || expected.epoch !== epoch)) {
+          throw new Error('近期事项已变化，请重新查找。');
+        }
         reachable = storedTimeSource(reachable, stored.batches);
         const currentItems = replayTimeBatches(stored.batches, reachable);
         const mergedEdits = mergeTimeEdits(edits, stored.batches, currentItems);
@@ -833,7 +836,7 @@ export function createTimeRuntime({ store, foundationStore, hostAdapter, session
           let result, batch;
           operation.failurePhase = 'request';
           try {
-            result = await generateTimeTask({ systemPrompt: withBaseProcessingPrompt(prepared.systemPrompt, operation.processingPrompt), taskMessages: [{ role: 'user', content: JSON.stringify(prepared.request) }],
+            result = await generateTimeTask({ systemPrompt: withBaseProcessingPrompt(prepared.systemPrompt, operation.processingPrompt), taskMessages: [{ role: 'user', content: serializeTimeRequest(prepared.request) }],
               temperature: 0, includeCharacterCard: false, worldInfoSource: 'none', parseMode: 'semantic', transportBudget, transportRetries: 0, signal: operation.controller.signal });
             if (!current(operation)) return;
             operation.phase = 'saving'; notify();
@@ -1111,7 +1114,16 @@ export function createTimeRuntime({ store, foundationStore, hostAdapter, session
     return replayTimeBatches(stored.batches, reachable).filter(item => item.qianshiRef?.matterId && item.qianshiRef?.originEventId)
       .map(item => ({ id: item.id, qianshiRef: { ...item.qianshiRef } }));
   }
+  async function readReplacementItems(source) {
+    if (!enabled()) return null;
+    const chatId = source.root.chatId, token = epoch;
+    if (manualBlock({ storedItems: true }) || identity().chatId !== chatId) throw new Error('请等待近期事项读取就绪。');
+    const stored = await store.read(chatId);
+    if (epoch !== token || identity().chatId !== chatId || active) throw new Error('近期事项已变化，请重新查找。');
+    return { chatId, epoch: token, revision: stored.revision, items: replayTimeBatches(stored.batches, source) };
+  }
   return Object.freeze({ subscribeActivity: activity.subscribeActivity, runBatch, prepareHistoryPlan, organize, authorizeHistory, createItem, editItem, editItems, deleteItems, refreshStatus, recallProjection, currentStoryContext,
+    readReplacementItems, replaceItems: (edits, expected) => saveItems(edits, null, expected),
     // Status reads and waiting for an existing summary do not start time writes.
     hasStudioBlockingActivity: () => Boolean(active || (startingController && startingController !== summaryWaitController)),
     getQianshiReferences: () => qianshiReferences === null ? null : structuredClone(qianshiReferences), getQianshiReferencesForChat, getState, getActivityState, invalidate, stop, bind,

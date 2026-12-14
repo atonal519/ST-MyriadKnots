@@ -19,6 +19,7 @@ import { buildFoundationIndexes } from './foundation-runtime.js';
 import { createCheckpointInputFingerprints, deterministicUuid, scanAssistantCandidates } from './foundation-domain.js';
 import { validateFoundationCheckpoint, validateFoundationRoot, validateFoundationRun, V3_INDEX_LAYOUT_FLOOR_ORDER } from './foundation-schema.js';
 import { validateQianshiDelta } from './qianshi-schema.js';
+import { applyManualEventFields, planHistoryReplacement } from './history-replace.js';
 import { buildExtractorSystemPrompt, buildHighFloorExtractorSystemPrompt, runExtractorRequest, createExtractorEnvelope, inferCanonicalCurrentTime, EXTRACTOR_PROMPT_VERSION, EXTRACTOR_VERSION, QIANSHI_LIFECYCLE_GUIDANCE, QIANSHI_OUTPUT_CAPACITY_GUIDANCE, QIANSHI_LINK_GUIDANCE } from './extractor.js';
 import { collectFloorMemoryEntityIds, collectStateDeltaEntityIds, memorySourceFloorIds, validateEntityRecord, validateFloorMemory } from './memory-schema.js';
 import { recordPersistenceDiagnostic, sanitizeDiagnosticValue, sanitizeSensitiveText, sanitizeTaskMetadata } from './safe-metadata.js';
@@ -141,7 +142,6 @@ const elapsedMs = started => Math.max(0, Math.round((monotonicNow() - started) *
 const hash = async value => `sha256:${await sha256(JSON.stringify(value))}`;
 const clone = value => structuredClone(value);
 const qianshiText = (value, maximum) => String(value ?? '').normalize('NFKC').replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, maximum);
-const qianshiTextEventSignature = event => { const value = clone(event); delete value.important; return JSON.stringify(value); };
 const counts = memory => Object.fromEntries(['chronology', 'locations', 'participants', 'actions', 'observations', 'informationTransfers', 'privateCognition', 'commitments', 'eventFragments', 'exactAnchors', 'openLoops', 'ambiguities', 'cseSignals'].map(field => [field, memory?.[field]?.length ?? 0]));
 const effectiveSummary = memory => memory?.summary?.effectiveSource === 'user' ? memory.summary.userText : memory?.summary?.aiText;
 function previousPlaceIdentityContext(source, beforeIndex, prefixFloorIds, memoryMap, entities, identityProjection, libraryThroughAssistantSeq) {
@@ -445,7 +445,7 @@ export function createQianshiEventLookup(readSnapshot = createQianshiSnapshotMem
   };
 }
 
-export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, generateAnalysisTask, generateUtilityTask, isEnabled = true, automationSettings = () => ({ enabled: false, batchSize: 1 }), notifyUser = null, isMainGenerationActive = () => false, readMainGenerationState = null, onQianshiEventDeleted = () => {}, extractorPromptGuidance = () => '', csePromptGuidance = () => '', processingPrompt = () => '', storyClockReferenceTags = () => '', storyCalendarProvider = () => null, filterWorldInfoSources = sources => sources, sanitizerOptions = () => ({}), persistAnchors = null, identityProjectionProvider = null, placeWorkspaceStore = null, placeWorldInfoProvider = null, onPlaceChanged = () => {}, qianshiExternalReferenceProvider = () => [], captureBusinessIdentity = null, storeForIdentity = null, qianshiCandidatePreparer = prepareQianshiCandidates, qianshiCandidateIndexFactory = createQianshiCandidateIndex, qianshiGraphProjector = projectQianshiGraph, failureStorage = undefined, now = () => new Date(), newUuid = newIdentityUuid, logger = console } = {}) {
+export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, generateAnalysisTask, generateUtilityTask, isEnabled = true, automationSettings = () => ({ enabled: false, batchSize: 1 }), notifyUser = null, isMainGenerationActive = () => false, readMainGenerationState = null, onQianshiEventDeleted = () => {}, historyTimeRuntime = null, onHistoryReplaced = () => {}, extractorPromptGuidance = () => '', csePromptGuidance = () => '', processingPrompt = () => '', storyClockReferenceTags = () => '', storyCalendarProvider = () => null, filterWorldInfoSources = sources => sources, sanitizerOptions = () => ({}), persistAnchors = null, identityProjectionProvider = null, placeWorkspaceStore = null, placeWorldInfoProvider = null, onPlaceChanged = () => {}, qianshiExternalReferenceProvider = () => [], captureBusinessIdentity = null, storeForIdentity = null, qianshiCandidatePreparer = prepareQianshiCandidates, qianshiCandidateIndexFactory = createQianshiCandidateIndex, qianshiGraphProjector = projectQianshiGraph, failureStorage = undefined, now = () => new Date(), newUuid = newIdentityUuid, logger = console } = {}) {
   if (!foundationRuntime || ['start', 'refreshStatus', 'confirmLatest', 'setEnabled', 'bind', 'getState'].some(name => typeof foundationRuntime[name] !== 'function')) throw new TypeError('V3 memory foundation runtime 无效');
   if (!store || ['readReachable', 'readRecord', 'putRecord', 'commitRoot', 'recordKey', 'invalidate'].some(name => typeof store[name] !== 'function')) throw new TypeError('V3 memory store 无效');
   if (typeof generateAnalysisTask !== 'function') throw new TypeError('V3 memory analysis route 无效');
@@ -2208,7 +2208,7 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
 
   async function latestCompatibleReachable(operation, preparedReachable = null) {
     const current = await latestReachableForCommit(operation, preparedReachable);
-    if (operation.manualRevision || operation.pinnedTarget || operation.qianshiHistory || operation.qianshiTextEdit || operation.qianshiCreate || operation.qianshiRejudge) return current;
+    if (operation.bulkText || operation.manualRevision || operation.pinnedTarget || operation.qianshiHistory || operation.qianshiTextEdit || operation.qianshiCreate || operation.qianshiRejudge) return current;
     let unavailable = null;
     const dependency = await extractorDependencySnapshot(current, operation.floorId, {
       userIdentity: currentUserIdentity(),
@@ -2386,6 +2386,7 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
     }
     replacement = requestedReplacements[0];
     let current = await latestCompatibleReachable(operation, oldReachable);
+    if (operation.bulkText) assertReplacementTarget(operation.bulkText, current);
     if (!operation.manualRevision && !operation.qianshiCreate && !operation.qianshiHistory && !operation.qianshiTextEdit && current.rootRevision !== oldReachable.rootRevision
       && current.root.headCheckpointId === oldReachable.root.headCheckpointId
       && current.root.sourceSnapshotFingerprint === oldReachable.root.sourceSnapshotFingerprint) {
@@ -2425,7 +2426,7 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
     }
     const floor = current.floors.find(item => item.id === replacement.floorId);
     const selected = operation.extractionTarget ? assertExtractionTarget(operation.extractionTarget).selected
-      : !operation.qianshiHistory && !operation.qianshiRejudge && floor
+      : !operation.bulkText && !operation.qianshiHistory && !operation.qianshiRejudge && floor
       && !operation.manualRevision && !operation.qianshiTextEdit && !operation.qianshiCreate ? currentRawSelection(hostAdapter, floor) : null;
     const liveRawFingerprint = selected ? `sha256:${await sha256(selected.rawContent)}` : null;
     // Historical completion is based on the archived floor snapshot. Live edits/swipes do not invalidate that evidence.
@@ -2454,7 +2455,7 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
       }));
       if (stale) throw errorWith('QIANSHI_HISTORY_CANDIDATE_STALE', '提交期间实际引用的前楼事项语义已变化，本楼结果没有保存。');
     }
-    let revisionReplacements = [replacement], revisionReplacement = replacement;
+    let revisionReplacements = operation.bulkText ? requestedReplacements : [replacement], revisionReplacement = replacement;
     if (operation.qianshiRejudge) {
       revisionReplacements = await prepareQianshiRejudgeReplacements(current, operation, requestedReplacements);
       revisionReplacement = revisionReplacements[0];
@@ -2569,22 +2570,12 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
       const event = delta?.events.find(item => item.id === edit.eventId);
       if (!event || event.sourceFloorId !== edit.sourceFloorId) throw errorWith('QIANSHI_TEXT_EDIT_UNAVAILABLE', '原事件已不在这份存档中。');
       const prior = (delta.manualEventOverrides ?? []).find(item => item.eventId === event.id) ?? {};
-      const signature = qianshiTextEventSignature(event);
-      const changedFields = Object.keys(edit.fields);
-      for (const field of changedFields) {
+      for (const field of Object.keys(edit.fields)) {
         if (Object.hasOwn(prior, field) && JSON.stringify(event[field]) !== JSON.stringify(edit.baseline[field])) {
           throw errorWith('QIANSHI_TEXT_EDIT_BASELINE_CHANGED', '本次修改的人工字段已变化，请保留草稿并确认当前值。');
         }
-        event[field] = clone(edit.fields[field]);
       }
-      if (changedFields.length) delta.manualEventOverrides = [...(delta.manualEventOverrides ?? []).filter(item => item.eventId !== event.id),
-        { ...prior, eventId: event.id, ...clone(edit.fields) }];
-      // 同一正式目标的兼容旧候选沿人工字段更新，候选决策和已接收关系保持。
-      for (const candidate of delta.historyReview?.candidates ?? []) {
-        if (candidate.event.id === event.id && qianshiTextEventSignature(candidate.event) === signature) {
-          candidate.event = { ...candidate.event, ...clone(edit.fields) };
-        }
-      }
+      applyManualEventFields(delta, event, edit.fields);
       const manual = edit.manualAction;
       if (manual?.type === 'deleteEvent') delta.deletedEventIds = [...new Set([...(delta.deletedEventIds ?? []), event.id])];
       if (manual?.type === 'tracking' || manual?.type === 'matterStatus') {
@@ -2689,7 +2680,7 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
         }
       }
     }
-    if (operation.qianshiRejudge) {
+    if (operation.qianshiRejudge || operation.bulkText) {
       // All staged floor deltas are checked together against the original root before one checkpoint can publish them.
     } else if (operation.qianshiTextEdit?.manualAction?.type === 'deleteEvent') {
       // 单条删除只增加标记，不创建/改写关系；既有断链不能阻止用户移除误收录事件。
@@ -2766,7 +2757,7 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
     if (operation.qianshiTextEdit && qianshiRejected && !operation.qianshiTextEdit.manualAction) {
       throw errorWith('QIANSHI_TEXT_EDIT_RELATION_CONFLICT', '旧版待核对事件暂不能编辑，原记录保留。');
     }
-    if (!operation.qianshiRejudge) revisionReplacements = [revisionReplacement];
+    if (!operation.qianshiRejudge && !operation.bulkText) revisionReplacements = [revisionReplacement];
     for (const value of revisionReplacements) memoryByFloor.set(value.floorId, value);
     const floorMemories = current.floors.map(item => memoryByFloor.get(item.id)).filter(Boolean);
     const entitiesById = new Map(current.entities.map(entity => [entity.id, entity]));
@@ -2815,7 +2806,8 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
     const provenance = floorProvenance(current);
     for (const value of revisionReplacements) {
       const prior = provenance[value.floorId] ?? {};
-      provenance[value.floorId] = { ...(operation.qianshiRejudge ? prior : {}), ...provenanceEntry,
+      provenance[value.floorId] = { ...(operation.qianshiRejudge || operation.bulkText ? prior : {}), ...provenanceEntry,
+        ...operation.bulkText?.flags.get(value.floorId),
         ...Object.fromEntries(['timeEdited', 'locationsEdited', 'participantsEdited'].filter(key => prior[key] === true || provenanceEntry[key] === true).map(key => [key, true])),
         runId, memoryId: value.id, action };
     }
@@ -2837,6 +2829,7 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
     await persistRecords([...newEntities, ...revisionReplacements, ...(currentState ? [currentState] : []), ...newIndexes], operation.controller.signal, { targetStore: operationStore, capturedLibraryPlaceIds: operation.capturedLibraryPlaceIds });
     await persistRecords([run, checkpoint], operation.controller.signal, { concurrency: 1, targetStore: operationStore });
     if ((!operation.pinnedTarget && operation.epoch !== epoch) || operation.controller.signal.aborted) throw errorWith('V3_MEMORY_CANCELLED', '操作已取消。');
+    if (operation.bulkText) assertReplacementTarget(operation.bulkText, current);
     if(operation.qianshiCreate){
       if (current.root.chatId !== currentHostChatId()) throw errorWith('QIANSHI_TEXT_EDIT_TARGET_CHANGED', '当前聊天已变化，本次待办没有保存。');
     }
@@ -2845,7 +2838,7 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
     operation.rootCommitAttempted = true;
     try { committed = await operationStore.commitRoot(root, current.rootRevision, { signal: operation.controller.signal }); }
     catch (error) {
-      if (action !== 'qianshiHistory' && action !== 'qianshiTextEdit' && action !== 'qianshiRejudge' && !operation.extractionTarget) throw error;
+      if (action !== 'qianshiHistory' && action !== 'qianshiTextEdit' && action !== 'qianshiRejudge' && !operation.extractionTarget && !operation.bulkText) throw error;
       try {
         const cold = await operationStore.readReachable({ mode: 'runtime' });
         const coldMemories = currentMemoryMap(cold);
@@ -2854,11 +2847,13 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
           && cold.root?.sourceSnapshotFingerprint === current.root.sourceSnapshotFingerprint
           && cold.root.headCheckpointId === checkpointId && revisionReplacements.every(value => {
             const saved = coldMemories.get(value.floorId);
-            return saved?.id === value.id && JSON.stringify(saved.qianshiDelta) === JSON.stringify(value.qianshiDelta);
+            return saved?.id === value.id && JSON.stringify(saved.qianshiDelta) === JSON.stringify(value.qianshiDelta)
+              && (!operation.bulkText || JSON.stringify(saved.summary) === JSON.stringify(value.summary));
           });
         if (!confirmed) throw error;
         committed = { status: 'saved', revision: cold.rootRevision, reachable: cold };
       } catch {
+        if (operation.bulkText) throw errorWith('V3_MEMORY_COMMIT_AMBIGUOUS', '替换结果待核对，请先刷新再确认。');
         const code = action === 'qianshiTextEdit' ? 'QIANSHI_TEXT_EDIT_COMMIT_AMBIGUOUS'
           : action === 'qianshiRejudge' ? 'QIANSHI_REJUDGE_COMMIT_AMBIGUOUS'
           : operation.extractionTarget ? 'V3_MEMORY_COMMIT_AMBIGUOUS' : 'QIANSHI_HISTORY_COMMIT_AMBIGUOUS';
@@ -2868,6 +2863,7 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
     operation.rootCommitReturned = committed.status;
     operation.rootCommitSucceeded = committed.status === 'saved';
     operation.rootCommitConflict = committed.status === 'conflict';
+    if (committed.status === 'conflict' && operation.bulkText) throw replacementStale();
     if (committed.status === 'conflict' && attempt + 1 < MEMORY_REBASE_ATTEMPTS) {
       current = await latestCompatibleReachable(operation);
       continue;
@@ -2885,7 +2881,7 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
       throw errorWith('V3_MEMORY_COLD_READ_FAILED', '记忆已提交，但保存结果核对未通过。');
     }
     operation.committedReachable = committedReachable;
-    const targetVisible = !operation.pinnedTarget || (operation.targetIdentity
+    const targetVisible = operation.bulkText ? replacementTargetVisible(operation.bulkText) : !operation.pinnedTarget || (operation.targetIdentity
       ? sameTargetIdentity(captureTargetIdentity(), operation.targetIdentity) : reachable?.root?.chatId === committedReachable.root.chatId)
       && reachable?.root?.chatId === committedReachable.root.chatId;
     if (targetVisible) {
@@ -2898,12 +2894,17 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
     if (operation.qianshiTextEdit?.manualAction?.type === 'deleteEvent') {
       try { onQianshiEventDeleted(); } catch { /* 注入撤回不改变已提交事实。 */ }
     }
-    clearFloorFailure(revisionReplacement.floorId, committedReachable);
-    sessionCandidates.delete(revisionReplacement.floorId);
-    pendingResults.delete(revisionReplacement.floorId);
+    if (operation.bulkText && targetVisible) {
+      try { onHistoryReplaced(); } catch { /* 已保存的记录不依赖注入撤回。 */ }
+    }
+    if (!operation.bulkText || targetVisible) for (const changed of operation.bulkText ? revisionReplacements : [revisionReplacement]) {
+      clearFloorFailure(changed.floorId, committedReachable);
+      sessionCandidates.delete(changed.floorId);
+      pendingResults.delete(changed.floorId);
+    }
     if (targetVisible) {
       lastFailure = null;
-      await synchronizeMemoryView(committedReachable, operation.epoch, { skipSavedAnchors: Boolean(operation.pinnedTarget || operation.extractionTarget) });
+      await synchronizeMemoryView(committedReachable, operation.epoch, { skipSavedAnchors: Boolean(operation.bulkText || operation.pinnedTarget || operation.extractionTarget) });
     }
     if (operation.qianshiRejected) try {
       notifyUser?.({ kind: 'warning', text: `摘要已保存，但${operation.qianshiRejectReason}` });
@@ -3542,6 +3543,74 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
     });
   };
   const extractNext = () => runManualWork('extracting', manualWork => extractNextInternal(manualWork));
+  // 预览只向界面返回计数。不可变的修改集合留在本聊天内，确认一次即失效。
+  const replacementPlans = new WeakMap();
+  const replacementStale = () => errorWith('V3_MEMORY_REPLACEMENT_STALE', '聊天或记录已变化，请刷新后重新查找。');
+  const replacementTargetVisible = plan => enabled() && plan.epoch === epoch && currentHostChatId() === plan.source.root.chatId
+    && (!plan.identity || sameTargetIdentity(captureTargetIdentity(), plan.identity));
+  function assertReplacementTarget(plan, source) {
+    if (!plan || !replacementTargetVisible(plan) || !samePreparedRoot(plan.source,
+      { status: source?.status, revision: source?.rootRevision, data: source?.root })) throw replacementStale();
+  }
+  async function previewTextReplacement({ scope, find, replace } = {}) {
+    if (!enabled() || reachable?.status !== 'ready' || memorySnapshotStatus !== 'ready') throw replacementStale();
+    if (getActivityState().busy || mainGenerationActive()) throw errorWith('V3_MEMORY_BUSY', '请等待当前任务结束后再替换。');
+    const source = reachable, identity = captureTargetIdentity();
+    if (identity && identity.chatId !== source.root.chatId) throw replacementStale();
+    const plan = { scope, epoch, source, identity };
+    assertReplacementTarget(plan, source);
+    const time = scope === 'memories' ? await historyTimeRuntime?.readReplacementItems?.(source) : null;
+    assertReplacementTarget(plan, reachable);
+    const partition = migrationPartition(source);
+    const editable = new Set(source.floors.filter(floor => floor.narrativeGeneration === source.root.narrativeGeneration
+      && !partition.isFrozenFloor(floor.id) && !isMemoryExcludedFloor(floor, null, source.checkpoint)).map(floor => floor.id));
+    const visibleEvents = scope === 'qianshi' ? new Map(qianshiSnapshot().events.map(event => [event.id, event])) : null;
+    const { changes, flags, timeEdits, ...preview } = planHistoryReplacement({ source, scope, find, replace, effectiveSummary,
+      isEditableFloor: id => editable.has(id), visibleEvents, lookupEvent: id => qianshiEventLookup(id, source), recentItems: time?.items });
+    if (preview.status !== 'ready') return preview;
+    preview.recent = timeEdits.length;
+    replacementPlans.set(preview, { ...plan, changes, flags, time, timeEdits });
+    return Object.freeze(preview);
+  }
+  async function applyTextReplacement(preview) {
+    const plan = replacementPlans.get(preview);
+    replacementPlans.delete(preview);
+    assertReplacementTarget(plan, reachable);
+    if (getActivityState().busy || mainGenerationActive()) throw errorWith('V3_MEMORY_BUSY', '请等待当前任务结束后再替换。');
+    return runManualWork('revising', async manual => {
+      assertReplacementTarget(plan, reachable);
+      const targetStore = storeForTargetIdentity(plan.identity);
+      const controller = new AbortController();
+      manual.controller = controller;
+      try {
+        const operation = { bulkText: plan, epoch: plan.epoch, store: targetStore, controller, startedAt: nowIso(now),
+          runId: newUuid(), floorIds: [...new Set(plan.changes.flatMap(memorySourceFloorIds))], floorId: plan.changes[0]?.floorId, phase: 'committing' };
+        manual.floorIds = operation.floorIds;
+        if (plan.timeEdits.length) {
+          const time = await historyTimeRuntime.readReplacementItems(plan.source);
+          if (!time || time.epoch !== plan.time.epoch || time.revision !== plan.time.revision) throw replacementStale();
+        }
+        if (plan.changes.length) {
+          const replacements = await Promise.all(plan.changes.map(async value => validateFloorMemory({ ...value,
+            id: await deterministicUuid(['v3-text-replacement', operation.runId, value.id]),
+            createdAt: operation.startedAt, updatedAt: operation.startedAt, supersedes: value.id }, { expectedChatId: plan.source.root.chatId })));
+          await commitRevision(operation, { oldReachable: plan.source, replacement: replacements[0], replacements,
+            provenanceEntry: {}, action: plan.scope === 'memories' ? 'edit' : 'qianshiTextEdit' });
+        } else assertReplacementTarget(plan, await latestReachableForCommit(operation, plan.source));
+        if (plan.timeEdits.length) {
+          try {
+            if (!replacementTargetVisible(plan)) throw replacementStale();
+            await historyTimeRuntime.replaceItems(plan.timeEdits, plan.time);
+          } catch (error) {
+            if (!plan.changes.length) throw error;
+            return { status: 'partial', message: `已保存 ${preview.memories} 条千结记忆，近期事项的保存结果待核对，请刷新后重新查找。` };
+          }
+        }
+        return { ...preview, status: 'saved' };
+      } finally { if (plan.identity) releaseIdentityStore(targetStore); }
+    });
+  }
+
   const editSummary = (floorId, userText, revisionNote = '') => runManualWork('revising', () => reviseInternal(floorId, 'edit', { userText, revisionNote }));
   const editMemory = (floorId, metadata) => runManualWork('revising', () => reviseInternal(floorId, 'editMetadata', { metadata }));
   const restoreAi = floorId => runManualWork('revising', () => reviseInternal(floorId, 'restoreAi'));
@@ -6628,8 +6697,11 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
   }
 
   return Object.freeze({ subscribeActivity: activity.subscribeActivity, bind, start, setEnabled, refreshAutomation, startHistoricalRebuild, resetLiveMigrationMemoriesForRebuild, pauseHistoricalRebuild, retryAutomation, rebuildCse, resumeCseRebuild, pauseCseRebuild, invalidate, refreshStatus, prepareCurrent, confirmLatest, confirmConsecutiveAssistants, confirmExcludedFloor, setMemoryExcluded, extractNext, captureExtractionTarget, extractFloor, analyzeNextState, retryStateAnalysis, correctSubjectState, editSummary, editMemory, restoreAi, markError, copySafeDiagnostic, copyFullDiagnostic, shouldBlockMainGeneration, allowsRealtimeTailFromEmpty, setIdentityProjection, captureBusinessIdentity: captureTargetIdentity,
+    previewTextReplacement, applyTextReplacement,
     getCurrentSubjectStates: entityIds => cseRuntime.getCurrentSubjectStates(entityIds),
     getQianchuangSnapshot, getPlaceEditContext, savePlace, attachPlaceChildren, createPlace, organizePlaces, deletePlace: (entityId, context) => savePlace(entityId, {}, context, { remove: true }),
+    // 后台向量补齐可复用同一已提交图的楼层对位。手动重建和提交前核验始终重读宿主。
+    getVectorCoverage: source => source === reachable && memorySyncStatus === 'idle' && memorySnapshotStatus === 'ready' ? coverage : null,
     getQianshiSnapshot: () => structuredClone(qianshiSnapshot()), getQianshiStatus: qianshiStatus,
     getQianshiSnapshotVersion: qianshiSnapshotVersion, getQianshiEditPeople, canEditQianshiEventText, createQianshiTodo, editQianshiEventText, deleteQianshiEvent,
     // Deletion identities need the current Core only, without people/place directory preparation.

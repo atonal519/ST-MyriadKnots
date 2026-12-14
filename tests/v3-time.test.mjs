@@ -18,13 +18,13 @@ function reachable(date = '2026-05-10', extra = false) {
   return { status: 'ready', rootRevision: 1, root: { chatId: CHAT, narrativeGeneration: GEN, headCheckpointId: 'head' }, checkpoint: { id: 'head' }, cseUnavailable: true, floors, floorMemories: memories,
     entities: [{ id: PERSON, entityType: 'person', displayName: '甲', aliases: [], recordStatus: 'active', status: 'established' }] };
 }
-test('普通年月日跨月跨年计算，无年日期不猜跨年或未知闰年', () => {
+test('普通年月日按固定月表计算，无年日期保留跨年不确定性', () => {
   const anchor = projectTime('2026年5月10日');
   assert.equal(projectTime('昨天', anchor).date, '2026-05-09');
   assert.equal(timeDistance(projectTime('昨天', anchor), anchor), 1);
   assert.equal(projectTime('2026-02-30').date, null);
   assert.equal(timeDistance(projectTime('2026-05-31'), projectTime('2026-06-01')), 1);
-  assert.equal(timeDistance(projectTime('2024-02-28'), projectTime('2024-03-01')), 2);
+  assert.equal(timeDistance(projectTime('2024-02-28'), projectTime('2024-03-01')), 1);
   assert.equal(timeDistance(projectTime('2026-12-31'), projectTime('2027-01-01')), 1);
   const yearless = projectTime('5月10日');
   assert.equal(yearless.year, null);
@@ -35,11 +35,13 @@ test('普通年月日跨月跨年计算，无年日期不猜跨年或未知闰�
   assert.equal(timeDistance(projectTime('10月31日 23:15'), projectTime('11月1日 08:15')), 1);
   assert.equal(timeDistance(projectTime('11月1日 08:15'), projectTime('10月31日 23:15')), -1);
   assert.equal(timeHours(projectTime('10月31日 23:15'), projectTime('11月1日 08:15')), 9);
-  assert.equal(timeDistance(projectTime('2月28日'), projectTime('3月1日')), null, '无年份跨二月末不能猜闰年');
-  assert.equal(timeDistance(projectTime('3月1日'), projectTime('2月28日')), null, '反向比较也不能猜闰年');
+  assert.equal(timeDistance(projectTime('2月28日'), projectTime('3月1日')), 1);
+  assert.equal(timeDistance(projectTime('3月1日'), projectTime('2月28日')), -1);
   assert.equal(timeDistance(projectTime('12月31日'), projectTime('1月1日')), null, '无年份不能把年末到年初猜成跨年');
   assert.equal(projectTime('次日', yearless).monthDay, 11);
-  assert.equal(projectTime('次日', projectTime('2月28日')).date, null);
+  const next = projectTime('次日', projectTime('2月28日'));
+  assert.equal(next.month, 3);
+  assert.equal(next.monthDay, 1);
   assert.equal(projectTime('木叶历七年霜月').date, null);
   assert.equal(projectTime('昨天').date, null);
 });

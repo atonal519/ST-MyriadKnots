@@ -2,12 +2,12 @@ import { sha256 } from '../identity.js';
 import { memorySourceFloorIds } from './memory-schema.js';
 
 // 原文向量资格独立于摘要来源；summarySources 只供旧回执核验历史摘要见证。
-export async function projectVectorSources(memories, floors, { includeSummaries = true } = {}) {
+export async function projectVectorSources(memories, floors, { includeSummaries = true, currentCandidates = null } = {}) {
   const floorById = new Map(floors.map(floor => [floor.id, floor]));
   const sources = [], summarySources = [];
   for (const memory of memories) {
     const anchor = floorById.get(memory.floorId);
-    if (!anchor) continue;
+    if (!anchor || currentCandidates?.get(anchor.id)?.memoryExcluded) continue;
     if (includeSummaries && memory.summary?.effectiveSource === 'user') {
       const userText = String(memory.summary.userText ?? '').replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 4000);
       const canonicalContent = summaryCandidateText(userText);
@@ -20,6 +20,17 @@ export async function projectVectorSources(memories, floors, { includeSummaries 
     const sourceFloorIds = memorySourceFloorIds(memory);
     for (const floorId of sourceFloorIds) {
       const floor = floorById.get(floorId);
+      // 只使用宿主已唯一对位的当前候选。迁移的冻结楼仍沿用归档，聚合记忆逐个成员取正文。
+      const candidate = currentCandidates?.get(floorId);
+      if (currentCandidates && (!floor || !candidate || candidate.memoryExcluded)) continue;
+      if (candidate && !candidate.archiveCandidate) {
+        if (candidate.canonicalContent?.trim()) sources.push(Object.freeze({
+          floorId, assistantSeq: floor.assistantSeq, floorMemoryId: memory.id,
+          memoryFloorId: anchor.id, memoryAssistantSeq: anchor.assistantSeq,
+          canonicalContent: candidate.canonicalContent, fingerprint: candidate.canonicalFingerprint,
+        }));
+        continue;
+      }
       const snapshot = memory.sourceFloorSnapshots?.find(value => value.floorId === floorId);
       const singleFloor = sourceFloorIds.length === 1 && floorId === memory.floorId;
       // 旧单楼可用同楼已保存原文补缺；聚合楼仍只信各成员的专用快照。
