@@ -2,7 +2,7 @@
 
 0.8.0以前的记录见[早期版本记录](docs/history/versions-before-0.8.0.md)。当前使用与安装见[README](README.md)。
 
-## 1.3.10-tt-studio.8 (2026-12-19)
+## 1.3.10-tt-studio.8（2026-12-19）
 
 - **修复大记忆包导出**：Windows 浏览器保存窗口不再因 `.qqj-memory` 后缀报错。导出仍逐块写入，文件名和导入格式不变。
 
