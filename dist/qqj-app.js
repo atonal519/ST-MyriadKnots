@@ -22146,7 +22146,7 @@ function _v({ fetchImpl: e, headers: t = () => ({}), retryWait: n = pv, timeoutM
 	};
 }
 //#endregion
-//#region node_modules/graphology/dist/graphology.mjs
+//#region ../qqj-vector-rebuild/node_modules/graphology/dist/graphology.mjs
 var vv = (/* @__PURE__ */ k(((e, t) => {
 	var n = typeof Reflect == "object" ? Reflect : null, r = n && typeof n.apply == "function" ? n.apply : function(e, t, n) {
 		return Function.prototype.apply.call(e, t, n);
@@ -25794,7 +25794,7 @@ function db(e) {
 }
 db(ab), db(ob), db(sb), db(cb), db(lb), db(ub), ab.Graph = ab, ab.DirectedGraph = ob, ab.UndirectedGraph = sb, ab.MultiGraph = cb, ab.MultiDirectedGraph = lb, ab.MultiUndirectedGraph = ub, ab.InvalidArgumentsGraphError = jv, ab.NotFoundGraphError = Mv, ab.UsageGraphError = Nv;
 //#endregion
-//#region node_modules/graphology-utils/is-graph.js
+//#region ../qqj-vector-rebuild/node_modules/graphology-utils/is-graph.js
 var fb = /* @__PURE__ */ k(((e, t) => {
 	/**
 	* Graphology isGraph
@@ -49477,10 +49477,7 @@ async function MN(e = globalThis, t) {
 	if (typeof e.showSaveFilePicker == "function") {
 		let t = jN(await (await e.showSaveFilePicker({
 			suggestedName: "千千结记忆.qqj-memory",
-			types: [{
-				description: "千千结记忆包",
-				accept: { "application/octet-stream": [".qqj-memory"] }
-			}]
+			excludeAcceptAllOption: !1
 		})).createWritable()), n = !1;
 		return {
 			mode: "bundle",

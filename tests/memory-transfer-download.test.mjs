@@ -12,6 +12,9 @@ test('保存选择器在点击调用时立即打开，逐块写入并close后确
   const window = { showSaveFilePicker(options) { calls.push(['picker', options]); return picker.promise; },
     Blob() { assert.fail('保存器不得拼接整包Blob'); } };
   const preparing = prepareMemoryBundleDownload(window, () => assert.fail('FSA不应调用宿主download'));
+  assert.match(calls[0][1].suggestedName, /\.qqj-memory$/);
+  assert.equal(calls[0][1].types, undefined);
+  assert.notEqual(calls[0][1].excludeAcceptAllOption, true);
   assert.equal(calls[0][0], 'picker', '不能先等待导出工作，以免丢失用户激活');
   picker.resolve({ async createWritable() { return stream; } });
   const target = await preparing;
