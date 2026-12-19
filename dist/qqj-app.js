@@ -15672,7 +15672,7 @@ async function mp({ store: e, targetIdentity: t, cachedReachable: n = null, getR
 }
 //#endregion
 //#region manifest.json
-var hp = "1.3.10-tt-studio.7", gp = "VERSION-NOTES.md", _p = /* @__PURE__ */ new Set([
+var hp = "1.3.10-tt-studio.8", gp = "VERSION-NOTES.md", _p = /* @__PURE__ */ new Set([
 	"bodyVersion",
 	"replySelection",
 	"timeEvidence",
