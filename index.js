@@ -55,7 +55,7 @@ import { createChatBranchInitializer } from './src/v3/chat-branch-inheritance.js
 import { copyLatestPeople } from './src/v3/chat-branch-inheritance.js';
 import { createChatMemoryMigration } from './src/chat-memory-migration.js';
 import { installPublicMemoryBridge } from './src/v3/public-memory-bridge.js';
-import { readStudioRewriteBlocker } from './src/v3/studio-rewrite-blocker.js';
+import { createTuiqiaoActivity, readStudioRewriteBlocker } from './src/v3/studio-rewrite-blocker.js';
 import { timeStudioKnotsStep } from './src/v3/studio-message.js';
 import { scanWorldInfo, createWorldInfoSourceCandidates } from './src/world-info-scanner.js';
 import { installPublicQianshiBridge } from './src/v3/public-qianshi-bridge.js';
@@ -549,6 +549,7 @@ const chatMemoryManagement = createChatMemoryManagement({
   isMainGenerationActive: isMemoryWorkBlocked,
 });
 const trashGcProgressStore = createTauriTrashGcProgressStore();
+const tuiqiaoActivity = createTuiqiaoActivity(() => hostAdapter.snapshot());
 const studioRewriteActivity = {
   subscribeActivity(listener) {
     const event = 'auto-rewrite-studio:rewrite-activity';
@@ -561,7 +562,7 @@ const storageManagement = createStorageManagement({
   isTrashGcForegroundBusy: () => Boolean(trashGcProgressStore && (session.getActivityState().busy
     || foundationRuntime.hasStudioBlockingActivity() || v3MemoryRuntime.hasForegroundStorageActivity())),
   isStudioRewriteBusy: () => Boolean(globalThis.__TAURITAVERN__ &&
-    globalThis[Symbol.for('st.auto-rewrite-studio.runtime')]?.hasRewriteWork?.(contextProvider().chat)),
+    (globalThis[Symbol.for('st.auto-rewrite-studio.runtime')]?.hasRewriteWork?.(contextProvider().chat) || tuiqiaoActivity.probe())),
   client: backendClient,
   store: foundationStore,
   session,
@@ -570,7 +571,7 @@ const storageManagement = createStorageManagement({
   memoryRuntime: v3MemoryRuntime,
   foundationRuntime,
   vectorRuntime: vectorIndex,
-  activitySources: [session, vectorIndex, foundationRuntime, v3RecallRuntime, peopleWorkspaceRuntime, timeRuntime, chatMemoryManagement, studioRewriteActivity],
+  activitySources: [session, vectorIndex, foundationRuntime, v3RecallRuntime, peopleWorkspaceRuntime, timeRuntime, chatMemoryManagement, studioRewriteActivity, tuiqiaoActivity],
   isEnabled: () => settings.isEnabled(),
   isBusy: () => {
     const memory = v3MemoryRuntime.getActivityState(), management = chatMemoryManagement.getState();
@@ -624,8 +625,13 @@ const publicMemoryBridgeMount = installPublicMemoryBridge({
     currentHost: hostAdapter.snapshot(),
     memoryRuntime: v3MemoryRuntime,
     compactClient,
-    otherActivity: () => studioActivitySources.find(([, source]) => source.hasStudioBlockingActivity?.()
-      ?? source.getActivityState?.().busy === true)?.[0],
+    otherActivity: () => {
+      tuiqiaoActivity.probe(target);
+      return studioActivitySources.find(([, source]) => {
+        if ((source === vectorIndex || source === vectorApi) && vectorIndex.isIncrementalOnly?.() === true) return false;
+        return source.hasStudioBlockingActivity?.() ?? source.getActivityState?.().busy === true;
+      })?.[0];
+    },
   }),
   isEnabled: settings.isEnabled,
   sanitizerOptions,

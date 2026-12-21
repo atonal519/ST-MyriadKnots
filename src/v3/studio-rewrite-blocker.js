@@ -1,5 +1,40 @@
 import { recordStudioKnotsTiming } from './studio-message.js';
 
+// Only the optional TT maintenance scheduler consumes this signal. The job
+// ticket grants no write permission and its completion carries no chat data.
+export function createTuiqiaoActivity(snapshot, root = globalThis) {
+  const listeners = new Set();
+  let active = null;
+  const notify = () => { for (const listener of listeners) { try { listener(); } catch { /* optional observer */ } } };
+  function probe(target) {
+    try {
+      if (!root.__TAURITAVERN__) return false;
+      const api = root[Symbol.for('st.tuiqiao.job-state.v1')];
+      if (api?.apiVersion !== 1 || typeof api.probe !== 'function') return false;
+      const { chatId, chat } = snapshot();
+      if (!chatId || !Array.isArray(chat)) return false;
+      const messageIndex = target ? target.messageId : active?.index ?? chat.length - 1;
+      const row = chat[messageIndex];
+      if (!row || (target && (chat !== target.chat || row !== target.message))) return false;
+      const ticket = api.probe({ chatId, messageIndex, swipeId: row.swipe_id ?? 0 });
+      if (!ticket || typeof ticket.done?.then !== 'function') return false;
+      if (active?.ticket !== ticket) {
+        const job = { ticket, index: messageIndex, announced: false };
+        const finish = () => { if (active === job) { active = null; notify(); } };
+        active = job;
+        Promise.resolve(ticket.done).then(finish, finish);
+      }
+      if (target && (!active.announced || active.index !== messageIndex)) {
+        active.index = messageIndex;
+        active.announced = true;
+        notify();
+      }
+      return true;
+    } catch { return false; }
+  }
+  return { probe, subscribeActivity(listener) { listeners.add(listener); return () => listeners.delete(listener); } };
+}
+
 export function studioInputBoundary(floors) {
   let through = -1;
   for (const [index, floor] of floors.entries()) {

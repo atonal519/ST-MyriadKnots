@@ -6,6 +6,8 @@ import { classifyStorageRecords, createStorageManagement, createTauriTrashGcProg
 import { createFoundationStore } from '../src/v3/foundation-store.js';
 import { buildFoundationIndexes } from '../src/v3/foundation-runtime.js';
 import { createSettingsStore } from '../src/settings.js';
+import { createTuiqiaoActivity, readStudioRewriteBlocker } from '../src/v3/studio-rewrite-blocker.js';
+import { createPublicMemoryBridge } from '../src/v3/public-memory-bridge.js';
 import { createV3MemoryRuntime } from '../src/v3/memory-runtime.js';
 import { scanAssistantCandidates } from '../src/v3/foundation-domain.js';
 
@@ -90,7 +92,7 @@ function fixture({ oldCount = 3, busy = false, rootChanged = false, rootChatId =
   cacheRootChanged = false, scanFailure = null, stableCount = 10, autoEnabled = false, vectorRuntime = null,
   trashGcSupport = undefined, pluginEnabled = true, trashGcCompletedAt = '', trashGcPages = null, streamRecords = false,
   extraRecords = [], reachableOverride = null, rootHeadCheckpointId = null, settingsStore = null, memoryRuntimeOverride = null,
-  trashGcProgressStore = null, foregroundBusy = false, studioRewriteBusy = false } = {}) {
+  trashGcProgressStore = null, foregroundBusy = false, studioRewriteBusy = false, tuiqiao = null } = {}) {
   let items = [...recordsWithOld(oldCount), ...extraRecords], memoryState = { chatId: CHAT, stableCount, memorySnapshotStatus: 'ready', memorySyncStatus: 'idle' }, isBusy = busy;
   const removes = [], ordinaryRemoves = [], listeners = new Set(), sessionCalls = [];
   const trashGcRequests = [], foregroundListeners = new Set();
@@ -185,9 +187,9 @@ function fixture({ oldCount = 3, busy = false, rootChanged = false, rootChatId =
     hostAdapter,
     isBusy: () => isBusy,
     isEnabled: () => enabled,
-    activitySources: [foregroundActivity],
+    activitySources: [foregroundActivity, ...(tuiqiao ? [tuiqiao] : [])],
     isTrashGcForegroundBusy: () => foreground,
-    isStudioRewriteBusy: () => studioRewriteBusy,
+    isStudioRewriteBusy: () => studioRewriteBusy || tuiqiao?.probe(),
     trashGcProgressStore,
     logger: { warn() {} },
   });
@@ -233,6 +235,55 @@ test('Studio 排队时推迟自动清理；重写结束后仍先等千千结前�
   f.setForegroundBusy(false);
   assert.equal(await settled, true);
   assert.equal(f.manager.getState().lastResult?.deletedCount, 100);
+});
+
+for (const linked of [false, true]) test('记忆完成后自动扫描转清理，推敲让行接入=' + linked, async t => {
+  const scan = Promise.withResolvers(), lock = Promise.withResolvers(), job = Promise.withResolvers();
+  const chat = [{ is_user: false, swipe_id: 2 }], host = { chatId: HOST, chat };
+  const target = { chat, messageId: 0, message: chat[0] };
+  let ticket, signal, locked = false;
+  const root = { __TAURITAVERN__: {}, [Symbol.for('st.tuiqiao.job-state.v1')]: {
+    apiVersion: 1, probe: q => q.chatId === HOST && q.messageIndex === 0 && q.swipeId === 2 ? ticket : null,
+  } };
+  const tuiqiao = linked ? createTuiqiaoActivity(() => host, root) : null;
+  const f = fixture({ autoEnabled: true, oldCount: 100, stableCount: 199, tuiqiao });
+  t.after(() => { job.resolve(); scan.resolve(); lock.resolve(); f.manager.dispose(); });
+  const read = f.store.readReachable, get = f.client.get;
+  f.store.readReachable = async options => { signal = options.signal; await scan.promise; return read(options); };
+  f.client.get = async (...args) => { locked = true; await lock.promise; return get(...args); };
+  const bridge = createPublicMemoryBridge({ session: f.session, store: f.store, hostAdapter: f.hostAdapter,
+    studioRewriteBlocker: input => readStudioRewriteBlocker(input, {
+      currentHost: host, memoryRuntime: { getStudioRewriteWaits: () => [] },
+      compactClient: { hasStudioBlockingActivity: () => false },
+      otherActivity: () => { tuiqiao?.probe(input); return f.manager.hasStudioBlockingActivity(); },
+    }) });
+  await waitForState(() => signal);
+  assert.ok(signal);
+  assert.equal(bridge.getStatus().status, 'ready');
+  assert.match(bridge.getStudioRewriteBlocker(target), /写入记忆/);
+  ticket = { roundId: 1, done: job.promise };
+  if (linked) {
+    assert.equal(tuiqiao.probe({ ...target, message: {} }), false);
+    assert.equal(tuiqiao.probe(), true);
+    assert.equal(signal.aborted, false);
+    assert.equal(bridge.getStudioRewriteBlocker(target), '');
+    assert.equal(signal.aborted, true);
+    scan.resolve();
+    await tick();
+    assert.equal(locked, false);
+    assert.equal(bridge.getStatus().status, 'ready');
+    assert.deepEqual(f.sessionCalls, []);
+    ticket = null;
+    job.resolve('saved');
+  } else scan.resolve();
+  await waitForState(() => locked);
+  assert.ok(locked);
+  assert.equal(bridge.getStatus().status, 'not-ready');
+  assert.equal(f.removes.length, 0);
+  lock.resolve();
+  await waitForState(() => f.manager.getState().lastResult);
+  assert.equal(bridge.getStatus().status, 'ready');
+  assert.equal(f.removes.length, 100);
 });
 
 test('Studio 入队中止在途自动扫描，重写结束后从有效快照重新检查', async t => {

@@ -1017,6 +1017,9 @@ export function createVectorIndex({ client, api, configProvider, sourceProvider,
   }
   return Object.freeze({
     getCurrentChatId: () => identityProvider?.()?.chatId ?? null,
+    // Incremental builds use committed memory, never the current host body.
+    // A concurrent query or a manual build still owns its normal protection.
+    isIncrementalOnly: () => Boolean(updating && !active && !queryOperation),
     getActivityState: () => ({ busy: Boolean(active || updating || loading || queryOperation), phase: queryOperation ? 'selecting' : active || updating ? 'building' : loading ? 'loading' : null }),
     build, rebuild: () => build({ rebuild: true }), updateIncrementally, query, readIndexStatus, getState: () => ({ ...state, active: Boolean(active || updating && state.status === 'building'), updating: Boolean(updating), background: Boolean(updating && state.status === 'building'), query: querySnapshot }), subscribe(fn) { subscribers.add(fn); return () => subscribers.delete(fn); },
     cancelIncrementally,
