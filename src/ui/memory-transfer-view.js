@@ -58,7 +58,7 @@ export function createMemoryTransferView({ runtime, documentRef = globalThis.doc
         auxiliary: ['正在核验时间、人物与向量记录', '条'], conversation: ['正在核对聊天正文', '条'],
         avatars: ['正在读取人物头像', '张'], verify: ['正在复核存储记录', '条'],
       };
-      session.iterator = runtime.exportVolumes({ onProgress: ({ phase, completed, total }) => {
+      session.iterator = runtime.exportVolumes({ uiProgress: true, onProgress: ({ phase, completed, total }) => {
         if (!current()) return;
         exportStatus.textContent = phase === 'manifest' ? '正在生成分卷清单…'
           : `${phases[phase][0]}：${completed}${total == null ? '' : ` / ${total}`} ${phases[phase][1]}…`;

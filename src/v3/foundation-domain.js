@@ -1,3 +1,4 @@
+import { isSoloChat } from '../solo-target.js';
 import { sha256 } from '../identity.js';
 import { sanitizeMemoryContent } from '../memory-content-sanitizer.js';
 import { inspectMessageFloorAnchor } from './message-floor-anchor.js';
@@ -139,6 +140,7 @@ export async function scanAssistantCandidates(chat, {
 } = {}) {
   const source = Array.isArray(chat) ? chat : [];
   const candidates = [];
+  const solo = isSoloChat(chatId);
   const sanitizerHash = await sanitizerFingerprint(sanitizerOptions);
   let assistantSeq = 0;
   let lastYieldAt = globalThis.performance?.now?.() ?? Date.now();
@@ -162,9 +164,10 @@ export async function scanAssistantCandidates(chat, {
     if (!canonicalContent && (!chatId || messageAnchor.status === 'none')
       && !((includeExcludedEmpty || excludedEmptyMessageIndexes?.has(messageIndex)) && memoryExcluded)) continue;
     assistantSeq += 1;
+    const rawDigest = issueRawFingerprint ?? prefixedHash(selected.rawContent);
     const [rawFingerprint, canonicalFingerprint] = await Promise.all([
-      issueRawFingerprint ?? prefixedHash(selected.rawContent),
-      prefixedHash(canonicalContent),
+      rawDigest,
+      solo && selected.rawContent === canonicalContent ? rawDigest : prefixedHash(canonicalContent),
     ]);
     const anchor = selectUserStabilityAnchor(source, messageIndex + 1);
     const stabilityProof = anchor && canUseNextUserAnchor(source, messageIndex, selected.rawContent, memoryExcluded) ? Object.freeze({

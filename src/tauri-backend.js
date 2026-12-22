@@ -1,4 +1,5 @@
 import { isUuid, sha256 } from './identity.js';
+import { selectedCollection } from './solo-target.js';
 import { API_BASE, NAMESPACE } from './constants.js';
 import { fitsPage, pagedStore, DATA as STORAGE_NAMESPACE, EXPIRY as EXPIRY_NAMESPACE } from './tt-pages.js';
 import { createTtMaintenance, packableChatSlot } from './tt-maintenance.js';
@@ -149,11 +150,13 @@ export function createTauriBackendFetch({ globalRef = globalThis, writePages = t
     }
     return slot;
   };
-  const read = async (store, table, key, namespace, collection, recordId) => {
+  const read = async (store, table, key, namespace, collection, recordId, readWindow) => {
     // A root is always a standalone publication marker. Never read an
     // unrelated page or enumerate a directory to check its revision.
     const source = recordId === 'v3-root' && store.direct ? store.direct : store;
-    const result = await source.tryGetJson(options(table, key));
+    const result = readWindow && source === store
+      ? await source.tryGetJson(options(table, key), readWindow)
+      : await source.tryGetJson(options(table, key));
     if (result?.found === false) return null;
     if (result?.found !== true) throw error(500, 'Invalid storage response');
     return unpack(result.value, namespace, collection, recordId);
@@ -316,18 +319,23 @@ export function createTauriBackendFetch({ globalRef = globalThis, writePages = t
       if (!Array.isArray(body?.recordIds) || body.recordIds.length < 1 || body.recordIds.length > 64) throw error(400, 'Invalid recordIds');
       const ids = body.recordIds.map(segment), collection = segment(parts[2]);
       const table = await tableFor(namespace, collection), results = new Array(ids.length);
+      const fast = namespace === NAMESPACE && selectedCollection(collection);
+      const order = ids.map((_, i) => i);
+      const hashes = fast ? await Promise.all(ids.map(keyFor)) : null;
+      if (fast) order.sort((a, b) => compareText(hashes[a], hashes[b]));
       for (let start = 0; start < ids.length; start += 8) {
         abort(signal);
         // Let queued roots/writes run between groups, never during native reads.
         await locked(globalRef, lockName, async () => {
           abort(signal);
-          const workers = await Promise.allSettled(ids.slice(start, start + 8).map(async (recordId, offset) => {
+          const readWindow = fast ? new Map() : null;
+          const workers = await Promise.allSettled(order.slice(start, start + 8).map(async index => {
             abort(signal);
-            const index = start + offset;
+            const recordId = ids[index];
             try {
-              const key = await keyFor(recordId);
+              const key = hashes?.[index] ?? await keyFor(recordId);
               abort(signal);
-              const slot = await read(store, table, key, namespace, collection, recordId);
+              const slot = await read(store, table, key, namespace, collection, recordId, readWindow);
               abort(signal);
               results[index] = slot?.current ? { recordId, status: 200, envelope: slot.current }
                 : { recordId, status: 404, error: 'not_found', message: 'Record not found' };

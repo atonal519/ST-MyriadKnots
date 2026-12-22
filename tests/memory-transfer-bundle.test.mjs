@@ -29,6 +29,25 @@ function diskFile(blob) {
 }
 const footer = size => new Blob([`QQJ-MEMORY-BNDL1${size.toString(16).padStart(16, '0')}`]);
 
+test('单聊天预览复用相邻分块，乱序读取保持编号，复核使用原文件', async () => {
+  const writer = sink();
+  const records = Array.from({ length: 512 }, (_, id) => ({ kind: 'record', id: String(id), data: { id, text: '千'.repeat(256) } }));
+  await writeMemoryBundle(createMemoryVolumes([entries('')[0], ...records], options), writer);
+  const file = diskFile(writer.blob());
+  const archive = await openMemoryBundle(file, { windowed: true });
+  const start = file.slices.length;
+  for (const entry of records) assert.deepEqual(await archive.readRecord(entry.id), entry.data);
+  assert.ok(file.slices.length - start < 10);
+  const ids = ['510', '2', '256', '0', '18', '300', '3'];
+  const rows = [];
+  for await (const row of archive.readRecords(ids)) rows.push(row.id);
+  assert.deepEqual(rows, ids.map(Number));
+  archive.releaseBlocks();
+  await archive.verify();
+  file.slice = diskFile(new Blob(['!', writer.blob().slice(1)])).slice;
+  await assert.rejects(archive.verify(), /记忆卷已变化/);
+});
+
 test('单文件跨卷UTF8往返，仅读取footer、清单和当前卷，保留来源回调及随机读取', async () => {
   const text = '中文🙂𠮷\n"\\'.repeat(137), progress = [], writer = sink();
   const metadata = await writeMemoryBundle(createMemoryVolumes(entries(text), { ...options, partBytes: 113 }), writer, { onProgress: value => progress.push(value) });

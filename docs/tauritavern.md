@@ -1,5 +1,11 @@
 # TauriTavern native storage adapter
 
+## Windows TT 单聊天加速（studio.14）
+
+只在检测到 TT 扩展存储、Windows 平台且本机选中了相应聊天 UUID 时启用。选择沿用网页存储键 `qqj.local.single-chat.v1`。关闭或切换目标后，后续操作按新选择执行。选择不会写入聊天、记忆表或扩展设置。
+
+批读按物理键排列，在同一张表、同一组至多 8 个请求持锁期间复用合并页，按原请求顺序返回。导出使用原生批量枚举，保留末次修订核对。预览按需暂存最多 64 个 256 KiB 文件块，预览完成后释放，导入前重新从原文件核验。仅在所选表整理时并发预读至多 4 个散文件。合并后仍读回核验，删除散文件前逐一重新核对。自动去重与永久删除不使用加速路径。
+
 TauriTavern 2.2.0 exposes `extension.store` but does not run the ST-BaiNiaoData Node server plugin. This adapter implements the BaiNiao record transport on that native store. Ordinary SillyTavern/Luker and explicitly injected transports retain their HTTP behavior; global fetch and model requests are not replaced.
 
 The API contract was checked against [TauriTavern v2.2.0 extension.store](https://github.com/Darkatse/TauriTavern/blob/v2.2.0/docs/API/Extension.md) and the compatible [v2.4.0 API](https://github.com/Darkatse/TauriTavern/blob/v2.4.0/docs/API/Extension.md). The Windows 2.4.0 JSON bridge was also checked against its [implementation](https://github.com/Darkatse/TauriTavern/blob/v2.4.0/src/tauri/main/api/extension-store.js): it transfers bytes in chunks but still serializes each complete JSON value. The manifest includes the original author's name because the TT installer requires an author field.

@@ -2,7 +2,13 @@
 
 `ST-MyriadKnots` 是 SillyTavern 的长期记忆扩展，界面中文名为“千千结”。项目仓库：[github.com/atonal519/ST-MyriadKnots](https://github.com/atonal519/ST-MyriadKnots)。
 
-当前 TT 联用测试版为 **1.3.10-tt-studio.13**，基于原作者 1.3.10（16fc7b4），已合入[上游许可证](LICENSE)。[最近两版说明](VERSION-NOTES.md) · [更新记录](CHANGELOG.md)。
+当前 TT 联用测试版为 **1.3.10-tt-studio.14**，基于原作者 1.3.10（16fc7b4），已合入[上游许可证](LICENSE)。[最近两版说明](VERSION-NOTES.md) · [更新记录](CHANGELOG.md)。
+
+### Windows TT 单聊天加速
+
+仅需一个安装包。默认关闭，已在本机试用版选择过的聊天可沿用。打开长聊天，在「设置 → 记忆设置 → 存储管理」点「仅加速当前聊天」，下次读取、导出、预览和整理时生效。换选会替换旧目标，点「关闭本机加速」可清除选择。只在本机网页存储记录聊天 UUID。清除网页存储或导入更换身份后请重新选择。
+
+整理仍遍历本机所有聊天，只有所选聊天使用加速路径。更新前请等当前整理结束。手机、原生 ST 和 Luker 保留原流程。
 
 ### TT 同步文件整理与废弃聊天记忆清理
 

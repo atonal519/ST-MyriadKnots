@@ -1,5 +1,6 @@
 import { API_BASE, NAMESPACE } from './constants.js';
 import { createTauriBackendFetch, isTauriTavern } from './tauri-backend.js';
+import { selectedCollection } from './solo-target.js';
 
 const BATCH_WRITE_LIMIT = 64, BATCH_WRITE_BYTES = 1048576;
 // Only the current package is serialized while walking the caller's existing records.
@@ -264,7 +265,7 @@ export function createBackendClient({ fetchImpl, headers = () => ({}), baseUrl =
       if (typeof fetchImpl.iterRecords === 'function') {
         const source = fetchImpl.iterRecords(NAMESPACE, collection, { signal });
         try {
-          const batched = batchNativeReads && typeof source.nextBatch === 'function';
+          const batched = (batchNativeReads || selectedCollection(collection)) && typeof source.nextBatch === 'function';
           while (true) {
             const next = await request(collectionKey(collection), { signal }, { method: 'GET', recordType: 'collection' }, timeoutMs,
               async (_url, options) => ({ ok: true, status: 200, json: () => batched ? source.nextBatch(options.signal) : source.next(options.signal) }));

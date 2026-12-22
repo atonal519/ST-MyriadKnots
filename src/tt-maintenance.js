@@ -1,5 +1,6 @@
 import { isUuid, sha256 } from './identity.js';
 import { NAMESPACE } from './constants.js';
+import { selectedChat } from './solo-target.js';
 import { hostInventory } from './tt-inventory.js';
 import { DATA, EXPIRY, compactTable, duplicateCandidates, entriesOf, isPage, layout, pagedStore, physical, sizeOf } from './tt-pages.js';
 import { validateFoundationRoot } from './v3/foundation-schema.js';
@@ -161,6 +162,8 @@ export function createTtMaintenance({ globalRef, io, unpack, keyFor, tableFor, i
       }
       return result;
     }
+    const chosen = action === 'scan' || action === 'compact' ? selectedChat() : null;
+    const fastTable = chosen ? await tableFor(NAMESPACE, 'chat-' + chosen) : null;
     if (action === 'compact') {
       let reduced = 0;
       const tableList = await read(tables);
@@ -176,7 +179,7 @@ export function createTtMaintenance({ globalRef, io, unpack, keyFor, tableFor, i
           reduced += await read(async () => {
             let collection;
             try {
-              return await compactTable({ native, target, keys: subset, check: guard, progress, accept: async (key, value) => {
+              return await compactTable({ native, target, parallelRead: !!chosen && table === fastTable, keys: subset, check: guard, progress, accept: async (key, value) => {
                 if (table === null) return /^r-[a-f0-9]{64}$/.test(value?.table) && /^r-[a-f0-9]{64}$/.test(value?.key)
                   && key.slice(17) === await keyFor(value.table + ':' + value.key);
                 const slot = await verifiedSlot(table, key, value, collection);
@@ -219,10 +222,17 @@ export function createTtMaintenance({ globalRef, io, unpack, keyFor, tableFor, i
             bytes += size;
             entryBytes += manifestBytes(target, key, size);
             signatures.push([key, await digest(value)]);
-            for (const [logical, payload] of entriesOf({ ...target, key }, value)) {
+            const entries = entriesOf({ ...target, key }, value);
+            let checked;
+            for (const [row, [logical, payload]] of entries.entries()) {
+              if (table === fastTable && row % 8 === 0) {
+                guard();
+                checked = await Promise.all(entries.slice(row, row + 8).map(([id, data]) =>
+                  verifiedSlot(table, id, data, 'chat-' + chosen)));
+              }
               if (seen.has(logical)) valid = false;
               seen.add(logical);
-              const slot = await verifiedSlot(table, logical, payload, collection);
+              const slot = checked ? checked[row % 8] : await verifiedSlot(table, logical, payload, collection);
               collection = slot.collection;
               count++;
               const id = idOf(collection);

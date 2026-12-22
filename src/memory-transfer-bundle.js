@@ -49,7 +49,7 @@ export async function writeMemoryBundle(parts, writable, { onProgress = () => {}
 
 // The existing volume reader retains only ranges and the current record. These
 // virtual files keep that behavior while all bytes live in one selected file.
-export async function openMemoryBundle(file, { onRecord } = {}) {
+export async function openMemoryBundle(file, { onRecord, windowed = false } = {}) {
   check(Number.isSafeInteger(file?.size) && file.size >= FOOTER_BYTES, '记忆包未完整结束，无法读取。');
   const footer = await file.slice(file.size - FOOTER_BYTES, file.size).text();
   check(new RegExp(`^${MAGIC}[0-9a-f]{16}$`).test(footer), '记忆包末尾信息损坏或文件尚未保存完整。');
@@ -73,5 +73,5 @@ export async function openMemoryBundle(file, { onRecord } = {}) {
     offset += part.bytes;
   }
   check(offset === payloadBytes && manifest.totalBytes === payloadBytes, '记忆包正文大小与清单不符。');
-  return openMemoryVolumes(files, { onRecord });
+  return openMemoryVolumes(files, { onRecord, windowed });
 }

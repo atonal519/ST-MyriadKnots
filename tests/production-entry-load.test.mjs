@@ -389,7 +389,8 @@ async function isolateBundle(hostGlobalName, { enabled = false, manualAliases = 
   const ttKey = ({ namespace, table = 'main', key }) => `${namespace}/${table}/${key}`;
   const ttMaintenance = new Map();
   const gcMayStart = Promise.withResolvers(), gcMayFinish = Promise.withResolvers();
-  let gcPageStarted = false, gcLockAcquired = false;
+  const gcPageStarted = Promise.withResolvers();
+  let gcLockAcquired = false;
   const ttStore = {
     async tryGetJson(options) {
       const key = ttKey(options);
@@ -422,7 +423,7 @@ async function isolateBundle(hostGlobalName, { enabled = false, manualAliases = 
     },
     async listKeys({ namespace, table = 'main' }) {
       // Startup may enumerate the page directory. Only hold the actual GC listing.
-      if (probeTtTrashStudio && gcLockAcquired && namespace === 'qqj-bainiao-v1') { gcPageStarted = true; await gcMayFinish.promise; }
+      if (probeTtTrashStudio && gcLockAcquired && namespace === 'qqj-bainiao-v1') { gcPageStarted.resolve(true); await gcMayFinish.promise; }
       const prefix = `${namespace}/${table}/`; return [...ttRecords.keys()].filter(key => key.startsWith(prefix)).map(key => key.slice(prefix.length)); },
     async listTables({ namespace }) { return [...new Set([...ttRecords.keys()].filter(key => key.startsWith(`${namespace}/`)).map(key => key.split('/')[1]))]; },
   };
@@ -724,8 +725,12 @@ async function isolateBundle(hostGlobalName, { enabled = false, manualAliases = 
   if (probeTtTrashStudio) {
     try {
       gcMayStart.resolve();
-      for (let attempt = 0; attempt < 200 && !gcPageStarted; attempt += 1) await new Promise(resolve => setImmediate(resolve));
-      assert.equal(gcPageStarted, true, 'the real native storage route is inside an active GC page');
+      // Wait for the native mock to enter the page, not a machine-dependent number of event loop turns.
+      let timer;
+      try {
+        const timeout = new Promise(resolve => { timer = setTimeout(resolve, 5000, false); });
+        assert.equal(await Promise.race([gcPageStarted.promise, timeout]), true, 'the real native storage route is inside an active GC page');
+      } finally { clearTimeout(timer); }
       const messageId = hostChat.findIndex(message => message.is_user === false && message.is_system !== true);
       assert.equal(context.qqj_v3_public_bridge_v1.getStudioRewriteBlocker({ chat: hostChat, messageId, message: hostChat[messageId] }), '');
     } finally { gcMayFinish.resolve(); }
@@ -1190,9 +1195,9 @@ test('manifest 唯一登记主入口，生产分包依赖完整、内容哈希�
   const cacheDate = new Date(Date.UTC(Number(year), Number(month) - 1, Number(day)));
   assert.equal(cacheDate.toISOString().slice(0, 10), `${year}-${month}-${day}`, 'cache key 必须包含合法日期');
   assert.equal(manifest.generate_interceptor, 'qqj_v3_recall_interceptor');
-  assert.equal(manifest.version, '1.3.10-tt-studio.13');
+  assert.equal(manifest.version, '1.3.10-tt-studio.14');
   const notice = await readFile(resolve(dirname(manifestPath), manifest.update_notice), 'utf8');
-  assert.deepEqual([...notice.matchAll(/^## (\S+?)（\d{4}-\d{2}-\d{2}）$/gm)].map(m => m[1]), [manifest.version, '1.3.10-tt-studio.12']);
+  assert.deepEqual([...notice.matchAll(/^## (\S+?)（\d{4}-\d{2}-\d{2}）$/gm)].map(m => m[1]), [manifest.version, '1.3.10-tt-studio.13']);
   assert.equal(typeof manifest.author, 'string', 'TT 2.2.0 installer requires author');
   assert.ok(manifest.author.length > 0);
   const bundlePath = resolve(process.env.QQJ_TEST_BUNDLE ?? resolve(root, manifest.js.split('?')[0]));

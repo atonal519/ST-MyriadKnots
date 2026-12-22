@@ -17,6 +17,8 @@ import { sha256 } from '../src/identity.js';
 import { stableJson } from '../src/memory-transfer-json.js';
 import { writeMemoryBundle } from '../src/memory-transfer-bundle.js';
 import { MEMORY_VOLUME_BYTES } from '../src/memory-transfer-volumes.js';
+import { selectChat } from '../src/solo-target.js';
+import { mockWindowsTt } from './helpers/windows-tt-solo.mjs';
 import { createTimeRuntime, createTimeStore } from '../src/v3/time-runtime.js';
 import { createMigrationDescriptor } from '../src/v3/migration-prefix.js';
 import { createPeopleWorkspaceStore } from '../src/v3/people-workspace.js';
@@ -252,6 +254,26 @@ test('volume graph batches preserve missing, HTTP, transport and revision-change
     assert.equal(manifest, false); assert.equal(f.runtime.getState().active, false); assert.equal(f.api.saves, 0);
     assert.deepEqual([...f.backend.records], before);
   });
+});
+
+test('Windows TT 加速前后分卷字节相同，导出中改正文仍停止', async t => {
+  mockWindowsTt(t);
+  const f = await fixture({ transferOptions: { now: () => new Date(NOW) } });
+  f.ctx.chat.push(...Array.from({ length: 2048 }, (_, i) => user('消息 ' + i)));
+  f.api.reloadFromContext();
+  streamingFixture(f);
+  const original = structuredClone(f.backend.records);
+  const exportBytes = async () => {
+    const files = await volumeFiles(f.runtime, { partBytes: 65536 });
+    return Promise.all(files.map(async file => new Uint8Array(await file.arrayBuffer())));
+  };
+  const before = await exportBytes();
+  assert.ok(selectChat(SOURCE));
+  assert.deepEqual(await exportBytes(), before);
+  await assert.rejects(volumeFiles(f.runtime, { onProgress(event) {
+    if (event.phase === 'records' && event.completed === 0) f.ctx.chat.at(-1).mes = '导出中修改';
+  } }), /聊天已切换或内容有变化/);
+  assert.deepEqual(f.backend.records, original);
 });
 
 test('batched and legacy single-read volume exports are byte-identical after manual summary and prequel edits', async () => {

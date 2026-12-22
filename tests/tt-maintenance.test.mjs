@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import { createTauriBackendFetch } from '../src/tauri-backend.js';
 import { createBackendClient } from '../src/backend-client.js';
 import { API_BASE } from '../src/constants.js';
+import { selectChat, selectedChat, selectedCollection } from '../src/solo-target.js';
+import { mockWindowsTt } from './helpers/windows-tt-solo.mjs';
 import { DATA, EXPIRY } from '../src/tt-pages.js';
 
 const chat = '12345678-1234-4123-8123-123456789012';
@@ -60,6 +62,38 @@ async function fixture(count = 40, writePages = false) {
   const run = (action = 'scan', selected = [], extra = {}) => fetchImpl.maintenance(action, { current, selected, check() {}, ...extra });
   return { client, store, files, names, groups, globalRef, run, stats, fetchImpl };
 }
+
+test('Windows TT 单聊天加速只复用同批页面，首页整理结果和版本与关闭时一致', async t => {
+  const host = mockWindowsTt(t);
+  assert.equal(selectedChat(), null);
+  const f = await fixture(320);
+  const original = structuredClone(f.files);
+  const ids = Array.from({ length: 64 }, (_, i) => item((i * 73) % 311));
+  const home = { current: null };
+  const run = async () => {
+    const result = await f.run('compact', [], home);
+    const report = await f.run('scan', [], home);
+    const rows = await f.client.getMany(c(orphan), ids);
+    return { result, report, rows, files: structuredClone(f.files) };
+  };
+  const before = await run();
+  assert.ok(before.result.reduced > 0 && before.report.usageOnly);
+  f.files.clear();
+  for (const [k, v] of original) f.files.set(k, v);
+  assert.ok(selectChat(chat));
+  assert.ok(selectChat(orphan));
+  assert.equal(selectedCollection(c(chat)), false);
+  assert.equal(selectedCollection(c(orphan)), true);
+  assert.deepEqual(await run(), before);
+  const data = { ...payload(orphan, 0), text: '本批结束后的新版本' };
+  await f.client.put(c(orphan), item(0), data, 1);
+  assert.deepEqual((await f.client.getMany(c(orphan), ids))[0].envelope.data, data);
+  host.navigator.platform = 'Linux armv8l';
+  assert.equal(selectedChat(), null);
+  host.navigator.platform = 'Win32';
+  assert.ok(selectChat(null));
+  assert.equal(selectedChat(), null);
+});
 
 test('TT manual compaction shrinks physical entries, preserves revisions/order, restarts, CAS, trash and concurrent same-page PUTs', async t => {
   const f = await fixture(1024), before = f.files.size;

@@ -1,3 +1,4 @@
+import { selectedChat, selectChat, soloHost } from '../solo-target.js';
 const mib = bytes => (bytes / 1048576).toFixed(2) + ' MiB';
 const title = '废弃聊天记忆清理';
 export function createMaintenanceView({ manager, element, confirmImpl }) {
@@ -19,11 +20,35 @@ export function createMaintenanceView({ manager, element, confirmImpl }) {
   const pack = button('整理同步文件', () => start('compact'));
   const erase = button('永久删除所选', () => start('delete'), true);
   const stop = button('停止', () => task?.abort());
+  const local = element('div', 'settings-actions');
+  const hint = element('p', 'settings-hint');
+  const choose = button('仅加速当前聊天', () => changeTarget(chatId));
+  const off = button('关闭本机加速', () => changeTarget(null));
+  function changeTarget(id) {
+    if (!chatId || home || busy || pending || task || manager.getState().chatId !== chatId) return;
+    if (!selectChat(id)) hint.textContent = '本机无法保存选择。';
+    else showChoice();
+  }
+  function showChoice() {
+    if (!soloHost() || home || !chatId) {
+      if (local.parentNode) { local.remove(); hint.remove(); }
+      return;
+    }
+    const selected = selectedChat();
+    const blocked = busy || !!task || pending;
+    choose.disabled = blocked || selected === chatId;
+    off.disabled = blocked || !selected;
+    hint.textContent = (selected === chatId ? '已选择当前聊天。' : selected ? '已选择另一聊天，重新选择会替换它。' : '未开启。')
+      + '仅本机生效。选中后加速该聊天的读取、导出、预览和整理，记忆格式不变。';
+    if (!local.parentNode) section.append(hint, local);
+  }
+  local.append(choose, off);
   actions.append(scan, pack, stop);
   section.append(element('strong', '', 'TT 同步文件整理与' + title),
     element('p', 'settings-hint', '新增小记录会自动合并写入。手动整理仅处理旧散文件。同步前请将所有设备升级到兼容版本。清理只核对本机，请先备份、暂停同步并确认其他设备没有独有聊天。'),
     duplicates, actions, status, output, erase);
   function controls() {
+    showChoice();
     scan.disabled = pack.disabled = busy || !!task || pending;
     stop.hidden = !task;
     erase.hidden = home || !report?.rows.some(row => row.selectable);

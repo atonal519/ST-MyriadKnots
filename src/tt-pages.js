@@ -94,7 +94,7 @@ export function pagedStore(native) {
     if (members.size >= 512) members.delete(members.keys().next().value);
     members.set(o.key, new Set(value.rows.map(([key]) => key)));
   }
-  async function route(o) {
+  async function route(o, readWindow) {
     if (!eligible(o.namespace, o.key)) return;
     const names = await directory(o);
     if (!names.size) return;
@@ -108,7 +108,9 @@ export function pagedStore(native) {
     for (const name of candidates) {
       const cached = names.members?.get(name);
       if (cached && !cached.has(o.key)) continue;
-      const value = await page(address(o, name));
+      // The caller owns this map only while the eight-read lock is held.
+      if (readWindow && !readWindow.has(name)) readWindow.set(name, page(address(o, name)));
+      const value = await (readWindow?.get(name) ?? page(address(o, name)));
       const entry = value.rows.find(([key]) => key === o.key);
       if (!entry) continue;
       if (found) invalid();
@@ -254,8 +256,8 @@ export function pagedStore(native) {
       }
       return [...result];
     },
-    async tryGetJson(o) {
-      const match = await route(o);
+    async tryGetJson(o, readWindow) {
+      const match = await route(o, readWindow);
       if (match) {
         await checkCollision(o, o.key, match.entry[1]);
         return { found: true, value: match.entry[1] };
@@ -311,7 +313,7 @@ export async function duplicateCandidates(native, target, keys, rootKey, read, y
 
 // Partition by hash prefix, never split an existing page. Loose records may
 // coexist with a page after cancellation. A retry reconciles identical copies.
-export async function compactTable({ native, target, keys, check, accept, progress }) {
+export async function compactTable({ native, target, keys, check, accept, progress, parallelRead = false }) {
   const names = layout(keys), groups = new Map();
   for (const key of keys) {
     if (!eligible(target.namespace, key)) continue;
@@ -319,7 +321,7 @@ export async function compactTable({ native, target, keys, check, accept, progre
     if (!groups.has(name)) groups.set(name, []);
     groups.get(name).push(key);
   }
-  let removed = 0;
+  let removed = 0, yieldedAt = parallelRead ? performance.now() : 0;
   async function pack(name, ids) {
     check();
     const o = address(target, name);
@@ -339,9 +341,16 @@ export async function compactTable({ native, target, keys, check, accept, progre
     const old = exists ? entriesOf(o, await physical(native, o)) : [];
     const rows = new Map(old), copies = [];
     let bytes = sizeOf(old) + 256;
-    for (const key of ids) {
+    let window;
+    for (const [index, key] of ids.entries()) {
       check();
-      const value = await physical(native, address(o, key));
+      if (parallelRead && index % 4 === 0) {
+        window = await Promise.allSettled(ids.slice(index, index + 4).map(id => physical(native, address(o, id))));
+        check();
+        const failed = window.find(item => item.status === 'rejected');
+        if (failed) throw failed.reason;
+      }
+      const value = parallelRead ? window[index % 4].value : await physical(native, address(o, key));
       if (!await accept(key, value)) continue;
       if (rows.has(key)) {
         if (!same(rows.get(key), value)) invalid();
@@ -376,7 +385,11 @@ export async function compactTable({ native, target, keys, check, accept, progre
       progress();
     }
     if (!exists) removed--;
-    await new Promise(resolve => setTimeout(resolve, 0));
+    if (!parallelRead || performance.now() - yieldedAt >= 8) {
+      if (parallelRead && typeof globalThis.scheduler?.yield === 'function') await globalThis.scheduler.yield();
+      else await new Promise(resolve => setTimeout(resolve, 0));
+      if (parallelRead) yieldedAt = performance.now();
+    }
   }
   for (const [name, ids] of groups) await pack(name, ids);
   return removed;
