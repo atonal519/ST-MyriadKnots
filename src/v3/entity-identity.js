@@ -91,6 +91,31 @@ export function normalizeIdentityProjection(value = {}, macros = null) {
     ...(value?.placeWorkspace ? { placeWorkspace: value.placeWorkspace } : {}), ...(value?.placeWorkspaceRevision ? { placeWorkspaceRevision: value.placeWorkspaceRevision } : {}), ...(value?.placeDeletedEntityIds?.length ? { placeDeletedEntityIds: value.placeDeletedEntityIds } : {}) });
 }
 
+const storyIdentityKeys = new WeakMap();
+
+// 时间与千事只比较有效名称、别名、重定向和删除归属。
+export function storyIdentityKey(value) {
+  if (!value || typeof value !== 'object') return '';
+  const memoizable = Object.isFrozen(value);
+  if (memoizable && storyIdentityKeys.has(value)) return storyIdentityKeys.get(value);
+  const projection = normalizeIdentityProjection(value), workspace = projection.placeWorkspace;
+  const identityOf = entity => entity ? [entity.id, entity.chatId, entity.narrativeGeneration, entity.entityType,
+    entity.specialRole, entity.nameKind ?? null, entity.recordStatus ?? null, entity.status, entity.mergedIntoEntityId ?? null,
+    entity.displayName, aliasNames(entity)] : null;
+  const placeNames = Object.entries(workspace?.placesByEntityId ?? {}).flatMap(([id, row]) =>
+    row && (Object.hasOwn(row, 'name') || row.createdEntity) ? [[id, Object.hasOwn(row, 'name'), row.name ?? null, identityOf(row.createdEntity)]] : []);
+  const key = JSON.stringify([
+    projection.userEntityId, Object.hasOwn(projection, 'userEntityId'), projection.unavailableSources ?? [],
+    projection.identityRedirectsByEntityId, projection.deletedEntityIds,
+    projection.currentNamesByEntityId ?? {}, projection.automaticNameEntityIds ?? [],
+    projection.manualAliasesByEntityId ?? {}, projection.reviewedAliasesByEntityId ?? {}, placeNames,
+    (workspace?.foundation?.entities ?? []).map(identityOf),
+    Object.keys(workspace?.deletionsByEntityId ?? {}),
+  ]);
+  if (memoizable) storyIdentityKeys.set(value, key);
+  return key;
+}
+
 export function deriveUserIdentityProjection({ entities = [], baseline = null, floors = null, floorMemories = [], identityProjection = null } = {}) {
   const oldPlaceDeleted = new Set(identityProjection?.placeDeletedEntityIds ?? []);
   const placeDeletedEntityIds = floors ? placeDeletionIdentityIds(identityProjection?.placeWorkspace, { floors, floorMemories }) : identityProjection?.placeDeletedEntityIds ?? [];
@@ -259,7 +284,11 @@ export function projectFloorMemoryIdentityReferences(memory, projection = {}, { 
     observations: Object.freeze((memory?.observations ?? []).map(item => Object.freeze({ ...item, subjectEntityId: item.subjectEntityId ? resolve(item.subjectEntityId) : null }))),
     informationTransfers: Object.freeze((memory?.informationTransfers ?? []).map(item => Object.freeze({ ...item, fromEntityId: item.fromEntityId ? resolve(item.fromEntityId) : null, toEntityIds: resolvedIds(item.toEntityIds, projection) }))),
     privateCognition: Object.freeze((memory?.privateCognition ?? []).map(item => Object.freeze({ ...item, ownerEntityId: resolve(item.ownerEntityId) }))),
-    commitments: Object.freeze((memory?.commitments ?? []).map(item => Object.freeze({ ...item, speakerEntityId: resolve(item.speakerEntityId), targetEntityIds: resolvedIds(item.targetEntityIds, projection) }))),
+    commitments: Object.freeze((memory?.commitments ?? []).map(item => {
+      const { coSpeakerEntityIds, ...rest } = item, speakerEntityId = resolve(item.speakerEntityId);
+      const others = coSpeakerEntityIds && resolvedIds(coSpeakerEntityIds, projection).filter(id => id !== speakerEntityId);
+      return Object.freeze({ ...rest, speakerEntityId, ...(others?.length ? { coSpeakerEntityIds: Object.freeze(others) } : {}), targetEntityIds: resolvedIds(item.targetEntityIds, projection) });
+    })),
     openLoops: Object.freeze((memory?.openLoops ?? []).map(item => Object.freeze({ ...item, ownerEntityIds: resolvedIds(item.ownerEntityIds, projection) }))),
     exactAnchors: Object.freeze((memory?.exactAnchors ?? []).map(item => Object.freeze({ ...item,
       speakerEntityId: item.speakerEntityId ? resolve(item.speakerEntityId) : null,

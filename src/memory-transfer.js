@@ -1,9 +1,11 @@
+import { ECHO_WORKSPACE_RECORD_ID, validateEchoWorkspace } from './v3/thread-echo/workspace.js';
 import { validatePlaceWorkspace, PLACE_WORKSPACE_RECORD_ID } from './v3/place-workspace.js';
 import { sha256, isUuid } from './identity.js';
 import { CHAT_IDENTITY_COLLECTION } from './chat-identity.js';
 import { chatFileFromHost, cloneHostJsonMetadata } from './host-context.js';
 import { createFoundationStore } from './v3/foundation-store.js';
 import { captureTargetChatDescriptor } from './v3/host-adapter.js';
+import { AUTO_HIDE_MARKER_KEY as HIDDEN, ownsAutoHideMarker } from './v3/auto-hide.js';
 import { readTargetChat, sameChatQqjData, sameQqjChatMetadata } from './v3/message-floor-anchor.js';
 import { validatePeopleWorkspace } from './v3/people-workspace.js';
 import { vectorRecordOwned } from './v3/vector-index.js';
@@ -21,14 +23,14 @@ import { validateTransferGraph, transferRecordKey } from './memory-transfer-grap
 
 export const MEMORY_PACKAGE_LIMIT = 64 * 1024 * 1024;
 const FORMAT = 'qqj-core-chat-memory', VERSION = 2, ROLLBACK = 'self-use-memory-transfer-rollback-v1';
-const ANCHOR = 'qianqianjie_floor', HIDDEN = 'qianqianjieAutoHide', RECEIPT = 'qqj_v3_recall_receipt';
+const ANCHOR = 'qianqianjie_floor', RECEIPT = 'qqj_v3_recall_receipt';
 const clone = value => structuredClone(value);
 const fail = message => Object.assign(new Error(message), { code: 'QQJ_MEMORY_TRANSFER' });
 const check = (condition, message) => { if (!condition) throw fail(message); };
 const same = (a, b) => stableJson(a) === stableJson(b);
 const bytes = value => new TextEncoder().encode(typeof value === 'string' ? value : JSON.stringify(value)).byteLength;
 const coreTypes = new Set(['root', 'floor', 'run', 'checkpoint', 'floorMemory', 'entity', 'baseline', 'stateDelta', 'currentState', 'migrationDescriptor', 'index']);
-const isAux = id => id === PLACE_WORKSPACE_RECORD_ID || id === 'v3-people-workspace' || /^v3-people-snapshot-[\da-f-]{36}$/i.test(id)
+const isAux = id => id === ECHO_WORKSPACE_RECORD_ID || id === PLACE_WORKSPACE_RECORD_ID || id === 'v3-people-workspace' || /^v3-people-snapshot-[\da-f-]{36}$/i.test(id)
   || id === 'v3-time-head' || /^v3-time-batch-[\da-f]{32}$/.test(id)
   || (id.startsWith('v3-time-batch-') && isUuid(id.slice('v3-time-batch-'.length)))
   || id === 'qqj-vector-index' || /^qqj-vector-shard-[\da-f]{40}$/.test(id);
@@ -50,6 +52,7 @@ function validateVolumeRecord(item, chatId) {
   }
   check(isAux(item.id), '记忆包包含不支持的记录类型。');
   if (item.id === PLACE_WORKSPACE_RECORD_ID) validatePlaceWorkspace(item.data, chatId);
+  else if (item.id === ECHO_WORKSPACE_RECORD_ID) validateEchoWorkspace(item.data,chatId);
   else if (item.id === 'v3-people-workspace') validatePeopleWorkspace(item.data, chatId);
   else if (item.id.startsWith('v3-people-snapshot-')) {
     check(item.data.kind === 'qqj-v3-frozen-people-snapshot' && isUuid(item.data.sourceChatId), '人物历史副本无效。');
@@ -212,6 +215,7 @@ async function validateRecords(records, chatId) {
     } else {
       check(isAux(item.id), '记忆包包含不支持的记录类型。');
       if (item.id === PLACE_WORKSPACE_RECORD_ID) validatePlaceWorkspace(item.data, chatId);
+      else if (item.id === ECHO_WORKSPACE_RECORD_ID) validateEchoWorkspace(item.data,chatId);
       else if (item.id === 'v3-people-workspace') validatePeopleWorkspace(item.data, chatId);
       else if (item.id.startsWith('v3-people-snapshot-')) {
         check(item.data.kind === 'qqj-v3-frozen-people-snapshot' && isUuid(item.data.sourceChatId), '人物历史副本无效。');
@@ -296,8 +300,15 @@ function rehomeRecord(item, chatId) {
   return { id: item.id, data };
 }
 
+function calendarUndoWitness(calendar) {
+  if (!calendar) return null;
+  // 当前年份和自动留存的月表会随聊天更新，跟随模式的基础月表由构画提供。
+  const yearTables = (calendar.yearTables ?? []).filter(table => table.manual === true);
+  return calendar.axis ? { axis: true, yearTables } : { months: calendar.months, prefix: calendar.prefix, yearTables };
+}
+
 export function createMemoryTransfer({ client, session, hostAdapter, isBusy = () => false, quiesce = async () => {},
-  onSettled = async () => {}, captureCalendar = () => null, persistCalendar = async () => {}, sanitizerOptions = () => ({}),
+  onSettled = async () => {}, captureCalendar = () => null, readStoredCalendar = captureCalendar, persistCalendar = async () => {}, sanitizerOptions = () => ({}),
   fetchImpl = globalThis.fetch, freshUuid = () => globalThis.crypto.randomUUID(), now = () => new Date(), pluginVersion = '0.7.8' } = {}) {
   let active = false;
   const activity = createActivitySignal(() => ({ busy: active, phase: active ? 'migrating' : null }));
@@ -659,20 +670,26 @@ export function createMemoryTransfer({ client, session, hostAdapter, isBusy = ()
     const header = clone(initial.header), messages = clone(initial.chat);
     header.chat_metadata.qianqianjie = { ...header.chat_metadata.qianqianjie, schemaVersion: 2, chatId, file: chatFileFromHost(captured.identity) };
     if (value.prequel === null) delete header.chat_metadata.qianqianjiePrequel; else header.chat_metadata.qianqianjiePrequel = value.prequel;
+    const ownsTargetHide = extra => ownsAutoHideMarker(extra, captured.identity.chatId) || ownsAutoHideMarker(extra, value.source.chatId);
     messages.forEach((message, index) => {
+      // 可见性仍由目标聊天持有，原生聊天副本可能带着同源 QQJ 标记。
+      const hidden = message.is_system === true && !message.extra?.type && ownsTargetHide(message.extra);
       const apply = (extra, markers) => {
         const next = { ...extra }; delete next[RECEIPT]; delete next[ANCHOR]; delete next[HIDDEN]; delete next.qianqianjie_migration_alias; delete next[MESSAGE_MEMORY_EXCLUSION_KEY];
-        for (const key of [ANCHOR, HIDDEN, 'qianqianjie_migration_alias', MESSAGE_MEMORY_EXCLUSION_KEY]) if (key === MESSAGE_MEMORY_EXCLUSION_KEY ? markers?.[key] === true : markers?.[key] !== undefined) {
+        for (const key of [ANCHOR, 'qianqianjie_migration_alias', MESSAGE_MEMORY_EXCLUSION_KEY]) if (key === MESSAGE_MEMORY_EXCLUSION_KEY ? markers?.[key] === true : markers?.[key] !== undefined) {
           next[key] = clone(markers[key]);
           if (next[key]?.chatId === value.source.chatId) next[key].chatId = chatId;
         }
         return next;
       };
       message.extra = apply(message.extra, value.markers[index].extra);
+      if (hidden) message.extra[HIDDEN] = { schemaVersion: 1, chatId };
       if (Array.isArray(message.swipe_info)) message.swipe_info.forEach((swipe, n) => {
         // V2 permits a different history/order of unselected alternatives.
         // Never transplant an old alternative's anchor onto an unrelated one.
+        const keepHide = hidden && ownsTargetHide(swipe.extra);
         swipe.extra = apply(swipe.extra, value.formatVersion === 1 ? value.markers[index].swipes?.[n] : null);
+        if (keepHide) swipe.extra[HIDDEN] = { schemaVersion: 1, chatId };
       });
     });
     // Undo restores only QQJ-owned metadata. Full chat bodies and unrelated plugin
@@ -681,7 +698,7 @@ export function createMemoryTransfer({ client, session, hostAdapter, isBusy = ()
       header: { chat_metadata: mergeOwned({}, initial.header.chat_metadata, HEADER_KEYS) }, messages: await rollbackMessages(initial.chat),
       witnessVersion: 2, ...(streaming ? { streaming: true } : {}),
       importedMessages: streaming ? await volumeWitness(messages) : await transferWitness(messages, { version: 2 }), importedRoot: root,
-      importedAuxiliaryRevisions, importedCalendar: clone(captureCalendar(chatId)), importedPrequel: value.prequel }, 0);
+      importedAuxiliaryRevisions, importedCalendar: clone(readStoredCalendar(chatId)), importedPrequel: value.prequel }, 0);
     const result = await publish(captured, initial, header, messages, chatId);
     return { ...result, chatId, summaries };
   }
@@ -800,7 +817,7 @@ export function createMemoryTransfer({ client, session, hostAdapter, isBusy = ()
       check(rollback.importedRoot && same(currentRoot?.data, rollback.importedRoot), '导入后的记忆已变化，请先导出当前记忆；本次没有撤销。');
       if (rollback.importedAuxiliaryRevisions) {
         check(same(await auxiliaryRevisions(captured.identity.chatId, rollback.streaming === true), rollback.importedAuxiliaryRevisions)
-          && same(captureCalendar(captured.identity.chatId), rollback.importedCalendar)
+          && same(calendarUndoWitness(readStoredCalendar(captured.identity.chatId)), calendarUndoWitness(rollback.importedCalendar))
           && (typeof captured.metadata.qianqianjiePrequel === 'string' ? captured.metadata.qianqianjiePrequel : null) === rollback.importedPrequel,
         '导入后的记忆已变化，请先导出当前记忆；本次没有撤销。');
       }
@@ -812,9 +829,13 @@ export function createMemoryTransfer({ client, session, hostAdapter, isBusy = ()
       else header.chat_metadata.qianqianjiePrequel = rollback.header.chat_metadata.qianqianjiePrequel;
       for (let index = 0; index < messages.length; index++) {
         const message = messages[index];
-        const restore = (extra, previous) => { const result = { ...extra }; for (const key of [ANCHOR, HIDDEN, RECEIPT, 'qianqianjie_migration_alias', MESSAGE_MEMORY_EXCLUSION_KEY]) {
-          delete result[key]; if (previous?.[key] !== undefined) result[key] = clone(previous[key]);
-        } return result; };
+        const hidden = message.is_system === true && !message.extra?.type && ownsAutoHideMarker(message.extra, captured.identity.chatId);
+        const restore = (extra, previous) => {
+          const result = mergeOwned(extra, previous, MESSAGE_KEYS);
+          if (hidden && ownsAutoHideMarker(extra, captured.identity.chatId)) result[HIDDEN] = { schemaVersion: 1, chatId: rollback.previousChatId };
+          else delete result[HIDDEN];
+          return result;
+        };
         const previous = rollback.messages[index];
         message.extra = restore(message.extra, previous.extra);
         for (let n = 0; n < (message.swipe_info?.length ?? 0); n++) {

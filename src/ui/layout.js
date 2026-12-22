@@ -218,7 +218,9 @@ export function createPanelGeometryController({ panel, dragHandle, resizeHandle,
     const focused = panel?.getRootNode?.()?.activeElement;
     const editing = focused?.isContentEditable || !focused?.readOnly && (focused?.tagName === 'TEXTAREA'
       || focused?.tagName === 'INPUT' && ['text', 'search', 'url', 'tel', 'email', 'password', 'number'].includes(focused.type));
-    if (!isDesktop() && event?.type !== 'orientationchange' && panel?.contains?.(focused) && editing) return;
+    // 千语输入常驻在面板底部，键盘缩小时需要跟随可视视口。其他编辑器保持原有冻结策略。
+    const followsKeyboard = focused?.classList?.contains?.('qqj-qianyu-input');
+    if (!isDesktop() && event?.type !== 'orientationchange' && panel?.contains?.(focused) && editing && !followsKeyboard) return;
     restore();
   };
   const bindings = [

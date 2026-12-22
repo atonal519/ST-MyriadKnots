@@ -1,3 +1,5 @@
+import { manualRawCopy } from './exact-anchor.js';
+import { selectRecallMemories } from './memory-snapshot.js';
 import { cseQuantificationFields, isCseQuantificationOnlyChange } from './cse-quantification.js';
 import { placeWorkspaceDependency } from './place-foundation.js';
 import { deriveCseTimeline, filterReachableDeltas, projectCseDeltasForSources, replayCurrentState } from './cse-engine.js';
@@ -6,17 +8,40 @@ import {
   buildEntityIdentityDirectory, deriveUserIdentityProjection, projectCseStateIdentityReferences,
   projectFloorMemoryIdentityReferences, resolveIdentityEntityId,
 } from './entity-identity.js';
+export { selectRecallMemories } from './memory-snapshot.js';
+import { createEffectiveMemoryView, effectiveSummaryText, hasManualSummary, projectEffectiveText } from './effective-memory.js';
 import { memorySourceFloorIds } from './memory-schema.js';
-import { projectVectorSources } from './vector-source.js';
+import { manualFactLookup } from './fact-provenance.js';
+import { deliveryRecipients, deliveryWitness } from './delivery-evidence.js';
+import { collectRawVectorSources, projectVectorSources } from './vector-source.js';
 import { migrationPartition } from './migration-prefix.js';
 import { isMemoryExcludedFloor } from './memory-exclusion.js';
 import { sanitizeMemoryContent } from '../memory-content-sanitizer.js';
 
 const safeText = (value, maximum = 4000) => String(value ?? '').replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, maximum);
 const aliasText = alias => safeText(typeof alias === 'string' ? alias : alias?.name, 500);
-const summaryText = memory => safeText(memory.summary?.effectiveSource === 'user' ? memory.summary?.userText : memory.summary?.aiText);
 const sourceStatus = value => value?.status === 'stale' ? 'stale' : 'unavailable';
 const selectionUserSources = new WeakMap();
+const selectionTransferSources = new WeakMap();
+
+export function readRecallSelectionTransfers(memory) {
+  const source = selectionTransferSources.get(memory);
+  if (!source) return null;
+  const { original, floorById, manualFacts, automaticSummary } = source;
+  return memory.informationTransfers.filter((item, index) => {
+    const archived = original.informationTransfers[index];
+    if (manualRawCopy(original.exactAnchors, archived?.claimText, archived?.fromEntityId, archived)) return false;
+    if (typeof archived?.claimText !== 'string' || /[\p{Cc}\p{Cf}<>]/u.test(archived.claimText)
+      || safeText(archived.claimText, Number.MAX_SAFE_INTEGER) !== item.claimText || (archived.fromEntityId && !item.fromEntityId)) return false;
+    const fields=manualFacts(original,archived);
+    if(!automaticSummary&&!fields.length)return false;
+    const manualDelivery=fields.some(field=>['fromEntityId','toEntityIds','channel'].includes(field));
+    if (archived.evidenceRefs?.length && (manualDelivery
+      ? deliveryWitness(original,archived,floorById)===false
+      : deliveryWitness(original, archived, floorById, { assistantOnly: true }) !== true)) return false;
+    return Boolean(item.toEntityIds.length || !archived.toEntityIds?.length);
+  });
+}
 
 export function readRecallSelectionUserEvidence(memory, characterBudget = 300) {
   const source = selectionUserSources.get(memory);
@@ -59,7 +84,7 @@ export function formatChronologyAnchor(chronology) {
   return values.join('；');
 }
 
-function chronologyDto(memory, floorSeqById) {
+export function chronologyDto(memory, floorSeqById) {
   return Object.freeze((memory.chronology ?? []).map(item => Object.freeze({
     time: Object.freeze({
       kind: item.time.kind,
@@ -72,22 +97,33 @@ function chronologyDto(memory, floorSeqById) {
   })));
 }
 
-function memoryDto(memory, floor, { chronologyAllowed = true, floorSeqById = new Map(), floorById = new Map(), sanitizerOptions = {}, userEvidenceAllowed = true } = {}) {
+function memoryDto(memory, floor, { chronologyAllowed = true, floorSeqById = new Map(), floorById = new Map(), sanitizerOptions = {}, userEvidenceAllowed = true, transferEvidenceAllowed = userEvidenceAllowed, original = memory, view = null, resolve = id => id, manualFacts=()=>[] } = {}) {
   const sourceFloorIds = memorySourceFloorIds(memory);
   const currentSource=item=>item.source?{source:Object.freeze({kind:item.source.kind,locator:item.source.locator,knownFromFloorId:item.source.knownFromFloorId,knownFromAssistantSeq:floorSeqById.get(item.source.knownFromFloorId??memory.floorId)??null}),replacesItemIds:Object.freeze([...new Set([...(item.replacesItemIds??[]),...(item.source.replacesItemIds??[])])])}:{};
   const sourceRefs = refs => Object.freeze((refs ?? []).map(ref => Object.freeze({
     floorId: ref.floorId,
     assistantSeq: floorSeqById.get(ref.floorId) ?? null,
-    quotedText: safeText(ref.quotedText, 500),
+    quotedText: safeText(view && ref.quotedText && (view.material.manualByFloor.has(ref.floorId)
+      || projectEffectiveText(view.material, ref, ref.quotedText).changed) ? '' : ref.quotedText, 500),
   })));
+  const anchorFloors = sourceFloorIds.length > 1 && memory.exactAnchors?.some(anchor => anchor.manual && anchor.sourceFloorId);
+  const anchorEvidence = item => anchorFloors && item.evidenceRefs?.length
+    ? { evidenceRefs: item.evidenceRefs.map(({ floorId }) => ({ floorId })) } : {};
+  // 关系信号只用于定位有效旧事，人工改过原摘要或不能唯一定位来源时不用旧信号。
+  const relationSignals = transferEvidenceAllowed && sourceFloorIds.length === 1
+    && effectiveSummaryText(original) === original.summary?.aiText
+    ? (memory.cseSignals ?? []).filter(item => item.subjectEntityId && item.objectEntityId).map(item => Object.freeze({
+      subjectEntityId: item.subjectEntityId, objectEntityId: item.objectEntityId, description: safeText(item.description),
+    })) : [];
   const dto = Object.freeze({
     floorId: floor.id,
     floorMemoryId: memory.id,
     assistantSeq: floor.assistantSeq,
     sourceFloorIds: Object.freeze(sourceFloorIds),
     sourceAssistantSeqs: Object.freeze(sourceFloorIds.map(floorId => floorSeqById.get(floorId)).filter(Number.isSafeInteger)),
-    summary: summaryText(memory),
-    summarySource: memory.summary?.effectiveSource === 'user' ? 'user' : 'ai',
+    summary: safeText(view?.projectSummary(original) ?? effectiveSummaryText(memory)),
+    summarySource: hasManualSummary(memory) ? 'user' : 'ai',
+    ...(relationSignals.length ? { cseSignals: Object.freeze(relationSignals) } : {}),
     locationReferences: Object.freeze((Array.isArray(memory.sourceFloorSnapshots)
       ? memory.sourceFloorSnapshots.flatMap(snapshot => Array.isArray(snapshot.locationReference) ? snapshot.locationReference.map(text => Object.freeze({ text: safeText(text, 500), sourceFloorId: snapshot.floorId, assistantSeq: floorSeqById.get(snapshot.floorId) ?? null, hostLocator: hostLocatorDto(floorById.get(snapshot.floorId)) })) : [])
       : Array.isArray(memory.sourceLocationReference) ? memory.sourceLocationReference.map(text => Object.freeze({ text: safeText(text, 500), sourceFloorId: floor.id, assistantSeq: floor.assistantSeq, hostLocator: hostLocatorDto(floor) })) : [])),
@@ -96,14 +132,14 @@ function memoryDto(memory, floor, { chronologyAllowed = true, floorSeqById = new
       : Object.hasOwn(memory, 'sourceLocationReference') ? [Object.freeze({ sourceFloorId: floor.id, cleared: memory.sourceLocationReference === null })] : []),
     chronology: chronologyAllowed ? chronologyDto(memory, floorSeqById) : Object.freeze([]),
     participants: Object.freeze((memory.participants ?? []).map(item => ({ entityId: item.entityId, presence: item.presence }))),
-    locations: Object.freeze((memory.locations ?? []).map(item => ({ name: safeText(item.name, 500), change: item.change, entityId: item.entityId ?? null, participantEntityIds: Object.freeze([...(item.participantEntityIds ?? [])]), sourceRefs: sourceRefs(item.evidenceRefs) }))),
+    locations: Object.freeze((memory.locations ?? []).map(item => ({ name: safeText(view?.projectPlaceLabel(item.entityId, item.name) ?? item.name, 500), change: item.change, entityId: item.entityId ?? null, participantEntityIds: Object.freeze([...(item.participantEntityIds ?? [])]), sourceRefs: sourceRefs(item.evidenceRefs) }))),
     spatialFacts: memory.spatialFacts ? Object.freeze({
       containments: Object.freeze((memory.spatialFacts.containments ?? []).map(item => Object.freeze({ itemId:item.itemId,placeEntityId: item.placeEntityId, parentEntityId: item.parentEntityId,...(item.identityChange?{identityChange:item.identityChange,replacesItemIds:Object.freeze([...(item.replacesItemIds??[])])}:{}), sourceRefs: sourceRefs(item.evidenceRefs) }))),
       positions: Object.freeze((memory.spatialFacts.positions ?? []).map(item => Object.freeze({ subjectEntityId: item.subjectEntityId, placeEntityId: item.placeEntityId, status: item.status, sourceRefs: sourceRefs(item.evidenceRefs) }))),
       ...(memory.spatialFacts.relations ? { relations: Object.freeze(memory.spatialFacts.relations.map(item => Object.freeze({ itemId: item.itemId, kind: item.kind, placeEntityId: item.placeEntityId, referencePlaceEntityIds: Object.freeze([...item.referencePlaceEntityIds]), text: item.source?item.text:safeText(item.text, 1000), ...currentSource(item), sourceRefs: sourceRefs(item.evidenceRefs) }))) } : {}),
       ...(memory.spatialFacts.features ? { features: Object.freeze(memory.spatialFacts.features.map(item => Object.freeze({ itemId: item.itemId, placeEntityId: item.placeEntityId, ...(Object.hasOwn(item, 'kind') ? { kind: item.kind } : {}), text: item.source?item.text:safeText(item.text, 1000), replacesItemIds: Object.freeze([...item.replacesItemIds]), ...currentSource(item), sourceRefs: sourceRefs(item.evidenceRefs) }))) } : {}),
     }) : null,
-    commitments: Object.freeze((memory.commitments ?? []).map(item => ({ speakerEntityId: item.speakerEntityId, targetEntityIds: Object.freeze([...(item.targetEntityIds ?? [])]), kind: item.kind, content: safeText(item.content), status: item.status, exactAnchorId: item.exactAnchorId ?? null }))),
+    commitments: Object.freeze((memory.commitments ?? []).map(item => ({ ...anchorEvidence(item), speakerEntityId: item.speakerEntityId, ...(item.coSpeakerEntityIds ? { coSpeakerEntityIds: item.coSpeakerEntityIds } : {}), targetEntityIds: Object.freeze([...(item.targetEntityIds ?? [])]), kind: item.kind, content: safeText(item.content), status: item.status, exactAnchorId: item.exactAnchorId ?? null }))),
     openLoops: Object.freeze((memory.openLoops ?? []).map(item => ({ description: safeText(item.description), ownerEntityIds: Object.freeze([...(item.ownerEntityIds ?? [])]) }))),
     exactAnchors: Object.freeze((memory.exactAnchors ?? []).map(item => ({ anchorId: item.anchorId, kind: item.kind,
       exactText: item.manual === true ? item.exactText : safeText(item.exactText, 2000), speakerEntityId: item.speakerEntityId ?? null,
@@ -112,10 +148,22 @@ function memoryDto(memory, floor, { chronologyAllowed = true, floorSeqById = new
     events: Object.freeze((memory.eventFragments ?? []).filter(item => item.candidateStatus !== 'rejected').map(item => ({ title: safeText(item.title, 500), description: safeText(item.description), candidateStatus: item.candidateStatus }))),
     actions: Object.freeze((memory.actions ?? []).map(item => ({ actorEntityId: item.actorEntityId, targetEntityIds: Object.freeze([...(item.targetEntityIds ?? [])]), action: safeText(item.action), completion: item.completion, result: item.result === null ? null : safeText(item.result) }))),
     observations: Object.freeze((memory.observations ?? []).map(item => ({ subjectEntityId: item.subjectEntityId ?? null, kind: item.kind, description: safeText(item.description) }))),
-    privateCognition: Object.freeze((memory.privateCognition ?? []).map(item => ({ ownerEntityId: item.ownerEntityId, kind: item.kind, content: safeText(item.content) }))),
-    informationTransfers: Object.freeze((memory.informationTransfers ?? []).map(item => ({ fromEntityId: item.fromEntityId ?? null, toEntityIds: Object.freeze([...(item.toEntityIds ?? [])]), claimText: safeText(item.claimText), channel: item.channel }))),
+    privateCognition: Object.freeze((memory.privateCognition ?? []).map(item => ({ ...anchorEvidence(item), ownerEntityId: item.ownerEntityId, kind: item.kind, content: safeText(item.content) }))),
+    informationTransfers: Object.freeze((memory.informationTransfers ?? []).map((item, index) => ({
+      ...anchorEvidence(item), fromEntityId: item.fromEntityId ?? null,
+      toEntityIds: Object.freeze([...deliveryRecipients(memory, item, {
+        resolve, manualFacts, evidenceItem: original.informationTransfers[index],
+        witness: deliveryWitness(original, original.informationTransfers[index], floorById),
+      })]),
+      claimText: safeText(item.claimText), channel: item.channel,
+    }))),
   });
   if (userEvidenceAllowed) selectionUserSources.set(dto, { snapshots: memory.sourceFloorSnapshots ?? [{ floorId: memory.floorId, sourceUserInputSnapshot: memory.sourceUserInputSnapshot }], sanitizerOptions, floorSeqById });
+  const automaticSummary=original.summary?.effectiveSource==='ai'&&!original.summary.userText?.trim()&&dto.summary===safeText(original.summary.aiText,Number.MAX_SAFE_INTEGER);
+  if(transferEvidenceAllowed&&original.recordStatus==='active'&&original.informationTransfers?.length
+    &&(automaticSummary||original.informationTransfers.some(item=>manualFacts(original,item).length))){
+    selectionTransferSources.set(dto,{original,floorById,manualFacts,automaticSummary});
+  }
   return dto;
 }
 
@@ -191,28 +239,6 @@ export function cseChangesDto(timeline, entities, floorSeq, identityProjection, 
   }));
 }
 
-// 向量索引与完整召回投影共享同一有效记忆选择，避免两条资格规则漂移。
-export function selectRecallMemories(first) {
-  const floors = first.floors ?? [];
-  const floorById = new Map(floors.map(floor => [floor.id, floor]));
-  const memoryGroups = new Map();
-  for (const memory of first.floorMemories ?? []) if (floorById.has(memory.floorId)) {
-    for (const floorId of memorySourceFloorIds(memory)) if (floorById.has(floorId)) {
-      memoryGroups.set(floorId, [...(memoryGroups.get(floorId) ?? []), memory]);
-    }
-  }
-  const activeMemories = [];
-  const activeMemoryIds = new Set();
-  for (const floor of floors) {
-    const active = (memoryGroups.get(floor.id) ?? []).filter(memory => memory.recordStatus === 'active');
-    if (active.length === 1 && !activeMemoryIds.has(active[0].id)) {
-      activeMemories.push(active[0]);
-      activeMemoryIds.add(active[0].id);
-    }
-  }
-  return { floors, floorById, memoryGroups, activeMemories, activeMemoryIds };
-}
-
 export function isolateRecallAuxiliarySources(source, projection) {
   if (source?.status !== 'ready' || !projection?.unavailableSources?.length) return source;
   const people = projection.unavailableSources.includes('people'), places = projection.unavailableSources.includes('places');
@@ -227,14 +253,57 @@ export function isolateRecallAuxiliarySources(source, projection) {
       ...(people ? { participants: [], actions: [], observations: [], informationTransfers: [], privateCognition: [], commitments: [], cseSignals: [] } : {}),
     };
     if (selectionUserSources.has(memory)) selectionUserSources.set(projected, selectionUserSources.get(memory));
+    if (!people && selectionTransferSources.has(memory)) selectionTransferSources.set(projected, selectionTransferSources.get(memory));
     return projected;
   });
   return Object.freeze({ ...source, floorMemories,
     entities: source.entities.filter(entity => !(people && entity.entityType === 'person') && !(places && entity.entityType === 'place')),
-    ...(people ? { currentState: [], cseChanges: [], manualEntityNames } : {}), ...(places ? { placeWorkspace: null } : {}),
+    ...(people ? { currentState: [], cseChanges: [], manualEntityNames } : {}), ...(places ? { placeWorkspace: null, placeCorrectionLinks: new Map() } : {}),
     identityProjection: { ...source.identityProjection, ...projection },
     unavailableSources: projection.unavailableSources,
   });
+}
+
+const hasScopedPlaceCorrections = workspace => Object.values(workspace?.placesByEntityId ?? {}).some(row =>
+  ['description', 'relations'].some(field => Object.hasOwn(row, field) && row.scopes?.[field]));
+
+export function shouldRefreshRecallPlaceCorrections(source, receipt) {
+  const plan = receipt.timeDependencies?.renderPlan;
+  const current = source.placeWorkspaceDependency;
+  return Boolean(plan && current !== undefined && current !== plan.effectivePlaceDependency
+    && ((receipt.selectedPlaces ?? []).some(place => place.correctionField) || hasScopedPlaceCorrections(source.placeWorkspace)));
+}
+
+export function withFrozenPlaceCorrections(source, snapshot, receipt, hostSnapshot) {
+  const plan = receipt.timeDependencies?.renderPlan;
+  if (!shouldRefreshRecallPlaceCorrections(source, receipt) || snapshot?.status !== 'ready' || snapshot.root?.chatId !== receipt.chatId
+    || snapshot.root.narrativeGeneration !== receipt.narrativeGeneration || source.unavailableSources?.includes('places')) return source;
+  if (!hasScopedPlaceCorrections(source.placeWorkspace)) return { ...source, placeCorrectionLinks: new Map() };
+  const selection = new Map(plan.floors.flatMap(floor => [
+    ...(floor.items.some(item => item.kind === 'summary') ? [[floor.floorMemoryId, floor.floorId]] : []),
+    ...floor.items.flatMap(item => item.rawWitness ? [[item.rawWitness.floorMemoryId, item.rawWitness.memoryFloorId]] : []),
+  ]));
+  if (!selection.size) return { ...source, placeCorrectionLinks: new Map() };
+  const memories = snapshot.floorMemories.filter(memory => memory.recordStatus === 'active' && selection.get(memory.id) === memory.floorId);
+  if (!memories.length) return { ...source, placeCorrectionLinks: new Map() };
+  const partition = migrationPartition(snapshot), projection = deriveUserIdentityProjection({ ...snapshot, identityProjection: source.identityProjection });
+  const selectedFloorIds = new Set(memories.flatMap(memorySourceFloorIds));
+  const floors = snapshot.floors.filter(floor => selectedFloorIds.has(floor.id) && floor.assistantSeq <= receipt.coverage.stableThroughAssistantSeq
+    && !isMemoryExcludedFloor(floor, hostSnapshot?.chat, snapshot.checkpoint, { frozen: partition.isFrozenFloor(floor.id) }));
+  const floorById = new Map(floors.map(floor => [floor.id, floor]));
+  const view = createEffectiveMemoryView(memories.filter(memory => floorById.has(memory.floorId)), source.placeWorkspace, {
+    eligibleFloorIds: new Set(floorById.keys()), entities: snapshot.entities, resolve: id => resolveIdentityEntityId(id, projection), deletedIds: new Set(projection.deletedEntityIds ?? []),
+  });
+  const placeCorrectionLinks = view.byMemory;
+  if (!placeCorrectionLinks.size) return { ...source, placeCorrectionLinks };
+  const placeIds = new Set([...placeCorrectionLinks.values()].flatMap(links => links.map(link => link.placeEntityId)));
+  const names = buildEntityIdentityDirectory({ entities: snapshot.entities, identityProjection: projection })
+    .filter(entry => entry.entityType === 'place' && placeIds.has(entry.entityId));
+  const entities = [...source.entities.filter(entity => !placeIds.has(entity.entityId)), ...names.map(entry => ({
+    entityId: entry.entityId, entityType: 'place', displayName: view.projectPlaceLabel(entry.entityId, entry.displayName), aliases: entry.aliases,
+  }))];
+  return { ...source, entities, placeCorrectionLinks, effectiveMemory: view.material,
+    rawSources: collectRawVectorSources(memories, floorById) };
 }
 
 export async function projectRecallSource(first, now, sourceReadAttempts = null, hostSnapshot = null, sanitizerOptions = {}, realtimeOrigin = false, identityProjectionValue = null) {
@@ -283,12 +352,15 @@ export async function projectRecallSource(first, now, sourceReadAttempts = null,
     cseTimeline = [];
     if (!degradedReasons.includes('cseReplayUnavailable')) degradedReasons.push('cseReplayUnavailable');
   }
+  const view = createEffectiveMemoryView(activeMemories, identityProjection.placeWorkspace, { eligibleFloorIds, entities: first.entities,
+    resolve: id => resolveIdentityEntityId(id, identityProjection), deletedIds: new Set(identityProjection.deletedEntityIds ?? []) });
   const identityDirectory = buildEntityIdentityDirectory({ entities: first.entities ?? [], identityProjection });
   const entities = Object.freeze(identityDirectory.map(entry => Object.freeze({
     entityId: entry.entityId,
     entityType: entry.entityType,
-    displayName: safeText(entry.displayName, 500),
+    displayName: safeText(entry.entityType === 'place' ? view.projectPlaceLabel(entry.entityId, entry.displayName) : entry.displayName, 500),
     aliases: Object.freeze([...new Set(entry.aliases.map(aliasText).filter(Boolean))]),
+    ...(entry.entityType === 'person' && entry.originalDisplayName ? { originalDisplayName: entry.originalDisplayName } : {}),
     labels: Object.freeze([...entry.labels]),
     specialRole: entry.specialRole,
   })));
@@ -309,8 +381,10 @@ export async function projectRecallSource(first, now, sourceReadAttempts = null,
     memoryComplete,
     cseCurrent,
   });
-  const vectors = await projectVectorSources(activeMemories, floors);
-  const projectedMemories = activeMemories.map(memory => projectFloorMemoryIdentityReferences(memory, identityProjection));
+  // 召回与重建共用同一楼标、选中回复和清洗正文，直接复用本轮已核对的候选。
+  const manualFacts=manualFactLookup(first);
+  const vectors = await projectVectorSources(activeMemories, floors, { currentCandidates: hostBindings?.candidateByFloorId });
+  const projectedMemories = activeMemories.map(memory => projectFloorMemoryIdentityReferences(view.projectRecord(memory), identityProjection));
   if (projectedMemories.some(memory => memory.unavailableSources?.includes('places'))) identityProjection = { ...identityProjection,
     unavailableSources: [...new Set([...(identityProjection.unavailableSources ?? []), 'places'])] };
   const manualChangeTargets = new Set(trustedDeltas.flatMap(delta => (delta.source?.manualSubjectEntityIds ?? [])
@@ -343,10 +417,13 @@ export async function projectRecallSource(first, now, sourceReadAttempts = null,
         rawFingerprint: floor.content.rawFingerprint, canonicalFingerprint: floor.content.canonicalFingerprint,
       });
     }).filter(Boolean), ...(readiness?.unregisteredSummaryRefs ?? [])]),
-    floorMemories: Object.freeze(projectedMemories.map(memory => {
+    floorMemories: Object.freeze(projectedMemories.map((memory, index) => {
       const floor = floorById.get(memory.floorId);
-      return memoryDto(memory, floor, { floorSeqById: floorSeq, floorById, sanitizerOptions,
-        userEvidenceAllowed: !memorySourceFloorIds(memory).some(id => unmatchedFloorIds.has(id)) });
+      const members = memorySourceFloorIds(memory);
+      const userEvidenceAllowed = !members.some(id => unmatchedFloorIds.has(id));
+      return memoryDto(memory, floor, { floorSeqById: floorSeq, floorById, sanitizerOptions, original: activeMemories[index],
+        userEvidenceAllowed, transferEvidenceAllowed: userEvidenceAllowed && members.every(id => eligibleFloorIds.has(id)), view, manualFacts,
+        resolve: id => resolveIdentityEntityId(id, identityProjection) });
     })),
     ...vectors,
     rawSources: Object.freeze(vectors.rawSources.filter(source => !unmatchedFloorIds.has(source.floorId))),
@@ -356,6 +433,9 @@ export async function projectRecallSource(first, now, sourceReadAttempts = null,
       manualChangeTargets.has(`${change.deltaId}:${change.subjectEntityId}`) || ![change.floorId, change.before?.sourceFloorId, change.after?.sourceFloorId].some(floorId => unmatchedFloorIds.has(floorId)))),
     identityProjection,
     placeWorkspace: identityProjection.placeWorkspace ?? null,
+    effectiveMemory: { ...view.material, summaryForSearch: new Map(view.byMemory.size ? activeMemories
+      .filter(memory => view.byMemory.has(memory.id)).map(memory => [memory.id, safeText(effectiveSummaryText(memory))]) : []) },
+    placeCorrectionLinks: view.byMemory,
     placeWorkspaceDependency: placeWorkspaceDependency(first.root.chatId,identityProjection.placeWorkspaceRevision,identityProjection.placeWorkspace),
   }), identityProjection);
 }

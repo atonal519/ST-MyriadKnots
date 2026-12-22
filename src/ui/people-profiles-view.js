@@ -541,13 +541,15 @@ export function createPeopleProfilesView({ runtime, sessionStateProvider = null,
   function peoplePicker(people) {
     const picker = element('section', 'qqj-profile-picker'), heading = element('header', 'qqj-profile-picker-heading');
     const order = element('button', 'secondary-action qqj-people-order-open', '排序'); order.type = 'button'; order.disabled = Boolean(state.active) || people.length < 2; busyControl(order, () => Boolean(state.active) || people.length < 2); order.addEventListener('click', openOrderDialog);
-    const search=element('input','settings-input qqj-profile-picker-search'),count=element('span','v3-memory-status qqj-profile-picker-count');
+    const search=element('input','settings-input qqj-profile-picker-search');
     search.type='search';search.placeholder='搜索人物';search.value=peopleQuery;search.setAttribute('aria-label','搜索更多人物');
     pickerSearchNode=search;const pickerChatId=chatId,rows=[];
     const temporaryToggle = element('button', 'secondary-action qqj-temporary-people-toggle');
     temporaryToggle.type = 'button';
-    heading.append(element('strong','','更多人物'),search,count,order,temporaryToggle);picker.append(heading);
+    picker.setAttribute('aria-label', '更多人物');
+    heading.append(search,order,temporaryToggle);picker.append(heading);
     const list = element('div', 'qqj-more-people-list');
+    list.setAttribute('role', 'group');
     for (const person of people) {
       const row = element('div', 'qqj-more-person-row'), copy = element('div', 'qqj-more-person-copy');
       copy.append(element('strong', '', person.displayName || person.entityDisplayName));
@@ -568,16 +570,16 @@ export function createPeopleProfilesView({ runtime, sessionStateProvider = null,
       const visibleIds = new Set(projection.visible.map(person => person.entityId));
       let matched = 0;
       temporaryToggle.hidden = Boolean(query) || !projection.collapsedCount;
-      temporaryToggle.textContent = showTemporaryPeople ? '收起临时人物' : `显示临时人物（${projection.collapsedCount}）`;
+      temporaryToggle.textContent = showTemporaryPeople ? '收起临时人物' : `临时人物（${projection.collapsedCount}）`;
+      temporaryToggle.setAttribute('aria-label', `${showTemporaryPeople ? '收起' : '显示'}临时人物（${projection.collapsedCount}）`);
       temporaryToggle.setAttribute('aria-pressed', String(showTemporaryPeople));
       for (const item of rows) {
         item.row.hidden = !visibleIds.has(item.person.entityId);
         if (item.row.hidden) operationMenus.unregister(item.menu);
         else { matched++; operationMenus.register(item.menu); }
       }
-      count.textContent = query || matched !== people.length ? `${matched}/${people.length}位` : `${people.length}位`;
-      heading.setAttribute('aria-label', `更多人物，${matched}/${people.length}位`);
-      empty.textContent = people.length ? (query ? '没有匹配的人物。' : '临时人物已收起，可点击“显示临时人物”或搜索姓名、称呼。')
+      list.setAttribute('aria-label', `显示 ${matched} 位人物，共 ${people.length} 位`);
+      empty.textContent = people.length ? (query ? '没有匹配的人物。' : '临时人物已收起，可点击“临时人物”或搜索姓名、称呼。')
         : '当前没有已识别人物。后续摘要和状态分析仍会正常发现人物。';
       empty.hidden = matched > 0;
     };

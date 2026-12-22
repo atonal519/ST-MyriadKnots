@@ -17,7 +17,7 @@ import { createCompactApiClient } from '../src/compact-api-client.js';
 import { createTaskRouter } from '../src/api-routing.js';
 import { projectCseStateIdentityReferences } from '../src/v3/entity-identity.js';
 import { buildEntityIdentityDirectory, compatibleIdentityDirectories, deriveUserIdentityProjection, entitiesThroughFloorIds, resolveIdentityEntityId, reuseIdentityProjection } from '../src/v3/entity-identity.js';
-import { createCseRuntime, selectUserAdaptiveHistory } from '../src/v3/cse-runtime.js';
+import { createCseRuntime, selectRelationHistory, selectUserAdaptiveHistory } from '../src/v3/cse-runtime.js';
 import { createMigrationDescriptor } from '../src/v3/migration-prefix.js';
 import { createPeopleWorkspaceRuntime, createPeopleWorkspaceStore } from '../src/v3/people-workspace.js';
 import { createPublicMemoryBridge } from '../src/v3/public-memory-bridge.js';
@@ -755,7 +755,9 @@ test('自动 CSE 输入同时含正文、FloorMemory、previousState、baseline�
   assert.deepEqual(request.payload.currentUserInput, { source: 'currentUserInput', messages: [{ sourceSnapshotIndex: 0, messageIndex: 0, content: '继续' }] });
   assert.ok(request.payload.evidenceSourceCatalog.some(item => item.source === 'currentUserInput' && item.kind === 'userInput'));
   assert.match(JSON.stringify(request.payload.floorMemory), /提醒用户带伞/);
-  assert.equal(request.payload.relevantBaseline.worldInfo[0].visibility, 'authorial');
+  assert.equal(request.payload.relevantBaseline.worldInfo[0].evidenceSource, 'worldbook:1');
+  assert.match(CSE_SYSTEM_PROMPT, /所有这些世界书均为作者设定/);
+  assert.equal(request.payload.evidenceSourceCatalog.some(item => item.source === 'worldbook:1'), false);
   assert.deepEqual(request.payload.trackedSubjects.map(item => item.name).sort(), ['林岚', '裴晚生'].sort(), 'user 永远追踪，承诺强证据自动追踪其他人物');
   assert.equal(state.cseReady, true);
   assert.equal(state.cseFloors[0].status, 'ready');
@@ -833,7 +835,8 @@ test('本楼CSE首次提及NPC可检查状态并独立保存有来源依据的�
     assert.match(finalCseRequest.systemPrompt, /identityFacts.*列表是完整当前稳定身份/su, '正式CSE请求使用逐条稳定身份与依据合同');
     assert.ok(!npcTargets.some(item => item.name === '裴晚生'), 'baseline 主角色即使以普通人物参与者出现，也不应进入 NPC 简介目标');
     assert.ok(request.payload.trackedSubjects.some(item => item.name === '阿青'), '首次有来源提及获得检查机会，无变化仍可只保存简介');
-    assert.ok(request.payload.evidenceSourceCatalog.some(item => item.source === 'worldbook:1'));
+    assert.ok(request.payload.relevantBaseline.worldInfo.some(item => item.evidenceSource === 'worldbook:1'));
+    assert.equal(request.payload.evidenceSourceCatalog.some(item => item.source === 'worldbook:1'), false);
     assert.equal(result.cseFloors.find(item => item.floorId === result.floors.at(-1).floorId)?.status, 'noChange', '无状态变化仍正常完成CSE');
 
     const saved = await h.store.readReachable({ mode: 'runtime' });
@@ -2210,7 +2213,7 @@ test('CSE 按主体整理角色相关证据，不把提及、指令对象、计�
 
 test('稀疏 FloorMemory 不削弱正文，明确正文状态可编译且提示词与编译器版本同步升级', async () => {
   const sparseMemory = { ...memory(MEMORY1), sourceLocationReference: ['东区公寓·卧室'] };
-  const envelope = createCseEnvelope({ floor: floor(FLOOR1, '甲亲耳听见林岚说“明早出发”，并记住了时间。'), floorMemory: sparseMemory, baseline, currentState: null, trackedSubjects: [entities[1]], entities });
+  const envelope = createCseEnvelope({ floor: floor(FLOOR1, '甲亲耳听见林岚说“明早出发”，并因时间仓促而担忧。'), floorMemory: sparseMemory, baseline, currentState: null, trackedSubjects: [entities[1]], entities });
   assert.match(envelope.request.payload.canonicalContent, /亲耳听见/);
   assert.deepEqual(envelope.request.payload.sourceLocationReference, {
     label: '对应来源楼原消息地点标注（仅补充参照；正文和人工修订优先，不代表当前位置或人物在场）',
@@ -2220,23 +2223,23 @@ test('稀疏 FloorMemory 不削弱正文，明确正文状态可编译且提示�
     '来源地点参考只作辅助上下文，不进入正文证据索引');
   assert.deepEqual(envelope.request.payload.subjectRelevantEvidence, [{ subject: '甲' }]);
   const compiled = await compileCseResponse({
-    response: { subjects: [{ subject: '甲', situational: [{ reason: '正文明确写出甲亲耳听见并记住', text: '知道明早出发', visibility: 'private' }] }] },
+    response: { subjects: [{ subject: '甲', situational: [{ reason: '甲听到明早出发后因仓促而担忧', text: '对仓促出发感到担忧', visibility: 'private' }] }] },
     envelope,
     previousCurrentState: null,
     now: NOW,
     deltaId: '18181818-1818-4181-8181-181818181818',
   });
-  assert.equal(compiled.delta.subjectSnapshots[0].situational[0].text, '知道明早出发');
-  assert.equal(compiled.delta.subjectSnapshots[0].situational[0].reason, '正文明确写出甲亲耳听见并记住');
+  assert.equal(compiled.delta.subjectSnapshots[0].situational[0].text, '对仓促出发感到担忧');
+  assert.equal(compiled.delta.subjectSnapshots[0].situational[0].reason, '甲听到明早出发后因仓促而担忧');
   assert.equal(compiled.delta.source.promptVersion, CSE_PROMPT_VERSION);
   assert.equal(compiled.delta.source.compilerVersion, CSE_COMPILER_VERSION);
-  assert.equal(CSE_PROMPT_VERSION, 'qqj-v3-cse-prompt-58');
-  assert.equal(CSE_COMPILER_VERSION, 'qqj-v3-cse-prompt-2/calibration-compiler-25');
+  assert.equal(CSE_PROMPT_VERSION, 'qqj-v3-cse-prompt-64');
+  assert.equal(CSE_COMPILER_VERSION, 'qqj-v3-cse-prompt-2/calibration-compiler-30');
   assert.match(CSE_SYSTEM_PROMPT, /单次事件中的明确情绪、看法或态度，本楼结束时仍存在即可进入 Situational/);
   assert.match(CSE_SYSTEM_PROMPT, /人物被提及不等于本人在场/);
   assert.match(CSE_SYSTEM_PROMPT, /旧裸identityBrief只作身份对照，不是证据/);
   assert.match(CSE_SYSTEM_PROMPT, /活动过程、单次服务.*摘要、时间及千事/);
-  assert.match(CSE_SYSTEM_PROMPT, /这条具体记录了哪种有依据的认识、感受、态度、关系或应对特征或结果/);
+  assert.match(CSE_SYSTEM_PROMPT, /删去事件、传话和流程细节后，是否仍然留下有依据的独立人物判断、感受、态度、关系或应对结果/);
   assert.match(CSE_SYSTEM_PROMPT, /另一人只是背景、原因或事件参与者，还是这项态度或相处反应的明确对象/);
   assert.match(CSE_SYSTEM_PROMPT, /两条独立且分别有正文依据的信息，需要拆开表达，还是同一信息的重复描述/);
   assert.match(CSE_SYSTEM_PROMPT, /不能只因一个行为有受事者就自动判为关系态度，也不能把行为一律排除出关系反应/);
@@ -2258,6 +2261,7 @@ test('稀疏 FloorMemory 不削弱正文，明确正文状态可编译且提示�
   assert.match(CSE_SYSTEM_PROMPT, /private 是主体未向他人显露的内心或未公开认知/);
   assert.match(CSE_SYSTEM_PROMPT, /expressed 是主体通过言语或行为明确表达的想法、意图或态度/);
   assert.match(CSE_SYSTEM_PROMPT, /observable 是能从实际言行观察到的情感或关系变化/);
+  assert.match(CSE_SYSTEM_PROMPT, /只写显露的部分，不把内心或判断当外在事实。另有依据的私下动机记为 private，相关动作可放 reason/);
   assert.match(CSE_SYSTEM_PROMPT, /shared 是正文已证实相关人物共同知情的内容，只限证据支持的共同范围/);
   assert.match(CSE_SYSTEM_PROMPT, /authorial 是作者设定或仅供塑造的参考/);
   assert.match(CSE_SYSTEM_PROMPT, /不强迫补全受众.*不确定时不扩大知情范围.*toward 只表示态度对象，不表示接收或知情/);
@@ -2287,7 +2291,7 @@ test('稀疏 FloorMemory 不削弱正文，明确正文状态可编译且提示�
   assert.match(CSE_SYSTEM_PROMPT, /有正常分析人物时必须提交复核后的当前状态，即使真实未变/);
   assert.match(CSE_SYSTEM_PROMPT, /变化说明由程序按实际前后状态生成，无需填写 changeSummary/);
   assert.doesNotMatch(CSE_SYSTEM_PROMPT, /"changeSummary":/);
-  assert.match(CSE_SYSTEM_PROMPT, /evidence\.source 必须逐字使用 evidenceSourceCatalog.*worldbook:1/s);
+  assert.match(CSE_SYSTEM_PROMPT, /evidence\.source 必须逐字使用证据引用键.*evidenceSourceCatalog.*relevantBaseline\.worldInfo.*worldbook:1/s);
   assert.equal(compiled.delta.source.calibrationVersion, CSE_CALIBRATION_VERSION);
   assert.throws(() => validateStateDeltaRecord({ ...compiled.delta, source: { ...compiled.delta.source, calibrationVersion: 2 } }, { expectedChatId: CHAT }), error => error.code === 'V3_STATEDELTA_INVALID');
   assert.match(CSE_SYSTEM_PROMPT, /未提供依据/);
@@ -2348,11 +2352,11 @@ test('CSE 默认与自定义实际请求接纳本楼当前态度，不以持续�
       generateAnalysisTask: async options => {
         calls += 1;
         assert.match(options.systemPrompt, /职业、协作、谈判.*明确态度.*当前情境/u);
-        assert.match(options.systemPrompt, /这条具体记录了哪种有依据的认识、感受、态度、关系或应对特征或结果/u);
+        assert.match(options.systemPrompt, /删去事件、传话和流程细节后，是否仍然留下有依据的独立人物判断、感受、态度、关系或应对结果/u);
         assert.match(options.systemPrompt, /只有正文明确支持相应人物的认识、感受、态度或关系结果时/u);
         assert.match(options.systemPrompt, /参与事件或存在 toward 不足以证明状态变化/u);
         assert.match(options.systemPrompt, /本楼结束时仍存在的短期情绪和看法.*不必.*长期成长.*持续关系影响/u);
-        assert.match(options.systemPrompt, /先.*本楼.*认识、误解、感受、认可、疑虑.*再.*前态/u);
+        assert.match(options.systemPrompt, /先.*本楼.*事实.*再逐人识别.*判断、误解、感受、认可、疑虑.*前态/u);
         assert.match(options.systemPrompt, /方案、机构.*self.*不.*人物.*toward/u);
         assert.doesNotMatch(options.systemPrompt, /即时情绪须有持续的人物或关系意义才进入|须形成有持续人物塑造意义.*才进入 Situational|当次反应只有持续意义才写 Situational|经历若沉淀为情感或关系变化/u);
         return { jsonData: { subjects: [{ subject: '甲', situational: { self: [{ text: '认可共同承担负担的方案，仍对验证结果保留顾虑',
@@ -2580,7 +2584,7 @@ test('生产 CSE 请求 seam 固定样例允许自身空区与明确关系对象
   assert.match(sentSystemPrompt, /【Adaptive 更新步骤】/);
   assert.match(sentSystemPrompt, /【每楼当前状态复核】/);
   assert.match(sentSystemPrompt, /【双丝网职责】.*【固定事实与隐私边界】.*【补充分析指引】.*自定义人物状态分析要求/s);
-  assert.match(sentSystemPrompt, /这条具体记录了哪种有依据的认识、感受、态度、关系或应对特征或结果/);
+  assert.match(sentSystemPrompt, /删去事件、传话和流程细节后，是否仍然留下有依据的独立人物判断、感受、态度、关系或应对结果/);
   assert.match(sentSystemPrompt, /关系反应可以通过明确指向对方的言语和行为表现/);
   assert.match(sentSystemPrompt, /同一楼、同一连续事件链中的多个动作、台词或多个 quote 始终只算一次事件证据/);
   assert.match(sentSystemPrompt, /新增 Adaptive 只能由明确作者设定、明确作者纠正，或正文明确回顾并证实多个彼此独立的既往事件形成重复模式/);
@@ -2661,6 +2665,65 @@ test('分区情境按自身后关系顺序编译且共享120项总上限', async
   assert.equal(items.length, 120);
   assert.deepEqual(items.slice(0, 119).map(item => item.text), self.map(item => item.text));
   assert.deepEqual(items.slice(119).map(item => [item.text, item.towardEntityId]), [['仍愿意先听甲解释', A]]);
+});
+
+test('分区情境错组只承接唯一旧项，正确回抄优先且离场复核和冷读一致', async () => {
+  const firstFloor = floor(FLOOR1, '甲和乙谈了上次的误会。');
+  const secondFloor = floor(FLOOR2, '甲独自在场。');
+  const createEnvelope = (target, floorMemory, currentState, trackedSubjects) => createCseEnvelope({
+    floor: target, floorMemory, baseline, currentState, trackedSubjects, entities,
+  });
+  const self = { text: '准备重新考虑判断', visibility: 'private' };
+  const retained = { text: '对乙被误会一事仍有愧疚', toward: '乙', visibility: 'private', reason: '旧根据', quantification: { expression: 18 } };
+  const duplicate = { ...retained, text: '对乙仍有感谢', visibility: 'expressed' };
+  const ambiguous = { ...retained, text: '听到乙的解释后仍在犹豫' };
+  const ambiguousWithoutTarget = { ...self, text: '仍在怀疑之前的判断' };
+  const absent = { text: '对甲仍有顾虑', toward: '甲', visibility: 'private' };
+  const absentSelf = { text: '仍在等新的消息', visibility: 'observable' };
+  const first = await compileCseResponse({
+    response: { subjects: [
+      { subject: '甲', situational: { self: [self, ambiguousWithoutTarget],
+        relations: [retained, duplicate, ambiguous, ambiguous, { ...ambiguousWithoutTarget, toward: '乙' }] } },
+      { subject: '乙', situational: { self: [absentSelf], relations: [absent] } },
+    ] }, envelope: createEnvelope(firstFloor, memory(MEMORY1), null, entities.slice(1)), previousCurrentState: null,
+    now: NOW, deltaId: 'a152a152-1111-4111-8111-111111111111',
+  });
+  const replay = stateDeltas => replayCurrentState({ chatId: CHAT, narrativeGeneration: GEN, baselineId: baseline.id,
+    floors: [firstFloor, secondFloor], stateDeltas, now: NOW });
+  const previous = await replay([first.delta]);
+  const envelope = createEnvelope(secondFloor, memory(MEMORY2), previous, [entities[1]]);
+  assert.equal(envelope.scope.trackedBindings.find(binding => binding.entityId === B).reviewOnly, true);
+  const replacement = { text: '已接受林岚的说明', toward: '林岚', visibility: 'observable' };
+  const next = await compileCseResponse({
+    response: { subjects: [{ subject: '甲', situational: {
+      self: [
+        { ...retained, reason: '新说明', quantification: { expression: 99 } }, retained, duplicate, ambiguous,
+        { ...retained, visibility: 'shared' }, { ...retained, visibility: undefined },
+        { ...retained, toward: '林岚' }, { ...retained, target: '林岚' },
+        { ...retained, text: '错组新情境' },
+      ],
+      relations: [self, ambiguousWithoutTarget, { ...duplicate, quantification: { expression: 41 } }, replacement],
+    } }, { subject: '乙', situational: { self: [absentSelf, absent], relations: [] } }] },
+    envelope, previousCurrentState: previous, now: NOW, deltaId: 'a152a152-2222-4222-8222-222222222222',
+  });
+  const [oldA, oldB] = previous.subjects.map(subject => subject.situational);
+  const [oldSelf, , oldRetained, oldDuplicate] = oldA;
+  const [newA, newB] = next.delta.subjectSnapshots.map(subject => subject.situational);
+  assert.deepEqual(newA.slice(0, 2), [oldSelf, { ...oldDuplicate, quantification: { expression: 41 } }]);
+  assert.deepEqual(newA.slice(2).map(item => item.text), [replacement.text, retained.text]);
+  assert.deepEqual(newA[3], oldRetained);
+  assert.deepEqual(newB, oldB);
+  assert.equal(next.isolated.length, 7);
+  assert.equal(next.delta.fixedChanges.some(subject => subject.items.some(change => change.before?.id === oldRetained.id)), false);
+  const cold = await replay([first.delta, JSON.parse(JSON.stringify(next.delta))]);
+  assert.deepEqual(cold.subjects.map(subject => subject.situational), [newA, newB]);
+
+  const allMisplaced = { subject: '甲', situational: { self: [retained, { text: '错组新情境', toward: '乙' }], relations: [] } };
+  const compile = subjects => compileCseResponse({ response: { subjects }, envelope,
+    previousCurrentState: previous, now: NOW, deltaId: 'a152a152-3333-4333-8333-333333333333' });
+  await assert.rejects(compile([allMisplaced]), { code: 'V3_CSE_ALL_CANDIDATES_ISOLATED' });
+  const withAdaptive = await compile([{ ...allMisplaced, adaptive: [{ text: '习惯先核对来龙去脉' }] }]);
+  assert.deepEqual(withAdaptive.delta.subjectSnapshots[0].situational, oldA);
 });
 
 test('CSE 真实 compact 路由在503与无业务 JSON 间共享总预算，第三次 HTTP 成功且输入不变', async () => {
@@ -4772,6 +4835,91 @@ test('关系历史：多个人对共享三实际来源楼/6000字符，不读未
 });
 
 
+test('关系历史：玩家人对选取跨场景有向互动，旧情境、隐私和反向均不能作证', async () => {
+  const historic = (id, assistantSeq, location, actor, toward, action, evidenceRefs = []) => ({
+    floor: { ...floor(id, action), assistantSeq },
+    memory: { ...memory(`m-${id}`), floorId: id, recordStatus: 'active', locations: [{ name: location, change: 'present' }],
+      actions: [{ actorEntityId: actor, targetEntityIds: [toward], action, completion: 'completed', evidenceRefs }] },
+  });
+  const old = historic(FLOOR1, 1, '展厅', A, USER, '替林岚查找老电影的播放日期。');
+  const privateRecord = historic('private', 2, '展厅', A, USER, '林岚不该知道的电影想法。', [{ floorId: 'private', evidenceMode: 'privateCognition', quotedText: '私密' }]);
+  const ordinary = historic('other', 3, '码头', A, B, '帮乙核对出航时间。');
+  const recent = historic('recent', 6, '家', A, USER, '替林岚打开窗户。');
+  const currentFloor = { ...floor(FLOOR2, '甲再次主动同林岚约定去看老电影。'), assistantSeq: 7 };
+  const currentMemory = { ...memory(MEMORY2), floorId: FLOOR2, recordStatus: 'active',
+    commitments: [{ speakerEntityId: USER, targetEntityIds: [A], content: '约好一起去看老电影' }],
+    actions: [{ actorEntityId: A, targetEntityIds: [B], action: '核对出航时间' }] };
+  const prior = { id: '92878787-2222-4222-8222-787878787878', subjects: [{ subjectEntityId: A, core: [], adaptive: [],
+    situational: [{ text: '当前觉得更愿意把老电影当成彼此的共同兴趣（只用于找证据）', towardEntityId: USER, sourceFloorId: recent.floor.id, origin: 'floor' }] }] };
+  const priorRecords = [old, privateRecord, ordinary, recent];
+  const relationHistory = selectRelationHistory({ floors: [...priorRecords.map(row => row.floor), currentFloor], floorMemories: priorRecords.map(row => row.memory),
+    targetIndex: priorRecords.length, floorMemory: currentMemory, entities, trackedSubjectEntityIds: [A, B, USER], userEntityId: USER, previousState: prior });
+  assert.ok(relationHistory.some(row => row.floorId === ordinary.floor.id));
+  const historical = relationHistory.find(row => row.floorId === FLOOR1);
+  assert.deepEqual(historical.directedPairs, [[A, USER]]);
+  assert.ok(!JSON.stringify(relationHistory).includes('只用于找证据'));
+  assert.ok(!relationHistory.some(row => row.floorId === privateRecord.floor.id));
+  assert.ok(JSON.stringify(relationHistory).length <= 6000);
+  const envelope = createCseEnvelope({ floor: currentFloor, floorMemory: currentMemory, baseline, currentState: null,
+    trackedSubjects: entities, entities, relationHistory });
+  const evidence = [{ source: historical.source, quote: historical.record.action }, { source: 'canonicalContent', quote: currentFloor.content.canonicalContent }];
+  const addition = toward => ({ text: '会主动与对方商量老电影安排', toward, evidence });
+  const result = await compileCseResponse({ envelope, previousCurrentState: null, now: NOW, deltaId: '78787878-2222-4222-8222-787878787878',
+    response: { subjects: [{ subject: '甲', additions: { adaptive: [addition('林岚')] }, situational: [] },
+      { subject: '林岚', additions: { adaptive: [addition('甲')] }, situational: [] }, { subject: '乙', situational: [] }] } });
+  assert.equal(result.delta.subjectSnapshots.find(row => row.subjectEntityId === A).adaptive[0].towardEntityId, USER);
+  assert.deepEqual(result.delta.subjectSnapshots.find(row => row.subjectEntityId === USER).adaptive, []);
+  assert.equal(result.delta.source.calibrationAudit.length, 1);
+  const canonicalRef = { source: 'canonicalContent', quote: currentFloor.content.canonicalContent };
+  const currentOnly = { ...addition('林岚'), evidence: [canonicalRef, { ...canonicalRef, quote: '再次主动' }] };
+  const supported = { subject: '甲', adaptive: { additions: [addition('林岚')], note: '补充说明' }, situational: [] };
+  const compile = response => compileCseResponse({ envelope, previousCurrentState: null, now: NOW, deltaId: result.delta.id, response });
+  const reverse = await compile({ result: { subjects: [
+    supported, { subject: '林岚', adaptive: { additions: [addition('甲')] }, situational: [] }, { subject: '乙', situational: [] },
+  ] } });
+  assert.deepEqual(reverse.delta.subjectSnapshots, result.delta.subjectSnapshots);
+  assert.deepEqual(validateStateDeltaRecord(reverse.delta).source.calibrationAudit, result.delta.source.calibrationAudit);
+  assert.deepEqual(historical.quotes, []);
+  const attributed = historical.record.actor + historical.record.action;
+  const byRecord = quote => compile({ subjects:['甲','林岚'].map((subject,i) => ({
+    subject, situational:[], additions:{ adaptive:[{ ...addition(i ? '甲':'林岚'), evidence:[{source:historical.source,quote},canonicalRef] }] },
+  })) });
+  const quoted = await byRecord(attributed);
+  assert.equal(quoted.delta.source.calibrationAudit.length,1);
+  assert.equal(quoted.delta.source.calibrationAudit[0].evidence[0].quote,attributed);
+  assert.deepEqual(quoted.delta.subjectSnapshots.find(row=>row.subjectEntityId===USER).adaptive,[]);
+  const invented = await byRecord(attributed+'另有约定');
+  assert.deepEqual(invented.delta.subjectSnapshots.find(row=>row.subjectEntityId===A).adaptive,[]);
+  const currentPacket = { subjects: [{ ...supported, adaptive: { additions: [currentOnly] } }] };
+  const current = await compile(currentPacket);
+  const noHistory = await compileCseResponse({ envelope:createCseEnvelope({ floor:currentFloor, floorMemory:currentMemory,
+    baseline, currentState:null, trackedSubjects:entities, entities }), previousCurrentState:null, now:NOW, deltaId:result.delta.id, response:currentPacket });
+  assert.equal(current.delta.subjectSnapshots.find(row => row.subjectEntityId === A).adaptive[0].towardEntityId, USER);
+  assert.deepEqual(current.delta.subjectSnapshots,noHistory.delta.subjectSnapshots);
+  assert.deepEqual(current.delta.source.calibrationAudit,noHistory.delta.source.calibrationAudit);
+  const unsupported = await compile({subjects:[{...supported,adaptive:{additions:[{...currentOnly,evidence:[{...canonicalRef,quote:'正文中不存在的依据'}]}]}}]});
+  assert.deepEqual(unsupported.delta.subjectSnapshots.find(row => row.subjectEntityId === A).adaptive, []);
+  const correction = '作者纠正：甲一贯会主动跟林岚讨论老电影。';
+  const correctionEnvelope = createCseEnvelope({ floor: currentFloor, floorMemory: currentMemory, baseline, currentState: null,
+    trackedSubjects: entities, entities, relationHistory, currentUserInput: { messageIndex: 10, content: correction } });
+  const corrected = await compileCseResponse({ envelope: correctionEnvelope, previousCurrentState: null, now: NOW, deltaId: result.delta.id,
+    response: { subjects: [{ ...supported, adaptive: { additions: [{ ...currentOnly, evidence: [{ source: 'currentUserInput', quote: correction }] }] } }] } });
+  assert.equal(corrected.delta.subjectSnapshots.find(row => row.subjectEntityId === A).adaptive.length, 1);
+  assert.deepEqual(corrected.delta.source.calibrationAudit[0].evidence, [{ source: 'currentUserInput', quote: correction }]);
+  const conflict = await compile({ subjects: [{ ...supported, additions: { adaptive: [] } }] });
+  assert.deepEqual(conflict.delta.subjectSnapshots.find(row => row.subjectEntityId === A).adaptive, []);
+  assert.ok(conflict.isolated.some(item => item.code === 'V3_CSE_CATEGORY_PROTOCOL_MIXED'));
+  const previousCurrentState = { id: result.delta.id, subjects: result.delta.subjectSnapshots };
+  const secondEnvelope = createCseEnvelope({ floor: currentFloor, floorMemory: currentMemory, baseline, currentState: previousCurrentState, trackedSubjects: entities, entities, relationHistory });
+  const review = [{ previousText: addition('林岚').text, toward: '林岚', action: 'refine', text: '共同约定去看老电影', evidence }];
+  const compileReview = response => compileCseResponse({ envelope: secondEnvelope, previousCurrentState, now: NOW, deltaId: '79787878-2222-4222-8222-787878787878', response: { subjects: [{ subject: '甲', situational: [], ...response }] } });
+  const canonicalReview = await compileReview({ review: { adaptive: review } });
+  const reverseReview = await compileReview({ adaptive: { review } });
+  assert.deepEqual(reverseReview.delta.source.calibrationAudit, canonicalReview.delta.source.calibrationAudit);
+  assert.ok(reverseReview.delta.source.calibrationAudit?.some(row => row.action === 'refine'));
+
+});
+
 test('关系历史：identity legacy正式依据及规范化别名不能遮住禁用来源',async()=>{
   const f=relationHistoryFixture();
   const envelope=createCseEnvelope({floor:f.floors[1],floorMemory:f.current,baseline,currentState:null,trackedSubjects:[entities[1]],entities,identityBriefTargets:[{entityId:B,name:'乙',labels:['乙']}]});
@@ -5085,7 +5233,19 @@ test('CSE时效离场旧自动情境在原请求复核，保人工及其它分�
   const compiled = await compileCseResponse({ response: { subjects: [{ subject: '乙', situational: { self: [], relations: [] } }, { subject: '甲', adaptive: [], situational: { self: [{ text: '离场后凭空新增的情绪', visibility: 'private' }], relations: [] } }] }, envelope, previousCurrentState: previous, now: NOW, deltaId: '04040404-1414-4141-8141-141414141414' });
   const subject = compiled.delta.subjectSnapshots.find(subject => subject.subjectEntityId === A);
   assert.deepEqual(subject.adaptive, [original]);
-  assert.deepEqual(subject.situational, [manual]);
+  assert.deepEqual(subject.situational, [original, manual]);
+  assert.equal(reviewState.situational[0].reviewKey, 'S1');
+  const review = async fields => {
+    const result = await compileCseResponse({ response: { subjects: [{ subject: '乙', situational: { self: [], relations: [] } },
+      { subject:'甲', ...fields }] }, envelope, previousCurrentState:previous, now:NOW, deltaId:'04040404-1414-4141-8141-141414141414' });
+    return result.delta.subjectSnapshots.find(subject => subject.subjectEntityId === A).situational;
+  };
+  assert.deepEqual(await review({situational:{self:[{text:'此前观察到的情绪依然存在',visibility:'observable'}],relations:[]}}), [original,manual]);
+  assert.deepEqual(await review({keepKeys:['S1'],removeKeys:['S8']}), [original,manual]);
+  assert.deepEqual(await review({removeKeys:['S1']}), [manual]);
+  assert.deepEqual(await review({keepKeys:['S1'],removeKeys:['S1'],situational:{self:[],relations:[]}}), [original,manual]);
+  assert.deepEqual(await review({removeKeys:['S2'],situational:{self:[],relations:[]}}), [original,manual]);
+  assert.deepEqual(await review({situational:{self:[],relations:[]}}), [manual]);
   const sparse = await compileCseResponse({ response: reviewedCsePacket(envelope), envelope, previousCurrentState: previous, now: NOW, deltaId: '05050505-1414-4141-8141-141414141414' });
   assert.equal(sparse.delta.subjectSnapshots.some(subject => subject.subjectEntityId === A), false);
   assert.match(CSE_SYSTEM_PROMPT, /经历.*成长/u);
@@ -5104,6 +5264,8 @@ test('CSE时效真实逐楼入口离场复核只走原一次分析并冷读保�
   assert.equal(h.calls.filter(call => call.testRoute === 'analysis').length, 2);
   assert.equal(h.calls.filter(call => call.testRoute === 'utility').length, 2);
   assert.equal(packets[1].payload.trackedSubjects.find(subject => subject.name === '裴晚生')?.reviewOnly, true);
+  assert.equal(packets[1].payload.currentAssistantSeq, 2);
+  assert.equal(packets[1].payload.previousState.find(subject => subject.subject === '裴晚生').ownState.situational[0].sourceAssistantSeq, 1);
   const graph = await h.store.readReachable({ mode: 'runtime' });
   assert.deepEqual(graph.currentStates.at(-1).subjects.find(subject => subject.situational)?.situational ?? [], []);
   const cold = runtimeHarness({ sharedBackend: h.backend, chat: h.context.chat }); await cold.runtime.start();
@@ -5140,7 +5302,7 @@ test('双丝网职责收紧：通用自定义指引和旧自动事件经原一�
       const prompt = options.systemPrompt;
       assert.ok(prompt.indexOf('【双丝网职责】') >= 0 && prompt.indexOf('【双丝网职责】') < prompt.indexOf(guidance), '实际任务职责先于原样自定义补充指导');
       assert.ok(prompt.includes(guidance), '自定义指导原文保留');
-      assert.match(prompt, /Core、Adaptive、Situational.*有依据的人物认识.*感受.*态度.*关系/u);
+      assert.match(prompt, /Core、Adaptive、Situational.*人物本人及其与具体对象之间.*心理、认知取向、感受、态度.*信任/u);
       assert.match(prompt, /旧自动 Situational.*已结束、被替代.*事件.*退出.*无需.*事件.*结束/u);
       assert.match(prompt, /旧 Core\/Adaptive.*review.*evidence/u);
       assert.match(prompt, /证据不足时.*省略.*编造.*心理/u);
@@ -5170,6 +5332,26 @@ async function localCseIsolationSeed(backendOptions = {}, firstPacket = null) {
 }
 const localCsePacket={subjects:[{subject:'顾砚',situational:{self:[{text:'开始愿意坦诚求助',visibility:'expressed'}],relations:[]}},
  {subject:'周宁',situational:{self:[{text:'愿意直接表达需要',visibility:'expressed'}],relations:[]}}]};
+
+test('前楼人工情境由后楼正常推进，无关人物改名不改变结果或前楼历史', async () => {
+  for (const rename of [false, true]) {
+    const { h, target, a, b } = await localCseIsolationSeed();
+    const prior = '仍对借款有顾虑';
+    await h.runtime.correctSubjectState(a.id, { situational: [{ text: prior, visibility: 'private', towardEntityId: null }] });
+    let projection = {};
+    const cse = createCseRuntime({ store: h.store, hostAdapter: h.hostAdapter, identityProjectionProvider: () => projection,
+      generateAnalysisTask: () => {
+        if (rename) projection = { currentNamesByEntityId: { [b.id]: '周澄' } };
+        return { jsonData: localCsePacket };
+      }, now: () => new Date(NOW), newUuid: uuidFactory(), logger: { warn() {} } });
+    await cse.load(await h.store.readReachable({ mode: 'runtime' }));
+    await cse.analyzeFloor(target);
+    const saved = await h.store.readReachable({ mode: 'full' });
+    const current = saved.currentStates.at(-1).subjects.find(row => row.subjectEntityId === a.id);
+    assert.deepEqual(current.situational.map(row => row.text), ['开始愿意坦诚求助']);
+    assert.ok(saved.stateDeltas.some(row => row.floorId !== target && JSON.stringify(row).includes(prior)));
+  }
+});
 
 test('CSE人工局部变化保健康返回主体及前序人工分类和清空',async t=>{
  for(const change of ['none','rename','delete','merge','revoke','collision','manual-other','clear-other','manual-self','clear-self'])await t.test(change,async()=>{
@@ -5331,8 +5513,18 @@ test('CSE57冷读旧55与56已存整楼空结果，不把提示升级当作整�
   await cold.runtime.start();
   assert.equal(cold.calls.filter(call => call.testRoute === 'analysis').length, 0);
   assert.equal(cold.runtime.getState().csePendingCount, 0);
-  assert.equal(cold.runtime.getState().csePromptVersion, 'qqj-v3-cse-prompt-58');
+  assert.equal(cold.runtime.getState().csePromptVersion, CSE_PROMPT_VERSION);
   assert.equal(cold.runtime.getState().cseFloors[0].status, 'noChange');
   assert.deepEqual(cold.runtime.getState().cseSubjects, []);
  });
+});
+
+test('双丝网真实任务在默认和自定义指引中分析收发事实，但仅保存楼末人物态度',async()=>{
+ const previousItem=(id,text)=>({id,text,visibility:'private',reason:'上一楼依据',origin:'floor',towardEntityId:null,sourceFloorId:FLOOR1,sourceDeltaId:'99999994-1111-4111-8111-111111111111'});
+ const previous={id:'99999993-1111-4111-8111-111111111111',subjects:[{subjectEntityId:A,core:[],adaptive:[],situational:[previousItem('99999995-1111-4111-8111-111111111111','已获悉会面地点'),previousItem('99999996-1111-4111-8111-111111111111','担心约定无法兑现')]}]};
+ const envelope=createCseEnvelope({floor:floor(FLOOR2,'乙告诉甲货物到了。甲把消息记下，依然担心约定无法兑现。'),floorMemory:memory(MEMORY2),baseline,currentState:previous,trackedSubjects:[entities[1]],entities});
+ for(const [i,guidance]of ['', '作者自定义指导'].entries()){
+  let calls=0;const result=await runCseRequest({envelope,previousCurrentState:previous,now:NOW,deltaId:`${i?'99999991':'99999990'}-1111-4111-8111-111111111111`,promptGuidance:guidance,generateAnalysisTask:async options=>{calls++;assert.match(options.systemPrompt,/事实和人物结果分开/);assert.match(options.systemPrompt,/旧条目若只是事件、已知事实、消息、计划或同义历史流水/);assert.match(options.systemPrompt,/同一意义近义归纳/);assert.match(options.systemPrompt,/公开条目的 text 和 reason 都只使用已显露的依据/);if(guidance)assert.ok(options.systemPrompt.includes(guidance));assert.match(JSON.stringify(options.taskMessages),/货物到了/);return{jsonData:{subjects:[{subject:'甲',situational:{self:[{text:'担心约定无法兑现',reason:'上一楼依据',visibility:'private'}],relations:[]}}]}};}});
+  assert.equal(calls,1);assert.deepEqual(result.delta.subjectSnapshots[0].situational.map(i=>i.text),['担心约定无法兑现']);assert.equal(result.delta.subjectSnapshots[0].situational[0].id,'99999996-1111-4111-8111-111111111111');
+ }
 });

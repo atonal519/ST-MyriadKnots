@@ -1,3 +1,5 @@
+export const RECALL_FACT_SCOPE_HEADING = '【知情边界】';
+
 export const RECALL_COMPACT_KNOWLEDGE_GUIDANCE = '作者资料按原描述及实际接收范围限定人物知情。';
 export const RECALL_KNOWLEDGE_GUIDANCE = '资料供作者理解剧情。人物知情依已存表达者、接收者、实际观察及原描述范围。私下约定、传闻与推测保留原语义。';
 
@@ -24,3 +26,22 @@ export function manualCseChangePrefix(value) {
   const action = { add: '新增', update: '更新', refine: '调整', remove: '移除或清空' }[value.action];
   return typeof action === 'string' ? `- [变化] 主体：${value.subject} / ${value.layer}：人工${action}。` : null;
 }
+
+// The host does not expose a local tokenizer here. This intentionally errs on
+// the high side for CJK text and is stored as an estimate in the receipt/UI.
+export function estimateRecallTokens(value) {
+  const text = String(value ?? '');
+  let total = 0, latinRun = 0;
+  const flushLatin = () => { if (latinRun) { total += Math.ceil(latinRun / 4); latinRun = 0; } };
+  for (const character of text) {
+    if (/^[A-Za-z0-9_]$/u.test(character)) { latinRun += 1; continue; }
+    flushLatin();
+    if (/\s/u.test(character)) continue;
+    if (/^[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]$/u.test(character)) total += 1;
+    else total += 0.5;
+  }
+  flushLatin();
+  return Math.ceil(total);
+}
+
+export const MAX_RECALL_ITEM_TEXT = 4000;

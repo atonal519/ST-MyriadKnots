@@ -269,3 +269,24 @@ test('足额前情的冻结复用保持首轮选段不变并与双提示槽快�
   const result = await exerciseSharedBudgetSaveMethod('saveMetadata', { contextSize: 16384, initialPrequel });
   assert.equal(result.adequateSelectionPreserved, true);
 });
+
+test('千语前情按需分页、局部修改、过时拒绝与清空，实际宿主元数据保持独立',async()=>{
+  const {createMemoryAdapter,readTools}=await import('../src/v3/qianyu/memory-adapter.js');
+  const {createProposalBook,executeConfirmed}=await import('../src/v3/qianyu/plans.js');
+  const h=runtimeHarness({prequel:'旧信藏在钟楼。\n第二段保留。'});
+  const source={status:'ready',root:{chatId:'chat',narrativeGeneration:1},rootRevision:1,floors:[],floorMemories:[],stateDeltas:[]};
+  const adapter=createMemoryAdapter({store:{readReachable:async()=>source},memoryRuntime:{getQianshiSnapshot:()=>({events:[],matters:[]}),getState:()=>({rootRevision:1,cseSubjects:[]}),getQianshiEditPeople:()=>[]},recallRuntime:h.runtime,identity:()=>({chatId:'chat'})});
+  let snapshot=await adapter.read();assert.equal(snapshot.prequel,undefined);await adapter.loadOptional(snapshot,'prequel');assert.equal(readTools(snapshot,'prequel',{}).text,'旧信藏在钟楼。\n第二段保留。');
+  let book=createProposalBook();book.addDomain(snapshot,{kind:'prequel_edit',fields:{from:'钟楼',to:'书房'},reason:'作者修正'});let plan=book.makePreview(snapshot);assert.equal(h.runtime.getPrequel().text,'旧信藏在钟楼。\n第二段保留。');
+  const result=await executeConfirmed(adapter,book,plan.token,plan.selected);assert.equal(result.status,'saved',JSON.stringify(result));assert.equal(h.persistedMetadata.qianqianjiePrequel,'旧信藏在书房。\n第二段保留。');assert.deepEqual(h.persistedMetadata.otherPlugin,{keep:true});
+  snapshot=await adapter.read({modules:['prequel']});book=createProposalBook();book.addDomain(snapshot,{kind:'prequel_edit',fields:{text:''},reason:'清空前情'});plan=book.makePreview(snapshot);
+  await h.runtime.savePrequel('其他页面刚修改了前情');const changed=await executeConfirmed(adapter,book,plan.token,plan.selected);assert.equal(changed.completed.length,0);assert.ok(changed.changed[plan.selected[0]]);assert.equal(h.persistedMetadata.qianqianjiePrequel,'其他页面刚修改了前情');
+  snapshot=await adapter.read({modules:['prequel']});book=createProposalBook();book.addDomain(snapshot,{kind:'prequel_edit',fields:{text:''},reason:'清空前情'});plan=book.makePreview(snapshot);assert.equal((await executeConfirmed(adapter,book,plan.token,plan.selected)).status,'saved');assert.equal(h.persistedMetadata.qianqianjiePrequel,undefined);assert.equal(h.modelCalls,0);
+});
+
+test('千语前情可以在核心记忆尚未建档的聊天中独立编辑',async()=>{
+  const {createMemoryAdapter}=await import('../src/v3/qianyu/memory-adapter.js');const {createQianyuAgent}=await import('../src/v3/qianyu/agent.js');
+  const h=runtimeHarness({prequel:null});const adapter=createMemoryAdapter({store:{readReachable:async()=>({status:'uninitialized'})},memoryRuntime:{getQianshiSnapshot:()=>({})},recallRuntime:h.runtime,identity:()=>({chatId:'new-chat'})});
+  let step=0;const agent=createQianyuAgent({adapter,complete:async()=>++step===1?{tool_calls:[{id:'prequel',type:'function',function:{name:'propose_change',arguments:JSON.stringify({kind:'prequel_edit',fields:{text:'作者提供的前情。'},reason:'新增'})}}]}:{content:'待确认。'}});
+  await agent.send('添加前情');const plan=agent.state().plan;assert.ok(plan.token);assert.equal(h.runtime.getPrequel().text,'');await agent.confirm(plan.token,plan.selected);assert.equal(agent.state().result.status,'saved');assert.equal(h.persistedMetadata.qianqianjiePrequel,'作者提供的前情。');assert.equal(h.modelCalls,0);
+});

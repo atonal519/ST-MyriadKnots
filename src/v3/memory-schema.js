@@ -9,6 +9,9 @@ import { normalizeLocationReference } from './location-reference.js';
 export const FLOOR_MEMORY_ITEM_LIMIT = 80;
 export const EXACT_ANCHOR_LIMIT = 60;
 
+// Old commitments keep their one speaker. Additional issuers share the same agreement, status and evidence.
+export const commitmentSpeakers = item => [item.speakerEntityId, ...(item.coSpeakerEntityIds ?? [])].filter(Boolean);
+
 const RECORD_STATUSES = new Set(['active', 'superseded', 'invalidated']);
 const ENTITY_TYPES = new Set(['person', 'group', 'organization', 'place', 'object', 'creature', 'concept', 'unknown']);
 const ARRAY_FIELDS = Object.freeze([
@@ -104,14 +107,15 @@ function itemCommon(item, keys, path) {
 }
 
 export function validateFloorMemory(input, { expectedChatId } = {}) {
-  let normalizedInput = input;
+  let value;
   if (input && typeof input === 'object' && !Array.isArray(input) && Object.hasOwn(input, 'sourceVariableReference')) {
-    normalizedInput = { ...input };
+    const normalizedInput = { ...input, sourceVariableReference: null };
     const reference = copyFloorVariableReference(input.sourceVariableReference);
-    if (reference) normalizedInput.sourceVariableReference = reference;
-    else delete normalizedInput.sourceVariableReference;
-  }
-  const value = clone(normalizedInput);
+    if (!reference) delete normalizedInput.sourceVariableReference;
+    value = clone(normalizedInput);
+    // 复用已独立复制的变量快照，同时保留它在已保存记录中的字段顺序。
+    if (reference) value.sourceVariableReference = reference;
+  } else value = clone(input);
   const hasSourceSnapshot = Object.hasOwn(value, 'sourceCanonicalContent');
   const hasSourceUserInputSnapshot = Object.hasOwn(value, 'sourceUserInputSnapshot');
   const hasSourceVariableReference = Object.hasOwn(value, 'sourceVariableReference');
@@ -285,7 +289,12 @@ export function validateFloorMemory(input, { expectedChatId } = {}) {
     uuid(item.ownerEntityId, 'V3_FLOORMEMORY_INVALID', `${path}.ownerEntityId`); enumValue(item.kind, ['thought', 'emotion', 'intention', 'dream', 'privateDecision', 'suspicion'], 'V3_FLOORMEMORY_INVALID', `${path}.kind`); text(item.content, 'V3_FLOORMEMORY_INVALID', `${path}.content`, { max: 2000 }); if (item.expressedPublicly !== false) fail('V3_FLOORMEMORY_INVALID', `${path}.expressedPublicly`); evidenceList(item.evidenceRefs, sourceFloorIds, `${path}.evidenceRefs`);
   });
   value.commitments.forEach((item, index) => {
-    const path = `commitments[${index}]`; itemCommon(item, ['itemId', 'speakerEntityId', 'targetEntityIds', 'kind', 'content', 'status', 'exactAnchorId', 'evidenceRefs'], path);
+    const path = `commitments[${index}]`, joint = Object.hasOwn(item ?? {}, 'coSpeakerEntityIds');
+    itemCommon(item, ['itemId', 'speakerEntityId', ...(joint ? ['coSpeakerEntityIds'] : []), 'targetEntityIds', 'kind', 'content', 'status', 'exactAnchorId', 'evidenceRefs'], path);
+    if (joint) {
+      const ids = uuidList(item.coSpeakerEntityIds, path + '.coSpeakerEntityIds', 39);
+      if (item.kind !== 'agreement' || !ids.length || new Set(commitmentSpeakers(item)).size !== ids.length + 1) fail('V3_FLOORMEMORY_INVALID', path + '.coSpeakerEntityIds');
+    }
     uuid(item.speakerEntityId, 'V3_FLOORMEMORY_INVALID', `${path}.speakerEntityId`); uuidList(item.targetEntityIds, `${path}.targetEntityIds`); enumValue(item.kind, ['promise', 'agreement', 'command', 'codePhrase', 'plan', 'boundary'], 'V3_FLOORMEMORY_INVALID', `${path}.kind`); text(item.content, 'V3_FLOORMEMORY_INVALID', `${path}.content`, { max: 2000 }); enumValue(item.status, ['made', 'accepted', 'refused', 'uncertain'], 'V3_FLOORMEMORY_INVALID', `${path}.status`); uuid(item.exactAnchorId, 'V3_FLOORMEMORY_INVALID', `${path}.exactAnchorId`, { nullable: true }); evidenceList(item.evidenceRefs, sourceFloorIds, `${path}.evidenceRefs`);
   });
   value.eventFragments.forEach((item, index) => {
@@ -380,7 +389,7 @@ export function collectFloorMemoryEntityIds(memory, { includeReviewCandidates = 
   memory.observations.forEach(item => add(item.subjectEntityId));
   memory.informationTransfers.forEach(item => { add(item.fromEntityId); addMany(item.toEntityIds); });
   memory.privateCognition.forEach(item => add(item.ownerEntityId));
-  memory.commitments.forEach(item => { add(item.speakerEntityId); addMany(item.targetEntityIds); });
+  memory.commitments.forEach(item => { addMany(commitmentSpeakers(item)); addMany(item.targetEntityIds); });
   memory.exactAnchors.forEach(item => { add(item.speakerEntityId); if (item.manual === true) addMany(item.knownEntityIds); });
   memory.openLoops.forEach(item => addMany(item.ownerEntityIds));
   memory.cseSignals.forEach(item => { add(item.subjectEntityId); add(item.objectEntityId); });
@@ -439,7 +448,7 @@ export function projectEntityFloorBounds(entities = [], floors = [], floorMemori
       ['observations', item => [item.subjectEntityId]],
       ['informationTransfers', item => [item.fromEntityId, ...(item.toEntityIds ?? [])]],
       ['privateCognition', item => [item.ownerEntityId]],
-      ['commitments', item => [item.speakerEntityId, ...(item.targetEntityIds ?? [])]],
+      ['commitments', item => [...commitmentSpeakers(item), ...(item.targetEntityIds ?? [])]],
       ['openLoops', item => [...(item.ownerEntityIds ?? [])]],
       ['cseSignals', item => [item.subjectEntityId, item.objectEntityId]],
     ];

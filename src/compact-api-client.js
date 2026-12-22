@@ -5,6 +5,7 @@ import { sha256 } from './identity.js';
 import { normalizeFinishReason, parseJsonWithSymbolRepair, repairJsonWithUniqueMissingObjectClose } from './json-symbol-repair.js';
 import { normalizeRetryCount, parseAdditionalParams } from './settings.js';
 import { stripMemoryTagBlocks } from './memory-content-sanitizer.js';
+import { assistantTurn, protocolMessages, createToolTurnAccumulator } from './tool-turn-protocol.js';
 
 const PROTECTED_BODY_KEYS = new Set(['chat_completion_source', 'reverse_proxy', 'proxy_password', 'model', 'messages', 'json_schema']);
 const REASONING_MODEL = /^(?:openai\/)?(?:gpt-[56]|o[134])(?:$|[.-])/iu;
@@ -197,7 +198,20 @@ function completionDetails(data) {
   return { text, finishReason };
 }
 
-export function balancedObjects(text) {
+function toolCompletionDetails(data) {
+  const finishReason = normalizeFinishReason(data?.choices?.[0]?.finish_reason);
+  if (truncatedFinishReason(finishReason)) throw safeError('output-truncated', 0, { finishReason });
+  const raw = data?.choices?.[0]?.message ?? { content: data?.choices?.[0]?.text ?? data?.content ?? '' };
+  return finishedToolTurn(assistantTurn(raw), finishReason);
+}
+function finishedToolTurn(message, finishReason) {
+  if (!message.content.trim() && !message.tool_calls?.length) {
+    const error = safeError('empty');if (finishReason) error.finishReason = finishReason;throw error;
+  }
+  return { message, finishReason };
+}
+
+export function balancedObjects(text, { requireClosedArrays = false } = {}) {
   const candidates = []; let objectDepth = 0, arrayDepth = 0, start = -1, quoted = false, escaped = false, unclosed = false;
   for (let index = 0; index < text.length; index += 1) {
     const char = text[index];
@@ -220,7 +234,7 @@ export function balancedObjects(text) {
       if (objectDepth === 0 && start >= 0) { candidates.push(text.slice(start, index + 1)); start = -1; }
     }
   }
-  if (objectDepth > 0 || quoted && start >= 0) unclosed = true;
+  if (objectDepth > 0 || requireClosedArrays && arrayDepth > 0 || quoted && start >= 0) unclosed = true;
   return { candidates, unclosed };
 }
 
@@ -235,14 +249,14 @@ export function stripLeadingJsonThought(value) {
   return text;
 }
 
-export function parseJsonOutput(value, { finishReason } = {}) {
+export function parseJsonOutput(value, { finishReason, allowRepair = true } = {}) {
   if (value && typeof value === 'object' && !Array.isArray(value)) return value;
   const normalizedFinishReason = normalizeFinishReason(finishReason);
   if (truncatedFinishReason(normalizedFinishReason)) throw safeError('output-truncated', 0, { finishReason: normalizedFinishReason });
   const text = stripLeadingJsonThought(value);
   const failCompletion = () => { throw safeError('completion-json', 0, { finishReason: normalizedFinishReason }); };
   const parseObject = (candidate, { repair = false } = {}) => {
-    if (!repair) {
+    if (!repair || !allowRepair) {
       try {
         const parsed = JSON.parse(candidate);
         return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
@@ -265,19 +279,19 @@ export function parseJsonOutput(value, { finishReason } = {}) {
   if (fences.length) {
     if (fences.length !== 1) return failCompletion();
     const outside = `${text.slice(0, fences[0].index)}${text.slice((fences[0].index || 0) + fences[0][0].length)}`;
-    const outsideObjects = balancedObjects(outside);
+    const outsideObjects = balancedObjects(outside, { requireClosedArrays: !allowRepair });
     if (outsideObjects.unclosed) throw safeError('output-truncated', 0, { finishReason: normalizedFinishReason });
     if (outsideObjects.candidates.length) return failCompletion();
     const parsed = parseObject(fences[0][1].trim(), { repair: true });
     if (!parsed) return failCompletion();
     return parsed;
   }
-  const balanced = balancedObjects(text);
+  const balanced = balancedObjects(text, { requireClosedArrays: !allowRepair });
   if (balanced.unclosed) {
     // Some compatible endpoints report `stop` after omitting one object-closing
     // brace in the final structural suffix. Accept only a unique, mechanically
     // provable one-brace insertion near the end; broader truncation still fails.
-    const repaired = repairJsonWithUniqueMissingObjectClose(text, { finishReason: normalizedFinishReason });
+    const repaired = allowRepair && repairJsonWithUniqueMissingObjectClose(text, { finishReason: normalizedFinishReason });
     if (repaired) return repaired;
     throw safeError('output-truncated', 0, { finishReason: normalizedFinishReason });
   }
@@ -321,14 +335,15 @@ async function readJsonReply(response, readReply, signal) {
   }
 }
 
-async function readSseResponse(response, { requireSse = false, signal, secrets = [], readReply }) {
+async function readSseResponse(response, { requireSse = false, signal, secrets = [], readReply, toolMode = false }) {
   const reader = response.body?.getReader?.();
   if (!reader) {
     if (requireSse) throw safeError('stream-protocol');
     const data = await readJsonReply(response, readReply, signal);
     throwResponseError(data, secrets);
-    return completionDetails(data);
+    return toolMode ? toolCompletionDetails(data) : completionDetails(data);
   }
+  const accumulator = toolMode ? createToolTurnAccumulator() : null;
   const decoder = new TextDecoder(); let buffer = '', output = '', event = [], finishReason = '', sawDataLine = false, complete = false, eof = false;
   const flush = () => {
     if (!event.length) return;
@@ -339,8 +354,9 @@ async function readSseResponse(response, { requireSse = false, signal, secrets =
     throwResponseError(value, secrets);
     const currentFinishReason = normalizeFinishReason(value?.choices?.[0]?.finish_reason);
     if (currentFinishReason) finishReason = currentFinishReason;
-    const delta = value?.choices?.[0]?.delta?.content ?? value?.choices?.[0]?.message?.content ?? value?.choices?.[0]?.text;
-    if (typeof delta === 'string') output += delta;
+    const choice = value?.choices?.[0];
+    if (toolMode) accumulator.add(choice?.delta ?? choice?.message ?? { content: choice?.text });
+    else { const delta = choice?.delta?.content ?? choice?.message?.content ?? choice?.text; if (typeof delta === 'string') output += delta; }
   };
   const line = value => {
     if (complete) return;
@@ -363,6 +379,7 @@ async function readSseResponse(response, { requireSse = false, signal, secrets =
   }
   if (requireSse && !sawDataLine) throw safeError('stream-protocol');
   if (truncatedFinishReason(finishReason)) throw safeError('output-truncated', 0, { finishReason });
+  if (toolMode) return finishedToolTurn(accumulator.finish(), finishReason);
   if (!output.trim()) { const error = safeError('empty'); if (finishReason) error.finishReason = finishReason; throw error; }
   return { text: output.trim(), finishReason };
 }
@@ -446,7 +463,7 @@ export function createCompactApiClient({ fetchImpl, headers = () => ({}), retryW
     if (typeof current !== 'function') throw new Error('fetch 不可用');
     return current;
   };
-  const request = async ({ path, body, config, signal, stream = false, retries = null, transportBudget = null }, studioRequest) => {
+  const request = async ({ path, body, config, signal, stream = false, retries = null, transportBudget = null, toolMode = false }, studioRequest) => {
     if (!config?.url || !config?.key) throw safeError('config');
     const retryCount = normalizeRetryCount(config.qqjRetryCount) ?? 2;
     retries = Math.min(retries ?? retryCount, retryCount);
@@ -489,10 +506,10 @@ export function createCompactApiClient({ fetchImpl, headers = () => ({}), retryW
               requestProgress(transportBudget, 'responseBody');
               const data = await readJsonReply(response, readReply, linked.controller.signal);
               throwResponseError(data, secrets);
-              return completionDetails(data);
+              return toolMode ? toolCompletionDetails(data) : completionDetails(data);
             }
             requestProgress(transportBudget, 'sseBody');
-            return await abortable(() => readSseResponse(response, { requireSse: contentType === 'text/event-stream', signal: linked.controller.signal, secrets, readReply }), linked.controller.signal);
+            return await abortable(() => readSseResponse(response, { requireSse: contentType === 'text/event-stream', signal: linked.controller.signal, secrets, readReply, toolMode }), linked.controller.signal);
           }
           requestProgress(transportBudget, 'responseBody');
           const data = await readJsonReply(response, readReply, linked.controller.signal);
@@ -518,13 +535,14 @@ export function createCompactApiClient({ fetchImpl, headers = () => ({}), retryW
     const transportBudget = options.transportBudget ?? { remaining: 1 + (normalizeRetryCount(options.config?.qqjRetryCount) ?? 2), used: 0 };
     return trackStudioRequest(transportBudget, studioRequest => generateWithBudget(options, transportBudget, studioRequest));
   };
-  const generateWithBudget = async ({ config, taskMessages, jsonSchema, signal, maxTokens = 12000, temperature = 0.2, systemPrompt, parseMode = 'strict' }, transportBudget, studioRequest) => {
+  const generateToolTask = options => generateTask({ ...options, toolMode: true });
+  const generateWithBudget = async ({ config, taskMessages, jsonSchema, signal, maxTokens = 12000, temperature = 0.2, systemPrompt, parseMode = 'strict', toolMode = false, tools, toolChoice = 'auto' }, transportBudget, studioRequest) => {
     requestProgress(transportBudget, 'preparing', { outcome: 'running', error: null, endedAt: null, attemptStartedAt: null, attemptEndedAt: null, timeoutMs: null });
     const compactMessages = [
       { role: 'system', content: typeof systemPrompt === 'string' && systemPrompt.trim()
         ? systemPrompt.trim()
-        : 'Process only the supplied task input. Return only JSON matching the requested schema.' },
-      ...(Array.isArray(taskMessages) ? taskMessages : []).filter(message => ['system', 'user'].includes(message?.role) && typeof message.content === 'string').map(message => ({ role: message.role, content: message.content })),
+        : toolMode ? 'Use the supplied tools when needed and answer the user directly.' : 'Process only the supplied task input. Return only JSON matching the requested schema.' },
+      ...(toolMode ? protocolMessages(taskMessages) : (Array.isArray(taskMessages) ? taskMessages : []).filter(message => ['system', 'user'].includes(message?.role) && typeof message.content === 'string').map(message => ({ role: message.role, content: message.content }))),
     ];
     const prefix = resolveSharedProcessingPrompt(processingPrompt());
     compactMessages[0].content = prependProcessingPrompt(compactMessages[0].content, prefix);
@@ -540,12 +558,16 @@ export function createCompactApiClient({ fetchImpl, headers = () => ({}), retryW
       model: config?.model || DEFAULT_MODEL, messages: compactMessages, stream: config?.stream === true,
       temperature: requestTemperature,
     };
-    if (jsonSchema) body.json_schema = { name: jsonSchema.name || 'qianqianjie_task', value: jsonSchema.value || jsonSchema.schema, strict: jsonSchema.strict !== false };
+    if (toolMode) {
+      if (!Array.isArray(tools) || !tools.length) throw new Error('千语工具定义不可用');
+      body.tools = tools;body.tool_choice = toolChoice;
+    } else if (jsonSchema) body.json_schema = { name: jsonSchema.name || 'qianqianjie_task', value: jsonSchema.value || jsonSchema.schema, strict: jsonSchema.strict !== false };
     const additional = parseAdditionalParams(config?.qqjAdditionalParams);
+    if (toolMode) for (const key of ['tools','tool_choice','functions','function_call']) delete additional[key];
     const excludedParams = new Set();
     for (const item of config?.excludeParams || []) {
       const key = String(item).trim();
-      if (key && !PROTECTED_BODY_KEYS.has(key)) { excludedParams.add(key); delete body[key]; delete additional[key]; }
+      if (key && !PROTECTED_BODY_KEYS.has(key) && !(toolMode && ['tools','tool_choice'].includes(key))) { excludedParams.add(key); delete body[key]; delete additional[key]; }
     }
     applyOutputTokenLimit(body, additional, maxTokens, excludedParams);
     if (REASONING_MODEL.test(String(body.model).trim()) && additional.reasoning_effort !== 'none'
@@ -561,9 +583,10 @@ export function createCompactApiClient({ fetchImpl, headers = () => ({}), retryW
     }
     for (;;) {
       try {
-        const response = await request({ path: '/api/backends/chat-completions/generate', body, config, signal, stream: body.stream === true, transportBudget }, studioRequest);
-        const completion = body.stream === true && typeof response?.text === 'string' ? response : completionDetails(response);
-        const payload = parseMode === 'semantic'
+        const response = await request({ path: '/api/backends/chat-completions/generate', body, config, signal, stream: body.stream === true, transportBudget, toolMode }, studioRequest);
+        const completion = toolMode ? (body.stream === true && response?.message ? response : toolCompletionDetails(response))
+          : body.stream === true && typeof response?.text === 'string' ? response : completionDetails(response);
+        const payload = toolMode ? { message: completion.message } : parseMode === 'semantic'
           ? { textData: completion.text }
           : { jsonData: parseJsonOutput(completion.text, { finishReason: completion.finishReason }) };
         return { ...payload, taskMetadata: { processingPromptFingerprint, systemPromptFingerprint, ...(completion.finishReason ? { finishReason: completion.finishReason } : {}), transportAttempts: transportBudget.used } };
@@ -587,7 +610,7 @@ export function createCompactApiClient({ fetchImpl, headers = () => ({}), retryW
     if (!models.length) throw safeError('models');
     return [...new Set(models)];
   });
-  return { generateTask, testConnection, fetchModels, isWaitingForReply, hasStudioBlockingActivity,
+  return { generateTask, generateToolTask, testConnection, fetchModels, isWaitingForReply, hasStudioBlockingActivity,
     getActivityState: activity.getActivityState, subscribeActivity: activity.subscribeActivity };
 }
 

@@ -56,6 +56,21 @@ test('有效待办直接提及地点原名或别名时保留',async()=>{
   assert.deepEqual([...protectedPlacePruningIds({places,pendingTexts:['周五去临时路口会合','联系蓝色出租车取回失物']})],['road','taxi']);
 });
 
+test('受保护地点的各层祖先不占用清理候选上下文',async()=>{
+  const {protectedPlacePruningIds}=await import('../src/v3/place-pruning.js');
+  const places=[{entityId:'building'},{entityId:'floor',parentEntityId:'building'},{entityId:'room',parentEntityId:'floor'},
+    {entityId:'taxi'}];
+  const protectedEntityIds=protectedPlacePruningIds({places,currentPlaceIds:new Set(['room'])});
+  assert.deepEqual([...protectedEntityIds],['room','floor','building']);
+  const floors=[{id:'story',assistantSeq:1}];
+  const memoriesByFloor=new Map([['story',{summary:{aiText:'人物下车后回到住处。'},locations:[{entityId:'floor'},{entityId:'taxi'}]}]]);
+  const bindings=places.map(place=>({entityId:place.entityId,entityKey:`place-${place.entityId}`}));
+  assert.deepEqual(buildPlacePruningContext({places,bindings,floors,memoriesByFloor,protectedEntityIds}).completePlaceKeys,['place-taxi']);
+  const incomplete=buildPlacePruningContext({places,bindings,floors,memoriesByFloor});
+  assert.deepEqual(incomplete.completePlaceKeys,['place-taxi'],'没有完整材料的房间同样阻止清理它的父级');
+  assert.ok(incomplete.rows.every(row=>row.placeKeys.every(key=>key==='place-taxi')));
+});
+
 test('删除投影留下的纯身份种子允许未来新来源再次清理，人工新字段仍保护',()=>{
  const f=fixture();f.workspace.deletionsByEntityId={'id-31':{coveredFloorIds:['old']}};
  assert.deepEqual(compilePlacePruning([proposal(31)],f).entityIds,['id-31']);

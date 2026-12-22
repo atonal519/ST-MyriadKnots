@@ -649,3 +649,28 @@ test('默认消息快照沿宿主JSON边界省临时函数，保正文swipe与�
     await assert.rejects(session.prepare(), TypeError);
   }
 });
+
+test('跨角色同名和异名副本独立清理标记，原卡改名或文件换号保留编号', async () => {
+  for (const name of ['原档', '导入']) for (const exists of [true, false]) {
+    const raw = chatContext(name);
+    raw.chatMetadata.qianqianjie = { schemaVersion: 2, chatId: UUID, file: { characterLocator: 'other.png', hostChatId: '原档' } };
+    raw.chat = [{ mes: '副本', extra: { qqj_v3_recall_receipt: {}, keep: true }, swipe_info: [{ extra: { qianqianjie_floor: {} } }] }];
+    let saved = structuredClone([{ chat_metadata: raw.chatMetadata }, ...raw.chat]);
+    const identityCoordinator = createChatIdentityCoordinator({ client: recordBackend().client,
+      listHostChats: async avatar => avatar === 'other.png' ? ['原档'] : [name],
+      readTargetFile: async (_, host) => {
+        assert.equal(host.characterAvatar, 'other.png'); assert.equal(host.hostChatId, '原档');
+        return { header: { chat_metadata: { qianqianjie: { chatId: exists ? UUID : null } } } };
+      },
+      persist: (ctx, chatId, snapshot) => persistTargetChatIdentity({ raw: ctx, coordinates: snapshot.target, snapshot, chatId,
+        fetchImpl: async (path, options) => {
+          const body = JSON.parse(options.body); assert.equal(body.avatar_url, 'char.png');
+          if (path.endsWith('/save')) saved = body.chat;
+          return { ok: true, json: async () => structuredClone(saved) };
+        } }),
+    });
+    const result = await createChatSession({ contextProvider: () => raw, identityCoordinator }).prepare();
+    assert.equal(result.identity.chatId === UUID, !exists);
+    if (exists) { assert.deepEqual(raw.chat[0].extra, { keep: true }); assert.deepEqual(raw.chat[0].swipe_info[0].extra, {}); assert.deepEqual(raw.chat, saved.slice(1)); }
+  }
+});

@@ -1,58 +1,19 @@
-import { peoplePickerProjection } from './people-visibility.js';
-import { memoryParticipantsForDisplay, parseMemoryParticipantNames } from '../v3/memory-participants.js';
+import { errorMessage } from './foundation-view-support.js';
+import { memoryParticipantsForDisplay } from '../v3/memory-participants.js';
 import { sanitizeSensitiveText } from '../v3/safe-metadata.js';
 import { preparationContextDiagnostic } from '../v3/preparation-diagnostic.js';
 import { projectCseSubjectDiagnostic } from '../v3/cse-failure-diagnostic.js';
 import { safePrefixDifference } from '../v3/memory-prefix-diagnostic.js';
 import { createInlineSelect } from './inline-select.js';
 import { createOperationMenuController } from './operation-menu-controller.js';
-import { bindHorizontalStrip, openPeopleOrderDialog } from './people-interactions.js';
+import { openPeopleOrderDialog } from './people-interactions.js';
 import { publicErrorMessage, sameErrorDetails } from '../public-error.js';
+import { createHistoryReplace } from './history-replace.js';
 import { formatStoryTime, mainlineTimeText } from '../v3/time-engine.js';
-
-function text(value, fallback = '—') { return value === null || value === undefined || value === '' ? fallback : String(value); }
-
-const cseReadingPairs = new Map([['（', '）'], ['(', ')'], ['［', '］'], ['[', ']'], ['【', '】'], ['〔', '〕'], ['｛', '｝'], ['{', '}'], ['“', '”'], ['‘', '’'], ['「', '」'], ['『', '』'], ['《', '》'], ['〈', '〉']]);
-const cseReadingClosers = new Set(cseReadingPairs.values());
-function cseReadingText(value) {
-  const source = String(value ?? '');
-  if (!/[。？！]/u.test(source)) return source;
-  const stack = [];
-  const output = [];
-  let pendingBreak = false;
-  for (let index = 0; index < source.length; index += 1) {
-    const character = source[index];
-    const previous = source[index - 1] ?? '';
-    const next = source[index + 1] ?? '';
-    if (pendingBreak) {
-      if (character === '\n' || character === '\r') pendingBreak = false;
-      else if (/\s/u.test(character) || cseReadingClosers.has(character) || /[。？！,，、]/u.test(character)) {
-        // Keep original spacing, closing punctuation, and existing punctuation runs with this sentence.
-      } else if (stack.length) pendingBreak = false;
-      else {
-        output.push('\n');
-        pendingBreak = false;
-      }
-    }
-    output.push(character);
-    if ((character === '"' || character === "'") && !(character === "'" && /[\p{L}\p{N}]/u.test(previous) && /[\p{L}\p{N}]/u.test(next))) {
-      if (stack.at(-1) === character) stack.pop();
-      else stack.push(character);
-    } else if (cseReadingPairs.has(character)) stack.push(cseReadingPairs.get(character));
-    else if (cseReadingClosers.has(character) && stack.at(-1) === character) stack.pop();
-    if (!stack.length && /[。？！]/u.test(character)) pendingBreak = true;
-  }
-  return output.join('');
-}
-
-function statusCopy(value) {
-  return ({
-    uninitialized: '尚未开始记录', ready: '可用', running: '正在处理', empty: '完成 · 无需注入',
-    skipped: '本轮已跳过', idle: '尚无生成记录', conflict: '并发冲突，未覆盖新数据', error: '处理失败，可重试',
-    disabled: '插件已关闭', stale: '状态待刷新', needsReview: '需要核对当前聊天记忆', unprocessed: '未处理',
-    failed: '失败可重试', partial: '部分完成，可继续补齐', pending: '待分析', noChange: '沿用前态', notApplicable: '尚无摘要', excluded: '不计入记忆', archived: '来源归档',
-  })[value] ?? text(value, '尚未初始化');
-}
+import { floorCopy, validMessageIndex, text, statusCopy, workBusy, plainSearchIncludes, searchSnippet } from './foundation-view-support.js';
+import { createFoundationEditors } from './foundation-editors.js';
+import { createFoundationPeopleView } from './foundation-people-view.js';
+import { createFoundationRecallDetails } from './foundation-recall-details.js';
 
 const effectiveStatus = state => state.status === 'idle' ? state.foundationStatus : state.status;
 const waitingForConfirmation = state => (state.unregisteredCandidates ?? []).filter(candidate => candidate.reason !== 'waitingNextUser').length;
@@ -71,31 +32,7 @@ const TIME_ITEM_FAILURE_REASONS = new Set([
   '已手动解除归并，缺少新观察不能重新归并。', '归并组不能撤销已停止或结束的事项。',
   '本次未返回该事项的有效当前评估。',
 ]);
-const validMessageIndex = value => Number.isSafeInteger(value) && value >= 0;
-const messageIndexFor = (state, reference = {}) => {
-  if (validMessageIndex(reference.messageIndex)) return reference.messageIndex;
-  const floors = state?.floors ?? [];
-  const floorId = reference.floorId ?? reference.sourceFloorId;
-  if (floorId !== undefined && floorId !== null) {
-    const floor = floors.find(value => value.floorId === floorId);
-    return validMessageIndex(floor?.messageIndex) ? floor.messageIndex : null;
-  }
-  if (Number.isSafeInteger(reference.assistantSeq) && reference.assistantSeq > 0) {
-    const floor = floors.find(value => value.assistantSeq === reference.assistantSeq);
-    return validMessageIndex(floor?.messageIndex) ? floor.messageIndex : null;
-  }
-  return null;
-};
-const floorCopy = (state, reference, fallback = '楼号未提供', { knownFloor = false } = {}) => {
-  const floorId = reference?.floorId ?? reference?.sourceFloorId;
-  const floor = knownFloor ? reference : floorId ? state?.floors?.find(value => value.floorId === floorId) : null;
-  const origin = reference?.sourceOrigin ?? floor?.sourceOrigin;
-  if ((reference?.frozen === true || floor?.frozen === true) && Number.isSafeInteger(origin?.sourceMessageIndex)) return `来源聊天第 ${origin.sourceMessageIndex} 楼`;
-  const range = Array.isArray(reference?.sourceMessageIndexes) ? reference.sourceMessageIndexes.filter(validMessageIndex) : [];
-  if (range.length > 1) return `第 ${range[0]}–${range.at(-1)} 楼`;
-  const messageIndex = knownFloor && validMessageIndex(reference?.messageIndex) ? reference.messageIndex : messageIndexFor(state, reference);
-  return messageIndex === null ? fallback : `第 ${messageIndex} 楼`;
-};
+
 const memoryFloorTitle = (state, floor) => {
   if (floor?.frozen !== true) return floorCopy(state, floor, '楼号未提供', { knownFloor: true });
   const origin = floor.sourceOrigin;
@@ -103,20 +40,7 @@ const memoryFloorTitle = (state, floor) => {
   const source = typeof origin?.sourceHostChatId === 'string' ? origin.sourceHostChatId.trim() : '';
   return source ? `${number} · ${source.replace(/\.jsonl$/iu, '')}` : number;
 };
-const sourceFloorCopy = (state, reference) => {
-  const value = floorCopy(state, reference.sourceFloorId
-    ? { floorId: reference.sourceFloorId }
-    : { assistantSeq: reference.sourceAssistantSeq }, '');
-  return value ? `来源：${value}` : '来源楼号未提供';
-};
-const userFloorCopy = value => validMessageIndex(value) ? `第 ${value} 楼` : '旧记录未提供';
-const localTimeCopy = value => {
-  if (!value || !Number.isFinite(Date.parse(value))) return '旧记录未提供';
-  return new Date(value).toLocaleString('zh-CN', { hour12: false });
-};
-const generationTypeCopy = value => ({ normal: '正常生成', regenerate: '重新生成', swipe: '切换候选回复', continue: '继续生成' })[value] ?? text(value, '旧记录未提供');
-const selectorModeCopy = value => ({ llm: 'LLM 明确排除', fallback: '默认保留兜底', local: '本地直接处理' })[value] ?? '未记录';
-const cseActionCopy = value => ({ add: '新增', remove: '移除', update: '更新', refine: '调整' })[value] ?? text(value);
+
 const waitingFloorCopy = value => ({
   waitingNextUser: '等待下一条用户消息',
   waitingEarlierFloor: '等待前面楼层处理',
@@ -155,29 +79,7 @@ const reviewReasonCopy = value => {
     : ['duplicateMarker', 'duplicateBinding'].includes(value.bindingIssue) ? ' · 绑定冲突：多楼共用同一标识' : '';
   return `${label}${floor}${counts}${marker}${binding}${fingerprints}`;
 };
-const selectorFailureCopy = value => ({
-  QQJ_TIMEOUT: 'API 请求超时', QQJ_RATE_LIMIT: 'API 请求过于频繁', QQJ_SERVER: 'API 服务暂时异常', QQJ_NETWORK: '无法连接 API',
-  QQJ_AUTH: 'API 认证失败', QQJ_CONFIG: 'API 配置不完整', QQJ_PRESET_INVALID: '所选 API 预设已失效',
-  QQJ_COMPLETION_JSON: '模型输出格式无效', QQJ_OUTPUT_TRUNCATED: '模型输出疑似截断', QQJ_STREAM_PROTOCOL: '流式接口响应协议不符', QQJ_STREAM_EVENT_JSON: '流式接口事件格式无效',
-  V3_RECALL_LLM_SCHEMA_INVALID: '选材结果结构无效', V3_RECALL_LLM_KEYS_INVALID: '选材返回了本次候选池之外的键', V3_RECALL_LLM_FIELDS_MISSING: '非空候选池没有有效答复', V3_RECALL_LLM_UNAVAILABLE: '智能选材路由不可用',
-})[value] ?? text(value, '无');
-const skipReasonCopy = value => ({
-  recentBodyOnly: '近期正文已覆盖，无需召回',
-  coreBodyDuplicate: '已排除当前正文完整覆盖的摘要', partialAggregateBodyOverlap: '部分聚合摘要与当前正文来源重叠；整条材料仍参与相关性和预算筛选，可能重复，未逐成员拆分',
-  uninitialized: '尚未开始记录，本轮不注入普通记忆，正文继续生成',
-  noReliableMemoryMatch: '未找到可靠的远期匹配', persistentStateDuplicate: '已去除重复材料',
-  dynamicStateCoverageIncomplete: '当前人物状态覆盖不完整，本轮只参考可信历史变化', cseReplayUnavailable: '人物状态重放不可用',
-  memoryNotReady: '当前记忆仍有缺口', coverageUnconfirmed: '记忆与正文对应关系尚未确认', memoryRebuildFailed: '上次记忆补齐未完成',
-  historicalRebuildRequired: '仍有历史摘要缺口', memoryPreparationTimeout: '记忆准备超时', memoryPreparationFailed: '记忆准备失败',
-  sourceStale: '本次读取的记忆来源已失效', sourceUnavailable: '记忆来源暂不可用', memoryRebuilding: '历史记忆正在重建',
-  placeSourceUnavailable: '地点资料暂不可用', manualArtifactBudget: '关键原文超出本轮预算，全文未注入', emptyQuery: '没有可用的选材输入',
-  stopped: '召回已停止', superseded: '已由另一轮生成接管', disabled: '插件已关闭', error: '本轮召回失败',
-  chatChanged: '聊天已切换', userChanged: '用户输入已变化', narrativeChanged: '正文已变化', selectedRefsChanged: '已选材料发生变化',
-  optionalQianshiChanged: '已移除发生变化的千事材料', optionalQianshiDeletionUnavailable: '千事删除状态暂不可用，已移除相关材料',
-  quiet: '静默生成不使用召回', impersonate: '用户代写不使用召回', unsupportedGenerationType: '当前生成类型不使用召回', emptyUserInput: '尚无用户消息可供召回',
-  qianshiManuallyDeleted: '已移除手动删除的千事材料', timeManuallyEdited: '已移除手动修改前的时间材料',
-})[value] ?? text(value);
-const workBusy = state => Boolean(state.memoryWorkBusy || state.activeMemoryWork || state.activeAutoMemory || state.activeExtraction || state.activeCse);
+
 const memoryBusy = state => Boolean((state.activeExtraction && state.activeExtraction.phase !== 'analyzingCse') || ['revising', 'checkingFloor', 'extracting', 'reconciling', 'committing'].includes(state.activeMemoryWork?.phase) || state.activeAutoMemory?.phase === 'extracting');
 const cseBusy = state => Boolean(state.activeCse || state.activeMemoryWork?.phase === 'analyzingCse' || state.activeAutoMemory?.phase === 'analyzingCse');
 const workPhaseCopy = state => {
@@ -287,27 +189,6 @@ const floorTimeDisplay = (memory, floor) => {
   if (floor?.manualTime) return saved;
   return extracted || saved;
 };
-const comparableLocations = locations => (locations ?? []).map(item => ({ itemId: item?.itemId ?? null, name: String(item?.name ?? '').trim() })).filter(item => item.name);
-const sameList = (left, right) => JSON.stringify(left) === JSON.stringify(right);
-const unchangedDraft = (draft, payload) => String(payload.summary ?? '').trim() === String(draft.originalSummary ?? '').trim()
-  && String(payload.timeText ?? '').trim() === String(draft.originalTimeText ?? '').trim()
-  && sameList(comparableLocations(payload.locations), comparableLocations(draft.originalLocations))
-  && (!Object.hasOwn(payload, 'participantNames') || sameList(payload.participantNames, draft.originalParticipantNames))
-  && sameList(payload.exactAnchors, draft.originalExactAnchors)
-  && !String(payload.revisionNote ?? '').trim();
-const CSE_VISIBILITY_OPTIONS = Object.freeze([['private', '私密'], ['expressed', '已表达'], ['observable', '可观察'], ['shared', '共享'], ['authorial', '作者设定']]);
-const visibilityBadgeCopy = value => CSE_VISIBILITY_OPTIONS.find(([key]) => key === value)?.[1] ?? '未标注';
-const visibilityCopy = value => Object.fromEntries(CSE_VISIBILITY_OPTIONS)[value] ?? text(value);
-const originCopy = value => ({ baseline: '聊天基线', floor: '本楼分析', reasonableProgression: '合理进展', manual: '用户纠正' })[value] ?? '本地重放';
-const plainSearchIncludes = (value, query) => String(value ?? '').toLocaleLowerCase().includes(String(query ?? '').trim().toLocaleLowerCase());
-const searchSnippet = (value, query, limit = 110) => {
-  const source = String(value ?? ''), needle = String(query ?? '').trim();
-  const index = source.toLocaleLowerCase().indexOf(needle.toLocaleLowerCase());
-  if (index < 0 || source.length <= limit) return source.replace(/\s+/gu, ' ').trim();
-  const start = Math.max(0, index - Math.floor((limit - needle.length) / 2));
-  const end = Math.min(source.length, Math.max(index + needle.length, start + limit));
-  return `${start > 0 ? '…' : ''}${source.slice(start, end).replace(/\s+/gu, ' ').trim()}${end < source.length ? '…' : ''}`;
-};
 
 export function createV3FoundationView({ runtime, recallRuntime = null, vectorRuntime = null, onOpenVectorSettings = null, peopleRuntime = null, timeRuntime = null, memoryManagement = null, sessionStateProvider = null, prepareSession = null, backendDiagnosticProvider = null, pluginDiagnosticProvider = null, pluginVersion = 'unknown', documentRef = globalThis.document, navigatorRef = globalThis.navigator, confirmImpl: rawConfirmImpl = options => globalThis.confirm?.(typeof options === 'string' ? options : `${options?.title ?? '请确认'}\n\n${options?.body ?? ''}`) === true, chooseImpl = null, infoImpl = () => Promise.resolve(true), customImpl: rawCustomImpl = null, cancelDialogImpl = null } = {}) {
   if (!runtime || ['getState', 'refreshStatus', 'confirmLatest'].some(name => typeof runtime[name] !== 'function')) throw new TypeError('V3 foundation view runtime 无效');
@@ -323,8 +204,6 @@ export function createV3FoundationView({ runtime, recallRuntime = null, vectorRu
   let container = null, active = false, epoch = 0, feedback = '', feedbackFailure = null, refreshFeedback = null, receiptFeedback = '', prequelFeedback = '', fallbackText = '', unsubscribe = null;
   let refreshRequestEpoch = null;
   let page = 'management';
-  let showTemporaryCsePeople = false, csePeopleQuery = '';
-  let peopleMode = 'current', selectedCsePersonId = null, showMoreCsePeople = false;
   let foundationState = runtime.getState(), recallState = recallRuntime?.getState?.() ?? null, peopleState = peopleRuntime?.getState?.() ?? null, managementState = memoryManagement?.getState?.() ?? null, chatId = foundationState?.chatId ?? null, healthNode = null, pageFeedbackNode = null, managementFeedbackNode = null;
   let vectorIndexLink = null, vectorIndexReadErrorNode = null;
   let vectorStatusReadSerial = 0, vectorRefreshQueued = false;
@@ -359,18 +238,13 @@ export function createV3FoundationView({ runtime, recallRuntime = null, vectorRu
     try { cancelDialogImpl?.(); } catch { /* dialog close is best effort during lifecycle teardown */ }
   };
   let recentItemsOpen = false, recentItemsUi = null, recentItemsDialogSuspended = false, showStoppedItems = false, recentItemDraft = null, recentBatchMode = false;
-  let memorySearchQuery = '', memoryListPage = 0, cseSearchQuery = '';
+  let memorySearchQuery = '', memoryListPage = 0;
   let renderedMemoryInputs = null, activeMemoryFloorId = null;
   let memoryWorkControls = [], memoryRowWorkControls = [], memoryRowMenus = [];
   const memoryCardStatusViews = new Map();
-  let cseHistoryUi = null;
   const selectedRecentItems = new Map();
-  let relationSwitcherNode = null, relationSwitcherSignature = null, relationSwitcherChatId = chatId, relationSwitcherScrollLeft = 0;
-  const drafts = new Map();
-  const cseDrafts = new Map();
   let prequelDraft = null;
   const openState = new Map();
-  const peopleScroll = new Map([['current', 0], ['history', 0]]);
   const operationMenus = createOperationMenuController(documentRef);
 
   const element = (tag, className = '', value = '') => {
@@ -379,7 +253,6 @@ export function createV3FoundationView({ runtime, recallRuntime = null, vectorRu
     if (value !== '') node.textContent = value;
     return node;
   };
-  const currentSituationLine = value => { const line = element('span', 'qqj-current-situation-line'); line.append(element('span', 'v3-cse-item-text', cseReadingText(value.text)), element('small', 'qqj-current-situation-visibility', visibilityBadgeCopy(value.visibility))); return line; };
   const confirmHistoricalMode = async ({ fullRebuild = false } = {}) => {
     const title = fullRebuild ? '完全重构当前聊天记忆' : '补齐当前聊天记忆';
     const hasArchivedPrefix = typeof foundationState?.migrationDescriptorId === 'string' && foundationState.migrationDescriptorId.length > 0;
@@ -416,13 +289,26 @@ export function createV3FoundationView({ runtime, recallRuntime = null, vectorRu
     node.addEventListener('toggle', () => openState.set(key, node.open === true));
     return node;
   };
+  const redrawPage = () => render(foundationState);
+  const reportFeedback = (message, state = foundationState) => { feedback = message; render(state); };
+  const openDetails = key => openState.set(key, true);
+  const editors = createFoundationEditors({
+    documentRef, element, runtime, customImpl, openDetails, run, readState: () => foundationState,
+    redrawPage, isActive: () => active, reportFeedback,
+  });
+  const { drafts, cseDrafts, openMemoryEditor } = editors;
+  const renderRecallDetails = createFoundationRecallDetails({ element, row, stageRow, setDetailsState }, {
+    copy, readRecallState: () => recallRuntime?.getState?.(),
+  });
+  const memoryReplace = createHistoryReplace({ scope: 'memories', runtime, element, confirm: confirmImpl });
   const resetForChat = nextChatId => {
     if (nextChatId === chatId) return false;
+    memoryReplace.reset();
     showStoppedItems = false; recentItemDraft = null; recentBatchMode = false; selectedRecentItems.clear();
     if (chatId !== null) { prequelDraft = null; prequelFeedback = ''; }
     chatId = nextChatId;
     for (const [key, draft] of drafts) if (!draft.saving) drafts.delete(key);
-    cseDrafts.clear(); cseHistoryUi = null; openState.clear(); recentItemsOpen = false; recentItemsUi = null; memorySearchQuery = ''; memoryListPage = 0; cseSearchQuery = ''; peopleMode = 'current'; selectedCsePersonId = null; showMoreCsePeople = false;showTemporaryCsePeople=false;csePeopleQuery=''; peopleScroll.set('current', 0); peopleScroll.set('history', 0); relationSwitcherNode = null; relationSwitcherSignature = null; relationSwitcherChatId = nextChatId; relationSwitcherScrollLeft = 0; fallbackText = ''; feedback = ''; refreshFeedback = null; refreshRequestEpoch = null;
+    cseDrafts.clear(); peopleView.reset(nextChatId); openState.clear(); recentItemsOpen = false; recentItemsUi = null; memorySearchQuery = ''; memoryListPage = 0; fallbackText = ''; feedback = ''; refreshFeedback = null; refreshRequestEpoch = null;
     return true;
   };
   const sourceChanged = (previous, next) => (previous?.chatId ?? null) !== (next?.chatId ?? null);
@@ -433,10 +319,6 @@ export function createV3FoundationView({ runtime, recallRuntime = null, vectorRu
     input.addEventListener('input', () => { clear.hidden = !String(input.value).trim(); onInput(input.value); });
     clear.addEventListener('click', () => { input.value = ''; clear.hidden = true; onClear(); input.focus(); });
     control.append(input, clear); return control;
-  };
-  const errorMessage = value => {
-    if (value === null || value === undefined || value === '') return '';
-    return publicErrorMessage(value, { fallback: '记忆处理失败，请稍后重试。' });
   };
   const sessionErrorCopy = () => {
     const sessionState = readDiagnosticState(sessionStateProvider);
@@ -1061,100 +943,6 @@ export function createV3FoundationView({ runtime, recallRuntime = null, vectorRu
     return { state, mustReplace: chatChanged || state?.pluginEnabled === false || !draftsValid };
   }
 
-  function openMemoryEditor(floor, state, key, draft) {
-    if (typeof customImpl !== 'function') { feedback = '当前环境无法打开记忆编辑窗口。'; render(state); return; }
-    drafts.set(key, draft);
-    const editor = element('div', 'qqj-editor-dialog qqj-memory-edit');
-    const draw = (keepLocationsOpen = false, keepAnchorGroupOpen = false) => {
-      const controls = [];
-      const priorLocationGroup = Array.from(editor.children).find(node => (node.tag === 'details' || node.tagName?.toLowerCase() === 'details') && node.children[0]?.textContent === '地点');
-      const priorAnchorGroup = Array.from(editor.children).find(node => (node.tag === 'details' || node.tagName?.toLowerCase() === 'details') && String(node.children[0]?.textContent ?? '').startsWith('关键原文'));
-      keepLocationsOpen ||= priorLocationGroup?.open === true;
-      keepAnchorGroupOpen ||= priorAnchorGroup?.open === true;
-      editor.replaceChildren(element('p', 'qqj-editor-intro', '只修改本楼摘要与已有元信息；保存会保留原来的楼层对应关系。'));
-      const label = (copy, control) => { const node = element('label', 'qqj-memory-edit-field'); node.append(element('span', '', copy), control); controls.push(control); return node; };
-      const summary = element('textarea', 'settings-input'); summary.value = draft.summary; summary.placeholder = '输入用户修订摘要'; summary.rows = 8; summary.addEventListener('input', () => { draft.summary = summary.value; });
-      const summaryGroup = element('section', 'qqj-editor-group'); summaryGroup.append(element('h3', '', '摘要'), label('摘要正文', summary)); editor.append(summaryGroup);
-      const time = element('input', 'settings-input'); time.value = draft.timeText; time.placeholder = '日期、时间范围或相对时间'; time.addEventListener('input', () => { draft.timeText = time.value; });
-      const timeGroup = element('details', 'qqj-editor-group'); timeGroup.append(element('summary', 'qqj-editor-group-summary', '时间'), label('时间', time)); editor.append(timeGroup);
-      const locations = element('details', 'qqj-editor-group'); locations.open = keepLocationsOpen; locations.append(element('summary', 'qqj-editor-group-summary', '地点'));
-      draft.locations.forEach((item, index) => {
-        const row = element('div', 'qqj-memory-edit-row'), input = element('input', 'settings-input'); input.value = item.name ?? ''; input.placeholder = '地点名称'; input.addEventListener('input', () => { item.name = input.value; }); controls.push(input);
-        const remove = element('button', 'secondary-action', '删除地点'); remove.type = 'button'; remove.addEventListener('click', () => { draft.locations.splice(index, 1); draw(true); }); controls.push(remove); row.append(input, remove); locations.append(row);
-      });
-      const add = element('button', 'secondary-action', '添加地点'); add.type = 'button'; add.addEventListener('click', () => { draft.locations.push({ itemId: null, name: '' }); draw(true); }); controls.push(add); locations.append(add); editor.append(locations);
-      const people = element('textarea', 'settings-input'); people.value = draft.peopleText; people.placeholder = '张三、李四、路人甲'; people.addEventListener('input', () => { draft.peopleText = people.value; });
-      const peopleGroup = element('details', 'qqj-editor-group'); peopleGroup.append(element('summary', 'qqj-editor-group-summary', '人物'), label('人物名称', people)); editor.append(peopleGroup);
-      const anchors = element('details', 'qqj-editor-group'); anchors.open = keepAnchorGroupOpen; anchors.append(element('summary', 'qqj-editor-group-summary', `关键原文（${draft.exactAnchors.length}）`));
-      const peopleOptions = (state.memoryEntities ?? []).filter(entity => entity?.entityId && entity.displayName).slice().sort((a, b) => String(a.displayName).localeCompare(String(b.displayName), 'zh-Hans-CN') || a.entityId.localeCompare(b.entityId));
-      draft.exactAnchors.forEach((item, index) => {
-        const row = element('div', 'qqj-memory-edit-anchor');
-        const carrier = element('input', 'settings-input'); carrier.value = item.carrier ?? ''; carrier.placeholder = '载体名称'; carrier.addEventListener('input', () => { item.carrier = carrier.value; }); controls.push(carrier);
-        const content = element('textarea', 'settings-input'); content.value = item.exactText ?? ''; content.placeholder = '关键原文，最多 2000 字；保留换行与标点'; content.rows = 4; content.addEventListener('input', () => { item.exactText = content.value; }); controls.push(content);
-        item.knownEntityIds = [...(item.knownEntityIds ?? [])];
-        const knowledge = element('details', 'qqj-editor-group qqj-exact-anchor-knowledge'); knowledge.append(element('summary', 'qqj-editor-group-summary', `知情人物（${item.knownEntityIds.length}）`));
-        knowledge.addEventListener('toggle', () => {
-          if (!knowledge.open || knowledge.datasetBuilt) return;
-          knowledge.datasetBuilt = true;
-          const hint = element('p', 'qqj-exact-anchor-knowledge-hint', '仅勾选者知道这条原文；未选者均未知，user也不会默认知情。');
-          const search = element('input', 'settings-input'); search.type = 'search'; search.placeholder = '搜索人物名称或别名'; search.setAttribute('aria-label', '搜索人物名称或别名');
-          const clear = element('button', 'secondary-action', '清空选择'); clear.type = 'button';
-          const list = element('div', 'qqj-exact-anchor-knowledge-list');
-          const empty = element('p', 'qqj-exact-anchor-knowledge-empty', '没有匹配的人物。'); empty.hidden = true;
-          const options = peopleOptions.map(person => {
-            const choice = element('label', 'qqj-exact-anchor-knowledge-choice');
-            const checkbox = element('input', ''); checkbox.type = 'checkbox'; checkbox.checked = item.knownEntityIds.includes(person.entityId); checkbox.setAttribute('data-entity-id', person.entityId);
-            checkbox.addEventListener('change', () => {
-              item.knownEntityIds = checkbox.checked ? [...new Set([...item.knownEntityIds, person.entityId])] : item.knownEntityIds.filter(id => id !== person.entityId);
-              knowledge.children[0].textContent = `知情人物（${item.knownEntityIds.length}）`;
-            });
-            choice.append(checkbox, element('span', '', `${person.displayName}${person.aliases?.length ? `（${person.aliases.join('、')}）` : ''}`)); list.append(choice); controls.push(checkbox);
-            return { choice, person, checkbox };
-          });
-          search.addEventListener('input', () => {
-            const query = String(search.value ?? '').trim().toLocaleLowerCase();
-            for (const { choice, person } of options) choice.hidden = !!query && ![person.displayName, ...(person.aliases ?? [])].some(value => String(value).toLocaleLowerCase().includes(query));
-            empty.hidden = options.some(({ choice }) => !choice.hidden);
-          });
-          search.addEventListener('keydown', event => { if (event.key === 'Enter') event.preventDefault(); });
-          clear.addEventListener('click', () => {
-            item.knownEntityIds = [];
-            for (const { checkbox } of options) checkbox.checked = false;
-            knowledge.children[0].textContent = '知情人物（0）';
-          });
-          knowledge.append(hint, search, clear, list, empty); controls.push(search, clear);
-        });
-        const remove = element('button', 'secondary-action', '删除原文'); remove.type = 'button'; remove.addEventListener('click', () => { draft.exactAnchors.splice(index, 1); draw(false, true); }); controls.push(remove);
-        row.append(label('载体', carrier), label('内容', content), knowledge, remove); anchors.append(row);
-      });
-      const addAnchor = element('button', 'secondary-action', '添加原文'); addAnchor.type = 'button'; addAnchor.addEventListener('click', () => { draft.exactAnchors.push({ anchorId: null, carrier: '', exactText: '', knownEntityIds: [] }); draw(false, true); }); controls.push(addAnchor); anchors.append(addAnchor); editor.append(anchors);
-      const note = element('input', 'settings-input'); note.value = draft.note; note.placeholder = '修订说明（可选）'; note.addEventListener('input', () => { draft.note = note.value; });
-      const noteGroup = element('details', 'qqj-editor-group'); noteGroup.append(element('summary', 'qqj-editor-group-summary', '修订说明'), note); editor.append(noteGroup);
-      controls.push(note); draft.controls = controls;
-    };
-    draw();
-    let saved = false;
-    void Promise.resolve(customImpl({ title: `编辑摘要 · ${floorCopy(state, floor)}`, content: editor, confirmText: '保存', cancelText: '取消', submit: async () => {
-      const payload = { summary: draft.summary, timeText: draft.timeText, originalTimeText: draft.originalTimeText, timeChanged: String(draft.timeText ?? '').trim() !== String(draft.originalTimeText ?? '').trim(), locations: draft.locations,
-        ...(draft.peopleText !== draft.originalParticipantNames.join('、') ? { participantNames: parseMemoryParticipantNames(draft.peopleText, draft.originalParticipantNames) } : {}),
-        exactAnchors: draft.exactAnchors, revisionNote: draft.note };
-      if (unchangedDraft(draft, payload)) { saved = true; drafts.delete(key); return true; }
-      const changes = {
-        ...(String(payload.summary ?? '').trim() !== String(draft.originalSummary ?? '').trim() ? { summary: payload.summary } : {}),
-        ...(payload.timeChanged ? { timeText: payload.timeText, originalTimeText: payload.originalTimeText, timeChanged: true } : {}),
-        ...(!sameList(comparableLocations(payload.locations), comparableLocations(draft.originalLocations)) ? { locations: payload.locations } : {}),
-        ...(Object.hasOwn(payload, 'participantNames') ? { participantNames: payload.participantNames } : {}),
-        ...(!sameList(payload.exactAnchors, draft.originalExactAnchors) ? { exactAnchors: payload.exactAnchors } : {}),
-        ...(payload.revisionNote ? { revisionNote: payload.revisionNote } : {}),
-      };
-      const task = typeof runtime.editMemory === 'function' ? () => runtime.editMemory(floor.floorId, changes) : () => runtime.editSummary(floor.floorId, payload.summary, payload.revisionNote);
-      let failure = null;
-      await run('保存本楼记忆', task, { after: () => { drafts.delete(key); saved = true; return true; }, failed: error => { draft.saveError = `保存失败：${publicErrorMessage(error, { fallback: '本楼记忆没有保存，请重试。' })}`; failure = error; return true; } });
-      if (failure) { draw(); throw failure; }
-      return true;
-    }, onClose: () => { if (!saved && drafts.get(key) === draft) { drafts.delete(key); if (active) render(foundationState); } } })).catch(() => {});
-  }
-
   function memoryLocationLabelsByFloor(state, floors) {
     // Keep containment history on the loaded floor order and evidence floor IDs; display numbers may repeat across archived sources.
     const sourceOrder = new Map(), floorTargets = new Map();
@@ -1761,7 +1549,7 @@ export function createV3FoundationView({ runtime, recallRuntime = null, vectorRu
           result.append(titleNode, element('p', 'qqj-history-search-snippet', searchSnippet(floor.summary, query)));
           if (floor.frozen && floor.sourceOrigin?.sourceHostChatId) result.setAttribute('title', floor.sourceOrigin.sourceHostChatId);
           result.setAttribute('role', 'button'); result.setAttribute('tabindex', '0'); result.setAttribute('aria-label', `打开${title}完整摘要`);
-          const openResult = () => { memorySearchQuery = ''; memoryListPage = Math.max(0, Math.floor(rows.findIndex(row => row.kind === 'registered' && row.value.floorId === floor.floorId) / pageSize)); memorySearch.children[0].value = ''; memorySearch.children[1].hidden = true; openState.set(`memory:${state.chatId ?? 'no-chat'}:${floor.floorId}`, true); fillList(); list.querySelector?.(`[data-qqj-floor-id="${floor.floorId}"]`)?.scrollIntoView?.({ block: 'nearest' }); };
+          const openResult = () => { memorySearchQuery = ''; memoryReplace.queryChanged(); memoryListPage = Math.max(0, Math.floor(rows.findIndex(row => row.kind === 'registered' && row.value.floorId === floor.floorId) / pageSize)); memorySearch.children[0].value = ''; memorySearch.children[1].hidden = true; openState.set(`memory:${state.chatId ?? 'no-chat'}:${floor.floorId}`, true); fillList(); list.querySelector?.(`[data-qqj-floor-id="${floor.floorId}"]`)?.scrollIntoView?.({ block: 'nearest' }); };
           result.addEventListener('click', openResult); result.addEventListener('keydown', event => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); openResult(); } });
           list.append(result);
         }
@@ -1772,7 +1560,14 @@ export function createV3FoundationView({ runtime, recallRuntime = null, vectorRu
       for (const item of rows.slice(memoryListPage * pageSize, (memoryListPage + 1) * pageSize)) list.append(item.kind === 'registered' ? renderMemoryFloor(item.value, state, locationLabelsByFloor, issuesByFloor.get(item.value.floorId)) : renderWaitingMemoryFloor(item.value, state));
       if (!rows.length) list.append(element('div', 'qqj-inline-empty', state.autoMemoryEnabled === false ? '这里还没有已保存摘要。自动摘要已关闭，可到记忆管理中点击“补齐缺失”。' : '这里还没有已保存摘要。最新 AI 楼将在下一条用户消息发出后开始摘要。'));
     };
-    const memorySearch = searchControl({ value: memorySearchQuery, placeholder: '搜索全部摘要', ariaLabel: '搜索当前聊天的全部摘要', onInput: value => { if (value !== memorySearchQuery) memoryListPage = 0; memorySearchQuery = value; fillList(); }, onClear: () => { memorySearchQuery = ''; memoryListPage = 0; fillList(); } });
+    const memorySearch = searchControl({ value: memorySearchQuery, placeholder: '搜索全部摘要', ariaLabel: '搜索当前聊天的全部摘要',
+      onInput: value => { if (value !== memorySearchQuery) memoryListPage = 0; memorySearchQuery = value; memoryReplace.queryChanged(); fillList(); },
+      onClear: () => { memorySearchQuery = ''; memoryListPage = 0; memoryReplace.queryChanged(); fillList(); } });
+    const owner = chatId;
+    memoryReplace.attach(memorySearch, { query: () => memorySearchQuery,
+      current: () => active && page === 'memories' && chatId === owner && runtime.getState().chatId === owner,
+      blocked: () => drafts.size > 0 || Boolean(recentItemDraft) || workBusy(runtime.getState()),
+      saved: value => { memorySearchQuery = value; memoryListPage = 0; render(runtime.getState()); } });
     const toolbar = element('div', 'qqj-memory-toolbar'); toolbar.append(paginationSlot);
     if (timeRuntime) toolbar.append(renderRecentItems());
     pageNode.append(memorySearch, toolbar);
@@ -1780,117 +1575,6 @@ export function createV3FoundationView({ runtime, recallRuntime = null, vectorRu
     pageNode.append(list); return pageNode;
   }
 
-  const appendSubjectGroups = (card, subject, state, { core = subject.core ?? [], adaptive = subject.adaptive ?? [], situational = subject.situational ?? [], empty = true, showMeta = true, groupAdaptiveByTarget = true, showSituationalVisibility = false } = {}) => {
-    const item = (value, showVisibility = false) => { const node = element('li', 'v3-cse-item'); node.append(showVisibility ? currentSituationLine(value) : element('span', 'v3-cse-item-text', cseReadingText(value.text))); if (showMeta) { const source = value.sourceFloorId || value.sourceAssistantSeq ? sourceFloorCopy(state, value) : value.origin === 'baseline' ? '来源：聊天基线' : '来源：本地重放'; node.append(element('small', 'v3-cse-item-meta', [...new Set([value.reason, originCopy(value.origin), source, visibilityCopy(value.visibility)])].join(' · '))); } return node; };
-    const addGroup = (label, values, groupByTarget = false, showVisibility = false) => {
-      const block = element('div', 'v3-cse-group'); block.append(element('h5', '', label));
-      if (!values.length) { if (empty) { block.append(element('p', 'settings-hint', '暂无')); card.append(block); } return; }
-      if (groupByTarget) {
-        const grouped = new Map(); for (const value of values) { const key = value.towardEntityId || null; grouped.set(key, [...(grouped.get(key) ?? []), value]); }
-        for (const [target, targetItems] of grouped) { block.append(element('h6', '', target ? `对 ${targetItems[0].towardDisplayName || '未知人物'}` : '自身状态')); const ul = element('ul', 'v3-cse-items'); targetItems.forEach(value => ul.append(item(value, showVisibility))); block.append(ul); }
-      } else { const ul = element('ul', 'v3-cse-items'); values.forEach(value => ul.append(item(value, showVisibility))); block.append(ul); }
-      card.append(block);
-    };
-    addGroup('核心特质', core); addGroup('长期倾向', adaptive, groupAdaptiveByTarget); addGroup('当前情境', situational, false, showSituationalVisibility);
-  };
-  function renderCseEditor(body, draft, state, redraw, expandedField = null) {
-    const editor = element('div', 'qqj-editor-dialog qqj-cse-edit');
-    const controls = [], disabled = draft.saving === true || workBusy(state);
-    editor.append(element('p', 'qqj-editor-intro', '修改保存到对应楼层。其他楼层的重算不会改写本楼记录。'));
-    const scopeHeading = element('div', 'qqj-cse-scope-heading');
-    const scopeHelp = element('button', 'secondary-action qqj-cse-help', '信息范围说明'); scopeHelp.type = 'button'; scopeHelp.disabled = disabled;
-    const scopeCopy = element('div', 'qqj-editor-intro qqj-cse-scope-copy'); scopeCopy.hidden = true;
-    scopeCopy.append(element('p', '', '说明剧情中谁能知道这项状态，与上传权限无关。'), element('p', '', '私密：本人内心；已表达：说出或表现，未必人人收到；可观察：外表或动作，不能读心；共享：相关人已知，不代表全员；作者设定：塑造人物的参考，角色未必知道。'));
-    scopeHelp.addEventListener('click', () => { scopeCopy.hidden = !scopeCopy.hidden; });
-    scopeHeading.append(scopeHelp, scopeCopy); editor.append(scopeHeading); controls.push(scopeHelp);
-    const category = (field, label, { toward = false } = {}) => {
-      const group = element(toward ? 'details' : 'section', 'qqj-editor-group qqj-cse-edit-group');
-      if (toward) { group.qqjCategory = field; group.open = field === expandedField; group.append(element('summary', 'qqj-editor-group-summary', label)); }
-      else group.append(element('h3', '', label));
-      draft[field].forEach((item, index) => {
-        const rowNode = element('div', `qqj-cse-edit-row${toward ? ' has-toward' : ''}`);
-        const input = element('textarea', 'settings-input'); input.value = item.text; input.placeholder = `${label}内容`; input.disabled = disabled; input.addEventListener('input', () => { item.text = input.value; }); controls.push(input);
-        const visibility = createInlineSelect({ documentRef, options: CSE_VISIBILITY_OPTIONS.map(([value, optionLabel]) => ({ value, label: optionLabel })), value: item.visibility, ariaLabel: `${label}信息范围`, onChange: value => { item.visibility = value; } }).node;
-        visibility.disabled = disabled; controls.push(visibility);
-        const meta = element('div', 'qqj-cse-edit-meta'); meta.append(visibility);
-        rowNode.append(input, meta);
-        if (toward) {
-          const target = createInlineSelect({ documentRef, options: [{ value: '', label: '自身状态' }, ...(state.cseTowardCandidates ?? []).map(candidate => ({ value: candidate.entityId, label: candidate.displayName }))], value: item.towardEntityId ?? '', ariaLabel: `${label}对象`, onChange: value => { item.towardEntityId = value || null; } }).node;
-          target.disabled = disabled; controls.push(target); meta.append(target);
-        }
-        const remove = element('button', 'secondary-action', '删除'); remove.type = 'button'; remove.disabled = disabled; remove.addEventListener('click', () => { draft[field].splice(index, 1); redraw(field); }); controls.push(remove); meta.append(remove); group.append(rowNode);
-      });
-      const add = element('button', 'secondary-action', `添加${label}`); add.type = 'button'; add.disabled = disabled; add.addEventListener('click', () => { draft[field].push({ itemId: null, text: '', visibility: field === 'core' ? 'authorial' : 'private', towardEntityId: null }); redraw(field); }); controls.push(add); group.append(add); return group;
-    };
-    for (const [field,label,options] of [['core','核心特质',{}],['adaptive','长期倾向',{toward:true}],['situational','当前情境',{toward:true}]]) editor.append(category(field,label,options));
-    body.append(editor);
-    return controls;
-  }
-  function openCseEditor(key, draft, state, title) {
-    if (typeof customImpl !== 'function') return;
-    draft.original ??= Object.fromEntries(['core', 'adaptive', 'situational'].map(field => [field, draft[field].map(item => ({ ...item }))]));
-    draft.anchorFloorId ??= state.replayedCurrentState?.headFloorId;
-    cseDrafts.set(key, draft);
-    const content = element('div');
-    const redraw = (expandedField = null) => { const previous = Array.from(content.children[0]?.children ?? []).find(node => (node.tag === 'details' || node.tagName?.toLowerCase() === 'details') && node.open); content.replaceChildren(); renderCseEditor(content, draft, foundationState ?? state, redraw, expandedField ?? previous?.qqjCategory ?? null); };
-    redraw();
-    let saved = false;
-    void Promise.resolve(customImpl({ title, content, confirmText: '保存', cancelText: '取消', submit: async () => {
-      if (draft.saving) return false;
-      if (workBusy(foundationState ?? state)) throw new Error('后台记忆仍在整理，请稍后再保存人物状态。');
-      const cloneItems = items => items.map(item => ({ ...item }));
-      const payload = { expectedChatId: draft.chatId, anchorFloorId: draft.anchorFloorId,
-        expectedCurrentStateId: draft.expectedCurrentStateId, expectedCurrentStateFingerprint: draft.expectedCurrentStateFingerprint, original: draft.original };
-      const meaning = items => items.map(item => [item.itemId, item.text, item.visibility, item.towardEntityId ?? null]);
-      for (const field of ['core', 'adaptive', 'situational']) {
-        if (JSON.stringify(meaning(draft[field])) !== JSON.stringify(meaning(draft.original[field]))) payload[field] = cloneItems(draft[field]);
-      }
-      const currentDraft = () => cseDrafts.get(key) === draft && (runtime.getState?.() ?? foundationState)?.chatId === draft.chatId;
-      draft.saving = true; draft.saveError = ''; redraw();
-      let failure = null;
-      await run('保存人物状态', () => runtime.correctSubjectState(draft.subjectEntityId, payload), {
-        after: () => { if (!currentDraft()) return false; cseDrafts.delete(key); openState.set(`subject:${draft.subjectEntityId}`, true); saved = true; return true; },
-        failed: error => { if (!currentDraft()) return false; draft.saving = false; draft.saveError = `保存失败：${publicErrorMessage(error, { fallback: '人物状态没有保存，请重试。' })}`; failure = error; return true; },
-      });
-      if (failure) { redraw(); throw failure; }
-      return saved;
-    }, onClose: () => { if (!saved && cseDrafts.get(key) === draft) { cseDrafts.delete(key); render(foundationState); } } }));
-  }
-  function renderSubject(subject, state, { person = null, defaultOpen = false, ownOnly = false, title = null, relationNote = false, actionsContainer = null } = {}) {
-    const entityId = subject?.subjectEntityId ?? person?.entityId;
-    const displayName = person?.displayName || subject?.displayName || '未知人物';
-    const key = `${state.chatId ?? 'no-chat'}:${entityId}`;
-    const card = relationNote ? element('section', 'qqj-relation-note') : setDetailsState(element('details', 'v3-cse-subject'), `subject:${entityId}`, defaultOpen);
-    card.setAttribute('data-qqj-cse-entity-id', entityId);
-    if (relationNote) card.setAttribute('aria-label', `${displayName}自身状态`);
-    else { const summary = element('summary', 'qqj-person-summary'); summary.append(element('strong', '', title ?? displayName), element('span', 'v3-memory-status', subject ? '人物状态' : '暂无状态')); card.append(summary); }
-    const body = element('div', relationNote ? 'qqj-relation-note-body' : 'qqj-person-body');
-    const actions = actionsContainer ?? body;
-    const draft = cseDrafts.get(key);
-    if (draft) card.className += ' qqj-manual-editor-host';
-    if (subject) appendSubjectGroups(body, subject, state, ownOnly ? { adaptive: (subject.adaptive ?? []).filter(item => !item.towardEntityId), situational: (subject.situational ?? []).filter(item => !item.towardEntityId), showMeta: false, groupAdaptiveByTarget: false, showSituationalVisibility: true, empty: !relationNote } : { showSituationalVisibility: true });
-    else body.append(element('p', 'settings-hint', '这个人物暂无已保存状态。'));
-    if (subject && !draft) {
-      const edit = element('button', actionsContainer ? 'qqj-memory-menu-action' : 'secondary-action', '编辑状态'); edit.type = 'button'; edit.disabled = workBusy(state) || typeof runtime.correctSubjectState !== 'function' || !state.currentStateId || !state.currentStateFingerprint;
-      edit.addEventListener('click', () => {
-        const copyItems = values => (values ?? []).map(item => ({ itemId: item.id, text: item.text, visibility: item.visibility, towardEntityId: item.towardEntityId ?? null, origin: item.origin }));
-        const original = { core: copyItems(subject.core), adaptive: copyItems(subject.adaptive), situational: copyItems(subject.situational) };
-        openCseEditor(key, { chatId: state.chatId, subjectEntityId: entityId, anchorFloorId: state.replayedCurrentState?.headFloorId, original, expectedCurrentStateId: state.currentStateId, expectedCurrentStateFingerprint: state.currentStateFingerprint, core: copyItems(subject.core), adaptive: copyItems(subject.adaptive), situational: copyItems(subject.situational), saving: false, saveError: '' }, state, `编辑人物状态 · ${displayName}`);
-      });
-      actions.append(edit);
-    }
-    if (!draft && peopleRuntime && person && person.specialRole !== 'user') {
-      const actionClass = actionsContainer ? `qqj-memory-menu-action${person.selected ? ' danger' : ''}` : 'secondary-action';
-      const selected = new Set(peopleState?.selectedEntityIds ?? []), action = element('button', actionClass, person.selected ? '移出重要' : '设为重要');
-      action.type = 'button'; action.disabled = Boolean(peopleState?.active && peopleState.active.kind !== 'generating');
-      action.addEventListener('click', () => {
-        if (person.selected) selected.delete(person.entityId); else selected.add(person.entityId);
-        void run(person.selected ? '移出重要人物' : '加入重要人物', () => peopleRuntime.setSelectedEntityIds([...selected]));
-      });
-      actions.append(action);
-    }
-    card.append(body); return card;
-  }
   function cseActionFor(floor, state) {
     if (floor.frozen || !floor.memoryId || typeof runtime.retryStateAnalysis !== 'function') return null;
     const status = floor.cse?.status; if (!['pending', 'failed', 'ready', 'noChange'].includes(status)) return null;
@@ -1898,543 +1582,6 @@ export function createV3FoundationView({ runtime, recallRuntime = null, vectorRu
     const button = element('button', completed ? 'secondary-action' : 'primary-action', label); button.type = 'button'; button.disabled = workBusy(state);
     button.addEventListener('click', async () => { if (completed && !await Promise.resolve(confirmImpl({ title: '重新分析人物状态', body: '成功后只会替换本楼人物状态；本楼摘要与其他楼记录保持不变。', confirmText: '重新分析', cancelText: '取消' }))) { feedback = '已取消重新分析人物状态。'; render(foundationState); return; } void run(label, () => runtime.retryStateAnalysis(floor.floorId), { resultCopy: floorActionResult(label, floor.floorId, 'cse') }); });
     return button;
-  }
-  function renderCseHistory(state) {
-    const categoryCopy = { core: '核心特质', adaptive: '长期倾向', situational: '当前情境' };
-    const changeCopy = change => {
-      const category = categoryCopy[change.category] ?? '人物状态', before = change.before ?? { text: change.beforeText }, after = change.after ?? { text: change.afterText };
-      let main;
-      if (before?.text && before.text === after?.text) main = `${category}属性更新：${after.text}`;
-      else if (change.action === 'refine') main = `${category}调整：${before?.text} → ${after?.text}`;
-      else if (change.action === 'update') main = `${category}更新：${before?.text} → ${after?.text}`;
-      else if (change.action === 'remove') main = `移除${category}：${before?.text}`;
-      else main = `新增${category}：${after?.text}`;
-      const details = [], changed = (field, copy, label) => {
-        const left = copy(before?.[field]), right = copy(after?.[field]);
-        if (change.action === 'add' && right) details.push(`${label}：${right}`);
-        else if (change.action === 'remove' && left) details.push(`${label}：${left}`);
-        else if (left !== right) details.push(`${label}：${left || '未指定'} → ${right || '未指定'}`);
-      };
-      changed('towardDisplayName', value => value ?? '', '对象');
-      changed('visibility', value => value ? visibilityCopy(value) : '', '信息范围');
-      changed('reason', value => value ?? '', '依据');
-      changed('origin', value => value ? originCopy(value) : '', '来源');
-      return { main, details };
-    };
-    const historyCountCopy = value => {
-      const running = Math.max((value.floors ?? []).filter(floor => floor.cse?.status === 'running').length, value.activeCse ? 1 : 0);
-      return `${value.csePendingCount ?? 0} 待分析 · ${running ? `${running} 处理中 · ` : ''}${value.cseFailedCount ?? 0} 待重试`;
-    };
-    const section = element('section', 'qqj-page qqj-cse-history-page');
-    const pageStatusNode = pageStatus(state); section.append(pageStatusNode);
-    const headingNode = element('header', 'qqj-cse-page-heading');
-    const countStatusNode = element('span', 'v3-memory-status', historyCountCopy(state));
-    headingNode.append(element('strong', '', '分析记录'), countStatusNode);
-    let fillList = () => {};
-    const cseSearch = searchControl({ value: cseSearchQuery, placeholder: '搜索全部分析记录', ariaLabel: '搜索当前聊天的全部人物状态历史', onInput: value => { cseSearchQuery = value; fillList(); }, onClear: () => { cseSearchQuery = ''; fillList(); } });
-    const back = element('button', 'secondary-action qqj-cse-view-toggle', '返回当前状态'); back.type = 'button'; back.addEventListener('click', () => switchPeopleMode('current')); headingNode.append(cseSearch, back); section.append(headingNode);
-    const list = element('div', 'qqj-cse-history-list');
-    let currentState = state;
-    let floors = [...(currentState.floors ?? [])].filter(floor => floor.memoryId).sort((left, right) => (right.messageIndex ?? 0) - (left.messageIndex ?? 0));
-    const rowInfoByFloorId = new Map();
-    const buildBody = info => {
-      const { body } = info, floor = info.floor, record = floor.cse?.record;
-      body.replaceChildren();
-      if (record) {
-        if (record.fixedChangesAvailable === false || record.noMaterialChange === true) {
-          const resultNode = element('section', 'qqj-cse-floor-result'); resultNode.append(element('strong', 'qqj-cse-floor-result-title', '本楼已保存状态'));
-          const resultBody = element('div', 'qqj-cse-floor-state-body'), subjects = record.endStateSubjects ?? [];
-          for (const subject of subjects) {
-            const subjectNode = element('section', 'qqj-cse-record-subject'); subjectNode.append(element('strong', '', subject.displayName));
-            appendSubjectGroups(subjectNode, subject, currentState); resultBody.append(subjectNode);
-          }
-          if (!subjects.length) resultBody.append(element('p', 'settings-hint', '本楼没有已保存的人物状态快照。'));
-          if (record.fixedChangesAvailable === false) resultBody.append(element('p', 'settings-hint', '旧记录未保存可核对的逐项变化；以上为本楼已保存状态快照。'));
-          if (record.isolationSummary) resultBody.append(element('p', 'qqj-cse-isolation-hint', record.noMaterialChange
-            ? `有内容未通过校验；本楼沿用前态（${record.isolationSummary.count} 项校验记录）。`
-            : `部分内容未通过校验，已保留有效结果（${record.isolationSummary.count} 项校验记录）。`));
-          resultNode.append(resultBody); body.append(resultNode);
-        } else {
-          const changes = (record.subjects ?? []).flatMap(subject => (subject.changes ?? []).map(change => ({ ...change, displayName: subject.displayName })));
-          const visibleChanges = changes.filter(change => change.action !== 'remove');
-          const resultNode = element('section', 'qqj-cse-floor-result'); resultNode.append(element('strong', 'qqj-cse-floor-result-title', '本楼新增与调整'));
-          const resultBody = element('div', 'qqj-cse-floor-state-body');
-          for (const subject of record.subjects ?? []) {
-            const subjectChanges = (subject.changes ?? []).filter(change => change.action !== 'remove');
-            if (!subjectChanges.length) continue;
-            const subjectNode = element('section', 'qqj-cse-record-subject'), listNode = element('ul', 'v3-cse-items'); subjectNode.append(element('strong', '', subject.displayName));
-            for (const change of subjectChanges) {
-              const after = change.after ?? { text: change.afterText }, item = element('li', `v3-cse-item qqj-cse-change is-${change.action ?? 'add'}`);
-              item.append(element('span', 'v3-cse-item-text', cseReadingText(`${categoryCopy[change.category] ?? '人物状态'}：${after?.text ?? '状态内容未提供'}`)));
-              listNode.append(item);
-            }
-            subjectNode.append(listNode); resultBody.append(subjectNode);
-          }
-          if (!visibleChanges.length) resultBody.append(element('p', 'settings-hint', changes.some(change => change.action === 'remove') ? '本楼有状态移除，展开变更详情查看。' : '本楼没有新增或调整的人物状态。'));
-          resultNode.append(resultBody); body.append(resultNode);
-
-          const changesNode = setDetailsState(element('details', 'qqj-cse-floor-changes'), `cse-floor-changes:${floor.floorId}`, false);
-          const changesSummary = element('summary', 'qqj-cse-floor-state-summary', `变更详情 · ${changes.length} 项`); changesNode.append(changesSummary);
-          const changesBody = element('div', 'qqj-cse-floor-changes-body');
-          for (const subject of record.subjects ?? []) {
-            const subjectNode = element('section', 'qqj-cse-record-subject'); subjectNode.append(element('strong', '', subject.displayName));
-            if (subject.changes?.length) {
-              const listNode = element('ul', 'v3-cse-items');
-              for (const value of subject.changes) { const copy = changeCopy(value), item = element('li', `v3-cse-item qqj-cse-change is-${value.action ?? 'add'}`); item.append(element('span', 'v3-cse-item-text', cseReadingText(copy.main))); if (copy.details.length) item.append(element('small', 'v3-cse-item-meta', copy.details.join(' · '))); listNode.append(item); }
-              subjectNode.append(listNode);
-            } else subjectNode.append(element('p', 'settings-hint', '这个人物本楼没有记录到变化。'));
-            changesBody.append(subjectNode);
-          }
-          if (!changes.length) changesBody.append(element('p', 'settings-hint', '本楼没有记录到逐项变化。'));
-          if (record.isolationSummary) changesBody.append(element('p', 'qqj-cse-isolation-hint', record.noMaterialChange
-            ? `有内容未通过校验；本楼沿用前态（${record.isolationSummary.count} 项校验记录）。`
-            : `部分内容未通过校验，已保留有效结果（${record.isolationSummary.count} 项校验记录）。`));
-          changesNode.append(changesBody); body.append(changesNode);
-          if (record.endStateSubjects) {
-            const stateNode = setDetailsState(element('details', 'qqj-cse-floor-state'), `cse-floor-state:${floor.floorId}`, false);
-            stateNode.append(element('summary', 'qqj-cse-floor-state-summary', '查看本楼已保存状态'));
-            const stateBody = element('div', 'qqj-cse-floor-state-body');
-            for (const subject of record.endStateSubjects) {
-              const subjectNode = element('section', 'qqj-cse-record-subject'); subjectNode.append(element('strong', '', subject.displayName));
-              appendSubjectGroups(subjectNode, subject, currentState); stateBody.append(subjectNode);
-            }
-            if (!record.endStateSubjects.length) stateBody.append(element('p', 'settings-hint', '本楼结束时没有已保存状态。'));
-            stateNode.append(stateBody); body.append(stateNode);
-          }
-        }
-      }
-      if (!record && !floor.cse?.error) body.append(element('p', 'settings-hint', '本楼还没有已保存的状态分析记录。'));
-      if (floor.cse?.status === 'running') body.append(element('p', 'settings-hint', '本次正在分析人物状态。'));
-      if (floor.cse?.error) body.append(element('p', floor.cse.status === 'running' ? 'settings-hint' : 'v3-foundation-feedback error', `${floor.cse.status === 'running' ? '上次分析未完成：' : ''}${errorMessage(floor.cse.error)}`)); const action = cseActionFor(floor, currentState); if (action) body.append(action);
-    };
-    const ensureBody = info => {
-      if (!info.body) { info.body = element('div', 'qqj-cse-floor-body'); info.rowNode.append(info.body); }
-      if (!info.hasRenderedBody || info.renderedRecord !== info.floor.cse?.record) {
-        buildBody(info); info.renderedRecord = info.floor.cse?.record; info.hasRenderedBody = true;
-      }
-      return info.body;
-    };
-    for (const floor of floors) {
-      const rowNode = setDetailsState(element('details', 'qqj-cse-history-row'), `cse-floor:${floor.floorId}`, false);
-      const rowSummary = element('summary', 'qqj-cse-floor-summary'), floorLabel = element('span', '', floorCopy(currentState, floor)), floorStatus = element('span', 'v3-memory-status', statusCopy(floor.cse?.status));
-      rowSummary.append(floorLabel, floorStatus); rowNode.append(rowSummary);
-      const info = { floor, rowNode, floorLabel, floorStatus, body: null, renderedRecord: null, hasRenderedBody: false };
-      rowInfoByFloorId.set(floor.floorId, info);
-      rowNode.addEventListener('toggle', () => { if (rowNode.open) ensureBody(info); });
-      if (rowNode.open) ensureBody(info);
-      list.append(rowNode);
-    }
-    if (!floors.length) list.append(element('p', 'settings-hint', '生成摘要后，这里会显示逐楼人物状态分析记录。'));
-    const defaultRows = [...list.children];
-    fillList = () => {
-      const query = cseSearchQuery.trim();
-      if (!query) { list.replaceChildren(...defaultRows); return; }
-      const results = [];
-      for (const floor of floors) {
-        const seen = new Set(), record = floor.cse?.record;
-        const add = (subject, category, value) => {
-          if (!value?.text) return;
-          const displayName = subject.displayName;
-          const copy = [value.text, value.towardDisplayName ? `对象：${value.towardDisplayName}` : '', value.visibility ? `信息范围：${visibilityCopy(value.visibility)}` : '', value.reason ? `依据：${value.reason}` : '', value.origin ? `来源：${originCopy(value.origin)}` : ''].filter(Boolean).join(' · ');
-          const searchable = `${displayName} ${category} ${copy}`;
-          if (!plainSearchIncludes(searchable, query)) return;
-          const key = JSON.stringify([subject.subjectEntityId ?? null, value.towardEntityId ?? null, displayName, category, copy]); if (seen.has(key)) return; seen.add(key);
-          results.push({ floor, displayName, category, copy });
-        };
-        for (const subject of record?.subjects ?? []) {
-          for (const change of subject.changes ?? []) {
-            const category = categoryCopy[change.category] ?? '人物状态';
-            add(subject, category, change.before?.text ? change.before : change.beforeText ? { ...change.before, text: change.beforeText } : null);
-            add(subject, category, change.after?.text ? change.after : change.afterText ? { ...change.after, text: change.afterText } : null);
-          }
-        }
-        for (const subject of record?.endStateSubjects ?? []) {
-          for (const [key, category] of Object.entries(categoryCopy)) for (const value of subject[key] ?? []) add(subject, category, value);
-        }
-      }
-      list.replaceChildren(element('p', 'qqj-search-count', `在全部人物状态历史中找到 ${results.length} 条结果`));
-      for (const result of results) {
-        const node = element('article', 'qqj-history-search-result'), title = element('div', 'qqj-history-search-title');
-        title.append(element('strong', '', result.displayName), element('span', '', floorCopy(currentState, result.floor)), element('span', 'v3-memory-status', result.category));
-        node.append(title, element('p', 'qqj-history-search-snippet', searchSnippet(result.copy, query)));
-        node.setAttribute('role', 'button'); node.setAttribute('tabindex', '0'); node.setAttribute('aria-label', `打开${floorCopy(currentState, result.floor)}完整分析记录`);
-        const openResult = () => {
-          cseSearchQuery = ''; cseSearch.children[0].value = ''; cseSearch.children[1].hidden = true;
-          for (const key of [`cse-floor:${result.floor.floorId}`, `cse-floor-changes:${result.floor.floorId}`, `cse-floor-state:${result.floor.floorId}`]) openState.set(key, true);
-          const info = rowInfoByFloorId.get(result.floor.floorId), rowNode = info?.rowNode;
-          if (info) ensureBody(info);
-          const openDetails = parent => { for (const child of parent?.children ?? []) { if (child.tag === 'details' || child.tagName === 'DETAILS') child.open = true; openDetails(child); } };
-          if (rowNode) { rowNode.open = true; openDetails(rowNode); }
-          fillList(); rowNode?.scrollIntoView?.({ block: 'nearest' });
-        };
-        node.addEventListener('click', openResult); node.addEventListener('keydown', event => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); openResult(); } });
-        list.append(node);
-      }
-      if (!results.length) list.append(element('div', 'qqj-inline-empty', '没有包含该文字的人物状态历史。'));
-    };
-    fillList();
-    section.append(list); let diagnosticNode = null;
-    if (replayErrorCopy(currentState)) { diagnosticNode = element('p', 'v3-foundation-feedback error', replayErrorCopy(currentState)); section.append(diagnosticNode); }
-    const historyStatusKey = value => {
-      const healthText = healthCopy(value), healthTone = healthClass(value);
-      const feedbackText = pageFeedbackCopy(value);
-      const feedbackTone = `v3-foundation-feedback${feedbackText.includes('失败') || (!feedback && errorCopy(value)) ? ' error' : ''}`;
-      return [healthText, healthTone, feedbackText, feedbackTone].join('\u0000');
-    };
-    let lastStatusKey = historyStatusKey(currentState), lastWorkBusy = workBusy(currentState);
-    const update = nextState => {
-      const nextFloors = [...(nextState.floors ?? [])].filter(floor => floor.memoryId).sort((left, right) => (right.messageIndex ?? 0) - (left.messageIndex ?? 0));
-      if (nextFloors.length !== floors.length || nextFloors.some((floor, index) => floor.floorId !== floors[index]?.floorId || floor.memoryId !== floors[index]?.memoryId)) return false;
-      const statusKey = historyStatusKey(nextState), globalStatusChanged = statusKey !== lastStatusKey;
-      const busyChanged = workBusy(nextState) !== lastWorkBusy;
-      currentState = nextState;
-      let searchableContentChanged = false;
-      for (const floor of nextFloors) {
-        const info = rowInfoByFloorId.get(floor.floorId), previous = info.floor;
-        const recordChanged = previous.cse?.record !== floor.cse?.record;
-        const label = floorCopy(nextState, floor), status = statusCopy(floor.cse?.status);
-        const rowStatusChanged = label !== info.floorLabel.textContent || status !== info.floorStatus.textContent
-          || previous.cse?.error !== floor.cse?.error || previous.frozen !== floor.frozen;
-        if (recordChanged || label !== info.floorLabel.textContent) searchableContentChanged = true;
-        if (label !== info.floorLabel.textContent) info.floorLabel.textContent = label;
-        if (status !== info.floorStatus.textContent) info.floorStatus.textContent = status;
-        info.floor = floor;
-        if (info.body && (recordChanged || rowStatusChanged || busyChanged)) {
-          buildBody(info); info.renderedRecord = floor.cse?.record; info.hasRenderedBody = true;
-        }
-      }
-      floors = nextFloors;
-      if (globalStatusChanged) {
-        const updated = pageStatus(nextState);
-        pageStatusNode.className = updated.className;
-        pageStatusNode.replaceChildren(...updated.children);
-        lastStatusKey = statusKey;
-      }
-      const countCopy = historyCountCopy(nextState);
-      if (countStatusNode.textContent !== countCopy) countStatusNode.textContent = countCopy;
-      const diagnostic = replayErrorCopy(nextState);
-      if (!diagnosticNode && diagnostic) { diagnosticNode = element('p', 'v3-foundation-feedback error', diagnostic); section.append(diagnosticNode); }
-      else if (diagnosticNode) { diagnosticNode.textContent = diagnostic; diagnosticNode.hidden = !diagnostic; }
-      lastWorkBusy = workBusy(nextState);
-      if (cseSearchQuery.trim() && searchableContentChanged) fillList();
-      return true;
-    };
-    cseHistoryUi = { section, update };
-    return section;
-  }
-  function peopleScrollHost() { return container?.parentElement ?? container; }
-  function switchPeopleMode(next) {
-    if (!['current', 'history'].includes(next) || next === peopleMode) return;
-    const scrollHost = peopleScrollHost(); peopleScroll.set(peopleMode, scrollHost?.scrollTop || 0); peopleMode = next; render(foundationState); if (scrollHost) scrollHost.scrollTop = peopleScroll.get(next) || 0;
-  }
-  const relationItem = (value, state, { showMeta = false, showVisibility = false } = {}) => {
-    const item = element('li', 'qqj-relation-item');
-    item.append(showVisibility ? currentSituationLine(value) : element('span', 'v3-cse-item-text', cseReadingText(value.text)));
-    if (showMeta) { const source = value.sourceFloorId || value.sourceAssistantSeq ? sourceFloorCopy(state, value) : value.origin === 'baseline' ? '来源：聊天基线' : '来源：本地重放'; item.append(element('small', 'v3-cse-item-meta', [...new Set([value.reason, originCopy(value.origin), source, visibilityCopy(value.visibility)])].join(' · '))); } return item;
-  };
-  function appendRelationLayers(container, { situational = [], adaptive = [] }, state, { situationalLabel = '当前态度', showSituationalVisibility = true } = {}) {
-    let count = 0;
-    for (const [label, values] of [[situationalLabel, situational], ['长期相处方式', adaptive]]) {
-      if (!values.length) continue;
-      const group = element('div', 'qqj-relation-layer'); group.append(element('strong', 'qqj-relation-layer-title', label));
-      const list = element('ul', 'qqj-relation-items'); for (const value of values) list.append(relationItem(value, state, { showVisibility: label === situationalLabel && showSituationalVisibility })); group.append(list); container.append(group); count += values.length;
-    }
-    return count;
-  }
-  function lastHistoricalRelation(state, subjectEntityId, towardEntityId) {
-    if (!subjectEntityId || !towardEntityId) return null;
-    const floors = [...(state.floors ?? [])]
-      .filter(floor => Array.isArray(floor.cse?.record?.endStateSubjects))
-      .sort((left, right) => (messageIndexFor(state, right) ?? -1) - (messageIndexFor(state, left) ?? -1)
-        || (right.assistantSeq ?? 0) - (left.assistantSeq ?? 0));
-    for (const floor of floors) {
-      const subject = floor.cse.record.endStateSubjects.find(value => value.subjectEntityId === subjectEntityId);
-      const values = {
-        situational: (subject?.situational ?? []).filter(item => item.towardEntityId === towardEntityId),
-        adaptive: (subject?.adaptive ?? []).filter(item => item.towardEntityId === towardEntityId),
-      };
-      if (values.situational.length || values.adaptive.length) return { floor, values };
-    }
-    return null;
-  }
-  function renderRelationLane(label, values, state, side, historical = null) {
-    const lane = element('section', `qqj-relation-lane ${side}`); lane.append(element('strong', 'qqj-relation-lane-title', label));
-    if (!appendRelationLayers(lane, values, state)) {
-      if (historical) {
-        lane.append(element('span', 'v3-memory-status', `最后关系记录 · ${floorCopy(state, historical.floor)}`));
-        appendRelationLayers(lane, historical.values, state, { situationalLabel: '当时态度', showSituationalVisibility: false });
-      } else lane.append(element('p', 'settings-hint', '暂无已保存的关系状态。'));
-    }
-    return lane;
-  }
-  function renderUserAnchor(userSubject, userEntity, state) {
-    const anchor = element('section', 'qqj-user-anchor');
-    const title = element('div', 'qqj-user-anchor-title'); title.append(element('strong', '', userEntity?.displayName || userSubject?.displayName || '你')); anchor.append(title);
-    if (!userSubject) { anchor.append(element('p', 'settings-hint', '还没有已保存的人物状态。')); return anchor; }
-    const key = `${state.chatId ?? 'no-chat'}:${userSubject.subjectEntityId}`, draft = cseDrafts.get(key);
-    anchor.setAttribute('data-qqj-cse-entity-id', userSubject.subjectEntityId); if (draft) anchor.className += ' qqj-manual-editor-host';
-    {
-      appendSubjectGroups(anchor, userSubject, state, { situational: (userSubject.situational ?? []).filter(item => !item.towardEntityId), showMeta: false, groupAdaptiveByTarget: true, showSituationalVisibility: true });
-      const editLabel = userEntity?.specialRole === 'user' ? '编辑我的状态' : '编辑人物状态';
-      const edit = element('button', 'secondary-action qqj-cse-edit-action', editLabel); edit.type = 'button'; edit.disabled = workBusy(state) || typeof runtime.correctSubjectState !== 'function' || !state.currentStateId || !state.currentStateFingerprint;
-      edit.addEventListener('click', () => { const copyItems = values => (values ?? []).map(item => ({ itemId: item.id, text: item.text, visibility: item.visibility, towardEntityId: item.towardEntityId ?? null, origin: item.origin })); openCseEditor(key, { chatId: state.chatId, subjectEntityId: userSubject.subjectEntityId, expectedCurrentStateId: state.currentStateId, expectedCurrentStateFingerprint: state.currentStateFingerprint, core: copyItems(userSubject.core), adaptive: copyItems(userSubject.adaptive), situational: copyItems(userSubject.situational), saving: false, saveError: '' }, state, `${editLabel} · ${userEntity?.displayName || userSubject.displayName}`); });
-      title.append(edit);
-    }
-    return anchor;
-  }
-  function renderPeople(state) {
-    if (peopleMode === 'history') return renderCseHistory(state);
-    const pageNode = element('section', 'qqj-page qqj-people-page');
-    pageNode.append(pageStatus(state));
-    const subjects = state.cseSubjects ?? [], subjectById = new Map(subjects.map(subject => [subject.subjectEntityId, subject]));
-    const userEntity = (state.memoryEntities ?? []).find(entity => entity.specialRole === 'user'), userSubject = userEntity ? subjectById.get(userEntity.entityId) : null;
-    const candidates = (peopleState?.people ?? []).filter(person => person.entityId !== userEntity?.entityId), important = candidates.filter(person => person.selected), more = candidates.filter(person => !person.selected);
-    if (!selectedCsePersonId || !important.some(person => person.entityId === selectedCsePersonId)) selectedCsePersonId = important[0]?.entityId ?? null;
-    pageNode.append(renderUserAnchor(userSubject, userEntity, state));
-    const sectionHeading = element('header', 'qqj-cse-page-heading'); sectionHeading.append(element('strong', '', '关系往来'));
-    const history = element('button', 'secondary-action qqj-cse-view-toggle', '分析记录'); history.type = 'button'; history.addEventListener('click', () => switchPeopleMode('history')); sectionHeading.append(history); pageNode.append(sectionHeading);
-    const switchRow = element('div', 'qqj-relation-switch-row'), switcher = bindHorizontalStrip(element('div', 'qqj-relation-switcher')); relationSwitcherNode = switcher;
-    for (const person of important) { const button = element('button', `qqj-relation-person${person.entityId === selectedCsePersonId ? ' active' : ''}`, person.displayName); button.type = 'button'; button.setAttribute('aria-pressed', String(person.entityId === selectedCsePersonId)); button.addEventListener('click', () => { selectedCsePersonId = person.entityId; showMoreCsePeople = false; render(foundationState); }); switcher.append(button); }
-    if (!important.length) switcher.append(element('span', 'qqj-profile-switch-empty', peopleRuntime ? '尚未选择重要人物' : '暂无人物状态'));
-    const moreToggle = element('button', `secondary-action qqj-relation-more-toggle${showMoreCsePeople ? ' active' : ''}`, showMoreCsePeople ? '返回关系' : `更多人物（${more.length}）`); moreToggle.type = 'button'; moreToggle.setAttribute('aria-pressed', String(showMoreCsePeople)); moreToggle.addEventListener('click', () => { showMoreCsePeople = !showMoreCsePeople; render(foundationState); });
-    switchRow.append(switcher, moreToggle); pageNode.append(switchRow);
-    const selectedPerson = important.find(person => person.entityId === selectedCsePersonId), selectedSubject = selectedPerson ? subjectById.get(selectedPerson.entityId) : null;
-    if (showMoreCsePeople) {
-      const picker = element('section', 'qqj-profile-picker qqj-cse-more'), pickerHeading = element('header', 'qqj-profile-picker-heading');
-      const order = element('button', 'secondary-action qqj-people-order-open', '排序'); order.type = 'button'; order.disabled = Boolean(peopleState?.active) || candidates.length < 2; order.addEventListener('click', () => {
-        if (!customImpl || !peopleRuntime?.setPersonOrderEntityIds) return;
-        void openPeopleOrderDialog({ customImpl, runtime: peopleRuntime, people: candidates, documentRef, chatId: peopleState?.chatId });
-      });
-      const search = element('input', 'settings-input qqj-profile-picker-search');
-      const count = element('span', 'v3-memory-status qqj-profile-picker-count');
-      const temporaryToggle = element('button', 'secondary-action qqj-temporary-people-toggle');
-      search.type = 'search';
-      search.placeholder = '搜索人物';
-      search.value = csePeopleQuery;
-      search.setAttribute('aria-label', '搜索更多人物');
-      temporaryToggle.type = 'button';
-      pickerHeading.append(element('strong', '', '更多人物'), search, count, order, temporaryToggle);
-      picker.append(pickerHeading);
-      const moreList = element('div', 'qqj-more-people-list'), rows = [];
-      for (const person of more) {
-        const node = renderSubject(subjectById.get(person.entityId), state, { person, ownOnly: true });
-        moreList.append(node);
-        rows.push({ person, node });
-      }
-      const empty = element('p', 'settings-hint');
-      moreList.append(empty);
-      const paint = () => {
-        const projection = peoplePickerProjection(more, { query: csePeopleQuery, showTemporary: showTemporaryCsePeople });
-        const visibleIds = new Set(projection.visible.map(person => person.entityId));
-        for (const row of rows) row.node.hidden = !visibleIds.has(row.person.entityId);
-        count.textContent = `${projection.visible.length}/${more.length} 位`;
-        temporaryToggle.hidden = Boolean(csePeopleQuery.trim()) || !projection.collapsedCount;
-        temporaryToggle.textContent = showTemporaryCsePeople ? '收起临时人物' : `显示临时人物（${projection.collapsedCount}）`;
-        temporaryToggle.setAttribute('aria-pressed', String(showTemporaryCsePeople));
-        empty.hidden = projection.visible.length > 0;
-        empty.textContent = !more.length ? '当前没有其他已识别人物。' : csePeopleQuery.trim() ? '没有匹配的人物。'
-          : '临时人物已收起，可点击“显示临时人物”或搜索姓名、称呼。';
-      };
-      let composing = false;
-      search.addEventListener('compositionstart', () => { composing = true; });
-      search.addEventListener('compositionend', () => {
-        composing = false;
-        csePeopleQuery = search.value;
-        paint();
-      });
-      const update = () => {
-        csePeopleQuery = search.value;
-        if (!composing) paint();
-      };
-      search.addEventListener('input', update);
-      search.addEventListener('search', update);
-      temporaryToggle.addEventListener('click', () => {
-        showTemporaryCsePeople = !showTemporaryCsePeople;
-        paint();
-      });
-      paint();
-      picker.append(moreList); pageNode.append(picker);
-    } else if (selectedPerson && !userEntity) {
-      pageNode.append(renderSubject(selectedSubject, state, { person: selectedPerson, ownOnly: true }));
-    } else if (selectedPerson) {
-      const pair = element('section', 'qqj-relation-card');
-      const pairHead = element('header', 'qqj-relation-head'), pairMenu = element('details', 'qqj-memory-menu qqj-relation-menu');
-      const pairMenuToggle = element('summary', 'qqj-memory-menu-toggle', '⋮'); pairMenuToggle.setAttribute('aria-label', '关系操作'); pairMenuToggle.setAttribute('title', '关系操作');
-      const pairActions = element('div', 'qqj-memory-menu-pop'); pairHead.append(element('strong', '', selectedPerson.displayName), element('span', '', '⇄ 你')); pair.append(pairHead);
-      const dual = element('div', 'qqj-relation-dual');
-      const userToward = { situational: (userSubject?.situational ?? []).filter(item => item.towardEntityId === selectedPerson.entityId), adaptive: (userSubject?.adaptive ?? []).filter(item => item.towardEntityId === selectedPerson.entityId) };
-      const personToward = { situational: (selectedSubject?.situational ?? []).filter(item => item.towardEntityId === userEntity?.entityId), adaptive: (selectedSubject?.adaptive ?? []).filter(item => item.towardEntityId === userEntity?.entityId) };
-      const userTowardHistory = userToward.situational.length || userToward.adaptive.length ? null : lastHistoricalRelation(state, userEntity?.entityId, selectedPerson.entityId);
-      const personTowardHistory = personToward.situational.length || personToward.adaptive.length ? null : lastHistoricalRelation(state, selectedPerson.entityId, userEntity?.entityId);
-      const relationNote = renderSubject(selectedSubject, state, { person: selectedPerson, ownOnly: true, relationNote: true, actionsContainer: pairActions });
-      if (pairActions.children.length) { pairMenu.append(pairMenuToggle, pairActions); pairHead.append(operationMenus.register(pairMenu)); }
-      dual.append(renderRelationLane(`你 → ${selectedPerson.displayName}`, userToward, state, 'from-user', userTowardHistory), element('span', 'qqj-relation-divider'), renderRelationLane(`${selectedPerson.displayName} → 你`, personToward, state, 'toward-user', personTowardHistory)); pair.append(dual, relationNote); pageNode.append(pair);
-      const otherRelations = ['situational', 'adaptive'].flatMap(category => (selectedSubject?.[category] ?? []).filter(item => item.towardEntityId && item.towardEntityId !== userEntity?.entityId && item.towardEntityId !== selectedPerson.entityId).map(item => ({ category, item })));
-      if (otherRelations.length) {
-        const others = setDetailsState(element('details', 'qqj-other-relations'), `other-relations:${selectedPerson.entityId}`, false);
-        const otherSummary = element('summary', 'qqj-section-summary'); otherSummary.append(element('strong', '', `${selectedPerson.displayName}与其他人物`), element('span', 'v3-memory-status', `${otherRelations.length} 条`)); others.append(otherSummary);
-        const otherBody = element('div', 'qqj-other-relations-body'), entityNames = new Map((state.memoryEntities ?? []).map(entity => [entity.entityId, entity.displayName]));
-        const grouped = new Map();
-        for (const { category, item } of otherRelations) { const group = grouped.get(item.towardEntityId) ?? { situational: [], adaptive: [], displayName: entityNames.get(item.towardEntityId) ?? item.towardDisplayName ?? '未知人物' }; group[category].push(item); grouped.set(item.towardEntityId, group); }
-        for (const group of grouped.values()) { const rowNode = element('section', 'qqj-other-relation'); rowNode.append(element('strong', '', `${selectedPerson.displayName} → ${group.displayName}`)); appendRelationLayers(rowNode, group, state); otherBody.append(rowNode); }
-        others.append(otherBody); pageNode.append(others);
-      }
-    }
-    if (replayErrorCopy(state)) pageNode.append(element('p', 'v3-foundation-feedback error', replayErrorCopy(state))); return pageNode;
-  }
-
-  function renderRecallDetails(state = recallState) {
-    const drawer = setDetailsState(element('details', 'qqj-management-drawer'), 'recall-details', false), record = state?.lastRecall ?? null, status = state?.recallStatus ?? 'idle';
-    const terminationStatus = record?.terminationEvent === 'GENERATION_STOPPED' ? '召回已停止'
-      : record?.terminationEvent === 'GENERATION_ENDED' ? '生成已结束，召回未完成'
-        : record?.status === 'stale' && record?.skipReasons?.includes('stopped') ? '召回已停止' : null;
-    const recallStatus = record?.legacyReadOnly ? '旧版只读记录 · 不代表本轮已注入' : record?.restoredReceipt ? '聊天记录中的回执 · 恢复显示' : terminationStatus ?? (status === 'stale' ? '本轮召回已失效' : statusCopy(status));
-    const summary = element('summary', 'qqj-section-summary'); summary.append(element('strong', '', record?.restoredReceipt ? '最近一次召回结果' : '最近召回回执'), element('span', 'v3-memory-status', recallStatus)); drawer.append(summary);
-    const body = element('div', 'qqj-management-drawer-body'); if (receiptFeedback) body.append(element('p', 'v3-foundation-feedback error', receiptFeedback));
-    if (!record) { body.append(element('p', 'settings-hint', state?.activeRecall ? `正在处理${generationTypeCopy(state.activeRecall.generationType)}召回 · ${({ input: '准备输入', source: '读取来源', selecting: '选取材料', commit: '提交前核验', receipt: '保存回执' })[state.activeRecall.phase] ?? '处理中'}` : '尚无已记录的召回结果。')); drawer.append(body); return drawer; }
-    const coverage = record.coverage, stages = record.stages, timings = record.timings, sourceReads = timings?.sourceReadAttempts;
-    const uncommitted = ['error', 'stale'].includes(record.status);
-    const phaseCopy = value => ({ input: '输入准备', source: '来源读取', selecting: '选材', commit: '提交前核验', receipt: '回执保存' })[value] ?? '未记录阶段';
-    const stepCopy = value => ({ input: '输入准备', source: '来源读取', identity: '身份读取', root: '根版本读取', prepare: '准备缓存', read: '独立来源读取', projection: '来源投影', timeProjection: '时间投影', bodyWitness: '正文关联核验', qianshiProgress: '千事进度准备', queryContext: '查询上下文', prequelSelection: '前情选择', receiptValidation: '已有回执校验', receiptSourceVerification: '回执来源核验', semanticQuery: '语义查询', candidateBuild: '候选构建', utilityTask: '模型选材', responseParse: '结果解析', localSelection: '本地选材', qianshiSeal: '千事结果校验', commitVerification: '提交前核验', deletionWitness: '删除状态核验', receiptSeal: '回执封签', receiptSaveCall: '回执保存请求', receiptSaveWait: '等待回执保存', receiptSaveReturned: '回执保存返回', receiptSaveFailed: '回执保存失败', complete: '完成' })[value] ?? '未记录步骤';
-    const preparationCopy = values => (Array.isArray(values) ? values : []).slice(0, 2).map(value => {
-      const stages = { identity: '身份读取', root: '根版本读取', prepare: '准备缓存', read: '独立来源读取', projection: '来源投影' };
-      const status = { ready: '完成', inProgress: '等待中（终止时）', timeout: '超时', stale: '已失效', unavailable: '不可用', disabled: '已关闭' };
-      return `${phaseCopy(value.phase)} · ${value.mode === 'fresh' ? '只读核验' : '常规准备'} · ${status[value.status] ?? '未记录'}于${stages[value.stage] ?? '未知阶段'}${Number.isFinite(value.totalMs) ? ` · ${value.totalMs} ms` : ''}${Number.isFinite(value.budgetMs) ? ` / 期限 ${value.budgetMs} ms` : ''} · ${Object.entries(stages).filter(([stage]) => Number.isFinite(value[`${stage}Ms`])).map(([stage, label]) => `${label} ${value[`${stage}Ms`]} ms`).join(' · ')}`;
-    }).join('；');
-    const selectionCopy = value => ({ notStarted: '未执行选材', incomplete: '选材未完成', completed: '选材已完成', receiptCandidate: '回执复用候选，未提交', reused: '已复用回执' })[value] ?? (record.reusedReceipt ? '复用回执，未发起新选材' : record.restoredReceipt ? '历史回执未记录阶段' : stages ? '选材已完成' : '未执行选材');
-    const sourceExitCopy = { ready: '读取成功', validatedSnapshot: '已使用完成校验的快照', memoryPreparation: '记忆准备未完成', memoryPreparationTimeout: '记忆准备超时', memoryPreparationFailed: '记忆准备失败', stale: '读取时已失效', unavailable: '来源不可用' };
-    const sourceReadCopy = sourceReads ? `完整快照 ${sourceReads.reachableReads} 次 · 退出 ${sourceExitCopy[sourceReads.exitPoint] ?? '未知'}` : record.restoredReceipt ? '历史回执不重新读取来源' : '未记录';
-    const floors = (record.selectedFloors ?? []).map(value => floorCopy(foundationState, value, '来源楼号未提供')).join('、') || '无', states = (record.selectedStates ?? []).map(value => `${value.subject} / ${value.layer}`).join('、') || '无';
-    const changes = (record.selectedCseChanges ?? []).map(value => `${value.subject} / ${value.layer} / ${cseActionCopy(value.action)} / ${floorCopy(foundationState, value, '来源楼号未提供')}`).join('、') || '无';
-    const droppedCopy = record.strategyVersion === 'continuity-v15'
-      ? `${Number.isSafeInteger(stages?.relevanceFilteredCount) ? ` → 相关性或锚依据不足 ${stages.relevanceFilteredCount}` : ''}${Number.isSafeInteger(stages?.budgetDroppedCount) ? ` → 总容量未选入 ${stages.budgetDroppedCount}` : ''}`
-      : Number.isSafeInteger(stages?.budgetDroppedCount) ? ` → 未选入 ${stages.budgetDroppedCount}（含预算、条数或剧情线限制）` : '';
-    const stageCopy = stages && [stages.recentSummaryCount, stages.distantHistoryItemCount, stages.stateCount].every(Number.isSafeInteger)
-      ? { main:`输入 ${stages.input} → 记忆楼 ${stages.candidates} → 近期摘要 ${stages.recentSummaryCount} → 远期旧事 ${stages.distantHistoryItemCount}${Number.isSafeInteger(stages.backgroundItemCount) ? `（跨线背景 ${stages.backgroundLineCount ?? 0} 线 / ${stages.backgroundItemCount} 条）` : ''}${Number.isSafeInteger(stages.linkedHistoryItemCount) ? `（关联补入 ${stages.linkedHistoryItemCount}）` : ''} → 当前态 ${stages.currentStateCount ?? stages.stateCount} → 历史变化 ${stages.cseChangeCount ?? 0}${Number.isSafeInteger(stages.linkedCseChangeCount) ? `（关联补入 ${stages.linkedCseChangeCount}）` : ''}${[stages.timeCorrectionCount, stages.timeReminderCount].every(Number.isSafeInteger) ? ` → 时间参考 ${stages.timeCorrectionCount + stages.timeReminderCount}` : ''}${Number.isSafeInteger(stages.storylineCount) ? ` → 剧情线 ${stages.storylineCount}` : ''}${droppedCopy}${Number.isSafeInteger(stages.finalInjectionItemCount) ? ` → 最终材料 ${stages.finalInjectionItemCount}` : ''}`, token:Number.isSafeInteger(stages.estimatedTokenCount) && Number.isSafeInteger(stages.estimatedTokenBudget) ? `Token 保守估算 ${stages.estimatedTokenCount}/${stages.estimatedTokenBudget}` : '' }
-      : { main:stages ? `输入 ${stages.input} → 记忆楼 ${stages.candidates} → 去近期 ${stages.dropRecent} → 去常驻重复 ${stages.dropPersistent ?? 0} → 去越界 ${stages.dropVisibility} → 选中楼 ${stages.selected}` : selectionCopy(record.selectionStatus), token:'' };
-    if (uncommitted) stageCopy.main = `${record.diagnosticAttempt ? `第 ${record.diagnosticAttempt} 次尝试的` : ''}候选选材结果（本轮未注入） · ${stageCopy.main.replace('最终材料', '候选材料')}`;
-    const selector = record.selectorDiagnostic;
-    const selectorCount = value => Number.isSafeInteger(value) ? String(value) : '未知';
-    const semanticStatusCopy = { ready: '可用', cached: '缓存命中', disabled: '已关闭', busy: '忙碌', unindexed: '本轮无可用向量片段', changed: '来源已变化', dimensionMismatch: '维度不匹配', unavailable: '不可用',
-      VECTOR_TIMEOUT: '查询超时', VECTOR_INDEX_LOAD_TIMEOUT: '索引读取超时', VECTOR_ABORTED: '查询已取消', VECTOR_QUERY_BUDGET_EXHAUSTED: '本轮次数已用尽' };
-    const semanticStatus = status => semanticStatusCopy[status] ?? (String(status ?? '').startsWith('VECTOR_') ? '不可用' : '状态未记录');
-    const hasExclusionCounts = ['historyExcludedCount', 'stateExcludedCount', 'historyRetainedCount', 'stateRetainedCount'].some(key => Number.isSafeInteger(selector?.[key]));
-    let selectorCountCopy = hasExclusionCounts
-      ? `历史候选 ${selectorCount(selector?.historyCandidateCount)} → 模型排除 ${selectorCount(selector?.historyExcludedCount)} → 保留 ${selectorCount(selector?.historyRetainedCount)} → 关联补入 ${selectorCount(stages?.linkedHistoryItemCount)} → 最终远期 ${selectorCount(stages?.distantHistoryItemCount)}${Number.isSafeInteger(stages?.backgroundItemCount) ? `（跨线背景 ${stages.backgroundLineCount ?? 0} 线 / ${stages.backgroundItemCount} 条）` : ''} · 人物候选 ${selectorCount(selector?.stateCandidateCount)} → 模型排除 ${selectorCount(selector?.stateExcludedCount)} → 保留 ${selectorCount(selector?.stateRetainedCount)} → 关联补入 ${selectorCount(stages?.linkedCseChangeCount)} → 最终注入 ${Number.isSafeInteger(stages?.currentStateCount) && Number.isSafeInteger(stages?.cseChangeCount) ? stages.currentStateCount + stages.cseChangeCount : '未知'}`
-      : `历史候选 ${selectorCount(selector?.historyCandidateCount)} → 模型选择 ${selectorCount(selector?.historyModelSelectedCount)} → 最终远期 ${selectorCount(stages?.distantHistoryItemCount)}${Number.isSafeInteger(stages?.backgroundItemCount) ? `（跨线背景 ${stages.backgroundLineCount ?? 0} 线 / ${stages.backgroundItemCount} 条）` : ''} · 人物候选 ${selectorCount(selector?.stateCandidateCount)} → 模型选择 ${selectorCount(selector?.stateModelSelectedCount)} → 最终注入 ${Number.isSafeInteger(stages?.currentStateCount) && Number.isSafeInteger(stages?.cseChangeCount) ? stages.currentStateCount + stages.cseChangeCount : '未知'}`;
-    if (selector?.priority && selector.priority.status !== 'missing') {
-      const priority = selector.priority;
-      selectorCountCopy += ` · 优先证据 保留 ${priority.selectedKeys.length}/${priority.keys.length}${priority.status === 'timeGuard' ? ' · 时间材料参与，本轮原序' : priority.status === 'invalid' ? ' · 提示无效' : ''}`;
-    }
-    if (uncommitted) selectorCountCopy = selectorCountCopy.replace('最终注入', '候选材料');
-    const persistenceCopy = { saving: '后台保存中；刷新可能丢失本轮回执', sessionOnly: '未保存；仅当前页面可复用', saveUnconfirmed: '已请求宿主保存，结果未确认', chatRecord: '从聊天记录读取', none: '未保存' };
-    const selectorBreakdown = selector?.mode === 'local' && Number.isFinite(selector?.localSelectionMs)
-      ? `未发起选材接口 · 本地选材 ${Number(selector.localSelectionMs).toFixed(1)} ms`
-      : Number.isFinite(selector?.utilityRoundTripMs) && Number.isFinite(selector?.localSelectionMs)
-      ? `接口往返（含传输） ${Number(selector.utilityRoundTripMs).toFixed(1)} ms · 本地选材 ${Number(selector.localSelectionMs).toFixed(1)} ms`
-      : '接口往返与本地选材未记录';
-    let timingCopy = record.terminationEvent === 'GENERATION_STOPPED' || record.terminationEvent === 'GENERATION_ENDED'
-      ? `${terminationStatus} · ${Number.isFinite(timings?.totalMs) ? `本轮召回等待 ${Number(timings.totalMs).toFixed(1)} ms` : '本轮召回等待未记录'}${Number.isFinite(timings?.sourceMs) ? ` · 读取 ${Number(timings.sourceMs).toFixed(1)} ms` : ''}${Number.isFinite(timings?.selectorMs) ? ` · 选材 ${Number(timings.selectorMs).toFixed(1)} ms` : ''} · ${selectorBreakdown}`
-      : record.reusedReceipt
-      ? `${Number.isFinite(timings?.totalMs) ? `本轮复用耗时 ${Number(timings.totalMs).toFixed(1)} ms` : '本轮复用耗时未记录'} · 未发起新选材请求 · 原回执${selectorBreakdown}`
-      : record.restoredReceipt
-        ? `历史原始耗时：${Number.isFinite(timings?.totalMs) ? `总等待 ${Number(timings.totalMs).toFixed(1)} ms · ` : ''}${Number.isFinite(timings?.selectorMs) ? `选材总等待 ${Number(timings.selectorMs).toFixed(1)} ms · ` : ''}${selectorBreakdown}${Number.isFinite(timings?.sourceMs) ? ` · 读取 ${Number(timings.sourceMs).toFixed(1)} ms` : ''}`
-        : timings ? `${Number.isFinite(timings.totalMs) ? `本轮召回等待 ${Number(timings.totalMs).toFixed(1)} ms · ` : ''}${Number.isFinite(timings.selectorMs) ? `选材总等待 ${Number(timings.selectorMs).toFixed(1)} ms · ` : ''}${selectorBreakdown}${Number.isFinite(timings.sourceMs) ? ` · 读取 ${Number(timings.sourceMs).toFixed(1)} ms` : ''}` : '未记录';
-    if (!record.restoredReceipt) {
-      if (Number.isFinite(timings?.commitMs)) timingCopy += ` · 核验 ${Number(timings.commitMs).toFixed(1)} ms`;
-      // 保存耗时单列，不计入放行正文前的召回等待，也不表示落盘已确认。
-      if (Number.isFinite(timings?.receiptMs)) timingCopy += ` · 后台保存 ${Number(timings.receiptMs).toFixed(1)} ms`;
-      else if (record.receiptPersistence === 'saving') timingCopy += ' · 后台保存中';
-    }
-    if (uncommitted && record.diagnosticAttempt) timingCopy = `选材与读取耗时来自第 ${record.diagnosticAttempt} 次尝试 · ${timingCopy}`;
-    if (selector?.semantic) timingCopy += ` · 向量 ${semanticStatus(selector.semantic.status)} · 候选 ${selector.semantic.candidateCount} · ${Number(selector.semantic.durationMs).toFixed(1)} ms`;
-    const filterReasons = (record.skipReasons ?? []).filter(value => value !== 'historySelectionFallback').map(skipReasonCopy);
-    const selectorMetadataCopy = selector?.code ? `${selectorFailureCopy(selector.code)}${selector.httpStatus ? ` · HTTP ${selector.httpStatus}` : ''}${selector.formatStage ? ` · 格式阶段 ${selector.formatStage}` : ''}${selector.sourceStage ? ` · 阶段 ${selector.sourceStage}` : ''}${selector.finishReason ? ` · 结束原因 ${selector.finishReason}` : ''}${selector.sourceLabel && selector.sourceLabel !== '未命名 API' ? ` · 来源 ${selector.sourceLabel}` : ''}${selector.model && selector.model !== 'unknown' ? ` · 模型 ${selector.model}` : ''}${Number.isSafeInteger(selector.transportAttempts) ? ` · 网络尝试 ${selector.transportAttempts}` : ''}${Number.isSafeInteger(selector.requestCharacters) ? ` · 请求约 ${selector.requestCharacters} 字符 / ${selector.requestEstimatedTokens} token` : ''}` : '';
-    const errorMetadataCopy = record.error ? `${record.error.code}${record.error.httpStatus ? ` · HTTP ${record.error.httpStatus}` : ''}${record.error.formatStage ? ` · 格式阶段 ${record.error.formatStage}` : ''}${record.error.sourceStage ? ` · 阶段 ${record.error.sourceStage}` : ''}${record.error.finishReason ? ` · 结束原因 ${record.error.finishReason}` : ''}${record.error.sourceLabel && record.error.sourceLabel !== '未命名 API' ? ` · 来源 ${record.error.sourceLabel}` : ''}${record.error.model && record.error.model !== 'unknown' ? ` · 模型 ${record.error.model}` : ''}${Number.isSafeInteger(record.error.transportAttempts) ? ` · 网络尝试 ${record.error.transportAttempts}` : ''}` : '';
-    const details = element('dl', 'v3-foundation-grid'); details.append(row('触发用户楼', userFloorCopy(record.userMessageIndex)), row('生成时间', localTimeCopy(record.createdAt)), row('生成类型', generationTypeCopy(record.generationType)), row('收据', record.legacyReadOnly ? '旧版只读记录' : record.restoredReceipt ? '从聊天记录读取 · 本次仅恢复显示' : `${record.reusedReceipt ? '复用' : '新算'} · ${persistenceCopy[record.receiptPersistence] ?? record.receiptPersistence ?? '未知'}`), row('召回旧楼', floors), row('当前人物状态', states), row('人物状态历史变化', changes), row('覆盖范围', coverage ? `记忆 ${coverage.rememberedAiFloors}/${coverage.stableAiFloors} · ${coverage.cseThroughAssistantSeq ? `CSE 到${floorCopy(foundationState, { assistantSeq: coverage.cseThroughAssistantSeq }, '终点楼号未提供')}` : 'CSE 尚未覆盖'}` : '本轮未读取'), stageRow('筛选阶段', stageCopy), row('选材方式', selector?.code ? '智能选材失败' : selectorModeCopy(selector?.mode)), row('智能选材计数', selectorCountCopy), ...(selectorMetadataCopy ? [row('选材失败诊断', selectorMetadataCopy)] : []), ...(errorMetadataCopy ? [row('失败诊断', errorMetadataCopy)] : []), row('耗时', timingCopy), row('来源读取', sourceReadCopy), row('普通过滤说明', filterReasons.join('、') || '无'));
-    if (record.diagnosticPhase) details.append(row('所示诊断阶段', `${record.diagnosticAttempt ? `第 ${record.diagnosticAttempt} 次尝试 · ` : ''}${phaseCopy(record.diagnosticPhase)} · ${selectionCopy(record.selectionStatus)}${record.pendingStep ? ` · ${terminationStatus ? '终止时步骤' : '正在'} ${stepCopy(record.pendingStep)}` : ''}${record.lastCompletedStep ? ` · 上一步 ${stepCopy(record.lastCompletedStep)}` : ''}${uncommitted ? ' · 本轮未注入' : ''}`));
-    // 准备子阶段只展示枚举与计时；历史回执没有尝试列表时沿已封签的可选计时恢复。
-    if (!record.attemptDiagnostics?.length && timings?.preparationAttempts?.length) details.append(row('准备等待', preparationCopy(timings.preparationAttempts)));
-    for (const attempt of record.attemptDiagnostics ?? []) {
-      const attemptError = attempt.error;
-      const attemptSelector = attempt.selectorDiagnostic;
-      const attemptMetadata = attemptError ? `${attemptError.code}${attemptError.httpStatus ? ` · HTTP ${attemptError.httpStatus}` : ''}${attemptError.formatStage ? ` · 格式阶段 ${attemptError.formatStage}` : ''}${attemptError.sourceStage ? ` · 阶段 ${attemptError.sourceStage}` : ''}${attemptError.finishReason ? ` · 结束原因 ${attemptError.finishReason}` : ''}${attemptError.sourceLabel && attemptError.sourceLabel !== '未命名 API' ? ` · 来源 ${attemptError.sourceLabel}` : ''}${attemptError.model && attemptError.model !== 'unknown' ? ` · 模型 ${attemptError.model}` : ''}${Number.isSafeInteger(attemptError.transportAttempts) ? ` · 网络尝试 ${attemptError.transportAttempts}` : ''}${Number.isSafeInteger(attemptSelector?.requestCharacters) ? ` · 请求约 ${attemptSelector.requestCharacters} 字符 / ${attemptSelector.requestEstimatedTokens} token` : ''}` : '';
-      details.append(row(`第 ${attempt.attempt} 次尝试`, `${phaseCopy(attempt.phase)} · ${selectionCopy(attempt.selectionStatus)}${attemptMetadata ? ` · ${attemptMetadata}` : ''}${Number.isFinite(attempt.timings?.totalMs) ? ` · ${Number(attempt.timings.totalMs).toFixed(1)} ms` : ''}`));
-      if (attempt.timings?.preparationAttempts?.length) details.append(row(`第 ${attempt.attempt} 次准备`, preparationCopy(attempt.timings.preparationAttempts)));
-    }
-    const vectorRequest = selector?.semantic?.request;
-    if (vectorRequest) {
-      const vectorPhase = { request: '等待响应', response: '读取结果', validation: '校验结果', complete: '完成' };
-      details.append(row('向量请求', `${vectorPhase[vectorRequest.phase] ?? '未记录'} · ${vectorRequest.inputCharacters ?? '未知'} 字符 · 上限 ${vectorRequest.timeoutMs ?? '未知'} ms${Number.isSafeInteger(vectorRequest.httpStatus) ? ` · HTTP ${vectorRequest.httpStatus}` : ''}${Number.isFinite(vectorRequest.responseHeadersMs) ? ` · 响应可读 ${vectorRequest.responseHeadersMs} ms` : ' · 响应尚未可读'}${Number.isFinite(vectorRequest.responseBodyMs) ? ` · 结果读取 ${vectorRequest.responseBodyMs} ms` : ''}`));
-    }
-    const countCopy = values => values.length ? String(values.length) : '0';
-    const materialLabel = record.restoredReceipt || record.legacyReadOnly ? '历史展示' : uncommitted ? '候选材料（本轮未注入）' : '本轮选入';
-    const selectedCountCopy = `${materialLabel}：旧楼 ${countCopy(record.selectedFloors ?? [])} · 当前状态 ${countCopy(record.selectedStates ?? [])} · 历史变化 ${countCopy(record.selectedCseChanges ?? [])}${Number.isSafeInteger(stages?.locationReferenceCount) ? ` · 地点参照 ${stages.locationReferenceCount}` : ''}${[stages?.timeCorrectionCount, stages?.timeReminderCount].every(Number.isSafeInteger) ? ` · 时间参考 ${stages.timeCorrectionCount + stages.timeReminderCount}` : ''}`;
-    const tokenSummary = Number.isSafeInteger(stages?.estimatedTokenCount) && Number.isSafeInteger(stages?.estimatedTokenBudget)
-      ? `${stages.estimatedTokenCount}/${stages.estimatedTokenBudget}（保守估算）` : '未记录';
-    const totalWaitCopy = Number.isFinite(timings?.totalMs)
-      ? `${record.restoredReceipt ? '历史耗时' : record.reusedReceipt ? '复用耗时' : '本轮召回等待'} ${ (Number(timings.totalMs) / 1000).toFixed(1) } 秒`
-      : record.restoredReceipt ? '历史耗时未记录' : record.reusedReceipt ? '复用耗时未记录' : '召回等待未记录';
-    const semantic = selector?.semantic;
-    let vectorSummary = '向量未记录';
-    if (semantic) {
-      const schemaHasWitnesses = Number(record.schemaVersion) >= 17 || (record.selectedFloors ?? []).some(value => Array.isArray(value?.rawWitnesses));
-      const rawWitnessCount = schemaHasWitnesses
-        ? (record.selectedFloors ?? []).reduce((sum, value) => sum + (Array.isArray(value?.rawWitnesses) ? value.rawWitnesses.length : 0), 0)
-        : null;
-      const summaryWitnessCount = (record.selectedFloors ?? []).reduce((sum, value) => sum + (Array.isArray(value?.summaryWitnesses) ? value.summaryWitnesses.length : 0), 0);
-      const statusCopy = semanticStatus(semantic.status);
-      const witnessLabel = uncommitted ? '候选原文段' : record.restoredReceipt || record.legacyReadOnly ? '历史选入原文段' : '选入原文段';
-      vectorSummary = `向量 ${statusCopy} · 候选 ${Number.isSafeInteger(semantic.candidateCount) ? semantic.candidateCount : '未记录'} · ${rawWitnessCount === null ? '原文段未记录' : `${witnessLabel} ${rawWitnessCount}`}${summaryWitnessCount ? ` · 历史人工摘要 ${summaryWitnessCount}条` : ''}`;
-    }
-    // 候选与历史材料不得伪装成本轮注入；将诊断折叠也不应影响复制完整回执。
-    const overview = element('div', 'v3-foundation-grid qqj-recall-overview');
-    overview.append(row('本轮材料', selectedCountCopy), row('来源楼号', floors), row('召回等待', totalWaitCopy), row('向量', vectorSummary), row('Token', tokenSummary));
-    body.append(overview);
-    const diagnosticDrawer = setDetailsState(element('details', 'qqj-management-drawer qqj-recall-diagnostics'), 'recall-diagnostics', false);
-    const diagnosticSummary = element('summary', 'qqj-section-summary'); diagnosticSummary.append(element('strong', '', '诊断'), element('span', 'v3-memory-status', '按需展开')); diagnosticDrawer.append(diagnosticSummary);
-    const diagnosticBody = element('div', 'qqj-management-drawer-body'); diagnosticBody.append(details); diagnosticDrawer.append(diagnosticBody); body.append(diagnosticDrawer);
-    const safeError = errorMessage(state?.lastRecallError) || errorMessage(record.error); if (safeError) body.append(element('p', 'v3-foundation-feedback error', safeError));
-    const errorCode = state?.lastRecallError?.code ?? record.error?.code;
-    if (errorCode) diagnosticBody.append(element('p', 'settings-hint', `错误代码：${errorCode}`));
-    const copyButton = element('button', 'secondary-action qqj-recall-copy', '复制回执'); copyButton.type = 'button'; copyButton.setAttribute('aria-label', '复制召回回执诊断');
-    summary.append(copyButton);
-    const copyFeedback = element('p', 'settings-result'), copyFallback = element('div'); body.append(copyFeedback, copyFallback);
-    copyButton.addEventListener('click', async event => {
-      event.preventDefault(); event.stopPropagation();
-      const excluded = new Set(['召回旧楼', '当前人物状态', '人物状态历史变化']);
-      const nodeCopy = node => node.children?.length ? Array.from(node.children).map(nodeCopy).filter(Boolean).join(' ') : node.textContent || '';
-      // 复制时读最新时间记录，才能包含回执显示之后发出的主楼请求；不附别轮或刷新前的记录。
-      const latest = recallRuntime?.getState?.();
-      const requests = Number.isSafeInteger(record.requestDiagnosticId) && latest?.lastRecall?.requestDiagnosticId === record.requestDiagnosticId
-        ? latest.requestDiagnostic : null;
-      const stamp = value => Number.isFinite(value) ? new Date(value).toISOString() : '未记录';
-      const requestCopy = !requests || requests.status === 'unavailable' ? ['请求计时：未记录（刷新后不可恢复）。']
-        : requests.status === 'unsupported' ? ['请求计时：浏览器不支持。']
-        : ['请求计时（UTC，仅 HTTP，可能含后台请求；首响应不代表模型首字）：',
-          ...(requests.requests ?? []).map((item, index) => `${index + 1}. ${item.label}：发起 ${stamp(item.startedAt)} · 发送 ${stamp(item.requestStartedAt)} · 首响应 ${stamp(item.responseStartedAt)} · 完成 ${stamp(item.finishedAt)}`),
-          ...(requests.droppedCount ? [`仅保留最近 64 条；较早 ${requests.droppedCount} 条已略去。`] : [])];
-      const value = [`召回回执：${recallStatus}`, ...Array.from(details.children).filter(node => !excluded.has(node.children[0]?.textContent)).map(node => nodeCopy(node)),
-        `实际注入：${record.restoredReceipt || record.legacyReadOnly ? '历史展示，不代表本轮' : record.injectionText && !uncommitted ? '有' : '无'}；旧楼 ${record.selectedFloors?.length ?? 0}，状态 ${record.selectedStates?.length ?? 0}，变化 ${record.selectedCseChanges?.length ?? 0}`,
-        ...requestCopy,
-        ...(errorCode ? [`错误代码：${errorCode}`, `错误：${publicErrorMessage({ code: errorCode }, { fallback: '召回未完成，请按错误代码检查。' })}`] : []), ...(errorMetadataCopy ? [`安全错误诊断：${errorMetadataCopy}`] : [])].join('\n');
-      copyFeedback.textContent = await copy(value, { local: true }); copyFallback.replaceChildren();
-      if (copyFeedback.textContent !== '已复制。') { const input = element('textarea', 'v3-diagnostic-fallback qqj-recall-copy-fallback'); input.value = value; input.readOnly = true; input.setAttribute('aria-label', '召回回执诊断复制文本'); copyFallback.append(input); }
-    });
-    if (record.legacyReadOnly) body.append(element('p', 'settings-hint', '这是旧版只读记录，不会复用、注入或升级为当前回执。'));
-    if (record.injectionText) {
-      body.append(element('pre', 'v3-recall-injection', record.injectionText));
-      if ((record.skipReasons ?? []).includes('memoryNotReady')) body.append(element('p', 'settings-hint', '当前仍有摘要或人物状态缺口；本轮已注入能确认归属的已保存部分，正文继续生成。'));
-    }
-    else if (record.status === 'empty' || record.status === 'completed-empty') body.append(element('p', 'settings-hint', '本轮没有需要注入的记忆。'));
-    else if ((record.skipReasons ?? []).includes('uninitialized')) body.append(element('p', 'settings-hint', '尚未开始记录，本轮不注入普通记忆，正文继续生成。'));
-    else if ((record.skipReasons ?? []).includes('sourceStale')) body.append(element('p', 'settings-hint', '本次读取的记忆来源已失效，本轮已跳过普通记忆注入。'));
-    else if ((record.skipReasons ?? []).includes('sourceUnavailable')) body.append(element('p', 'settings-hint', '记忆来源暂不可用，本轮未注入普通记忆。'));
-    else if ((record.skipReasons ?? []).includes('memoryPreparationTimeout')) body.append(element('p', 'settings-hint', '记忆在准备期限内未准备完成，本轮未注入普通记忆。'));
-    else if ((record.skipReasons ?? []).includes('memoryPreparationFailed')) body.append(element('p', 'settings-hint', '记忆准备失败，本轮未注入普通记忆。'));
-    else if ((record.skipReasons ?? []).includes('memoryRebuilding')) body.append(element('p', 'settings-hint', '历史记忆正在后台重建；本轮没有注入不完整的记忆。'));
-    else if ((record.skipReasons ?? []).includes('memoryNotReady')) body.append(element('p', 'settings-hint', (record.skipReasons ?? []).includes('coverageUnconfirmed') ? '当前记忆与正文对应关系尚未确认；本轮未注入普通记忆，正文已继续生成。' : '当前存在历史记忆缺口；本轮没有找到可注入的已保存普通记忆，正文已继续生成。'));
-    drawer.append(body); return drawer;
   }
   function renderPrequelDetails() {
     if (typeof recallRuntime?.getPrequel !== 'function' || typeof recallRuntime?.savePrequel !== 'function') return null;
@@ -2650,31 +1797,42 @@ export function createV3FoundationView({ runtime, recallRuntime = null, vectorRu
     statusRow.append(managementFeedbackNode, ...renderManagementVectorIndex(state));
     pageNode.append(actions, progress, statusRow);
     const prequel = renderPrequelDetails(); if (prequel) pageNode.append(prequel);
-    pageNode.append(renderRecallDetails(), renderDiagnostics(state));
+    pageNode.append(renderRecallDetails(recallState, foundationState, receiptFeedback), renderDiagnostics(state));
     if (memoryManagement) pageNode.append(deleteActions);
     return pageNode;
   }
 
+  const historyStatusKey = value => {
+    const healthText = healthCopy(value), healthTone = healthClass(value);
+    const feedbackText = pageFeedbackCopy(value);
+    const feedbackTone = `v3-foundation-feedback${feedbackText.includes('失败') || (!feedback && errorCopy(value)) ? ' error' : ''}`;
+    return [healthText, healthTone, feedbackText, feedbackTone].join('\u0000');
+  };
+
+  const peopleView = createFoundationPeopleView({
+    editors, peopleRuntime, getContainer: () => container, redrawPage, historyStatusKey,
+    controls: { element, setDetailsState, searchControl, pageStatus, openDetails, replayErrorCopy },
+    actions: {
+      cseActionFor, operationMenus,
+      changeSelection: (ids, wasSelected) => run(wasSelected ? '移出重要人物' : '加入重要人物', () => peopleRuntime.setSelectedEntityIds(ids)),
+      showOrder: (people, chatId) => {
+        if (customImpl && peopleRuntime?.setPersonOrderEntityIds) void openPeopleOrderDialog({ customImpl, runtime: peopleRuntime, people, documentRef, chatId });
+      },
+    },
+  });
+
   function renderAdopted(state) {
     if (!container) return;
-    if (page === 'people' && peopleMode === 'history' && cseHistoryUi?.update(state)) return;
-    if (page !== 'people' || peopleMode !== 'history') cseHistoryUi = null;
-    if (relationSwitcherNode) relationSwitcherScrollLeft = Number(relationSwitcherNode.scrollLeft) || 0;
-    const previousSignature = relationSwitcherSignature, previousChatId = relationSwitcherChatId;
-    relationSwitcherNode = null; vectorIndexLink = null; vectorIndexReadErrorNode = null;
+    if (page === 'people' && peopleView.updateHistory(state)) return;
+    peopleView.beforeRender(page);
+    vectorIndexLink = null; vectorIndexReadErrorNode = null;
     if (!recentItemsOpen && !recentItemDraft) recentItemsUi = null;
     forgetMemoryRows(); renderedMemoryInputs = null; memoryWorkControls = [];
     operationMenus.reset();
     recallState = recallRuntime?.getState?.() ?? recallState; peopleState = peopleRuntime?.getState?.() ?? peopleState; managementState = memoryManagement?.getState?.() ?? managementState; healthNode = null; pageFeedbackNode = null; managementFeedbackNode = null;
-    container.replaceChildren(page === 'memories' ? renderMemories(state) : page === 'people' ? renderPeople(state) : renderManagement(state));
+    container.replaceChildren(page === 'memories' ? renderMemories(state) : page === 'people' ? peopleView.render(state, peopleState) : renderManagement(state));
     if (page === 'memories') { renderedMemoryInputs = captureMemoryInputs(state); updateMemoryFloorStatuses(state); }
-    if (relationSwitcherNode) {
-      const userEntityId = (state.memoryEntities ?? []).find(entity => entity.specialRole === 'user')?.entityId ?? null;
-      const nextSignature = JSON.stringify((peopleState?.people ?? []).filter(person => person.entityId !== userEntityId && person.selected).map(person => person.entityId).sort());
-      const preserveScroll = previousChatId === (state.chatId ?? null) && previousSignature === nextSignature;
-      relationSwitcherNode.scrollLeft = preserveScroll ? relationSwitcherScrollLeft : 0;
-      relationSwitcherSignature = nextSignature; relationSwitcherChatId = state.chatId ?? null; relationSwitcherScrollLeft = relationSwitcherNode.scrollLeft;
-    }
+    peopleView.restoreScroll(state);
   }
   const syncingDisplayState = state => syncingChatId && syncingChatId === state?.chatId
     ? { ...state, memorySnapshotStatus: 'syncing', memorySyncStatus: 'syncing', memoryWorkBusy: true }
@@ -2730,7 +1888,7 @@ export function createV3FoundationView({ runtime, recallRuntime = null, vectorRu
       if (!sameInputs) { updateRecentItems(); if (recentItemsOpen) void timeRuntime?.refreshStatus?.(); }
       return;
     }
-    if (page === 'people' && peopleMode === 'current' && cseDrafts.size && !mustReplace) {
+    if (page === 'people' && peopleView.mode === 'current' && cseDrafts.size && !mustReplace) {
       for (const draft of cseDrafts.values()) for (const control of draft.controls ?? []) control.disabled = draft.saving === true || workBusy(state);
       updateHealth(state); updatePageFeedback(state); return;
     }
@@ -2772,7 +1930,7 @@ export function createV3FoundationView({ runtime, recallRuntime = null, vectorRu
   function mount(target, { page: initialPage = page } = {}) {
     closeOwnedDialog();
     if (!['memories', 'people', 'management'].includes(initialPage)) throw new TypeError('V3 view page 无效');
-    page = initialPage; stopSubscription(); operationMenus.deactivate(); cseHistoryUi = null; container = target; active = true;
+    page = initialPage; stopSubscription(); operationMenus.deactivate(); peopleView.forgetHistory(); container = target; active = true;
     recallState = recallRuntime?.getState?.() ?? null; render(runtime.getState()); operationMenus.activate(); subscribe();
   }
   async function activate() {
@@ -2822,7 +1980,7 @@ export function createV3FoundationView({ runtime, recallRuntime = null, vectorRu
     receiveFoundation(result); await readVectorIndexForReadyState(foundationState); return result;
   }
   function deactivate() { refreshManagementProgress = null; active = false; recentItemsOpen = false; recentItemsDialogSuspended = false; closeOwnedDialog(); vectorReadArmed = false; epoch += 1; operationMenus.deactivate(); stopSubscription(); forgetMemoryRows(); renderedMemoryInputs = null; healthNode = null; pageFeedbackNode = null; managementFeedbackNode = null; recentItemsUi = null; }
-  function setPage(next) { if (!['memories', 'people', 'management'].includes(next)) throw new TypeError('V3 view page 无效'); if (page === next) return; const previousPage = page; page = next; if (previousPage === 'memories') { recentItemsOpen = false; recentItemsDialogSuspended = false; epoch += 1; closeOwnedDialog(); } if (page !== 'people' || peopleMode !== 'history') cseHistoryUi = null; if (active && container) render(foundationState); }
+  function setPage(next) { if (!['memories', 'people', 'management'].includes(next)) throw new TypeError('V3 view page 无效'); if (page === next) return; const previousPage = page; page = next; if (previousPage === 'memories') { recentItemsOpen = false; recentItemsDialogSuspended = false; epoch += 1; closeOwnedDialog(); } if (page !== 'people' || peopleView.mode !== 'history') peopleView.forgetHistory(); if (active && container) render(foundationState); }
   return Object.freeze({ setActivity(value) {
     const becameIdle = pluginActivity.busy === true && value.busy === false;
     pluginActivity = value;

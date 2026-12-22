@@ -93,9 +93,15 @@ export function createQianchuangMapCatalog({ genericAssets, cityAssets, fetchImp
     return preparation ??= Promise.allSettled([readCatalog('generic'), readCatalog('city')]).then(() => undefined);
   }
   async function load(kind, asset, readLocal) {
+    // Bundled assets already have matching descriptors and hashes. Do not make
+    // the first map wait for the optional remote catalog.
+    let localError;
+    if(own(bundled[kind],asset.id)){
+      try{return await readLocal();}catch(error){localError=error;}
+    }
     await prepare();
     const key = kind + ':' + asset.id, metadata = remote.get(key);
-    if (!metadata) return readLocal();
+    if (!metadata) {if(localError)throw localError;return readLocal();}
     if (!loaded.has(key)) loaded.set(key, (async () => {
       try {
         const url = new URL(folder(kind) + metadata.file, baseUrl); url.searchParams.set('v', metadata.sha256);
@@ -104,10 +110,7 @@ export function createQianchuangMapCatalog({ genericAssets, cityAssets, fetchImp
         const clean = sanitizeSvg(svg);
         if (!displaySvgValid(clean, metadata)) throw Error('地图素材内容无效。');
         return clean;
-      } catch (error) {
-        if (own(bundled[kind], asset.id)) return readLocal();
-        throw error;
-      }
+      } catch (error) { throw localError??error; }
     })());
     return loaded.get(key);
   }

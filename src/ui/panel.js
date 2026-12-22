@@ -46,6 +46,7 @@ export function createPanel({
   peopleProfilesView,
   qianshiTimelineView,
   qianchuangView,
+  qianyuView,
   storageManagementView,
   memoryTransferViewFactory,
   sourcePermissionView,
@@ -57,7 +58,6 @@ export function createPanel({
   onTimeEvolutionChange,
   calendarContextProvider = () => ({ chatId: null, calendar: null }),
   onCalendarChange,
-  isSevenDaysAvailable,
   isSevenDaysLedgerInjectionEnabled,
   dialog,
   onFabShowChange,
@@ -106,7 +106,6 @@ export function createPanel({
   let trigger = null;
   let activationEpoch = 0;
   const settingsDrawerState = createSettingsDrawerState();
-  let apiEditingRole = 'analysis';
   let apiSettingsView = null;
   let vectorSettingsView = null;
   let promptsSettingsView = null;
@@ -193,7 +192,9 @@ export function createPanel({
     peopleProfilesView.deactivate();
     qianshiTimelineView.deactivate();
     qianchuangView.deactivate();
+    qianyuView?.deactivate();
     storageManagementView.deactivate();
+    body?.removeAttribute?.('data-qianyu');
     view.replaceChildren();
     mountedContentView = null;
     settingsManagementError = null;
@@ -233,6 +234,16 @@ export function createPanel({
       }
       restoreScroll(activeTab);
       return qianchuangView.activate();
+    }
+    if (activeTab === 'qianyu') {
+      if (!qianyuView) { showStatus('千语当前尚未准备好。'); return { status: 'unavailable' }; }
+      if (mountedContentView !== 'qianyu') {
+        unmountContent();
+        body?.setAttribute?.('data-qianyu', '');
+        qianyuView.mount(view);
+        mountedContentView = 'qianyu';
+      }
+      return qianyuView.activate();
     }
     v3FoundationView.setPage?.(activeTab === 'people' ? 'people' : 'memories');
     if (mountedContentView !== 'foundation') {
@@ -324,21 +335,16 @@ export function createPanel({
     const subOpen = key => settingsDrawerState.isOpen(key, false);
     const subToggle = key => open => settingsDrawerState.set(key, open);
 
-    // 通用设置：世界书排除、提示词和外观即时保存；API 角色选择即时生效，配置编辑需点“保存设置”。
+    // API 用途切换即时保存。连接配置和长提示词在弹窗确认后生效。
     const { drawer: general, body: generalBody } = groupOf('general', '通用设置');
     const api = createApiSettings({
       settings, apiTools, vectorIndex, documentRef,
-      initialEditingRole: apiEditingRole, onEditingRoleChange: role => { apiEditingRole = role; },
-      open: subOpen('api'), onToggle: subToggle('api'),
-      advancedOpen: subOpen('api-advanced'), onAdvancedToggle: subToggle('api-advanced'),
-      rerender: () => renderSettings(),
-      isSevenDaysAvailable,
-      confirmImpl: options => dialog?.confirm?.(options) ?? false,
-      promptImpl: options => dialog?.prompt?.(options) ?? null,
+      open: subOpen('api'), onToggle: subToggle('api'), onPresetChange: () => vectorSettingsView?.refresh(),
       customImpl: options => dialog?.custom?.(options) ?? Promise.resolve(null),
     });
     apiSettingsView = api;
     const vector = createVectorApiSettings({ settings, vectorApi, vectorIndex, documentRef,
+      confirmImpl: options => dialog?.confirm?.(options) ?? false,
       open: subOpen('vector'), onToggle: subToggle('vector') });
     vectorSettingsView = vector;
     const worldbook = sourcePermissionView?.renderSettings?.({
@@ -388,6 +394,13 @@ export function createPanel({
       await onTimeEvolutionChange?.();
     });
     memoryBody.append(timeToggle, element('p', 'settings-hint', '按剧情时间推算身体状态、周期与期限，直接读 AI 正文，使用召回 API 独立后台请求（每批最多一次）。“跟随摘要 API”会沿用摘要配置，要隔离额度请为召回单独选择预设。从当前楼开始追踪；旧楼请到“近期事项”补查。已保存结果可保留并续跑。与构画刻度建议只开一方注入。'));
+    const echoToggle = element('label', 'setting-switch');
+    echoToggle.id = 'qqj-settings-echo';
+    const echoInput = element('input'); echoInput.type = 'checkbox'; echoInput.checked = settings.get().threadEchoEnabled === true;
+    echoInput.setAttribute('aria-label', '回声');
+    echoToggle.append(element('span', '', '回声'), echoInput);
+    echoInput.addEventListener('change', () => { settings.update({ threadEchoEnabled: echoInput.checked }); appearance.apply(); });
+    memoryBody.append(echoToggle, element('p', 'settings-hint', '在正文中轻点标出的词，即可回看相关旧句。'));
     const autoHideToggle = element('label', 'setting-switch');
     autoHideToggle.id = 'qqj-settings-auto-hide';
     const autoHideInput = element('input'); autoHideInput.type = 'checkbox'; autoHideInput.checked = settings.get().autoHideEnabled === true;
@@ -530,6 +543,7 @@ export function createPanel({
     peopleProfilesView.deactivate();
     qianshiTimelineView.deactivate();
     qianchuangView.deactivate();
+    qianyuView?.deactivate();
     storageManagementView.deactivate();
     geometry.cancelGesture();
     swipeGesture = null;
@@ -563,13 +577,14 @@ export function createPanel({
       v3FoundationView.deactivate();
       qianshiTimelineView.deactivate();
     qianchuangView.deactivate();
+    qianyuView?.deactivate();
       if (!host.hidden && screen === 'content') showStatus('千千结当前已关闭。设置仍可打开。');
     } else if (!host.hidden && screen === 'content') void activateFoundation().catch(() => showStatus('当前聊天暂时无法读取千结记忆。'));
     else if (!host.hidden && screen === 'settings') void activateManagement();
   }
 
   const mobile = () => Number(documentRef.defaultView?.innerWidth) <= 640 || documentRef.defaultView?.matchMedia?.('(max-width: 640px)')?.matches === true;
-  const blocksSwipe = target => Boolean(target?.closest?.('input,textarea,select,[contenteditable="true"],.qqj-inline-select,.qqj-profile-switcher,.qqj-relation-switcher,.qqj-model-list-items,.source-permission-list,.v3-memory-json,.v3-recall-injection,.qqj-dialog-overlay'));
+  const blocksSwipe = target => Boolean(target?.closest?.('input,textarea,select,[contenteditable="true"],.qqj-inline-select,.qqj-profile-switcher,.qqj-relation-switcher,.qqj-model-list-items,.source-permission-list,.v3-memory-json,.v3-recall-injection,.qqj-dialog-overlay,.qqj-qianyu-markdown table,.qqj-qianyu-markdown pre'));
   const point = event => event.touches?.[0] ?? event.changedTouches?.[0] ?? null;
   body?.addEventListener?.('touchstart', event => {
     const touch = point(event);
@@ -588,7 +603,7 @@ export function createPanel({
     if (Math.abs(gesture.dx) < 60 || Math.abs(gesture.dx) <= Math.abs(gesture.dy) * 1.35) return;
     event.preventDefault?.();
 
-    const swipeTabs = ['profiles', 'events', 'qianshi', 'qianchuang', 'people', 'settings'], current = screen === 'settings' ? 'settings' : activeTab, index = swipeTabs.indexOf(current), next = index + (gesture.dx < 0 ? 1 : -1);
+    const swipeTabs = ['profiles', 'events', 'qianshi', 'qianchuang', 'people', 'qianyu', 'settings'], current = screen === 'settings' ? 'settings' : activeTab, index = swipeTabs.indexOf(current), next = index + (gesture.dx < 0 ? 1 : -1);
     if (next >= 0 && next < swipeTabs.length) selectTab(swipeTabs[next]);
   }, { passive: false });
   body?.addEventListener?.('touchcancel', () => { swipeGesture = null; }, { passive: true });
@@ -675,6 +690,7 @@ export function createPanel({
       v3FoundationView.deactivate();
       qianshiTimelineView.deactivate();
     qianchuangView.deactivate();
+    qianyuView?.deactivate();
       return activateFoundation();
     },
     getState: () => ({ enabled, activeTab, screen, open: !host.hidden }),

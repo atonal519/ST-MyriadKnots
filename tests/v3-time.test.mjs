@@ -1,6 +1,7 @@
+import { timeRecallProjection } from '../src/v3/time-recall-projection.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { formatStoryTime, projectTime, projectTimeSource, timeDistance, timeHours, nextCycleTime, storyTimes, timeRecallProjection, validTimeProjection } from '../src/v3/time-engine.js';
+import { formatStoryTime, projectTime, projectTimeSource, timeDistance, timeHours, nextCycleTime, storyTimes, validTimeProjection } from '../src/v3/time-engine.js';
 import { formatRecallInjection, selectRecall, buildRecallQueryContext, estimateRecallTokens } from '../src/v3/recall-selector.js';
 import { projectInlineRecallReceipt } from '../src/ui/inline-projection.js';
 import { inferCanonicalCurrentTime } from '../src/v3/extractor.js';

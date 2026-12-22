@@ -6,6 +6,9 @@ import { createAppearanceSettings } from '../src/ui/settings/appearance-settings
 import { createVectorApiClient, resolveVectorConfig, VECTOR_DEFAULT_URL, VECTOR_DEFAULT_MODEL } from '../src/vector-api.js';
 import { createApiSettings } from '../src/ui/settings/api-settings.js';
 import { createVectorApiSettings } from '../src/ui/settings/vector-api-settings.js';
+import { createVectorIndex, VECTOR_INDEX_ID } from '../src/v3/vector-index.js';
+import { createVectorAutoUpdater } from '../src/v3/vector-auto-update.js';
+import { sha256 } from '../src/identity.js';
 import { createSettingsStore } from '../src/settings.js';
 import { createApiResolver, createTaskRouter } from '../src/api-routing.js';
 import { DEFAULT_EXTRACTOR_GUIDANCE } from '../src/v3/extractor.js';
@@ -297,6 +300,38 @@ test('共享预设更新保留宿主未知字段，清空温度后回显未设�
   assert.equal(settings.sharedPresets()[0].qqjTemperature, undefined, '清空后回显为空');
 });
 
+test('全部重建与建立索引各自独立，明确确认后才启动，切页或取消未确认的操作不发请求', async () => {
+  const settings = createSettingsStore({ extensionSettings: {}, save() {} });
+  const calls = [];
+  let confirmed = false, state = { status: 'idle' }, sync, chatId = 'first';
+  const vectorIndex = { abortAll() {}, getCurrentChatId: () => chatId, getState: () => state, subscribe(fn) { sync = fn; return () => {}; },
+    async build({ saveConfiguration }) { assert.equal(saveConfiguration(), false); calls.push('build'); },
+    async rebuild({ saveConfiguration }) { assert.equal(saveConfiguration(), true); calls.push('rebuild'); } };
+  const view = createVectorApiSettings({ settings, vectorIndex, documentRef,
+    confirmImpl: async options => { assert.match(options.body, /所有片段.*向量 API.*费用/); return confirmed; } });
+  const button = text => view.node.find(n => n.tagName === 'button' && n.textContent === text);
+  const rebuild = button('全部重建');
+  assert.equal(rebuild.disabled, true);
+  const enable = view.node.find(n => n.attributes['aria-label'] === '开启向量召回');
+  fieldControl(view.node, '模型').value = '新模型';
+  enable.checked = true; await enable.fire('change');
+  await rebuild.fire('click'); assert.deepEqual(calls, []);
+  assert.notEqual(settings.get().vectorModel, '新模型', '取消确认时保留未保存的向量草稿');
+  confirmed = true;
+  const switching = rebuild.fire('click'); chatId = 'second'; await switching;
+  assert.deepEqual(calls, []); assert.match(view.node.textContent, /已切换聊天/);
+  await rebuild.fire('click'); await button('建立索引').fire('click');
+  assert.deepEqual(calls, ['rebuild', 'build']);
+  assert.equal(settings.get().vectorModel, '新模型');
+  state = { status: 'building', active: true, rebuilding: true, completed: 16, total: 17 }; sync();
+  assert.equal(rebuild.disabled, true); assert.match(view.node.textContent, /正在全部重建 16\/17/);
+  await rebuild.fire('click');
+  state = { ...state, status: 'error', active: false, error: '请求失败' }; sync();
+  assert.doesNotMatch(view.node.textContent, /可继续/);
+  const pending = rebuild.fire('click'); view.dispose(); await pending;
+  assert.deepEqual(calls, ['rebuild', 'build']);
+});
+
 test('独立向量区开关靠右，默认地址模型直接回填，只保存向量配置且仅手动建立', async () => {
   const settings = createSettingsStore({ extensionSettings: {}, save: () => {} });
   settings.saveMainConfig({ url: 'https://analysis.invalid/v1', key: 'analysis-key', model: 'analysis' });
@@ -380,6 +415,78 @@ test('已选向量预设回填但不自动改设置；保存复制凭证解除�
   assert.equal(resolveVectorConfig(settings).model, 'embed-v2');
   assert.equal(settings.get().apiMode, 'auto'); assert.equal(settings.summaryPresetId(), ''); assert.equal(settings.get().recallPresetId, '');
   assert.equal(settings.mainConfig().model, 'chat-model'); dispose();
+});
+
+test('向量设置首次直接建立成功，换 Key 手动失败不由后台重试，新楼仍可补齐', { timeout: 5000 }, async t => {
+  const settings = createSettingsStore({ extensionSettings: {}, save() {} });
+  const chatId = 'vector-settings', narrativeGeneration = 'settings-generation', records = new Map();
+  const raw = async assistantSeq => {
+    const floorId = `floor-${assistantSeq}`, canonicalContent = `第 ${assistantSeq} 楼的原文。`;
+    return { floorId, assistantSeq, floorMemoryId: `memory-${assistantSeq}`, memoryFloorId: floorId, memoryAssistantSeq: assistantSeq,
+      canonicalContent, fingerprint: `sha256:${await sha256(canonicalContent)}` };
+  };
+  const source = { status: 'ready', chatId, narrativeGeneration, rawSources: [await raw(1)] };
+  const memorySubscribers = new Set();
+  const memoryRuntime = { getVectorScheduleKey: () => JSON.stringify([narrativeGeneration, source.rawSources.map(row => [row.floorId, row.assistantSeq, row.fingerprint])]),
+    subscribe(fn) { memorySubscribers.add(fn); return () => memorySubscribers.delete(fn); },
+    getState: () => ({ status: 'ready', memorySnapshotStatus: 'ready', memorySyncStatus: 'idle', chatId,
+      floors: source.rawSources.map(row => ({ ...row, status: 'ready', canonicalFingerprint: row.fingerprint, memoryId: row.floorMemoryId })),
+    }) };
+  const emit = () => { for (const fn of memorySubscribers) fn(memoryRuntime.getState()); };
+  const configProvider = () => resolveVectorConfig(settings);
+  const requests = [];
+  let reads = 0, fail = false;
+  const vectorIndex = createVectorIndex({ configProvider, identityProvider: () => ({ chatId }),
+    sourceProvider: async () => { reads += 1; return structuredClone(source); },
+    client: {
+      async get(_collection, id) {
+        if (!records.has(id)) throw Object.assign(new Error('missing'), { status: 404 });
+        return structuredClone(records.get(id));
+      },
+      async put(_collection, id, data, expectedRevision) {
+        assert.equal(expectedRevision, records.get(id)?.revision ?? 0);
+        const value = { revision: expectedRevision + 1, data: structuredClone(data) };
+        records.set(id, value); return value;
+      },
+    },
+    api: { async embed(config, texts) {
+      requests.push({ key: config.key, texts });
+      if (fail) throw Object.assign(new Error('向量 API 请求失败。'), { code: 'VECTOR_HTTP_ERROR' });
+      return texts.map(() => [1, 0]);
+    } },
+  });
+  const updater = createVectorAutoUpdater({ memoryRuntime, vectorRuntime: vectorIndex, configProvider });
+  const view = createVectorApiSettings({ settings, vectorIndex, documentRef });
+  t.after(() => { view.dispose(); updater.dispose(); });
+  const enabled = view.node.find(node => node.type === 'checkbox');
+  const build = view.node.find(node => node.tagName === 'button' && node.textContent === '建立索引');
+  const key = fieldControl(view.node, 'Key');
+  enabled.checked = true; await enabled.fire('change');
+  key.value = 'first-key'; await build.fire('click'); await flush();
+  assert.deepEqual(requests, [{ key: 'first-key', texts: [source.rawSources[0].canonicalContent] }]);
+  assert.equal(reads, 2, '本次手动建立只读来源与提交复验');
+  assert.equal(records.get(VECTOR_INDEX_ID)?.data.chunkCount, 1);
+  assert.match(view.node.textContent, /已索引 1 个片段/u);
+
+  source.rawSources.push(await raw(2));
+  fail = true;
+  key.value = 'second-key'; await build.fire('click'); emit(); await flush();
+  assert.deepEqual(requests[1], { key: 'second-key', texts: source.rawSources.map(row => row.canonicalContent) });
+  assert.equal(requests.length, 2, '手动失败和同一快照的通知均不补发');
+  assert.equal(reads, 3, '手动失败后后台也不重复读取同一快照');
+  assert.equal(records.get(VECTOR_INDEX_ID)?.data.chunkCount, 1);
+  assert.match(view.node.textContent, /向量 API 请求失败/u);
+
+  fail = false;
+  source.rawSources.push(await raw(3));
+  const updated = new Promise(resolve => {
+    const stop = vectorIndex.subscribe(() => {
+      if (!vectorIndex.getState().updating && records.get(VECTOR_INDEX_ID)?.data.chunkCount === 3) { stop(); resolve(); }
+    });
+  });
+  emit(); await updated;
+  assert.equal(requests.length, 3);
+  assert.deepEqual(requests[2], { key: 'second-key', texts: source.rawSources.slice(1).map(row => row.canonicalContent) });
 });
 
 test('向量区显示小字进度与取消，编辑其他 API 时进度保留，连接结果互不覆盖', async () => {
@@ -503,4 +610,20 @@ test('向量续建在核对、复用、新算及失败取消时显示已保存�
   state = { ...state, status: 'error', active: false, error: '来源已变化，请重新建立索引。', buildDiagnostic: { ...state.buildDiagnostic, errorCode: 'VECTOR_SOURCE_CHANGED' } }; listener();
   assert.doesNotMatch(progress.textContent, /可继续/u, '过期来源不能冒充当前可继续的片段');
   view.dispose();
+});
+
+test('共享向量预设更新保留模型草稿，换址不沿用密钥，删除后关闭', async () => {
+  const settings = createSettingsStore({ extensionSettings: {}, save() {} }), calls = [];
+  const preset = id => ({ url: 'https://' + id + '.invalid', key: id, model: id });
+  const id = settings.upsertSharedPreset('共享', preset('a'));
+  settings.update({ vectorEnabled: true, vectorPresetId: id });
+  const { node, refresh } = createVectorApiSettings({ settings, documentRef, vectorApi: { embed: config => calls.push(config) } });
+  const click = text => node.find(n => n.tagName === 'button' && n.textContent === text).fire('click');
+  fieldControl(node, '模型').value = 'draft';
+  settings.upsertSharedPreset('共享', preset('b'), id); refresh();
+  await click('测试'); assert.equal(calls[0].url, preset('b').url); assert.equal(calls[0].key, 'b'); assert.equal(calls[0].model, 'draft');
+  fieldControl(node, 'URL').value = preset('c').url;
+  await click('测试'); await click('保存'); assert.equal(calls.length, 1); assert.equal(settings.get().vectorPresetId, id);
+  settings.deleteSharedPreset(id); refresh(); assert.equal(node.find(n => n.type === 'checkbox').checked, false);
+  await click('保存'); assert.equal(settings.get().vectorEnabled, false);
 });

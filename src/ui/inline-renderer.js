@@ -1,8 +1,9 @@
-import { projectHistoricalRecallReceipt, RECALL_RECEIPT_KEY } from '../v3/recall-runtime.js';
-import { inspectMessageFloorAnchor } from '../v3/message-floor-anchor.js';
+import { projectHistoricalRecallReceipt, RECALL_RECEIPT_KEY } from '../v3/recall-receipt.js';
+import { indexStoryMarkers } from '../v3/story-source.js';
+import { createThreadEchoRenderer } from './thread-echo.js';
 import { MIGRATION_ALIAS_KEY } from '../v3/migration-prefix.js';
 import { isMemoryExcludedMessage } from '../v3/memory-exclusion.js';
-import { classifyInlineMessage, projectInlineMemoryFloor, projectInlineRecallReceipt } from './inline-projection.js';
+import { classifyInlineMessage, createInlineMemoryLookup, projectInlineMemoryFloor, projectInlineRecallReceipt } from './inline-projection.js';
 import { publicErrorMessage } from '../public-error.js';
 
 import { patchRecallTabs } from './recall-tabs.js';
@@ -78,9 +79,10 @@ function createIcon(documentRef, kind) {
   return svg;
 }
 
+let scaledInlineStyle;
 function createCard(documentRef, host, kind, expanded, onToggle, onExtract, onExclude) {
   const root = host.attachShadow({ mode: 'open' });
-  const style = documentRef.createElement('style'); style.textContent = scaleCssSpacing(scaleCssFontSizes(INLINE_STYLE, '--qqj-inline-fixed-scale'));
+  const style = documentRef.createElement('style'); style.textContent = scaledInlineStyle ??= scaleCssSpacing(scaleCssFontSizes(INLINE_STYLE, '--qqj-inline-fixed-scale'));
   const card = documentRef.createElement('article'); card.className = `card ${kind}`;
   const head = documentRef.createElement('div'); head.className = 'head';
   const mark = documentRef.createElement('span'); mark.className = 'mark'; mark.setAttribute?.('aria-hidden', 'true');
@@ -119,17 +121,7 @@ function patchExpanded(view) {
 }
 
 function createSourceIndex(chat, chatId, state) {
-  const markerIndices = new Map(), duplicateMarkerFloorIds = new Set();
-  for (let messageIndex = 0; messageIndex < chat.length; messageIndex += 1) {
-    if (classifyInlineMessage(chat[messageIndex]) !== 'assistant') continue;
-    const inspected = inspectMessageFloorAnchor(chat[messageIndex], chatId);
-    if (inspected.status !== 'valid') continue;
-    const floorId = inspected.anchor.floorId;
-    if (markerIndices.has(floorId)) {
-      markerIndices.delete(floorId);
-      duplicateMarkerFloorIds.add(floorId);
-    } else if (!duplicateMarkerFloorIds.has(floorId)) markerIndices.set(floorId, messageIndex);
-  }
+  const { markerIndices, duplicateMarkerFloorIds } = indexStoryMarkers(chat, chatId, message => classifyInlineMessage(message) === 'assistant');
   const stateChatId = String(state?.chatId ?? '').trim();
   const memoryMatchesChat = !stateChatId || Boolean(chatId && stateChatId === chatId);
   const memoryIndices = new Map(), duplicateMemoryFloorIds = new Set(), frozenOrigins = new Map();
@@ -169,7 +161,7 @@ function statusTone(projection) {
   return '';
 }
 
-function patchView(view, projection, documentRef, sourceIndex, groupExpanded) {
+function patchView(view, projection, documentRef, sourceProvider, groupExpanded) {
   view.host.hidden = projection.hideCard === true;
   if (projection.kind === 'user') {
     view.projection = projection;
@@ -178,7 +170,8 @@ function patchView(view, projection, documentRef, sourceIndex, groupExpanded) {
     view.status.title = projection.statusDetail ?? '';
     view.status.setAttribute?.('aria-label', projection.statusDetail ? `${projection.statusText}：${projection.statusDetail}` : projection.statusText);
     view.extract.hidden = true; view.extract.disabled = true; view.exclude.hidden = true; view.exclude.disabled = true;
-    patchRecallTabs(view, projection, documentRef, sourceIndex, groupExpanded);
+    view.recallSourceProvider = sourceProvider;
+    if (view.expanded) patchRecallTabs(view, projection, documentRef, sourceProvider(), groupExpanded);
     patchExpanded(view); return;
   }
   const signature = JSON.stringify(projection);
@@ -216,22 +209,26 @@ function patchView(view, projection, documentRef, sourceIndex, groupExpanded) {
 }
 
 export function createInlineRenderer({
-  memoryRuntime, recallRuntime, hostAdapter,
+  memoryRuntime, recallRuntime, hostAdapter, echoStore, chatSurface,
   documentRef = globalThis.document, windowRef = documentRef?.defaultView ?? globalThis,
-  projectReceipt = projectHistoricalRecallReceipt, logger = console,
+  projectReceipt = projectHistoricalRecallReceipt, logger = console, accountHandleProvider = () => '',
 } = {}) {
   if (!memoryRuntime || typeof memoryRuntime.getState !== 'function' || typeof memoryRuntime.extractFloor !== 'function') throw new TypeError('楼内渲染 memory runtime 无效');
   if (!recallRuntime || typeof recallRuntime.getState !== 'function') throw new TypeError('楼内渲染 recall runtime 无效');
   if (!hostAdapter || typeof hostAdapter.snapshot !== 'function') throw new TypeError('楼内渲染 host adapter 无效');
   let active = false, destroyed = false, session = 0, attempt = 0, retryIndex = 0, activeChatKey = null, observer = null, timer = null, queued = false;
   const cards = new Map(), expanded = new Map(), groupExpanded = new Map(), expectedIndices = new Set(), eventBindings = [];
-  let unsubscribeMemory = null, unsubscribeRecall = null;
-  let showRecall = true, showMemory = true;
+  const managedSurface=chatSurface?.isManagedOwnershipRequired?.()===true;
+  const mountedMessages=new Map();
+  let surfaceRegistration=null;
+  let unsubscribeMemory = null, unsubscribeRecall = null, unsubscribeEcho = null;
+  let showRecall = true, showMemory = true, showEcho = false;
   const visibleRole = role => role === 'user' ? showRecall : role === 'assistant' && showMemory;
   let palette = Object.freeze({ soft: 'currentColor', panel: 'transparent', success: '#3d6f55', error: '#b63745', knot: '#a8322f', line: 'color-mix(in srgb,currentColor 18%,transparent)' });
   let fontScale = 1, uiScale = 1, fontFamily = '', fontCssUrl = '';
   const receiptCache = new WeakMap();
   const owner = {};
+  const echo = createThreadEchoRenderer({ memoryRuntime, echoStore, documentRef, windowRef, accountHandleProvider, applyPalette: host => applyPalette(host) });
   let historicalBatch = null;
   const clearHistoricalPending = batch => {
     for (const item of batch) if (item.view.receiptPending === item.pendingReceipt) item.view.receiptPending = null;
@@ -262,12 +259,69 @@ export function createInlineRenderer({
 
   const clearRetry = () => { if (timer !== null) { windowRef?.clearTimeout?.(timer); timer = null; } observer?.disconnect?.(); observer = null; attempt += 1; };
   const removeAll = () => { for (const view of cards.values()) remove(view.host); cards.clear(); for (const host of documentRef?.querySelectorAll?.(HOST_SELECTOR) ?? []) remove(host); };
-  const resetSession = () => { session += 1; clearRetry(); expectedIndices.clear(); activeChatKey = null; removeAll(); };
+  const resetSession = () => { echo.clear(); session += 1; clearRetry(); expectedIndices.clear(); activeChatKey = null; removeAll(); };
+
+  // In TauriTavern managed mode, the host owns message and content lifetimes.
+  // Release our decorations synchronously before a content replacement or unmount.
+  function releaseMounted(index, element, content = null) {
+    const view = cards.get(index);
+    if (view?.messageElement === element) {
+      remove(view.host);
+      cards.delete(index);
+    }
+    if (content) echo.release(index, content);
+  }
+  function unregisterChatSurface() {
+    const registration = surfaceRegistration;
+    surfaceRegistration = null;
+    if (typeof registration === 'function') registration();
+    else registration?.dispose?.();
+    for (const mount of mountedMessages.values()) releaseMounted(mount.index, mount.element, mount.content);
+    mountedMessages.clear();
+  }
+  function registerChatSurface() {
+    if (!managedSurface) return;
+    if (surfaceRegistration) return unregisterChatSurface;
+    surfaceRegistration = chatSurface.registerParticipant({
+      id: 'myriad-knots/inline-renderer', protocolVersion: 1,
+      didMount({ mesid, element }) {
+        const index = digits(mesid);
+        if (!validIndex(index)) return;
+        const mount = { element, index, content: null, hostChatId: hostAdapter.snapshot().chatId };
+        mountedMessages.set(element, mount);
+        return () => {
+          if (mountedMessages.get(element) !== mount) return;
+          releaseMounted(mount.index, element, mount.content);
+          mountedMessages.delete(element);
+        };
+      },
+      didCommitContent({ mesid, element, content }) {
+        const index = digits(mesid), mount = mountedMessages.get(element);
+        if (!validIndex(index) || !mount) return;
+        if (index !== mount.index) releaseMounted(mount.index, element, mount.content);
+        mount.index = index;
+        const lease = { content };
+        mount.lease = lease;
+        mount.content = content;
+        schedule();
+        return () => {
+          if (mount.lease !== lease || mountedMessages.get(element) !== mount) return;
+          releaseMounted(mount.index, element, content);
+          mount.content = null;
+          mount.lease = null;
+        };
+      },
+    }) ?? true;
+    return unregisterChatSurface;
+  }
 
   const cardKey = (chatKey, messageIndex, kind) => `${chatKey}:${messageIndex}:${kind}`;
   const onToggle = view => {
     view.expanded = !view.expanded;
     expanded.set(view.stateKey, view.expanded);
+    if (view.expanded && view.kind === 'user' && view.recallSourceProvider) {
+      patchRecallTabs(view, view.projection, documentRef, view.recallSourceProvider(), groupExpanded);
+    }
     patchExpanded(view);
   };
   const onExtract = view => {
@@ -327,6 +381,7 @@ export function createInlineRenderer({
       view.stateKey = stateKey; view.kind = kind; cards.set(messageIndex, view);
     }
     view.messageIndex = messageIndex;
+    view.messageElement = messageElement;
     return view;
   };
 
@@ -370,7 +425,7 @@ export function createInlineRenderer({
     }
     if (!validBatch.length) return;
     let memoryState, recallState;
-    try { memoryState = memoryRuntime.getState(); recallState = recallRuntime.getState(); }
+    try { recallState = recallRuntime.getState(); }
     catch { clearHistoricalPending(validBatch); return; }
     const sourceIndexes = new Map();
     for (const item of validBatch) {
@@ -385,10 +440,15 @@ export function createInlineRenderer({
       const projection = latestLive ?? settledProjection;
       let byChatId = sourceIndexes.get(sourceChat);
       if (!byChatId) { byChatId = new Map(); sourceIndexes.set(sourceChat, byChatId); }
-      let sourceIndex = byChatId.get(chatId);
-      // sourceChat 是开始核验时的宿主数组引用；用其flush时的现行marker对应原回执目标。
-      if (!sourceIndex) { sourceIndex = createSourceIndex(sourceChat, chatId, memoryState); byChatId.set(chatId, sourceIndex); }
-      patchView(view, projection, documentRef, sourceIndex, groupExpanded);
+      // 展开时才读取来源；同批展开的回执共用一次索引。
+      const sourceProvider = () => {
+        if (!byChatId.has(chatId)) {
+          memoryState ??= memoryRuntime.getState();
+          byChatId.set(chatId, createSourceIndex(sourceChat, chatId, memoryState));
+        }
+        return byChatId.get(chatId);
+      };
+      patchView(view, projection, documentRef, sourceProvider, groupExpanded);
     }
   };
 
@@ -401,13 +461,13 @@ export function createInlineRenderer({
     historicalBatch.push(item);
   };
 
-  const updateUser = (view, message, messageIndex, chatId, sourceIndex, recallState, sourceChat) => {
+  const updateUser = (view, message, messageIndex, chatId, sourceProvider, recallState, sourceChat) => {
     const live = liveRecallFor(recallState, chatId, messageIndex);
     const receipt = message.extra?.[RECALL_RECEIPT_KEY];
     if (!receipt || typeof receipt !== 'object') {
       view.receiptIdentity = null; view.receiptMessageText = null; view.receiptStamp = null; view.receiptChatId = null;
       view.receiptProjection = null; view.receiptSettled = false;
-      patchView(view, live ?? projectInlineRecallReceipt(null), documentRef, sourceIndex, groupExpanded); return;
+      patchView(view, live ?? projectInlineRecallReceipt(null), documentRef, sourceProvider, groupExpanded); return;
     }
     const messageText = message.mes, stamp = receiptStamp(receipt);
     const hasSameReceiptIdentity = view.receiptIdentity === receipt && view.receiptMessageText === messageText && view.receiptStamp === stamp && view.receiptChatId === chatId;
@@ -417,9 +477,9 @@ export function createInlineRenderer({
     }
     const sameSettledReceipt = view.receiptIdentity === receipt && view.receiptMessageText === messageText && view.receiptStamp === stamp && view.receiptChatId === chatId && view.receiptSettled === true;
     const samePendingReceipt = view.receiptPending?.receipt === receipt && view.receiptPending.messageText === messageText && view.receiptPending.stamp === stamp && view.receiptPending.chatId === chatId;
-    if (live) patchView(view, live, documentRef, sourceIndex, groupExpanded);
-    else if (sameSettledReceipt) { patchView(view, view.receiptProjection, documentRef, sourceIndex, groupExpanded); return; }
-    else patchView(view, Object.freeze({ status: 'running', statusText: '正在核验历史回执', summary: '正在核验这一楼保存的召回记录。', injectionText: '', selectedFloors: Object.freeze([]), historyGroups: Object.freeze([]), kind: 'user' }), documentRef, sourceIndex, groupExpanded);
+    if (live) patchView(view, live, documentRef, sourceProvider, groupExpanded);
+    else if (sameSettledReceipt) { patchView(view, view.receiptProjection, documentRef, sourceProvider, groupExpanded); return; }
+    else patchView(view, Object.freeze({ status: 'running', statusText: '正在核验历史回执', summary: '正在核验这一楼保存的召回记录。', injectionText: '', selectedFloors: Object.freeze([]), historyGroups: Object.freeze([]), kind: 'user' }), documentRef, sourceProvider, groupExpanded);
     if (samePendingReceipt) return;
     const pendingReceipt = { receipt, messageText, stamp, chatId };
     view.receiptPending = pendingReceipt;
@@ -436,7 +496,7 @@ export function createInlineRenderer({
 
   const refresh = () => {
     if (!active || destroyed || !documentRef?.querySelector) return true;
-    if (!showRecall && !showMemory) { removeAll(); expectedIndices.clear(); return true; }
+    if (!showRecall && !showMemory && !showEcho) { removeAll(); expectedIndices.clear(); return true; }
     let snapshot;
     try { snapshot = hostAdapter.snapshot(); } catch { return false; }
     const chat = Array.isArray(snapshot?.chat) ? snapshot.chat : [];
@@ -446,41 +506,62 @@ export function createInlineRenderer({
       session += 1;
       if (timer !== null) { windowRef?.clearTimeout?.(timer); timer = null; }
       observer?.disconnect?.(); observer = null;
-      expectedIndices.clear(); removeAll(); activeChatKey = chatKey;
+      expectedIndices.clear(); removeAll(); echo.clear(); activeChatKey = chatKey;
     }
     const chatRoot = documentRef.querySelector('#chat');
     if (!chatRoot?.querySelectorAll) return false;
     const chosen = new Map();
-    for (const element of chatRoot.querySelectorAll('.mes')) {
+    const managedRows=managedSurface?[...mountedMessages.values()].filter(mount=>mount.content&&mount.element.isConnected&&mount.hostChatId===snapshot.chatId):null;
+    if(managedRows)for(const mount of managedRows){
+      const index=resolveInlineMessageIndex(mount.element);
+      if(validIndex(index)&&index!==mount.index){releaseMounted(mount.index,mount.element,mount.content);mount.index=index;}
+    }
+    const mounted=managedRows?managedRows.map(mount=>mount.element):chatRoot.querySelectorAll('.mes');
+    for (const element of mounted) {
       const messageIndex = resolveInlineMessageIndex(element);
       const message = validIndex(messageIndex) ? chat[messageIndex] : null;
       const role = classifyInlineMessage(message);
-      if (!visibleRole(role)) continue;
+      if (!visibleRole(role) && !(showEcho && role==='assistant')) continue;
       const previous = chosen.get(messageIndex);
       if (!previous || elementPriority(element, role) >= previous.priority) chosen.set(messageIndex, { element, role, priority: elementPriority(element, role) });
     }
-    const memoryState = memoryRuntime.getState(), recallState = recallRuntime.getState();
-    const sourceIndex = createSourceIndex(chat, chatId, memoryState);
-    const assistantSequence = new Map(); let assistantSeq = 0;
-    for (let index = 0; index < chat.length; index += 1) if (classifyInlineMessage(chat[index]) === 'assistant') assistantSequence.set(index, ++assistantSeq);
+    if (showEcho) echo.reconcile(snapshot, [...chosen].filter(([, candidate])=>candidate.role==='assistant'));
+    if (!showRecall && !showMemory) { removeAll(); return true; }
+    const assistants=[...chosen].filter(([,candidate])=>showMemory&&candidate.role==='assistant');
+    const hasUsers=[...chosen.values()].some(candidate=>showRecall&&candidate.role==='user');
+    let memoryState = assistants.length ? memoryRuntime.getState() : null;
+    const recallState=hasUsers?recallRuntime.getState():null;
+    let sourceIndex;
+    const sourceProvider = () => sourceIndex ??= createSourceIndex(chat, chatId, memoryState ??= memoryRuntime.getState());
+    const lookup=assistants.length?createInlineMemoryLookup(memoryState):null;
+    const fallbackIndices=new Set(assistants.filter(([index])=>!(lookup.primary.get(index)?.assistantSeq>0)).map(([index])=>index));
+    const assistantSequence=new Map();
+    if(fallbackIndices.size){
+      const last=Math.max(...fallbackIndices);let assistantSeq=0;
+      for(let index=0;index<=last;index++)if(classifyInlineMessage(chat[index])==='assistant'){
+        assistantSeq++;if(fallbackIndices.has(index))assistantSequence.set(index,assistantSeq);
+      }
+    }
     let complete = true;
     for (const [messageIndex, candidate] of chosen) {
+      if (!visibleRole(candidate.role)) continue;
       const view = ensureView(candidate.element, messageIndex, candidate.role, chatKey);
       if (!view) { complete = false; continue; }
       if (candidate.role === 'assistant') patchView(view, projectInlineMemoryFloor(memoryState, messageIndex, assistantSequence.get(messageIndex), {
         migrationAliasId: chat[messageIndex]?.extra?.[MIGRATION_ALIAS_KEY] ?? null,
         memoryExcluded: isMemoryExcludedMessage(chat[messageIndex]),
-      }), documentRef, sourceIndex, groupExpanded);
-      else updateUser(view, chat[messageIndex], messageIndex, chatId, sourceIndex, recallState, chat);
+      },lookup), documentRef, null, groupExpanded);
+      else updateUser(view, chat[messageIndex], messageIndex, chatId, sourceProvider, recallState, chat);
     }
-    for (const [messageIndex, view] of [...cards]) if (!chosen.has(messageIndex)) { remove(view.host); cards.delete(messageIndex); }
-    for (const host of documentRef.querySelectorAll(HOST_SELECTOR)) {
+    for (const [messageIndex, view] of [...cards]) if (!chosen.has(messageIndex) || !visibleRole(chosen.get(messageIndex).role)) { remove(view.host); cards.delete(messageIndex); }
+    for (const host of managedSurface?[]:documentRef.querySelectorAll(HOST_SELECTOR)) {
       const index = resolveInlineMessageIndex(host);
       if (!validIndex(index) || cards.get(index)?.host !== host) remove(host);
     }
-    const renderableCount = chat.reduce((count, message) => count + (visibleRole(classifyInlineMessage(message)) ? 1 : 0), 0);
-    if (renderableCount > 0 && chosen.size === 0) complete = false;
-    for (const messageIndex of expectedIndices) if (visibleRole(classifyInlineMessage(chat[messageIndex])) && !chosen.has(messageIndex)) complete = false;
+    if (!managedSurface){
+      if (!chosen.size&&chat.some(message=>visibleRole(classifyInlineMessage(message)))) complete=false;
+      for (const messageIndex of expectedIndices) if (visibleRole(classifyInlineMessage(chat[messageIndex])) && !chosen.has(messageIndex)) complete = false;
+    }
     if (complete) expectedIndices.clear();
     return complete;
   };
@@ -489,6 +570,7 @@ export function createInlineRenderer({
     if (!active || destroyed || mine !== attempt) return;
     observer?.disconnect?.(); observer = null;
     if (refresh()) return;
+    if (managedSurface) return;
     if (retryIndex >= RETRY_DELAYS.length) return;
     const Observer = windowRef?.MutationObserver ?? globalThis.MutationObserver;
     const root = documentRef?.querySelector?.('#chat') ?? documentRef?.body;
@@ -524,8 +606,14 @@ export function createInlineRenderer({
     const source = snapshot?.eventSource, types = snapshot?.eventTypes ?? {};
     if (!source?.on) return;
     for (const name of ['CHAT_CHANGED', 'CHAT_RENAMED', 'MESSAGE_RECEIVED', 'MESSAGE_UPDATED', 'USER_MESSAGE_RENDERED', 'CHARACTER_MESSAGE_RENDERED', 'MESSAGE_EDITED', 'MESSAGE_DELETED', 'MESSAGE_SWIPED', 'MESSAGE_SWIPE_DELETED', 'MORE_MESSAGES_LOADED', 'GENERATION_ENDED']) {
+      if (managedSurface && ['USER_MESSAGE_RENDERED', 'CHARACTER_MESSAGE_RENDERED', 'MORE_MESSAGES_LOADED'].includes(name)) continue;
       const event = types[name]; if (!event) continue;
-      const handler = (...args) => { if (name === 'CHAT_CHANGED' || name === 'CHAT_RENAMED') resetSession(); schedule(...args); };
+      const handler = (...args) => { if (name === 'CHAT_CHANGED' || name === 'CHAT_RENAMED') resetSession();
+        else if (['MESSAGE_UPDATED','MESSAGE_EDITED','MESSAGE_DELETED','MESSAGE_SWIPED','MESSAGE_SWIPE_DELETED'].includes(name)) {
+          const messageIndex = name === 'MESSAGE_UPDATED' ? digits(args[0]?.messageIndex ?? args[0]?.messageId ?? args[0]) : null;
+          if (showEcho) echo.invalidate(messageIndex);
+        }
+        schedule(...args); };
       source.on(event, handler); eventBindings.push({ source, event, handler });
     }
   };
@@ -535,11 +623,14 @@ export function createInlineRenderer({
     active = true; bindEvents();
     unsubscribeMemory = memoryRuntime.subscribe?.(() => schedule()) ?? null;
     unsubscribeRecall = recallRuntime.subscribe?.(() => schedule()) ?? null;
+    unsubscribeEcho = echoStore?.subscribe(chatId=>{
+      if(showEcho&&(!chatId||memoryRuntime.getStorySourceSnapshot?.()?.reachable.root.chatId===chatId)){echo.invalidate();schedule();}
+    })??null;
     schedule(); return { status: 'ready' };
   }
   function stop() {
     active = false; resetSession();
-    unsubscribeMemory?.(); unsubscribeMemory = null; unsubscribeRecall?.(); unsubscribeRecall = null;
+    unsubscribeMemory?.(); unsubscribeMemory = null; unsubscribeRecall?.(); unsubscribeRecall = null; unsubscribeEcho?.(); unsubscribeEcho = null;
     for (const { source, event, handler } of eventBindings.splice(0)) {
       if (typeof source.removeListener === 'function') source.removeListener(event, handler);
       else source.off?.(event, handler);
@@ -547,10 +638,11 @@ export function createInlineRenderer({
     return { status: 'stopped' };
   }
   function setEnabled(value) { return value === true ? start() : stop(); }
-  function setVisibility({ recall = true, memory = true } = {}) {
+  function setVisibility({ recall = true, memory = true, echo: echoEnabled = false } = {}) {
     const nextRecall = recall !== false, nextMemory = memory !== false;
-    if (nextRecall === showRecall && nextMemory === showMemory) return;
-    showRecall = nextRecall; showMemory = nextMemory;
+    if (nextRecall === showRecall && nextMemory === showMemory && showEcho === (echoEnabled===true)) return;
+    showRecall = nextRecall; showMemory = nextMemory; showEcho = echoEnabled===true;
+    if (!showEcho) echo.clear();
     // Visibility only changes mounted cards; extraction and recall subscriptions keep running.
     for (const [index, view] of cards) if (!visibleRole(view.kind)) { remove(view.host); cards.delete(index); }
     schedule();
@@ -562,6 +654,7 @@ export function createInlineRenderer({
     uiScale = Number.isFinite(Number(value?.scale)) ? Number(value.scale) : Number.isFinite(Number(value?.fixedScale)) ? Number(value.fixedScale) * 0.85 : 1;
     palette = Object.freeze({
       knot: paletteColor(value?.palette?.knot, '#a8322f'),
+      ink: paletteColor(value?.palette?.ink, 'currentColor'),
       soft: paletteColor(value?.palette?.soft, 'currentColor'),
       panel: paletteColor(value?.palette?.panel, 'transparent'),
       success: paletteColor(value?.palette?.success, '#3d6f55'),
@@ -569,9 +662,10 @@ export function createInlineRenderer({
       line: paletteColor(value?.palette?.line, 'color-mix(in srgb,currentColor 18%,transparent)'),
     });
     for (const view of cards.values()) applyPalette(view.host);
+    echo.setPalette(palette);
     return palette;
   }
-  function destroy() { stop(); destroyed = true; clearRetry(); removeAll(); expanded.clear(); groupExpanded.clear(); }
+  function destroy() { stop(); echo.destroy(); destroyed = true; clearRetry(); removeAll(); expanded.clear(); groupExpanded.clear(); unregisterChatSurface(); }
 
-  return Object.freeze({ start, stop, setEnabled, setAppearance, setVisibility, destroy, schedule, refresh, getDebugState: () => Object.freeze({ active, destroyed, session, cards: cards.size, observing: Boolean(observer), retrying: timer !== null, eventBindings: eventBindings.length }) });
+  return Object.freeze({ start, stop, setEnabled, setAppearance, setVisibility, registerChatSurface, destroy, schedule, refresh, getDebugState: () => Object.freeze({ active, destroyed, session, cards: cards.size, observing: Boolean(observer), retrying: timer !== null, eventBindings: eventBindings.length }) });
 }

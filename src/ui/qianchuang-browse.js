@@ -13,27 +13,28 @@ export function projectQianchuangBrowse(snapshot, requestedScope) {
     scopeId = hinted && areaContainer(root) ? root.entityId : null;
     while (scopeId) {
       const children = byId.get(scopeId).childEntityIds ?? [];
-      if (children.length !== 1 || !area(byId.get(children[0]))) break;
+      if (children.length !== 1 || !area(byId.get(children[0])) || !byId.get(children[0]).childEntityIds?.length) break;
       scopeId = children[0];
     }
   }
   const scope = byId.get(scopeId), ids = scope ? scope.childEntityIds ?? [] : roots;
-  const groups = [];
+  const groups = [], entries = new Set(snapshot.mapEntryIds ?? []);
+  const nestedEntries = id => entries.size ? (byId.get(id)?.childEntityIds ?? []).flatMap(child => entries.has(child) ? [child] : nestedEntries(child)) : [];
   const sitesBelow = id => {
-    const node = byId.get(id); if (!mappable(node)) return [];
-    if (!areaContainer(node)) return [id];
+    const node = byId.get(id); if (!mappable(node)) return nestedEntries(id);
+    if (!areaContainer(node)) return [id, ...nestedEntries(id)];
     return (node.childEntityIds ?? []).flatMap(sitesBelow);
   };
   if (!hinted) {
     groups.push({ entityId: null, siteIds: ids.filter(id => mappable(byId.get(id))) });
   } else if (scope?.mapRole === 'site') {
-    groups.push({ entityId: null, siteIds: [scopeId] });
+    groups.push({ entityId: null, siteIds: [scopeId, ...nestedEntries(scopeId)] });
   } else {
     const direct = [];
     for (const id of ids) {
-      const node = byId.get(id); if (!mappable(node)) continue;
+      const node = byId.get(id); if (!mappable(node)) { direct.push(...nestedEntries(id)); continue; }
       if (areaContainer(node)) groups.push({ entityId: id, siteIds: sitesBelow(id) });
-      else direct.push(id); // Untyped legacy places keep their map presence in mixed trees.
+      else direct.push(...sitesBelow(id)); // Untyped legacy places keep their map presence in mixed trees.
 
     }
     // An area with child regions is the map scope, not an extra child region.

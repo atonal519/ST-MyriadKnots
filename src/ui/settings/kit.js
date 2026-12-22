@@ -1,5 +1,16 @@
 import { createSettingsDrawer } from '../settings-drawer.js';
 
+export function sameConnectionAddress(left, right) {
+  const endpoint = value => String(value ?? '').trim().replace(/\/+$/u, '');
+  return endpoint(left) === endpoint(right);
+}
+
+export function connectionKey(saved, url, input) {
+  if (input.trim()) return input.trim();
+  if (!sameConnectionAddress(saved.url, url)) throw new Error('更换 API 地址后，请填写对应的 API Key。');
+  return saved.key || '';
+}
+
 export function createSettingsKit(documentRef = globalThis.document) {
   const element = (tag, className = '', text = '') => {
     const node = documentRef.createElement(tag);

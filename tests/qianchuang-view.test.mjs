@@ -5,6 +5,8 @@ import {CITY_MAPS} from '../src/ui/qianchuang-city-maps.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as module from '../src/ui/qianchuang-view.js';
+import { createPlacePicker, createPlacePickerIndex } from '../src/ui/qianchuang-place-picker.js';
+import { manualPlaceMergeSelection } from '../src/v3/place-manual-merge.js';
 class Node {
  constructor(tag='div'){this.tag=tag;this.children=[];this.listeners={};this.attributes={};this.style={setProperty(k,v){this[k]=v;}};this.dataset={};this.className='';this.hidden=false;this.classList={add(){},remove(){}};}
  append(...nodes){for(const n of nodes){this.children.push(n);n.parentNode=this;}} replaceChildren(...nodes){this.children=[];this.append(...nodes);}
@@ -27,39 +29,54 @@ const chat='11111111-1111-4111-8111-111111111111',other='22222222-2222-4222-8222
 const place=(id,name,children=[],parent=null)=>({entityId:id,displayName:name,childEntityIds:children,parentEntityId:parent,mapRootEntityId:parent||children.length?'root':null,features:[{text:`${name}的已有设施`}],relations:[]});
 const initial={status:'ready',chatId:chat,projectionRevision:1,places:[place('root','青石馆',['room']),place('room','书房',[],'root'),place('orphan','通道')],mapRootIds:['root'],unassignedPlaceIds:['orphan'],userPosition:{status:'unknown'}};
 
-test('上级没有地图页时保留目录和隐藏国家路径，孤立地点单独计数，搜索定位不混页',async()=>{
+test('地图父树按祖先搜索和定位，只有独立孤岛留地图外',async()=>{
  const data={...initial,places:[
   {...place('city','皇城',['home']),mapLevel:'city'}, {...place('home','住处',[],'city'),mapRole:'site'},
-  place('world','世界',['land']),place('land','大陆',['zone'],'world'), place('zone','冰原',['forge'],'land'),
+  place('world','世界',['land']),place('land','大陆',['zone'],'world'),place('zone','冰原',['forge'],'land'),
   {...place('forge','炉城',[],'zone'),mapLevel:'city'}, {...place('realm','北国',['tower']),mapLevel:'country'},
-  place('tower','塔',[],'realm'), place('loose','孤岛')
+  place('tower','塔',[],'realm'),place('loose','孤岛')
  ],mapRootIds:['city','world','realm'],unassignedPlaceIds:['loose'],userPosition:{status:'lastSeen',placeEntityId:'forge'}};
- const h=harness({snapshot:data}); await h.view.activate();
- const drawer=h.find('qqj-window-unassigned')[0],linked=h.find('qqj-window-linked')[0];
- assert.equal(drawer.children[0].textContent,'未归属地点（1）');
- assert.deepEqual(flat(drawer).filter(n=>n.tag==='details'&&n!==drawer).map(n=>n.attributes['data-place-id']),['loose']);
- assert.deepEqual(flat(linked).filter(n=>n.tag==='details').map(n=>n.attributes['data-place-id']),['world','land','zone','forge','tower']);
- assert.ok(flat(linked).some(n=>n.textContent==='北国 / 塔'));
- assert.deepEqual(h.find('qqj-window-marker').map(n=>n.attributes['data-place-id']),['home']);
- h.find('qqj-window-position')[0].fire('click');
- assert.equal(drawer.open,false);
- assert.ok(flat(linked).filter(n=>n.tag==='details'&&n.attributes['data-place-id']!=='tower').every(n=>n.open));
- const search=h.find('qqj-history-search-input')[0]; search.value='孤岛'; search.fire('input');
- assert.equal(linked.hidden,true); assert.equal(drawer.open,true);
- search.value='大陆 炉城'; search.fire('input');
- assert.equal(linked.hidden,false); assert.equal(drawer.open,false);
- assert.equal(h.find('qqj-window-entry').filter(n=>n.attributes['data-place-id']==='forge').length,1);
- assert.equal(h.writes.length,0);
+ const h=harness({snapshot:data});await h.view.activate();
+ const drawer=h.find('qqj-window-unassigned')[0],entry=id=>flat(drawer).find(n=>n.tag==='details'&&n.attributes['data-place-id']===id);
+ assert.equal(drawer.children[0].textContent,'地图外地点（1）');
+ assert.ok(entry('loose'));assert.equal(entry('world'),undefined);
+ const pins=()=>h.find('qqj-window-marker').map(n=>n.attributes['data-place-id']);
+ const page=h.find('qqj-window-page')[0];assert.equal(page.attributes['data-city-sheet'],'world');
+ h.find('qqj-window-position')[0].fire('click');assert.equal(drawer.open,false);
+ assert.ok(h.find('qqj-window-entry').find(node=>node.attributes['data-place-id']==='forge')?.open);
+ const search=h.find('qqj-history-search-input')[0];search.value='孤岛';search.fire('input');assert.equal(entry('loose').hidden,false);
+ search.value='大陆 炉城';search.fire('input');assert.equal(entry('loose').hidden,true);
+ assert.ok(h.find('qqj-window-entry').some(node=>node.attributes['data-place-id']==='forge'&&!node.hidden));
+ h.view.locate('realm');assert.equal(page.attributes['data-city-sheet'],'realm');assert.deepEqual(pins(),['tower']);assert.equal(h.writes.length,0);
 });
 
-test('实际地图共享已知地点树，搜索定位和手动挂父不造页或混点',async()=>{
- let editor;const saved=[],context={chatId:chat},data={...initial,places:[{...place('a','独立甲',['as']),mapLevel:'scope',mapRole:'area',mapAssetId:'sci-fi-linear'},{...place('as','甲场地',[],'a'),mapRole:'site'},{...place('b','独立乙',['bs']),mapLevel:'scope',mapRole:'area',mapAssetId:'terrain-coast'},{...place('bs','乙场地',[],'b'),mapRole:'site'},{...place('unknown','未定上级',['child']),mapRole:'area'},{...place('child','旧房间',[],'unknown'),mapRole:'site',features:[{text:'遗留线索'}]}],mapRootIds:['a','b','unknown'],unassignedPlaceIds:['unknown'],userPosition:{status:'lastSeen',placeEntityId:'child',isCurrent:false}},h=harness({snapshot:data,dialog:{custom(value){editor=value;return new Promise(()=>{});}},editingRuntime:{getPlaceEditContext:()=>context,savePlace:async(id,fields,scope)=>saved.push({id,fields,scope})}});
- await h.view.activate();const page=h.find('qqj-window-page')[0],geometry=h.find('qqj-window-geometry')[0],pins=()=>h.find('qqj-window-marker').map(n=>n.attributes['data-place-id']);assert.deepEqual(h.find('qqj-window-city-tab').map(n=>n.attributes['data-city-sheet-target']),['a','b']);assert.deepEqual(pins(),['as']);assert.equal(h.find('qqj-window-unassigned')[0].open,false);
- h.find('qqj-window-position')[0].fire('click');assert.equal(page.attributes['data-city-sheet'],'a');assert.equal(h.find('qqj-window-geometry')[0],geometry);assert.equal(h.find('qqj-window-unassigned')[0].hidden,true);assert.ok(flat(h.find('qqj-window-linked')[0]).find(n=>n.attributes['data-place-id']==='child').open);assert.deepEqual(pins(),['as']);
- const search=h.find('qqj-history-search-input')[0];search.value='遗留线索';search.fire('input');assert.equal(h.find('qqj-window-linked')[0].hidden,false);assert.equal(h.find('qqj-window-geometry')[0],geometry);
- h.find('qqj-window-city-tab').find(n=>n.attributes['data-city-sheet-target']==='b').fire('click');assert.deepEqual(pins(),['bs']);assert.ok(flat(h.find('qqj-window-linked')[0]).some(n=>n.attributes['data-place-id']==='child'));
- h.find('qqj-window-edit').find(n=>n.attributes['data-edit-place']==='child').fire('click');const parent=flat(editor.content).find(n=>n.attributes['data-place-field']==='parentEntityId'),options=flat(parent).filter(n=>n.className.split(' ').includes('qqj-inline-select-option'));assert.ok(options.some(n=>n.attributes['data-value']==='a'));assert.ok(options.some(n=>n.attributes['data-value']==='b'));options.find(n=>n.attributes['data-value']==='a').fire('click');await editor.submit();assert.deepEqual(saved,[{id:'child',fields:{parentEntityId:'a'},scope:context}]);assert.equal(h.writes.length,0);
- h.emit({projectionRevision:2,places:data.places.map(n=>n.entityId==='child'?{...n,parentEntityId:'a'}:n.entityId==='a'?{...n,childEntityIds:['as','child']}:n.entityId==='unknown'?{...n,childEntityIds:[]}:n)});assert.equal(h.find('qqj-window-entry').some(n=>n.attributes['data-place-id']==='child'),false);assert.deepEqual(pins(),['bs']);assert.deepEqual(h.find('qqj-window-city-tab').map(n=>n.attributes['data-city-sheet-target']),['a','b']);
+test('普通树和城市共存，跨页搜索定位高亮场地，移动沿原编辑流程',async()=>{
+ let editor;const saved=[],context={chatId:chat};
+ const data={...initial,places:[
+  {...place('a','独立甲',['as']),mapLevel:'scope',mapRole:'area',mapAssetId:'sci-fi-linear'},{...place('as','甲场地',[],'a'),mapRole:'site'},
+  {...place('b','独立乙',['bs']),mapLevel:'scope',mapRole:'area',mapAssetId:'terrain-coast'},{...place('bs','乙场地',[],'b'),mapRole:'site'},
+  place('village','A村',['store']),place('store','商店',['child'],'village'),{...place('child','旧房间',[],'store'),features:[{text:'遗留线索'}]},
+  {...place('hotel','酒店',['hotel-room']),mapRole:'site'},{...place('hotel-room','旧房间',[],'hotel'),mapRole:'interior'},
+  {...place('cafe','咖啡公社'),mapRootEntityId:'cafe',mapRole:'site'},
+ ],mapRootIds:['a','b','village','hotel','cafe'],unassignedPlaceIds:[],userPosition:{status:'unknown'}};
+ const h=harness({snapshot:data,dialog:{custom(value){editor=value;return new Promise(()=>{});}},editingRuntime:{getPlaceEditContext:()=>context,savePlace:async(id,fields,scope)=>saved.push({id,fields,scope})}});
+ await h.view.activate();
+ const page=h.find('qqj-window-page')[0],tabs=()=>h.find('qqj-window-city-tab'),select=id=>tabs().find(n=>n.attributes['data-city-sheet-target']===id).fire('click'),pins=()=>h.find('qqj-window-marker'),pinIds=()=>pins().map(n=>n.attributes['data-place-id']);
+ assert.deepEqual(tabs().map(n=>n.attributes['data-city-sheet-target']),['a','b','village','local-sites']);
+ assert.deepEqual(pinIds(),['as']);
+ const search=h.find('qqj-history-search-input')[0];search.value='旧房间';search.fire('input');
+ const result=(id)=>flat(page).find(n=>n.attributes['data-place-link']===id);
+ assert.equal(result('child').textContent,'A村 / 商店 / 旧房间');assert.equal(result('hotel-room').textContent,'酒店 / 旧房间');
+ result('child').fire('click');assert.equal(page.attributes['data-city-sheet'],'village');assert.deepEqual(pinIds(),['store']);
+ assert.equal(pins()[0].attributes['aria-pressed'],'true');
+ assert.equal(h.find('qqj-window-entry').find(n=>n.attributes['data-place-id']==='child').open,true);
+ select('local-sites');assert.deepEqual(pinIds(),['hotel','cafe']);h.view.locate('hotel-room');
+ assert.equal(pins()[0].attributes['aria-pressed'],'true');
+ h.find('qqj-window-edit').find(n=>n.attributes['data-edit-place']==='hotel-room').fire('click');
+ const parent=flat(editor.content).find(n=>n.attributes['data-place-field']==='parentEntityId'),options=flat(parent).filter(n=>n.className.split(' ').includes('qqj-place-picker-option'));
+ options.find(n=>n.attributes['data-value']==='a').fire('click');await editor.submit();
+ assert.deepEqual(saved,[{id:'hotel-room',fields:{parentEntityId:'a'},scope:context}]);assert.equal(h.writes.length,0);
+ select('b');assert.deepEqual(pinIds(),['bs']);assert.equal(h.find('qqj-window-entry').some(n=>n.attributes['data-place-id']==='child'),false);
 });
 
 test('183没有有效地图只保目录且不读底图，失效页回实际默认而不造other',async()=>{
@@ -69,9 +86,9 @@ test('183没有有效地图只保目录且不读底图，失效页回实际默�
 
 test('180独立页默认下钻唯一地区链，逐页换素材与点位同切，叶说明无伪pin且迟到图不串页',async()=>{
  let resolveA,resolveB;const a=new Promise(resolve=>resolveA=resolve),b=new Promise(resolve=>resolveB=resolve);
- const data={...initial,places:[{...place('a','独立环境甲',['common']),mapLevel:'scope',mapRole:'area',mapAssetId:'sci-fi-linear'},{...place('common','共同区域',['d1','d2'],'a'),mapRole:'area'},{...place('d1','一区',['s1'],'common'),mapRole:'area'},{...place('d2','二区',['s2'],'common'),mapRole:'area'},{...place('s1','甲站',[],'d1'),mapRole:'site'},{...place('s2','乙站',[],'d2'),mapRole:'site'},{...place('b','独立环境乙'),mapLevel:'scope',mapAssetId:'modern-inland',features:[{text:'已有海岸说明。'}]}],mapRootIds:['a'],unassignedPlaceIds:['b'],userPosition:{status:'unknown',placeEntityId:'s1'}},h=harness({snapshot:data,loadGenericMap:id=>id==='sci-fi-linear'?a:b});await h.view.activate();
+ const data={...initial,places:[{...place('a','独立环境甲',['common']),mapLevel:'scope',mapRole:'area',mapAssetId:'sci-fi-linear'},{...place('common','共同区域',['d1','d2'],'a'),mapRole:'area'},{...place('d1','一区',['s1'],'common'),mapRole:'area'},{...place('d2','二区',['s2'],'common'),mapRole:'area'},{...place('s1','甲站',[],'d1'),mapRole:'site'},{...place('s2','乙站',[],'d2'),mapRole:'site'},{...place('b','独立环境乙',['bs']),mapLevel:'scope',mapAssetId:'modern-inland',features:[{text:'已有海岸说明。'}]}, {...place('bs','海岸场地',[],'b'),mapRole:'site'}],mapRootIds:['a'],unassignedPlaceIds:['b'],userPosition:{status:'unknown',placeEntityId:'s1'}},h=harness({snapshot:data,loadGenericMap:id=>id==='sci-fi-linear'?a:b});await h.view.activate();
  assert.equal(h.find('qqj-window-map')[0].attributes['data-basemap'],'sci-fi-linear');assert.deepEqual(h.find('qqj-window-area-open').map(node=>node.attributes['data-scope-id']),['d1','d2']);assert.deepEqual(h.find('qqj-window-marker').map(node=>node.attributes['data-place-id']),['s1','s2']);
- flat(h.find('qqj-window-city-switcher')[0]).find(node=>node.attributes['data-city-sheet-target']==='b').fire('click');assert.equal(h.find('qqj-window-map')[0].attributes['data-basemap'],'modern-inland');assert.equal(h.find('qqj-window-marker').length,0);assert.ok(h.find('qqj-window-copy').some(node=>node.textContent==='已有海岸说明。'));
+ flat(h.find('qqj-window-city-switcher')[0]).find(node=>node.attributes['data-city-sheet-target']==='b').fire('click');assert.equal(h.find('qqj-window-map')[0].attributes['data-basemap'],'modern-inland');assert.deepEqual(h.find('qqj-window-marker').map(n=>n.attributes['data-place-id']),['bs']);
  resolveB('<svg data-preview="B"></svg>');await Promise.resolve();resolveA('<svg data-preview="A"></svg>');await Promise.resolve();await Promise.resolve();assert.match(h.find('qqj-window-geometry')[0].innerHTML,/data-preview="B"/);assert.equal(h.writes.length,0);
 });
 
@@ -121,7 +138,7 @@ test('切页快照同revision只画一次地点树，重挂复用已解析底图
  assert.equal(h.find('qqj-window-geometry')[0],geometry);
 });
 test('196地图胶囊同聊天点击刷新重开保持横滚，切聊归零且不写设置',async()=>{
- const places=Array.from({length:8},(_,i)=>({...place(`scope-${i}`,`独立范围${i}`),mapLevel:'scope',mapRole:'area'})),data={...initial,places,mapRootIds:places.map(p=>p.entityId),unassignedPlaceIds:[]},h=harness({snapshot:data});await h.view.activate();
+ const scopes=Array.from({length:8},(_,i)=>({...place(`scope-${i}`,`独立范围${i}`,[`site-${i}`]),mapLevel:'scope',mapRole:'area'})),places=[...scopes,...scopes.map((p,i)=>({...place(`site-${i}`,`场地${i}`,[],p.entityId),mapRole:'site'}))],data={...initial,places,mapRootIds:scopes.map(p=>p.entityId),unassignedPlaceIds:[]},h=harness({snapshot:data});await h.view.activate();
  const bar=()=>h.find('qqj-window-city-switcher')[0],page=()=>h.find('qqj-window-page')[0];bar().scrollLeft=156;bar().fire('scroll');h.find('qqj-window-city-tab').at(-1).fire('click');
  assert.equal(page().attributes['data-city-sheet'],'scope-7');assert.equal(h.find('qqj-window-city-tab').at(-1).attributes['aria-pressed'],'true');assert.equal(Number(bar().scrollLeft)||0,156);
  h.emit({projectionRevision:2});assert.equal(Number(bar().scrollLeft)||0,156);assert.equal(page().attributes['data-city-sheet'],'scope-7');
@@ -252,10 +269,18 @@ test('地点复用三点菜单提供编辑与独立确认删除，取消不写�
 test('所属地点在原编辑弹窗中搜索完整路径，排除自己子孙，选值只保存parentEntityId',async()=>{
  const data={...initial,places:[place('root','青石馆',['l1']),place('l1','一楼',['room'],'root'),place('room','书房',['corner'],'l1'),place('corner','内间',[],'room'),place('studio','工作室',['studio-l1']),place('studio-l1','一楼',[],'studio')],mapRootIds:['root','studio'],unassignedPlaceIds:[]};
  let editor,writes=[];const scope={chatId:chat,expectedRevision:0};const h=harness({snapshot:data,dialog:{custom(value){editor=value;return new Promise(()=>{});}},editingRuntime:{getPlaceEditContext:()=>scope,savePlace:async(id,fields,context)=>{writes.push({id,fields,context});}}});await h.view.activate();h.find('qqj-window-marker')[0].fire('click');h.find('qqj-window-edit').find(node=>node.attributes['data-edit-place']==='room').fire('click');
- const parent=flat(editor.content).find(node=>node.attributes['data-place-field']==='parentEntityId'),nodes=flat(parent),search=nodes.find(node=>node.className==='settings-input qqj-inline-select-search-input'),options=nodes.filter(node=>node.className.split(' ').includes('qqj-inline-select-option'));
- assert.equal(flat(editor.content).some(node=>node.tag==='select'),false);assert.equal(nodes.some(node=>node.className==='qqj-inline-select-chevron'),false);assert.equal(parent.value,'l1');assert.equal(options.find(node=>node.attributes['data-value']==='l1').textContent,'青石馆 / 一楼');assert.equal(options.some(node=>['room','corner'].includes(node.attributes['data-value'])),false);
- nodes.find(node=>node.className==='settings-input qqj-inline-select-trigger').fire('click');search.value='工作室 一楼';search.fire('input');assert.deepEqual(options.filter(node=>!node.hidden).map(node=>node.textContent),['工作室 / 一楼']);assert.equal(writes.length,0);
- options.find(node=>node.attributes['data-value']==='studio-l1').fire('click');assert.equal(parent.value,'studio-l1');assert.equal(writes.length,0);await editor.submit();assert.deepEqual(writes,[{id:'room',fields:{parentEntityId:'studio-l1'},context:scope}]);
+ const parent=flat(editor.content).find(node=>node.attributes['data-place-field']==='parentEntityId');
+ const find=cls=>flat(parent).find(node=>node.className.split(' ').includes(cls));
+ const options=()=>flat(parent).filter(node=>node.className.split(' ').includes('qqj-place-picker-option'));
+ const search=flat(parent).find(node=>node.type==='search');
+ assert.equal(flat(editor.content).some(node=>node.tag==='select'),false);
+ assert.match(find('qqj-place-picker-trigger').textContent,/一楼.*青石馆/u);
+ find('qqj-place-picker-trigger').fire('click');
+ search.value='工作室 一楼';search.fire('input');
+ assert.deepEqual(options().map(node=>node.attributes['data-value']),['studio-l1']);
+ assert.equal(writes.length,0);
+ options()[0].fire('click');assert.match(find('qqj-place-picker-trigger').textContent,/一楼.*工作室/u);
+ assert.equal(writes.length,0);await editor.submit();assert.deepEqual(writes,[{id:'room',fields:{parentEntityId:'studio-l1'},context:scope}]);
 });
 
 test('千窗空白取消高亮并收详情，保当前建筑和DOM；文字控件点击与通知不误清',async()=>{
@@ -281,7 +306,7 @@ test('全图底图及地名点位稳定，点地区只筛下方树，跨区与�
 
 test('partial仅有室内提示时不画室内pin，无场地父仍可从文字树编辑与查看下级',async()=>{
  let editor;const data={...initial,places:[{...place('floor','二楼',['room']),mapRole:'interior'},{...place('room','客房',[],'floor'),mapRole:'interior'}],mapRootIds:['floor'],unassignedPlaceIds:[]};const h=harness({snapshot:data,dialog:{custom(options){editor=options;return new Promise(()=>{});}},editingRuntime:{getPlaceEditContext:()=>({chatId:chat}),savePlace:async()=>{}}});await h.view.activate();
- assert.equal(h.find('qqj-window-marker').length,0);assert.equal(h.find('qqj-window-top-level')[0].attributes['data-place-id'],'floor');h.find('qqj-window-edit').find(node=>node.attributes['data-edit-place']==='floor').fire('click');assert.ok(editor);h.find('qqj-window-top-level')[0].children[0].fire('click');h.find('qqj-window-top-level')[0].open=true;assert.ok(h.find('qqj-window-entry').some(node=>node.attributes['data-place-id']==='room'));assert.equal(h.writes.length,0);
+ assert.equal(h.find('qqj-window-marker').length,0);assert.equal(h.find('qqj-window-map-group')[0].hidden,true);h.view.locate('floor');assert.equal(h.find('qqj-window-unassigned')[0].open,true);h.find('qqj-window-edit').find(node=>node.attributes['data-edit-place']==='floor').fire('click');assert.ok(editor);assert.ok(h.find('qqj-window-entry').some(node=>node.attributes['data-place-id']==='room'));assert.equal(h.writes.length,0);
 });
 
 test('完整折叠树初始只露区域标题，区域建筑房间逐层开；主搜索保祖先，地图定位与blank回全部',async()=>{
@@ -299,21 +324,182 @@ test('编辑内添加子地点与字段共用草稿和保存，搜索保勾选�
  const menu=h.find('qqj-window-operation-menu').find(n=>n.attributes['data-place-menu']==='root');assert.deepEqual(flat(menu).filter(n=>n.tag==='button').map(n=>n.textContent),['编辑','设为顶层地点','删除']);
  h.find('qqj-window-edit').find(n=>n.attributes['data-edit-place']==='root').fire('click');const form=editor.content,nodes=flat(form),add=nodes.find(n=>n.attributes['data-place-add-children']==='root');assert.ok(add);const picker=nodes.find(n=>n.className.split(' ').includes('qqj-window-child-picker'));assert.equal(picker.tag,'div');assert.equal(picker.hidden,true);
  const description=nodes.find(n=>n.attributes['data-place-field']==='description');description.value='人工新描述';description.fire('input');add.fire('click');assert.equal(picker.hidden,false);assert.equal(dialogs,1);assert.equal(editor.content,form);assert.equal(description.value,'人工新描述');
- const checks=flat(picker).filter(n=>n.type==='checkbox'),search=flat(picker).find(n=>n.type==='search');assert.deepEqual(checks.map(n=>n.attributes['data-child-place']),['other','other-room','loose']);assert.ok(flat(picker).some(n=>n.textContent==='别馆 / 书房'));
- checks[0].checked=true;checks[0].fire('change');search.value='别馆 书房';search.fire('input');assert.equal(checks[0].parentNode.hidden,true);checks[1].checked=true;checks[1].fire('change');let blocked=0;search.fire('keydown',{key:'Enter',preventDefault(){blocked++;},stopPropagation(){blocked++;}});assert.equal(blocked,2);assert.equal(saved.length,0);search.fire('keydown',{key:'Enter',isComposing:true,preventDefault(){blocked++;}});assert.equal(blocked,2);
- flat(picker).find(n=>n.className.includes('qqj-inline-select-search-clear')).fire('click');assert.equal(checks[0].checked,true);assert.equal(checks[1].checked,true);assert.ok(checks.every(n=>!n.parentNode.hidden));add.fire('click');add.fire('click');assert.equal(checks[0].checked,true);assert.equal(saved.length,0,'字段和勾选在保存前都不写');
- await assert.rejects(editor.submit(),/合并模拟失败/);assert.equal(checks[0].checked,true);assert.equal(description.value,'人工新描述');failed=false;await editor.submit();assert.deepEqual(saved.at(-1),{id:'root',fields:{description:'人工新描述'},context:scope,options:{childIds:['other','other-room']}});
+ const checks=()=>flat(picker).filter(n=>n.type==='checkbox'),search=flat(picker).find(n=>n.type==='search');
+ assert.deepEqual(checks().map(n=>n.attributes['data-child-place']),['other','loose']);
+ checks()[0].checked=true;checks()[0].fire('change');search.value='别馆 书房';search.fire('input');
+ assert.deepEqual(checks().map(n=>n.attributes['data-child-place']),['other-room']);
+ checks()[0].checked=true;checks()[0].fire('change');let blocked=0;
+ search.fire('keydown',{key:'Enter',preventDefault(){blocked++;},stopPropagation(){blocked++;}});assert.equal(blocked,2);
+ assert.equal(saved.length,0);search.fire('keydown',{key:'Enter',isComposing:true,preventDefault(){blocked++;}});assert.equal(blocked,2);
+ flat(picker).find(n=>n.className.includes('qqj-inline-select-search-clear')).fire('click');assert.equal(checks()[0].checked,true);
+ flat(picker).find(n=>n.attributes['aria-label']==='浏览别馆的下级').fire('click');assert.equal(checks()[0].checked,true);
+ add.fire('click');add.fire('click');assert.equal(checks()[0].checked,true);assert.equal(saved.length,0);
+ await assert.rejects(editor.submit(),/合并模拟失败/);assert.equal(checks()[0].checked,true);assert.equal(description.value,'人工新描述');
+ failed=false;await editor.submit();assert.deepEqual(saved.at(-1),{id:'root',fields:{description:'人工新描述'},context:scope,options:{childIds:['other','other-room']}});
  const count=saved.length;h.find('qqj-window-edit').find(n=>n.attributes['data-edit-place']==='root').fire('click');await editor.submit();assert.equal(saved.length,count,'无修改不保存');
  const top=h.find('qqj-window-set-top-level').find(n=>n.attributes['data-place-top-level']==='loose');await top.fire('click');assert.deepEqual(saved.at(-1),{id:'loose',fields:{parentEntityId:null},context:scope,options:undefined});
 });
 
-test('父地点单选与添加子地点多选按真实树前序，同branch相邻且未归属置后',async()=>{
- const data={...initial,places:[place('corner','内间',[],'room'),place('other-room','二层',[],'other'),place('loose','散点'),place('room','一层',['corner'],'root'),place('other','别馆',['other-room']),place('root','青石馆',['room'])],mapRootIds:['root','other'],unassignedPlaceIds:['loose']};let editor;const h=harness({snapshot:data,dialog:{custom(value){editor=value;return new Promise(()=>{});}},editingRuntime:{getPlaceEditContext:()=>({chatId:chat}),savePlace:async()=>{},attachPlaceChildren:async()=>{}}});await h.view.activate();h.find('qqj-window-edit').find(n=>n.attributes['data-edit-place']==='room').fire('click');assert.deepEqual(flat(flat(editor.content).find(n=>n.attributes['data-place-field']==='parentEntityId')).filter(n=>n.className.split(' ').includes('qqj-inline-select-option')).map(n=>n.attributes['data-value']),['','root','other','other-room','loose']);h.find('qqj-window-edit').find(n=>n.attributes['data-edit-place']==='root').fire('click');flat(editor.content).find(n=>n.attributes['data-place-add-children']==='root').fire('click');assert.deepEqual(flat(editor.content).filter(n=>n.type==='checkbox').map(n=>n.attributes['data-child-place']),['corner','other','other-room','loose']);
+test('父地点逐层浏览，添加子地点可经过不可选的原父级查看更深地点',async()=>{
+ const data={...initial,places:[place('corner','内间',[],'room'),place('other-room','二层',[],'other'),place('loose','散点'),
+   place('room','一层',['corner'],'root'),place('other','别馆',['other-room']),place('root','青石馆',['room'])],
+   mapRootIds:['root','other'],unassignedPlaceIds:['loose']};
+ let editor;
+ const h=harness({snapshot:data,dialog:{custom(value){editor=value;return new Promise(()=>{});}},
+   editingRuntime:{getPlaceEditContext:()=>({chatId:chat}),savePlace:async()=>{}}});
+ await h.view.activate();
+ const edit=id=>h.find('qqj-window-edit').find(n=>n.attributes['data-edit-place']===id).fire('click');
+ edit('room');
+ let picker=flat(editor.content).find(n=>n.attributes['data-place-field']==='parentEntityId');
+ const options=()=>flat(picker).filter(n=>n.className.split(' ').includes('qqj-place-picker-option')).map(n=>n.attributes['data-value']);
+ assert.deepEqual(options(),['','root','other','loose']);
+ flat(picker).find(n=>n.attributes['aria-label']==='浏览别馆的下级').fire('click');
+ assert.deepEqual(options(),['other-room']);
+ edit('root');flat(editor.content).find(n=>n.attributes['data-place-add-children']==='root').fire('click');
+ picker=flat(editor.content).find(n=>n.className.includes('qqj-window-child-picker'));
+ flat(picker).find(n=>n.attributes['aria-label']==='浏览青石馆的下级').fire('click');
+ assert.equal(flat(picker).filter(n=>n.type==='checkbox').length,0);
+ flat(picker).find(n=>n.attributes['aria-label']==='浏览一层的下级').fire('click');
+ assert.deepEqual(flat(picker).filter(n=>n.type==='checkbox').map(n=>n.attributes['data-child-place']),['corner']);
 });
 
-test('城市sheet隐藏国家，默认位置城，手切/blank留城，跨城定位只开新链',async()=>{
- const data={...initial,places:[place('cn','中国',['sh','bj']),{...place('sh','上海',['sh-site'],'cn'),mapLevel:'city'},place('sh-site','上海馆',['sh-room'],'sh'),place('sh-room','上海内室',[],'sh-site'),{...place('bj','北京',['bj-site'],'cn'),mapLevel:'city'},place('bj-site','北京馆',['bj-room'],'bj'),place('bj-room','北京内室',[],'bj-site')],mapRootIds:['cn'],unassignedPlaceIds:[],userPosition:{status:'confirmed',isCurrent:true,placeEntityId:'sh-room'}};
- const h=harness({snapshot:data});await h.view.activate();const page=h.find('qqj-window-page')[0],switcher=()=>h.find('qqj-window-city-switcher')[0];assert.equal(page.attributes['data-city-sheet'],'sh');assert.equal(h.find('qqj-window-entry').some(n=>n.attributes['data-place-id']==='cn'),false);const select=id=>flat(switcher()).find(n=>n.attributes['data-city-sheet-target']===id).fire('click');select('bj');assert.equal(page.attributes['data-city-sheet'],'bj');h.emit({projectionRevision:2});assert.equal(page.attributes['data-city-sheet'],'bj');h.find('qqj-window-marker')[0].fire('click');page.fire('click',{target:h.find('qqj-window-geometry')[0]});assert.equal(page.attributes['data-city-sheet'],'bj');assert.ok(h.find('qqj-window-entry').every(n=>!n.open));h.find('qqj-window-position')[0].fire('click');assert.equal(page.attributes['data-city-sheet'],'sh');assert.equal(h.find('qqj-window-entry').find(n=>n.attributes['data-place-id']==='sh-room').open,true);assert.equal(h.find('qqj-window-scope-link').some(n=>n.textContent==='中国'),false);
+test('地点菜单移动和合并在一个窗口中先选再看影响，重选清除旧目标', async () => {
+  const data = { ...initial, places: [
+    place('root', '雾湾区', ['source', 'target']), place('source', '樊音住处', ['child'], 'root'),
+    place('child', '浴室', [], 'source'), place('target', '樊音住处', [], 'root'),
+  ], mapRootIds: ['root'], unassignedPlaceIds: [] };
+  let modal, dialogs = 0;
+  const moves = [], merges = [], context = { chatId: chat };
+  const h = harness({ snapshot: data, dialog: { custom(value) { modal = value; dialogs++; return new Promise(() => {}); } },
+    editingRuntime: { getPlaceEditContext: () => context, savePlace: async () => {},
+      movePlace: async (...args) => moves.push(args),
+      previewPlaceMerge: (sourceId, targetId) => ({ sourceId, targetId, conflicts: [], suggestions: [], selectedIds: [],
+        transfers: [{ sourceId, targetId, childIds: ['child'] }] }),
+      mergePlaces: async (plan, resolutions) => merges.push({ plan, resolutions }),
+    } });
+  await h.view.activate();
+  const menu = id => h.find('qqj-window-operation-menu').find(node => node.attributes['data-place-menu'] === id);
+  h.find('qqj-window-marker')[0]?.fire('click');
+  flat(menu('source')).find(node => node.attributes['data-place-move'] === 'source').fire('click');
+  await assert.rejects(modal.submit(), /请先选择/u);
+  const root = () => flat(modal.content);
+  const choice = id => root().find(node => node.attributes['data-value'] === id);
+  assert.equal(choice('source'), undefined);
+  assert.equal(choice('child'), undefined);
+  choice('').fire('click');
+  const picker = () => root().find(node => node.className === 'qqj-place-picker');
+  assert.equal(picker().hidden, true);
+  assert.ok(root().some(node => /下级随地点一起移动/u.test(node.textContent)));
+  assert.equal(moves.length, 0);
+  root().find(node => node.textContent === '重新选择').fire('click');
+  assert.equal(picker().hidden, false);
+  await assert.rejects(modal.submit(), /请先选择/u);
+  choice('').fire('click'); await modal.submit();
+  assert.deepEqual(moves, [['source', null, context]]);
+  flat(menu('source')).find(node => node.attributes['data-place-merge'] === 'source').fire('click');
+  assert.deepEqual(root().filter(node => node.className.includes('qqj-place-picker-option')).map(node => node.attributes['data-value']), ['target']);
+  choice('target').fire('click');
+  assert.ok(root().some(node => /浴室.*→.*樊音住处/u.test(node.textContent)));
+  assert.equal(merges.length, 0);
+  await modal.submit();
+  assert.equal(merges[0].plan.targetId, 'target');
+  assert.equal(dialogs, 2, '每项操作只打开一个窗口');
+});
+
+test('未归属显式选择顶层会保存，普通编辑未选择时保持零写', async () => {
+  const data = { ...initial, places: [place('loose', '散点')], mapRootIds: [], unassignedPlaceIds: ['loose'] };
+  let modal;
+  const writes = [];
+  const context = { chatId: chat };
+  const h = harness({ snapshot: data, dialog: { custom(value) { modal = value; return new Promise(() => {}); } },
+    editingRuntime: { getPlaceEditContext: () => context, savePlace: async (...args) => writes.push(args), movePlace: async (...args) => writes.push(args) } });
+  await h.view.activate();
+  const open = attribute => h.find('qqj-window-operation-menu').flatMap(menu => flat(menu)).find(node => node.attributes[attribute] === 'loose').fire('click');
+  const top = () => flat(modal.content).find(node => node.attributes['data-value'] === '').fire('click');
+  open('data-edit-place'); await modal.submit();
+  assert.deepEqual(writes, []);
+  open('data-edit-place'); top(); await modal.submit();
+  assert.deepEqual(writes[0], ['loose', { parentEntityId: null }, context]);
+  open('data-place-move'); top(); await modal.submit();
+  assert.deepEqual(writes[1], ['loose', null, context]);
+});
+
+test('连续合并预览默认不合下级，取消父级同时撤销下级并保留仍可见的冲突选择', async () => {
+  const data = { ...initial, places: [
+    place('root', '同区', ['source', 'target']), place('source', '樊音住处', ['wing'], 'root'),
+    place('wing', '东翼', ['room'], 'source'), place('room', '书房', [], 'wing'),
+    place('target', '樊音住处', ['keep-wing'], 'root'), place('keep-wing', '东翼', ['keep-room'], 'target'), place('keep-room', '书房', [], 'keep-wing'),
+  ], mapRootIds: ['root'], unassignedPlaceIds: [] };
+  let modal, saved;
+  const h = harness({ snapshot: data, dialog: { custom(value) { modal = value; return new Promise(() => {}); } },
+    editingRuntime: { getPlaceEditContext: () => ({ chatId: chat }), savePlace: async () => {},
+      previewPlaceMerge(sourceId, targetId, context, selected) {
+        const selection = manualPlaceMergeSelection(data.places, sourceId, targetId, selected);
+        return { sourceId, targetId, ...selection, conflicts: [
+          { source: sourceId, field: 'description', before: '新', after: '旧', allowed: ['source', 'target'] },
+          { source: sourceId, field: 'parentEntityId', before: null, after: 'root', allowed: ['target'] },
+        ] };
+      },
+      async mergePlaces(plan, resolutions) { saved = { plan, resolutions }; },
+    } });
+  await h.view.activate();
+  h.find('qqj-window-marker')[0]?.fire('click');
+  const sourceMenu = h.find('qqj-window-operation-menu').find(node => node.attributes['data-place-menu'] === 'source');
+  flat(sourceMenu).find(node => node.attributes['data-place-merge'] === 'source').fire('click');
+  const find = (key, value) => flat(modal.content).find(node => node.attributes[key] === value);
+  const choose = (id, checked) => {
+    const checkbox = find('data-place-merge-child', id);
+    assert.equal(checkbox.checked, !checked);
+    checkbox.checked = checked; checkbox.fire('change');
+  };
+  find('data-value', 'target').fire('click');
+  assert.equal(find('data-place-merge-child', 'room'), undefined);
+  flat(modal.content).find(node => node.className.includes('qqj-inline-select-option') && node.attributes['data-value'] === 'source').fire('click');
+  choose('wing', true); choose('room', true);
+  assert.ok(flat(modal.content).some(node => node.className === 'qqj-inline-select-value' && node.textContent === '采用来源资料'));
+  choose('wing', false);
+  assert.equal(find('data-place-merge-child', 'room'), undefined);
+  assert.ok(flat(modal.content).some(node => /东翼.*→.*樊音住处/u.test(node.textContent)));
+  await modal.submit();
+  assert.deepEqual(saved.plan.selectedIds, []);
+  assert.deepEqual(saved.resolutions, { source: { description: 'source', parentEntityId: 'target' } });
+  assert.ok(flat(modal.content).some(node => node.textContent === '合并后保留原归属：同区'));
+});
+
+test('500 与 1000 个地点中地点名优先，逐层可找，选择器每屏最多24条，合并最多推荐5条', () => {
+  for (const count of [500, 1000]) {
+    const root = place('root', '雾湾区', []);
+    const places = [root, ...Array.from({ length: count - 1 }, (_, i) => ({
+      ...place(`x${i}`, i === 0 ? '樊音住处' : i < 10 ? '樊音住处北楼' : `馆舍 ${i}`, [], i > 249 ? 'root' : null),
+      aliases: i === 300 ? ['另一称呼'] : [],
+    }))];
+    const index = createPlacePickerIndex(places, { rootIds: ['root'], unassignedIds: ['x249'] });
+    assert.equal(index.search('雾湾 另一称呼', () => true)[0], 'x300');
+    assert.equal(index.search('樊音住处', () => true)[0], 'x0');
+    const suggested = index.suggest('x0', id => id !== 'x0');
+    assert.equal(suggested.length, 5);
+    let created = 0;
+    const picker = createPlacePicker({ index, documentRef: { createElement(tag) { created++; return new Node(tag); } },
+      eligible: id => id !== 'x0', suggestions: suggested });
+    const options = () => flat(picker.node).filter(node => node.className.includes('qqj-place-picker-option'));
+    assert.equal(options().length, 5);
+    flat(picker.node).find(node => node.textContent === '浏览全部地点').fire('click');
+    assert.equal(options().length, 24);
+    assert.equal(options()[0].attributes['data-value'], 'root');
+    const before = created;
+    picker.search.value = '馆舍'; picker.search.fire('input');
+    assert.equal(options().length, 24);
+    assert.ok(created - before < 160);
+    flat(picker.node).find(node => node.textContent === '下一页').fire('click');
+    assert.equal(options().length, 24);
+    picker.search.value = '雾湾 另一称呼'; picker.search.fire('input');
+    assert.deepEqual(options().map(node => node.attributes['data-value']), ['x300']);
+  }
+});
+
+test('国家地图可进入各城市，默认位置城，手切与位置定位保持原行为',async()=>{
+ const data={...initial,places:[{...place('cn','中国',['sh','bj']),features:[]},{...place('sh','上海',['sh-site'],'cn'),mapLevel:'city'},place('sh-site','上海馆',['sh-room'],'sh'),place('sh-room','上海内室',[],'sh-site'),{...place('bj','北京',['bj-site'],'cn'),mapLevel:'city'},place('bj-site','北京馆',['bj-room'],'bj'),place('bj-room','北京内室',[],'bj-site')],mapRootIds:['cn'],unassignedPlaceIds:[],userPosition:{status:'confirmed',isCurrent:true,placeEntityId:'sh-room'}};
+ const h=harness({snapshot:data});await h.view.activate();const page=h.find('qqj-window-page')[0],switcher=()=>h.find('qqj-window-city-switcher')[0];assert.equal(page.attributes['data-city-sheet'],'sh');assert.equal(h.find('qqj-window-entry').some(n=>n.attributes['data-place-id']==='cn'),false);const marker=id=>h.find('qqj-window-marker').find(n=>n.attributes['data-place-id']===id);assert.equal(switcher(),undefined);h.view.locate('cn');assert.equal(page.attributes['data-city-sheet'],'cn');marker('bj').fire('click');assert.equal(page.attributes['data-city-sheet'],'bj');h.emit({projectionRevision:2});assert.equal(page.attributes['data-city-sheet'],'bj');h.find('qqj-window-marker')[0].fire('click');page.fire('click',{target:h.find('qqj-window-geometry')[0]});assert.equal(page.attributes['data-city-sheet'],'bj');assert.ok(h.find('qqj-window-entry').every(n=>!n.open));h.find('qqj-window-position')[0].fire('click');assert.equal(page.attributes['data-city-sheet'],'sh');assert.equal(h.find('qqj-window-entry').find(n=>n.attributes['data-place-id']==='sh-room').open,true);assert.ok(h.find('qqj-window-breadcrumbs').some(n=>flat(n).some(label=>label.textContent==='中国')));
 });
 test('慢城市底图A结果不盖已切B，mapLevel编辑普通null同原草稿保存',async()=>{
  let resolveA;const data={...initial,places:[{...place('sh','上海',['a']),mapLevel:'city'},place('a','甲',[],'sh'),{...place('bj','北京',['b']),mapLevel:'city'},place('b','乙',[],'bj')],mapRootIds:['sh','bj'],unassignedPlaceIds:[]};let editor,writes=[];const h=harness({snapshot:data,loadCityMap:id=>id==='shanghai'?new Promise(r=>resolveA=r):Promise.resolve('<svg data-test="B"></svg>'),dialog:{custom(value){editor=value;return new Promise(()=>{});}},editingRuntime:{getPlaceEditContext:()=>({chatId:chat}),savePlace:async(id,fields)=>writes.push({id,fields})}});await h.view.activate();flat(h.find('qqj-window-city-switcher')[0]).find(n=>n.attributes['data-city-sheet-target']==='bj').fire('click');await Promise.resolve();await Promise.resolve();resolveA('<svg data-test="A"></svg>');await Promise.resolve();await Promise.resolve();assert.ok(h.find('qqj-window-geometry')[0].innerHTML.includes('data-test="B"'));
@@ -327,8 +513,28 @@ test('旧地点直接地址接到真实底图读取，失败文字保地点树�
  for(const fail of [false,true]){const calls=[],h=harness({snapshot:data,loadCityMap:async id=>{calls.push(id);if(fail)throw Error('offline failure');return '<svg data-address-basemap="loaded"></svg>';}});await h.view.activate();await Promise.resolve();const map=h.find('qqj-window-map')[0],geometry=h.find('qqj-window-geometry')[0];assert.deepEqual(calls,['seoul']);assert.equal(map.attributes['data-map-mode'],'real');assert.equal(map.attributes['data-basemap'],'seoul');assert.deepEqual(h.find('qqj-window-top-level').map(node=>node.attributes['data-place-id']),['site']);if(fail)assert.match(geometry.textContent,/城市底图.*无法读取/u);else assert.match(geometry.innerHTML,/data-address-basemap="loaded"/u);assert.equal(h.writes.length,0);}
 });
 
-test('空城市留共享未归属目录，不造页或孤点，实际城市地图保持',async()=>{
- const data={...initial,places:[place('bj','北京'),place('sh','上海',['hall']),place('hall','旧场地',[],'sh')],mapRootIds:['bj','sh'],unassignedPlaceIds:[]},h=harness({snapshot:data});await h.view.activate();assert.equal(h.find('qqj-window-city-tab').length,0);assert.equal(h.find('qqj-window-sheet-row')[0].hidden,true);assert.equal(h.find('qqj-window-page')[0].attributes['data-city-sheet'],'sh');assert.deepEqual(h.find('qqj-window-marker').map(n=>n.attributes['data-place-id']),['hall']);assert.ok(flat(h.find('qqj-window-directory')[0]).some(n=>n.attributes['data-place-id']==='bj'));assert.equal(h.find('qqj-window-unassigned')[0].hidden,false);assert.equal(h.writes.length,0);
+test('空城市及仅说明的范围在父图，父页与子页可双向定位',async()=>{
+ const data={...initial,places:[
+  {...place('cn','中国',['sh','bj']),features:[]},place('bj','北京',[],'cn'),
+  {...place('sh','上海',['hall','sub','outline'],'cn'),mapLevel:'city'},
+  {...place('hall','老场地',[],'sh'),mapRole:'site'},
+  {...place('outline','仅有说明的范围',[],'sh'),mapLevel:'scope'},
+  {...place('sub','独立范围',['room'],'sh'),mapLevel:'scope'},
+  {...place('room','房间',[],'sub'),mapRole:'interior'},
+ ],mapRootIds:['cn'],unassignedPlaceIds:[],userPosition:{status:'unknown'}},h=harness({snapshot:data});
+ await h.view.activate();
+ const page=h.find('qqj-window-page')[0],link=id=>flat(page).find(n=>n.attributes['data-place-link']===id);
+ const pin=id=>h.find('qqj-window-marker').find(node=>node.attributes['data-place-id']===id);
+ assert.equal(page.attributes['data-city-sheet'],'cn');
+ assert.ok(pin('bj'));assert.ok(pin('sh'));assert.equal(h.find('qqj-window-unassigned')[0].hidden,true);
+ pin('sh').fire('click');assert.equal(page.attributes['data-city-sheet'],'sh');
+ assert.deepEqual(h.find('qqj-window-marker').map(n=>n.attributes['data-place-id']),['hall','sub','outline']);
+ pin('sub').fire('click');assert.equal(page.attributes['data-city-sheet'],'sub');
+ assert.deepEqual(h.find('qqj-window-marker').map(n=>n.attributes['data-place-id']),['sub']);
+ h.view.locate('room');assert.equal(h.find('qqj-window-marker')[0].attributes['aria-pressed'],'true');
+ link('sh').fire('click');assert.equal(page.attributes['data-city-sheet'],'sh');
+ assert.equal(h.find('qqj-window-entry').find(n=>n.attributes['data-place-id']==='sh'&&n.open)?.open,true);
+ assert.equal(h.writes.length,0);
 });
 
 test('读取新增通用底图保存值，无主页选择控件或设置写入',async()=>{
@@ -360,9 +566,29 @@ test('189方位单独成为本级折叠详情，和描述归一去重',async()=>
  const data={...initial,places:[{...place('root','区域',['room']),mapRole:'area',features:[]},{...place('room','大厅',[],'root'),mapRole:'site',features:[],relations:[{text:'位于\n走廊尽头'}]}],unassignedPlaceIds:[]};const h=harness({snapshot:data});await h.view.activate();const entry=h.find('qqj-window-entry').find(n=>n.attributes['data-place-id']==='room');assert.match(entry.className,/has-content/u);assert.equal(flat(entry).filter(n=>n.className==='qqj-window-copy'&&n.textContent==='位于\n走廊尽头').length,1);
  data.places[1].features=[{text:'位于 走廊尽头'}];h.emit({projectionRevision:2,places:data.places});assert.equal(h.find('qqj-window-copy').filter(n=>/位于/u.test(n.textContent)).length,1);
 });
+test('详情和编辑器只折叠同类型同参照的末尾句号，原始资料与无修改保存保持', async () => {
+ const relations = [
+  { itemId: 'original', kind: 'onFloor', referencePlaceEntityIds: ['root'], text: '位于二楼。', sourceAssistantSeq: 1 },
+  { itemId: 'newer', kind: 'onFloor', referencePlaceEntityIds: ['root'], text: '位于二楼', sourceAssistantSeq: 2 },
+  { itemId: 'other', kind: 'onFloor', referencePlaceEntityIds: ['other-building'], text: '位于二楼。' },
+  { itemId: 'type', kind: 'relative', referencePlaceEntityIds: ['root'], text: '位于二楼。' },
+ ];
+ const before = structuredClone(relations), writes = [];
+ let editor;
+ const places = [{ ...place('root', '区域', ['room']), mapRole: 'area' }, { ...place('room', '大厅', [], 'root'), mapRole: 'site', relations }];
+ const h = harness({ snapshot: { ...initial, places, unassignedPlaceIds: [] }, dialog: { custom(value) { editor = value; return new Promise(() => {}); } },
+  editingRuntime: { getPlaceEditContext: () => ({ chatId: chat }), savePlace: async (...args) => writes.push(args) } });
+ await h.view.activate();
+ assert.deepEqual(h.find('qqj-window-copy').map(node => node.textContent).filter(text => text.startsWith('位于二楼')), ['位于二楼', '位于二楼。', '位于二楼。']);
+ h.find('qqj-window-edit').find(node => node.attributes['data-edit-place'] === 'room').fire('click');
+ assert.equal(flat(editor.content).find(node => node.attributes['data-place-field'] === 'relations').value, '位于二楼\n位于二楼。\n位于二楼。');
+ await editor.submit();
+ assert.deepEqual(writes, []);
+ assert.deepEqual(relations, before);
+});
 test('189新地点类型按父级默认且手选后不随所属变化，自动编辑仅释放类型',async()=>{
  let editor;const writes=[],data={...initial,places:[{...place('root','区域',['room']),mapRole:'area'},{...place('room','大厅',[],'root'),mapRole:'site'}],unassignedPlaceIds:[]};const h=harness({snapshot:data,dialog:{custom(v){editor=v;return new Promise(()=>{});}},editingRuntime:{getPlaceEditContext:()=>({chatId:chat}),createPlace:async fields=>writes.push(fields),savePlace:async(id,fields)=>writes.push({id,fields})}});await h.view.activate();
- const choose=(key,value)=>{const f=flat(editor.content).find(n=>n.attributes['data-place-field']===key);assert.ok(f,key);flat(f).find(n=>n.attributes['data-value']===value).fire('click');};
+ const choose=(key,value)=>{const f=flat(editor.content).find(n=>n.attributes['data-place-field']===key);assert.ok(f,key);if(key==='parentEntityId'){const search=flat(f).find(n=>n.type==='search');search.value='大厅';search.fire('input');}flat(f).find(n=>n.attributes['data-value']===value).fire('click');};
  h.find('qqj-window-add')[0].fire('click');choose('parentEntityId','room');await editor.submit();assert.equal(writes.at(-1).mapRole,'interior');
  h.find('qqj-window-add')[0].fire('click');choose('mapLevel','scope');await editor.submit();assert.equal(writes.at(-1).mapRole,'area');
  h.find('qqj-window-add')[0].fire('click');choose('mapRole','site');choose('parentEntityId','room');await editor.submit();assert.equal(writes.at(-1).mapRole,'site');
@@ -527,11 +753,31 @@ test('边缘头像尾巴底边完整落在圆角切点之间，尖端固定且�
  });
 });
 
- test('整理完成仅按实际保存清理数反馈，零清理或未保存不报删除成功',async()=>{
-  for(const result of [{status:'saved',prunedCount:30},{status:'unchanged',prunedCount:0},{status:'skipped',prunedCount:30}]){
-   const infos=[],confirmations=[],h=harness({dialog:{confirm:async options=>{confirmations.push(options);return true;},info:async options=>infos.push(options)},editingRuntime:{organizePlaces:async()=>result}});
+ test('整理按抽屉投影准备任务，成功反馈简短出现在现有状态并自动清除',async t=>{
+  t.mock.timers.enable({apis:['setTimeout']});
+  const data={...initial,places:[...initial.places,{...place('island','群岛'),mapLevel:'scope'}],unassignedPlaceIds:['orphan','island']};
+  for(const [result,copy,dialog] of [
+    [{status:'saved',placedCount:1,unassignedCount:3,mergedCount:2,hierarchyCount:1,prunedCount:30},'归位 1 处，余 3 处未归属 · 合并 2 处、清理 30 处'],
+    [{status:'saved',prunedCount:0},'整理完成 · 无变化'],
+    [{status:'unchanged',placedCount:0,unassignedCount:4},'归位 0 处，余 4 处未归属'],
+    [{status:'skipped',prunedCount:30},null,'地点资料已变化，本次结果未保存，请重新操作。'],
+  ]){
+   const infos=[],confirmations=[],h=harness({snapshot:data,dialog:{confirm:async options=>{confirmations.push(options);return true;},info:async options=>infos.push(options)},editingRuntime:{organizePlaces:async options=>{
+     assert.deepEqual(options.unassignedPlaceIdsFor(data),['orphan']);
+     return result;
+   }}});
    await h.view.activate();await h.find('qqj-window-organize')[0].fire('click');
    assert.match(confirmations[0].body,/同一次/);assert.match(confirmations[0].body,/无后续用途/);
-   assert.equal(infos.some(info=>info.body==='已清理 30 处临时地点。'),result.status==='saved');h.view.deactivate();
+   assert.deepEqual(infos.map(info=>info.body),dialog?[dialog]:[]);
+   if(copy)assert.equal(h.find('qqj-page-health')[0].textContent,copy);
+   if(result.placedCount===1){
+     h.emit({status:'needsReview',error:'地点资料需要核对',projectionRevision:2});
+     assert.equal(h.find('qqj-page-health')[0].textContent,'地点资料需要核对');
+     h.emit({chatId:other,status:'ready',error:null,projectionRevision:3});
+     assert.match(h.find('qqj-page-health')[0].textContent,/处地点/u);
+   }
+   t.mock.timers.tick(8000);
+   assert.match(h.find('qqj-page-health')[0].textContent,/处地点/u);
+   h.view.deactivate();
   }
  });

@@ -90,13 +90,27 @@ export function createChatIdentityCoordinator({ client, persist = persistChatId,
       await persist(raw, id, inputs(), signal);
       return id;
     }
-    // A stale character locator alone is a character rename, not a branch.
+    const binding = qqj.file?.hostChatId ? null : await auxiliaryRead(storedId);
+    const hint = qqj.file ?? binding?.data?.owner;
+    // A renamed card can retain the old locator. Only a surviving original with
+    // this exact identity proves that the new card holds an independent copy.
+    if (hint?.characterLocator && hint.characterLocator !== owner.characterLocator && hint.hostChatId && listHostChats && readTargetFile) {
+      const originals = await listHostChats(hint.characterLocator, { signal });
+      assertCurrent(signal);
+      if (originals.includes(hint.hostChatId)) {
+        const original = await readTargetFile(raw, { ...host, hostChatId: hint.hostChatId, characterAvatar: hint.characterLocator }, { signal });
+        assertCurrent(signal);
+        if (original.header.chat_metadata.qianqianjie?.chatId === storedId) {
+          const id = freshUuid();
+          await persist(raw, id, { ...inputs(), independentFrom: storedId }, signal);
+          return id;
+        }
+      }
+    }
     if (qqj.file?.hostChatId === owner.hostChatId) {
       await persistFile(raw, host);
       return storedId;
     }
-    const binding = qqj.file?.hostChatId ? null : await auxiliaryRead(storedId);
-    const hint = qqj.file ?? binding?.data?.owner;
     const resume = binding?.data?.state === 'preparing' && sameOwner(binding.data.owner, owner)
       && isUuid(binding.data.sourceChatId) && storedId === await deterministicUuid(['qqj-chat-independent-v2', binding.data.sourceChatId, owner.hostChatId, owner.characterLocator]);
     let branching = false, names;

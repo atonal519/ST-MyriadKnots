@@ -856,3 +856,15 @@ test('召回估算token上限全局持久化，旧设置默认8000，独立于AP
     assert.equal(setup({qianqianjie:{recallTokenLimit:value}}).settings.get().recallTokenLimit, 8000);
   }
 });
+
+test('千语默认沿用分析，独立预设只给原生工具任务，失效后不借其他路线',async()=>{
+ const extensionSettings={qianqianjie:{apiMode:'seven-preset',selectedSevenDaysPresetId:'analysis',apiUrl:'https://main.test/v1',apiKey:'M',summaryPresetId:'summary',recallPresetId:'recall'},'schedule-planner':{apiPresets:[configured('分析','analysis'),configured('摘要','summary'),configured('召回','recall'),configured('千语','qianyu')]}};
+ const {settings}=setup(extensionSettings),resolver=createApiResolver({settings}),seen=[];
+ const router=createTaskRouter({resolver,compactClient:{generateTask:async({config})=>{seen.push(['ordinary',config.id]);return{jsonData:{}};},generateToolTask:async({config})=>{seen.push(['tool',config.id]);return{message:{role:'assistant',content:'正常中文'}};}}});
+ assert.equal(resolver.resolveQianyu().config.id,'analysis');assert.equal(resolver.resolveUtility().config.id,'summary');const first=await router.generateQianyuTask({});assert.equal(first.message.content,'正常中文');
+ settings.update({qianyuPresetId:'qianyu'});const next=await router.generateQianyuTask({});assert.equal(next.taskMetadata.source,'shared-qianyu-preset');await router.generateRecallTask({});
+ assert.deepEqual(seen,[['tool','analysis'],['tool','qianyu'],['ordinary','recall']]);
+ settings.update({qianyuPresetId:'missing'});await assert.rejects(router.generateQianyuTask({}),e=>e.code==='QQJ_PRESET_INVALID');assert.equal(seen.length,3);
+ settings.update({qianyuPresetId:'qianyu'});settings.deleteSharedPreset('qianyu');assert.equal(settings.get().qianyuPresetId,'');assert.equal(settings.get().recallPresetId,'recall');
+ assert.equal(resolver.resolveQianyu().config.id,'analysis');settings.update({apiMode:'auto'});assert.equal(resolver.resolveQianyu().source,'qqj-main');
+});

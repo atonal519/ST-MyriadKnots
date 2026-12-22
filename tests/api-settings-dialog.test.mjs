@@ -28,18 +28,19 @@ function setup(){
  let active=null,resolveDialog;const dialogs={custom(options){active=options;return new Promise(resolve=>{resolveDialog=resolve;});},async save(){try{const value=await active.submit();active.onClose?.();active=null;resolveDialog(value);return true;}catch(error){active.error=error;return false;}},cancel(){active.onClose?.();active=null;resolveDialog(null);},get active(){return active;}};
  const calls=[];const apiTools={fetchModels:async selection=>{calls.push(['models',selection]);return ['model-a','model-b'];},testConnection:async selection=>{calls.push(['test',selection]);return{model:selection.config.model};}};
  const view=createApiSettings({settings,apiTools,documentRef:doc,customImpl:options=>dialogs.custom(options)});
- return{data,settings,view,dialogs,calls,apiTools,get saves(){return saves;},setSave(fn){saveImpl=fn;},open:async(role='analysis')=>{await button(view.node,'编辑'+({analysis:'分析',summary:'摘要',recall:'召回'}[role])+' API').fire('click');return dialogs.active.content;}};
+ return{data,settings,view,dialogs,calls,apiTools,get saves(){return saves;},setSave(fn){saveImpl=fn;},open:async(role='analysis')=>{await button(view.node,'编辑'+({analysis:'分析',summary:'摘要',recall:'召回',qianyu:'千语'}[role])+' API').fire('click');return dialogs.active.content;}};
 }
-test('外部只保三用途选择编辑与唯一全局新增，编辑跟随目标且取消零写',async()=>{
+test('外部只保四用途选择编辑与唯一全局新增，编辑跟随目标且取消零写',async()=>{
  const h=setup();assert.equal(all(h.view.node).filter(n=>n.tagName==='input'||n.tagName==='textarea').length,0);
- assert.equal(all(h.view.node).filter(n=>n.tagName==='button'&&n.textContent==='编辑').length,3);
+ assert.equal(all(h.view.node).filter(n=>n.tagName==='button'&&n.textContent==='编辑').length,4);
  assert.equal(all(h.view.node).filter(n=>n.textContent==='新增 API'&&n.tagName==='button').length,1);
  const before=structuredClone(h.data),writes=h.saves,form=await h.open('recall');assert.match(h.dialogs.active.title,/召回/);assert.match(form.textContent,/跟随摘要/);
  assert.equal(field(form,'预设名称').value,'原预设');assert.equal(field(form,'Key').value,'');
  field(form,'URL').value='未保存';field(form,'Key').value='草稿';field(form,'预设名称').value='新名';h.dialogs.cancel();assert.deepEqual(h.data,before);assert.equal(h.saves,writes);assert.equal(h.calls.length,0);
+ const qianyu=await h.open('qianyu');assert.match(h.dialogs.active.title,/千语/);assert.match(qianyu.textContent,/跟随分析/);h.dialogs.cancel();assert.equal(h.saves,writes);
 });
 test('编辑保存同时改名称和参数，保ID/跟随/未知字段与最新Key；失效目标不复活',async()=>{
- const h=setup(),form=await h.open('summary'),before=structuredClone(h.data.qianqianjie);field(form,'预设名称').value=' 新名称 ';field(form,'URL').value='https://edited.invalid/v1';
+ const h=setup(),form=await h.open('summary'),before=structuredClone(h.data.qianqianjie);field(form,'预设名称').value=' 新名称 ';field(form,'模型').children[0].value='edited-model';
  h.data['schedule-planner'].apiPresets[0]={...h.data['schedule-planner'].apiPresets[0],key:'rotated-key',unknown:{keep:2}};
  const writes=h.saves;assert.equal(await h.dialogs.save(),true);assert.equal(h.saves,writes+1);
  const saved=h.settings.sharedPresets()[0];assert.equal(saved.id,'p');assert.equal(saved.name,'新名称');assert.equal(saved.key,'rotated-key');assert.deepEqual(saved.unknown,{keep:2});assert.deepEqual(h.data.qianqianjie,before);
@@ -64,13 +65,13 @@ test('高级默认折叠，非法JSON/温度阻止保存与显式工具；拉取
 });
 test('主配置固定名，另存只建副本不绑定；删除先内联确认，取消不丢原稿',async()=>{
  const h=setup();h.settings.update({apiMode:'auto',selectedSevenDaysPresetId:''});let form=await h.open();assert.equal(field(form,'预设名称').disabled,true);assert.equal(button(form,'删除').disabled,true);field(form,'URL').value='https://main.invalid/v1';field(form,'Key').value='main-key';field(form,'模型').children[0].value='main-model';await button(form,'另存为').fire('click');assert.ok(field(form,'副本名称'));field(form,'副本名称').value='主配置副本';await button(form,'保存副本').fire('click');assert.ok(h.settings.sharedPresets().some(p=>p.name==='主配置副本'));h.dialogs.cancel();
- form=await (async()=>{h.settings.update({apiMode:'seven-preset',selectedSevenDaysPresetId:'p'});return h.open();})();field(form,'预设名称').value='副本';field(form,'URL').value='https://copy.invalid/v1';const before=structuredClone(h.data.qianqianjie);
+ form=await (async()=>{h.settings.update({apiMode:'seven-preset',selectedSevenDaysPresetId:'p'});return h.open();})();field(form,'预设名称').value='副本';field(form,'URL').value='https://copy.invalid/v1';field(form,'Key').value='copy-key';const before=structuredClone(h.data.qianqianjie);
  await button(form,'另存为').fire('click');field(form,'副本名称').value='副本';await button(form,'保存副本').fire('click');assert.equal(h.settings.sharedPresets().length,3);assert.deepEqual(h.data.qianqianjie,before);assert.equal(h.dialogs.active.content,form);
  await button(form,'删除').fire('click');assert.ok(button(form,'确认删除'));await button(form,'返回编辑').fire('click');assert.equal(field(form,'URL').value,'https://copy.invalid/v1');
  await button(form,'删除').fire('click');await button(form,'确认删除').fire('click');assert.equal(h.settings.sharedPresets().some(p=>p.id==='p'),false);assert.equal(h.settings.get().apiMode,'auto');assert.equal(h.settings.get().vectorEnabled,false);assert.equal(button(form,'删除').disabled,true);await button(form,'另存为').fire('click');field(form,'副本名称').value='删后副本';await button(form,'保存副本').fire('click');assert.ok(h.settings.sharedPresets().some(p=>p.name==='删后副本'));assert.equal(h.settings.sharedPresets().some(p=>p.id==='p'),false);h.dialogs.cancel();
 });
 test('保存失败保既有参数且不覆盖此间并发字段',async()=>{
- const h=setup();const form=await h.open();field(form,'URL').value='https://draft.invalid';h.setSave(()=>{h.data['schedule-planner'].apiPresets=[{...h.data['schedule-planner'].apiPresets[0],concurrent:true}];return Promise.reject(Error('失败'));});
+ const h=setup();const form=await h.open();field(form,'URL').value='https://draft.invalid';field(form,'Key').value='draft-key';h.setSave(()=>{h.data['schedule-planner'].apiPresets=[{...h.data['schedule-planner'].apiPresets[0],concurrent:true}];return Promise.reject(Error('失败'));});
  assert.equal(await h.dialogs.save(),false);assert.equal(field(form,'URL').value,'https://draft.invalid');assert.equal(h.settings.sharedPresets()[0].concurrent,true);
 });
 
@@ -90,7 +91,7 @@ test('模型搜索的Enter只保草稿，不触发主表单保存，IME继续由
  prevented=false;stopped=false;await search.fire('keydown',{key:'Enter',isComposing:true,preventDefault(){prevented=true;},stopPropagation(){stopped=true;}});assert.equal(prevented,false);assert.equal(stopped,false);h.dialogs.cancel();
 });
 test('副本名称Enter只保存副本，保原预设/用途/编辑窗',async()=>{
- const h=setup(),form=await h.open(),original=structuredClone(h.settings.sharedPresets()[0]),refs=structuredClone(h.settings.get());field(form,'URL').value='https://copy-enter.invalid';await button(form,'另存为').fire('click');const copy=field(form,'副本名称');copy.value='Enter副本';let stopped=false;
+ const h=setup(),form=await h.open(),original=structuredClone(h.settings.sharedPresets()[0]),refs=structuredClone(h.settings.get());field(form,'URL').value='https://copy-enter.invalid';field(form,'Key').value='new-key';await button(form,'另存为').fire('click');const copy=field(form,'副本名称');copy.value='Enter副本';let stopped=false;
  await copy.fire('keydown',{key:'Enter',preventDefault(){},stopPropagation(){stopped=true;}});await flush();if(!stopped)await h.dialogs.save();
  assert.ok(h.settings.sharedPresets().some(p=>p.name==='Enter副本'));assert.deepEqual(h.settings.sharedPresets().find(p=>p.id==='p'),original);assert.deepEqual(h.settings.get(),refs);assert.equal(h.dialogs.active.content,form);h.dialogs.cancel();
 });
@@ -101,7 +102,7 @@ test('另存区展开后底部保存创建新ID副本，保原预设和用途并
  const refs = structuredClone(h.settings.get());
  const sharedRefs = { active: h.data['schedule-planner'].apiPresetActiveId, utility: h.data['schedule-planner'].utilityPresetId };
  const writes = h.saves;
- field(form, 'URL').value = 'https://footer-copy.invalid/v1';
+
  field(form, '模型').children[0].value = 'copy-model';
  await button(form, '另存为').fire('click');
  field(form, '副本名称').value = ' 底部保存副本 ';
@@ -112,7 +113,7 @@ test('另存区展开后底部保存创建新ID副本，保原预设和用途并
  const copy = h.settings.sharedPresets().find(preset => preset.id !== original.id);
  assert.ok(copy?.id);
  assert.equal(copy.name, '底部保存副本');
- assert.equal(copy.url, 'https://footer-copy.invalid/v1');
+ assert.equal(copy.url, original.url);
  assert.equal(copy.model, 'copy-model');
  assert.equal(copy.key, original.key);
  assert.deepEqual(h.settings.sharedPresets().find(preset => preset.id === original.id), original);
@@ -130,6 +131,7 @@ test('取消另存后底部保存更新原预设，取消整个编辑零写入',
  await button(form, '取消另存').fire('click');
  field(form, '预设名称').value = '原项更新';
  field(form, 'URL').value = 'https://updated.invalid/v1';
+ field(form, 'Key').value = 'updated-key';
  assert.equal(await h.dialogs.save(), true);
  assert.equal(h.saves, writes + 1);
  assert.equal(h.settings.sharedPresets().length, 1);
@@ -149,6 +151,7 @@ test('底部另存失败保副本草稿与原项，重试只新增一份', async
  const original = structuredClone(h.settings.sharedPresets()[0]);
  const refs = structuredClone(h.settings.get());
  field(form, 'URL').value = 'https://retry-copy.invalid/v1';
+ field(form, 'Key').value = 'updated-key';
  await button(form, '另存为').fire('click');
  field(form, '副本名称').value = '重试副本';
  h.setSave(() => Promise.reject(Error('模拟保存失败')));
@@ -180,4 +183,37 @@ test('失败重试次数高级输入保零、校验草稿，取消与无关编�
   field(form, '失败重试次数').value = '0'; assert.equal(await h.dialogs.save(), true); assert.equal(h.settings.sharedPresets()[0].qqjRetryCount, 0);
   form = await h.open(); await button(form, '另存为').fire('click'); field(form, '副本名称').value = '零重试副本'; assert.equal(await h.dialogs.save(), true);
   assert.equal(h.settings.sharedPresets().find(p => p.name === '零重试副本').qqjRetryCount, 0);
+});
+
+test('跨地址测试、拉模型和保存先要求输入对应 Key', async () => {
+ const h=setup(), form=await h.open();
+ field(form,'URL').value='https://changed.invalid/v1';
+ for(const text of ['测试','拉取模型']) await button(form,text).fire('click');
+ assert.equal(h.calls.length,0);assert.equal(await h.dialogs.save(),false);assert.match(h.dialogs.active.error.message,/Key/);
+ field(form,'Key').value='changed-key'; assert.equal(await h.dialogs.save(),true);
+ assert.equal(h.settings.sharedPresets()[0].key,'changed-key');
+});
+
+
+test('千语跟随分析时编辑和测试均使用分析预设，单选千语后使用其独立预设',async()=>{
+  const h=setup();
+  h.settings.upsertSharedPreset('摘要独立',{id:'summary',url:'https://summary.test/v1',key:'s',model:'summary-model'},'summary');
+  h.settings.upsertSharedPreset('召回独立',{id:'recall',url:'https://recall.test/v1',key:'r',model:'recall-model'},'recall');
+  h.settings.upsertSharedPreset('千语独立',{id:'qianyu',url:'https://qianyu.test/v1',key:'q',model:'qianyu-model'},'qianyu');
+  h.settings.setSummaryPresetId('summary');
+  h.settings.update({recallPresetId:'recall'});
+  const form=await h.open('qianyu');
+  assert.match(form.textContent,/千语 API 跟随分析/);
+  assert.equal(field(form,'预设名称').value,'原预设');
+  await button(form,'测试').fire('click');
+  assert.equal(h.calls.at(-1)[1].config.model,'old-model');
+  h.dialogs.cancel();
+  h.settings.update({qianyuPresetId:'qianyu'});
+  const independent=await h.open('qianyu');
+  assert.equal(field(independent,'预设名称').value,'千语独立');
+  await button(independent,'测试').fire('click');
+  assert.equal(h.calls.at(-1)[1].config.model,'qianyu-model');
+  h.dialogs.cancel();
+  assert.equal(h.settings.summaryPresetId(),'summary');
+  assert.equal(h.settings.get().recallPresetId,'recall');
 });

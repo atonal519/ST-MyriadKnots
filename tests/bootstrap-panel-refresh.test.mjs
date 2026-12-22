@@ -8,6 +8,7 @@ async function loadBootstrap(overrides = {}) {
   const source = await readFile(new URL('../src/bootstrap.js', import.meta.url), 'utf8');
   const entry = new SourceTextModule(source, { context, identifier: new URL('../src/bootstrap.js', import.meta.url).href });
   const factories = {
+    './ui/qianyu-view.js': { createQianyuView: () => null },
     './ui/panel.js': { createPanel: () => null },
     './ui/memory-transfer-view.js': { createMemoryTransferView: () => null },
     './ui/fab.js': { createFab: () => ({ host: null }) },

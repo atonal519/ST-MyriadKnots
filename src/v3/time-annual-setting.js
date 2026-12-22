@@ -1,4 +1,4 @@
-import { parseJsonOutput } from '../compact-api-client.js';
+import { normalizeModelFields, readModelTaskPacket } from './model-output.js';
 import { axisPrefix, BUILTIN_CALENDAR, TWELVE_MONTHS, calendarForYear, calendarKey, fixedCalendarDate, knownMonthSpan } from './calendar-rules.js';
 import { effectiveTime, projectTime } from './time-engine.js';
 
@@ -84,11 +84,11 @@ function ordinaryMonthDay(value, calendar = null, year = null) {
 }
 
 export function compileAnnualSettingResponse(response, prepared) {
-  let data = response?.jsonData ?? response?.textData ?? response;
-  if (typeof data === 'string') data = parseJsonOutput(data, { finishReason: response?.taskMetadata?.finishReason });
+  const data = readModelTaskPacket(response, [['sources']]);
   if (!data || !Array.isArray(data.sources)) throw new Error('年度设定结果格式无效。');
   const byId = new Map(), duplicated = new Set();
-  for (const row of data.sources) {
+  for (const value of data.sources) {
+    const row = normalizeModelFields(value, [['sourceId', 'source_id']]);
     if (byId.has(row?.sourceId)) duplicated.add(row?.sourceId);
     else byId.set(row?.sourceId, row);
   }
@@ -96,14 +96,16 @@ export function compileAnnualSettingResponse(response, prepared) {
   for (const source of prepared.sources) {
     const row = byId.get(source.id);
     try {
-      if (!row || duplicated.has(source.id) || !Array.isArray(row.items) || row.items.length > 20) throw new Error('来源缺失、重复或 items 无效。');
-      const items = row.items.map((item, index) => {
+      if (!row || duplicated.has(source.id) || !Array.isArray(row.items)) throw new Error('来源缺失、重复或 items 无效。');
+      const items = row.items.slice(0, 20).map(value => {
+        const item = normalizeModelFields(value, [['originalDate', 'original_date']]);
         const category = item?.category;
-        const label = clean(item?.label, 150), originalDate = clean(item?.originalDate, 300), note = clean(item?.note, 500);
-        if (!['birthday', 'anniversary', 'memorial'].includes(category) || !label || !originalDate) throw new Error(`第${index + 1}项字段无效。`);
+        const label = typeof item?.label === 'string' ? clean(item.label, 150) : '', originalDate = typeof item?.originalDate === 'string' ? clean(item.originalDate, 300) : '', note = typeof item?.note === 'string' ? clean(item.note, 500) : '';
+        if (!['birthday', 'anniversary', 'memorial'].includes(category) || !label || !originalDate) return null;
         const { month = null, day = null } = ordinaryMonthDay(originalDate) ?? {};
         return { category, label, originalDate, month, day, note };
-      });
+      }).filter(Boolean);
+      if (row.items.length && !items.length) throw new Error('来源没有有效年度事项。');
       succeeded.push({ sourceKey: source.sourceKey, fingerprint: source.fingerprint, subjectEntityId: source.subjectEntityId,
         subjectName: source.subjectName, field: source.field, items });
     } catch (error) { errors.push({ sourceKey: source.sourceKey, reason: error.message }); }

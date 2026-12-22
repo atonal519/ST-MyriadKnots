@@ -1,5 +1,6 @@
+import { createEffectiveMemoryView } from './effective-memory.js';
+import { selectRecallMemories } from './memory-snapshot.js';
 import { buildEntityIdentityDirectory, deriveUserIdentityProjection, projectFloorMemoryIdentityReferences, resolveIdentityEntityId } from './entity-identity.js';
-import { selectRecallMemories } from './recall-source.js';
 import { memorySourceFloorIds } from './memory-schema.js';
 import { migrationPartition } from './migration-prefix.js';
 import { isMemoryExcludedFloor } from './memory-exclusion.js';
@@ -10,17 +11,26 @@ import { coveredPlaceItemIds } from './place-foundation.js';
 const frozen = values => Object.freeze(values.map(value => Object.freeze(value)));
 const unknownPosition = () => Object.freeze({ status: 'unknown', placeEntityId: null, mapRootEntityId: null, isCurrent: false, sourceAssistantSeq: null });
 
-// Presentation-only projection of the current reachable graph; it never reads or saves records.
+export function placeParentSetsFromSnapshot(snapshot) {
+  return new Map(snapshot.containments.map(edge => [edge.placeEntityId, new Set([edge.parentEntityId])]));
+}
+
+// The current reachable place tree and its source-backed details.
 export function projectQianchuangSnapshot(source, { identityProjection = null, throughAssistantSeq = Infinity } = {}) {
   const empty = { status: 'unavailable', chatId: null, narrativeGeneration: null, rootRevision: null, stableThroughAssistantSeq: 0,
     summarizedThroughAssistantSeq: 0, places: Object.freeze([]), containments: Object.freeze([]), mapRootIds: Object.freeze([]), unassignedPlaceIds: Object.freeze([]), userPosition: unknownPosition() };
   if (!source?.root || source.status && source.status !== 'ready') return Object.freeze(empty);
   const floors = (source.floors ?? []).filter(floor => Number.isSafeInteger(floor.assistantSeq) && floor.assistantSeq > 0 && floor.assistantSeq <= throughAssistantSeq);
   const seqById = new Map(floors.map(floor => [floor.id, floor.assistantSeq])), prefixIds = new Set(seqById.keys());
-  if(Number.isFinite(throughAssistantSeq)&&identityProjection?.placeWorkspace)identityProjection={...identityProjection,placeWorkspace:{...placeWorkspaceForPrefix(identityProjection.placeWorkspace,prefixIds),foundation:undefined}};
+  const libraryIds = new Set();
+  if (Number.isFinite(throughAssistantSeq) && identityProjection?.placeWorkspace) {
+    for (const entity of identityProjection.placeWorkspace.foundation?.entities ?? []) libraryIds.add(entity.id);
+    identityProjection = { ...identityProjection, placeWorkspace: placeWorkspaceForPrefix(identityProjection.placeWorkspace, prefixIds, { requireKnownFloor: true }) };
+  }
+  const knownLibraryIds = new Set(identityProjection?.placeWorkspace?.foundation?.entities?.map(entity => entity.id) ?? []);
   const partition = migrationPartition(source);
   const eligibleIds = new Set(floors.filter(floor => !isMemoryExcludedFloor(floor, null, source.checkpoint, { frozen: partition.isFrozenFloor(floor.id) })).map(floor => floor.id));
-  const refs = item => (item.evidenceRefs ?? []).filter(ref => eligibleIds.has(ref.floorId));
+  const refs = item => (item.evidenceRefs ?? item.sourceRefs ?? []).filter(ref => eligibleIds.has(ref.floorId));
   const origin = item => {
     const evidence = refs(item); if (!evidence.length) return null;
     const latest = evidence.reduce((a, b) => seqById.get(a.floorId) >= seqById.get(b.floorId) ? a : b);
@@ -33,8 +43,10 @@ export function projectQianchuangSnapshot(source, { identityProjection = null, t
     && (entity.recordStatus === undefined || entity.recordStatus === 'active') && entity.mergedIntoEntityId).map(entity => [entity.id, entity.mergedIntoEntityId]));
   const projection = deriveUserIdentityProjection({ ...source, floors, identityProjection: { ...(identityProjection ?? {}),
     identityRedirectsByEntityId: { ...foundationRedirects, ...(identityProjection?.identityRedirectsByEntityId ?? {}) } } });
+  const material = createEffectiveMemoryView(memories, projection.placeWorkspace, { eligibleFloorIds: eligibleIds, entities: source.entities,
+    resolve: id => resolveIdentityEntityId(id, projection), deletedIds: new Set(projection.deletedEntityIds ?? []) });
   const projected = memories.map(memory => {
-    const value = projectFloorMemoryIdentityReferences(memory, projection);
+    const value = projectFloorMemoryIdentityReferences(material.projectRecord(memory), projection);
     if (!value.spatialFacts) return value;
     const spatialFacts = Object.fromEntries(['containments', 'positions', 'features', 'relations'].map(field => [field,
       (value.spatialFacts[field] ?? []).flatMap(item => { const evidenceRefs = refs(item); return evidenceRefs.length ? [{ ...item, evidenceRefs }] : []; })]));
@@ -50,7 +62,7 @@ export function projectQianchuangSnapshot(source, { identityProjection = null, t
     }
   }
   const directory = buildEntityIdentityDirectory({ entities: source.entities ?? [], floorIds: prefixIds, floorOrder: seqById, identityProjection: projection });
-  const places = directory.filter(entry => entry.entityType === 'place' && (entry.entity.firstSeenFloorId === null
+  const places = directory.filter(entry => entry.entityType === 'place' && (entry.entity.firstSeenFloorId === null && (!libraryIds.has(entry.entityId) || knownLibraryIds.has(entry.entityId))
     || knownSourceIds.has(entry.entity.firstSeenFloorId) || mentionedIds.has(entry.entityId))).map(entry => ({ entityId: entry.entityId,
     displayName: entry.displayName, aliases: Object.freeze([...entry.aliases]), parentEntityId: null, childEntityIds: [], mapRootEntityId: null,
     firstSeenAssistantSeq: seqById.get(entry.entity.firstSeenFloorId) ?? 0, features: [], relations: [] }));
@@ -92,5 +104,7 @@ export function projectQianchuangSnapshot(source, { identityProjection = null, t
   return applyPlaceSnapshot(Object.freeze({ status: 'ready', chatId: source.root.chatId, narrativeGeneration: source.root.narrativeGeneration, rootRevision: source.rootRevision ?? null,
     stableThroughAssistantSeq: Math.max(0, ...floors.map(floor => floor.assistantSeq)), summarizedThroughAssistantSeq,
     places: frozen(places.map(place => ({ ...place, childEntityIds: Object.freeze(place.childEntityIds), features: frozen(place.features), relations: frozen(place.relations) }))),
-    containments: Object.freeze([]), mapRootIds: Object.freeze([]), unassignedPlaceIds: Object.freeze([]), userPosition }), projection.placeWorkspace, { floorOrder: seqById, memories:memories.map(value=>filterPlaceMemory(value,projection.placeWorkspace,id=>resolveIdentityEntityId(id,projection))),resolve:id=>resolveIdentityEntityId(id,projection) });
+    containments: Object.freeze([]), mapRootIds: Object.freeze([]), unassignedPlaceIds: Object.freeze([]), userPosition }), projection.placeWorkspace, { floorOrder: seqById, memories:memories.map(value=>filterPlaceMemory(value.spatialFacts ? { ...value, spatialFacts: {
+      ...value.spatialFacts, containments: (value.spatialFacts.containments ?? []).map(edge => ({ ...edge, evidenceRefs: refs(edge) })),
+    } } : value,projection.placeWorkspace,id=>resolveIdentityEntityId(id,projection))),resolve:id=>resolveIdentityEntityId(id,projection) });
 }

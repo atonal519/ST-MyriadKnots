@@ -80,7 +80,7 @@ export async function reverseRefShardPrefix(recordId) {
 
 export const isHostNarratorMessage = message => Boolean(message && typeof message === 'object' && message.extra?.type === 'narrator');
 
-export function selectAssistantMessage(message) {
+function selectedAssistantMessage(message) {
   if (!message || typeof message !== 'object' || message.is_user !== false) return null;
   if (isHostNarratorMessage(message) || (message.is_system === true && message.extra?.type)) return null;
   if (Array.isArray(message.swipes)) {
@@ -89,10 +89,46 @@ export function selectAssistantMessage(message) {
     const rawContent = typeof selected === 'string' && selected.trim() ? selected
       : typeof message.mes === 'string' && message.mes.trim() ? message.mes : selected;
     if (typeof rawContent !== 'string') return null;
-    return { rawContent: normalizeRaw(rawContent), swipeId: message.swipe_id ?? selectedSwipeIndex, selectedSwipeIndex };
+    return { rawContent, swipeId: message.swipe_id ?? selectedSwipeIndex, selectedSwipeIndex };
   }
   if (typeof message.mes !== 'string') return null;
-  return { rawContent: normalizeRaw(message.mes), swipeId: message.swipe_id ?? null, selectedSwipeIndex: null };
+  return { rawContent: message.mes, swipeId: message.swipe_id ?? null, selectedSwipeIndex: null };
+}
+
+// Identity/visibility scans do not need to normalize the entire message body.
+export function isAssistantMessage(message) { return Boolean(selectedAssistantMessage(message)); }
+export function selectAssistantMessage(message) {
+  const selected=selectedAssistantMessage(message);
+  return selected ? {...selected,rawContent:normalizeRaw(selected.rawContent)} : null;
+}
+
+function generationTimestamp(value) {
+  return value instanceof Date ? value.getTime() : typeof value === 'number' ? value : Date.parse(value);
+}
+
+export function isConfirmedGenerationPlaceholder(chat, index) {
+  const message = chat?.[index];
+  if (message?.is_user !== false || message.extra?.token_count !== 0 || message.is_system === true || message.is_hidden === true || message.hidden === true
+    || !Array.isArray(message.swipes) || message.swipes.length !== 1 || message.swipes[0] !== '...' || (message.swipe_id ?? 0) !== 0 || message.mes !== '...'
+    || message.extra.finish_reason || message.extra.type || isMemoryExcludedMessage(message)
+    || message.extra.qianqianjie_migration_alias || Object.hasOwn(message.extra, 'qianqianjieAutoHide')
+    || inspectMessageFloorAnchor(message).status !== 'none'
+    || Array.isArray(message.swipe_info) && message.swipe_info.some(swipe => inspectMessageFloorAnchor(swipe).status !== 'none')
+    || isStudioPendingOutput(chat, index)) return false;
+  const next = chat[index + 1], selected = selectAssistantMessage(next), text = selected?.rawContent.trim();
+  if (!text || /^(?:\.{3}|…+)$/u.test(text) || !message.name || next.name !== message.name
+    || !message.extra.model || next.extra?.model !== message.extra.model || next.extra?.api !== message.extra.api
+    || !(next.extra?.token_count > 0) || !next.extra?.finish_reason) return false;
+  const started = generationTimestamp(message.gen_started), sent = generationTimestamp(message.send_date);
+  return Number.isFinite(started) && started === generationTimestamp(next.gen_started)
+    && Number.isFinite(sent) && sent === generationTimestamp(next.send_date)
+    && started < generationTimestamp(message.gen_finished)
+    && generationTimestamp(message.gen_finished) < generationTimestamp(next.gen_finished);
+}
+
+export function precedingStoryMessageIndex(chat, index) {
+  // Only the adjacent placeholder witnessed by this same replacement can be crossed.
+  return isConfirmedGenerationPlaceholder(chat, index - 1) ? index - 2 : index - 1;
 }
 
 export function selectUserStabilityAnchor(chat, messageIndex) {
@@ -147,7 +183,7 @@ export async function scanAssistantCandidates(chat, {
   for (let messageIndex = 0; messageIndex < source.length; messageIndex += 1) {
     const message = source[messageIndex];
     if (message?.is_user === true) afterStudioFeedback = isStudioFeedbackMessage(source, messageIndex);
-    if (afterStudioFeedback) continue;
+    if (afterStudioFeedback || isConfirmedGenerationPlaceholder(source, messageIndex)) continue;
     const selected = selectAssistantMessage(message);
     if (!selected) continue;
     const canonicalContent = sanitizeMemoryContent(selected.rawContent, sanitizerOptions);

@@ -25,6 +25,54 @@ test('自动方位覆盖沿共享材料过滤，有限历史仍读旧方位且�
  assert.deepEqual(place.filterPlaceMemory(memory,data).spatialFacts.relations.map(r=>r.itemId),['independent-relation']);
  const historical=place.placeWorkspaceForPrefix(data,new Set([floor]));assert.deepEqual(place.filterPlaceMemory(memory,historical).spatialFacts.relations.map(r=>r.itemId),['old-relation','independent-relation']);assert.equal(memory.spatialFacts.relations.length,2);
 });
+test('地点修订关联只收本次同字段盖掉的有证条目，保留已归并身份及排除边界', () => {
+ const data = workspace(), alias = '66666666-6666-4666-8666-666666666666';
+ data.identityRedirectsByEntityId = { [alias]: room };
+ data.foundation = { schemaVersion: 1, entities: [], facts: [{ itemId: parent, kind: 'relation', placeEntityId: room,
+  text: '先前已经覆盖', knownFromFloorId: next, replacesItemIds: ['already-covered'], source: { kind: 'body', floorId: next } }] };
+ const relation = (itemId, placeEntityId, floorId, referencePlaceEntityIds = []) => ({ itemId, placeEntityId, kind: 'onFloor',
+  text: '在三楼', evidenceRefs: [{ floorId }], referencePlaceEntityIds });
+ const memory = { id: 'memo', floorId: floor, spatialFacts: {
+  relations: [relation('eligible', alias, floor), relation('already-covered', room, floor), relation('same-name', parent, floor),
+   relation('out-of-prefix', alias, next), relation('deleted-reference', room, floor, [parent])],
+  features: [{ ...relation('temporary', alias, floor), kind: 'temporary' }],
+  containments: [{ ...relation('parent', room, floor), parentEntityId: parent }],
+ } };
+ const before = structuredClone(memory), options = { eligibleFloorIds: new Set([floor]), deletedIds: new Set([parent]), resolve: id => id === alias ? room : id };
+ assert.deepEqual([...place.projectPlaceCorrectionLinks([memory], data, options)], [['memo', [
+  { sourceFloorId: floor, itemId: 'eligible', placeEntityId: room, field: 'relations' },
+ ]]]);
+ assert.equal(place.projectPlaceCorrectionLinks([memory], data, { ...options, deletedIds: new Set([room, parent]) }).size, 0);
+ assert.equal(place.projectPlaceCorrectionLinks([memory], place.placeWorkspaceForPrefix(data, new Set()), options).size, 0);
+ assert.deepEqual(memory, before);
+});
+test('地点有效材料只撤有明确来源的同地楼层，保留相邻动作、同数异地及后续实际位置', async () => {
+ const { createEffectiveMemoryView, projectEffectiveText } = await import('../src/v3/effective-memory.js');
+ const data = workspace(), placeName = '江景公寓', oldPlace = `${placeName}十二楼`;
+ data.placesByEntityId[room].relations = '公寓位于十七楼。';
+ const quote = `在${oldPlace}接收家具`;
+ const relation = (itemId, entityId, floorId, value, quotedText = quote) => ({ itemId, placeEntityId: entityId,
+  kind: 'onFloor', text: `公寓位于${value}。`, referencePlaceEntityIds: [], evidenceRefs: [{ floorId, quotedText, occurrence: 1 }] });
+ const history = { id: 'old', floorId: floor, summary: { effectiveSource: 'ai', aiText: `她${quote}，收好单据。别处医院在十二楼。` },
+  spatialFacts: { relations: [relation('r1', room, floor, '十二楼')] } };
+ const late = { id: 'late', floorId: next, summary: { effectiveSource: 'ai', aiText: '他们在江景公寓十二楼取件。' },
+  spatialFacts: { relations: [relation('repeat', room, next, '十二楼'), relation('future', room, next, '二十一楼'), relation('other', parent, next, '十二楼')] } };
+ const options = { entities: [{ id: room, entityType: 'place', displayName: placeName, aliases: [{ name: `${oldPlace}的公寓` }] }] };
+ const view = createEffectiveMemoryView([history, late], data, options);
+ assert.equal(view.projectSummary(history), '她在江景公寓接收家具，收好单据。别处医院在十二楼。');
+ assert.equal(view.projectSummary({ ...history, summary: { ...history.summary, aiText: history.summary.aiText.replaceAll('十二楼', '12楼') } }), '她在江景公寓接收家具，收好单据。别处医院在12楼。');
+ assert.deepEqual(view.projectRecord(late).spatialFacts.relations.map(item => item.itemId), ['future', 'other']);
+ assert.equal(view.projectPlaceLabel(room, `${oldPlace}的公寓`, false), '江景公寓公寓');
+ assert.equal(view.projectPlaceLabel(parent, `${oldPlace}的公寓`, false), `${oldPlace}的公寓`);
+ const raw = `签完合同。她${quote}，收好单据。`;
+ const visible = projectEffectiveText(view.material, { floorId: floor }, raw);
+ assert.doesNotMatch(visible.text, /十二楼/u);
+ assert.match(visible.text, /签完合同.*接收家具.*收好单据/u);
+ const unrelated = { ...history, summary: { effectiveSource: 'user', aiText: '电梯到十二楼后她收好单据。', userText: '医院电梯到二十二楼后他独自出门。' } };
+ const human = createEffectiveMemoryView([unrelated], null, options);
+ assert.strictEqual(human.projectRecord(unrelated), unrelated);
+ assert.equal(projectEffectiveText(human.material, { floorId: floor }, raw).text, unrelated.summary.userText);
+});
 test('地点CAS保存重载与冷读缓存按chat隔离，人工空值保留',async()=>{
  const records=new Map();let reads=0,writes=0;const client={async get(c,id){reads++;if(!records.has(c))throw Object.assign(Error('missing'),{status:404});return structuredClone(records.get(c));},async put(c,id,data,revision){writes++;const old=records.get(c);assert.equal(revision,old?.revision??0);const r={data:structuredClone(data),revision:revision+1};records.set(c,r);return r;}};
  const store=place.createPlaceWorkspaceStore({client});assert.equal((await store.read({chatId:chat})).revision,0);await store.read({chatId:chat});assert.equal(reads,1);

@@ -1,4 +1,4 @@
-import { createSettingsKit } from './kit.js';
+import { connectionKey, createSettingsKit, sameConnectionAddress } from './kit.js';
 import { normalizeRetryCount, parseAdditionalParams } from '../../settings.js';
 import { publicErrorMessage } from '../../public-error.js';
 
@@ -11,7 +11,9 @@ export function openApiPresetEditor({ settings, apiTools, vectorIndex, target, i
   let alive = true, deleted = false, copyBase = initial;
   const name = input(isNew ? '' : target.presetId ? initial.name : '主配置'); name.disabled = !isNew && !target.presetId;
   const url = input(initial.url); url.type = 'url'; url.placeholder = 'https://example.invalid/v1';
-  const key = input('', 'password'); key.placeholder = initial.key ? '已保存，留空保持不变' : '输入 API Key';
+  const key = input('', 'password');
+  const updateKeyHint = () => { key.placeholder = initial.key && sameConnectionAddress(initial.url, url.value) ? '已保存，留空保持不变' : '输入 API Key'; };
+  url.addEventListener('input', updateKeyHint); updateKeyHint();
   const model = input(initial.model); model.placeholder = '模型名称';
   const exclude = element('textarea', 'settings-input'); exclude.value = (initial.excludeParams ?? []).join('\n'); exclude.rows = 2;
   const additional = element('textarea', 'settings-input'); additional.value = initial.qqjAdditionalParams ?? ''; additional.rows = 3; additional.placeholder = '{}';
@@ -29,13 +31,14 @@ export function openApiPresetEditor({ settings, apiTools, vectorIndex, target, i
     return value;
   };
   const draft = (copy = false) => {
-    const config = { ...current(copy) };
+    const saved = current(copy), config = { ...saved };
     for (const [fieldName, control] of Object.entries(controls)) {
       const value = fieldName === 'stream' ? control.checked : control.value;
       if (!isNew && value === initialValues[fieldName]) continue;
       config[fieldName] = fieldName === 'stream' ? value : ['timeoutSec', 'qqjRetryCount'].includes(fieldName) ? Number(value) : fieldName === 'qqjTemperature' ? value.trim() === '' ? null : Number(value) : value.trim();
     }
-    config.key = key.value.trim() || config.key || '';
+    if (key.value.trim() && url.value === initialValues.url && saved.url !== initial.url) throw new Error('预设地址已变化，请重新打开后填写 Key。');
+    config.key = connectionKey(saved, config.url, key.value);
     parseAdditionalParams(config.qqjAdditionalParams);
     const rawTemp = temperature.value.trim(), value = Number(rawTemp);
     if (rawTemp && (!Number.isFinite(value) || value < 0 || value > 2 || Math.abs(value * 100 - Math.round(value * 100)) >= 1e-8)) throw new Error('温度须在 0–2 之间，并按 0.01 递增。');
@@ -77,7 +80,10 @@ export function openApiPresetEditor({ settings, apiTools, vectorIndex, target, i
   const advancedBody = element('div', 'qqj-editor-group qqj-api-advanced');
   const streamLabel = element('label', 'qqj-editor-check'); streamLabel.append(stream, element('span', '', '流式请求'));
   advancedBody.append(field('排除参数', exclude), field('附加参数（JSON）', additional), field('超时秒数', timeout), field('失败重试次数', retryCount), element('p', 'settings-hint', '文字请求失败后的额外次数；0 不重试，2 最多尝试 3 次。'), field('千千结温度（0–2）', temperature), streamLabel); advanced.append(advancedBody);
-  if (!isNew && (target.followsSummary || target.followsAnalysis)) form.append(element('p', 'qqj-api-target-note', `${target.sourceRole === 'recall' ? '召回 API 跟随摘要' : '摘要 API 跟随分析'}${target.followsSummary && target.followsAnalysis ? '，摘要跟随分析' : ''} · ${target.label}`));
+  if (!isNew && (target.followsSummary || target.followsAnalysis)) {
+    const links = [target.followsSummary && '召回跟随摘要', target.followsAnalysis && (target.sourceRole === 'qianyu' ? '千语 API 跟随分析' : '摘要跟随分析')].filter(Boolean);
+    form.append(element('p', 'qqj-api-target-note', `${links.join('，')} · ${target.label}`));
+  }
   form.append(field('预设名称', name), field('URL', url), field('Key', key), field('模型', modelRow), modelSection, advanced);
   const validateConnection = (config, selectedName, creating) => {
     if (!selectedName) throw new Error('请输入预设名称。');
@@ -119,7 +125,7 @@ export function openApiPresetEditor({ settings, apiTools, vectorIndex, target, i
     remove.disabled = !target.presetId; remove.className += ' qqj-api-remove'; actions.append(remove); form.append(actions, copySection, confirmation);
   } else form.append(actions);
   form.append(feedback);
-  const result = customImpl({ title: isNew ? '新增 API' : `编辑${{ analysis: '分析', summary: '摘要', recall: '召回' }[target.sourceRole]} API`, content: form, confirmText: '保存', cancelText: '取消', submit, onClose: () => { alive = false; } });
+  const result = customImpl({ title: isNew ? '新增 API' : `编辑${{ analysis: '分析', summary: '摘要', recall: '召回', qianyu: '千语' }[target.sourceRole]} API`, content: form, confirmText: '保存', cancelText: '取消', submit, onClose: () => { alive = false; } });
   Promise.resolve(result).catch(error => message(publicErrorMessage(error, { fallback: 'API 编辑窗口未能打开。' }), 'error'));
   return { content: form, dispose: () => { alive = false; } };
 }

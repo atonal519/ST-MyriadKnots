@@ -25,6 +25,7 @@ export const DEFAULT_SETTINGS = Object.freeze({
   selectedSevenDaysPresetId: '',
   summaryPresetId: '',
   recallPresetId: '',
+  qianyuPresetId: '',
   recallTokenLimit: 8000,
   vectorEnabled: false,
   vectorPresetId: '',
@@ -53,6 +54,7 @@ export const DEFAULT_SETTINGS = Object.freeze({
   appearanceTheme: 'auto',
   inlineRecallVisible: true,
   inlineMemoryVisible: true,
+  threadEchoEnabled: false,
   fabShow: true,
   appearanceScale: 1,
   appearanceFontCssUrl: '',
@@ -206,6 +208,7 @@ export function createSettingsStore({ extensionSettings, save = () => {}, now, r
     if (!APPEARANCE_THEMES.has(settings.appearanceTheme)) settings.appearanceTheme = 'auto';
     settings.inlineRecallVisible = settings.inlineRecallVisible !== false;
     settings.inlineMemoryVisible = settings.inlineMemoryVisible !== false;
+    settings.threadEchoEnabled = settings.threadEchoEnabled === true;
     settings.coreCacheEnabled = settings.coreCacheEnabled !== false;
     settings.fabShow = settings.fabShow !== false;
     settings.appearanceScale = normalizeScale(settings.appearanceScale);
@@ -266,6 +269,7 @@ export function createSettingsStore({ extensionSettings, save = () => {}, now, r
     if (own(patch, 'selectedSevenDaysPresetId')) settings.selectedSevenDaysPresetId = text(patch.selectedSevenDaysPresetId).trim();
     if (own(patch, 'summaryPresetId')) settings.summaryPresetId = text(patch.summaryPresetId).trim();
     if (own(patch, 'recallPresetId')) settings.recallPresetId = text(patch.recallPresetId).trim();
+    if (own(patch, 'qianyuPresetId')) settings.qianyuPresetId = text(patch.qianyuPresetId).trim();
     if (own(patch, 'recallTokenLimit')) settings.recallTokenLimit = normalizeRecallTokenLimit(patch.recallTokenLimit);
     if (own(patch, 'vectorEnabled')) settings.vectorEnabled = patch.vectorEnabled === true;
     for (const field of ['vectorPresetId', 'vectorUrl', 'vectorKey', 'vectorModel']) if (own(patch, field)) settings[field] = text(patch[field]).trim();
@@ -293,6 +297,7 @@ export function createSettingsStore({ extensionSettings, save = () => {}, now, r
     if (own(patch, 'appearanceTheme')) settings.appearanceTheme = APPEARANCE_THEMES.has(patch.appearanceTheme) ? patch.appearanceTheme : 'auto';
     if (own(patch, 'inlineRecallVisible')) settings.inlineRecallVisible = patch.inlineRecallVisible !== false;
     if (own(patch, 'inlineMemoryVisible')) settings.inlineMemoryVisible = patch.inlineMemoryVisible !== false;
+    if (own(patch, 'threadEchoEnabled')) settings.threadEchoEnabled = patch.threadEchoEnabled === true;
     if (own(patch, 'fabShow')) settings.fabShow = patch.fabShow !== false;
     if (own(patch, 'appearanceScale')) settings.appearanceScale = normalizeScale(patch.appearanceScale);
     if (own(patch, 'appearanceFontCssUrl')) settings.appearanceFontCssUrl = text(patch.appearanceFontCssUrl).trim();
@@ -501,7 +506,7 @@ export function createSettingsStore({ extensionSettings, save = () => {}, now, r
     if (next.length === list.length) return false;
     shared.apiPresets = next;
     const current = get();
-    const keys = ['apiMode', 'selectedSevenDaysPresetId', 'summaryPresetId', 'recallPresetId', 'vectorEnabled'];
+    const keys = ['apiMode', 'selectedSevenDaysPresetId', 'summaryPresetId', 'recallPresetId', 'qianyuPresetId', 'vectorEnabled'];
     const before = Object.fromEntries(keys.map(key => [key, current[key]]));
     if (current.apiMode === 'seven-preset' && text(current.selectedSevenDaysPresetId).trim() === presetId) {
       current.apiMode = 'auto';
@@ -509,6 +514,7 @@ export function createSettingsStore({ extensionSettings, save = () => {}, now, r
     }
     if (text(current.summaryPresetId).trim() === presetId) current.summaryPresetId = '';
     if (text(current.recallPresetId).trim() === presetId) current.recallPresetId = '';
+    if (text(current.qianyuPresetId).trim() === presetId) current.qianyuPresetId = '';
     if (text(current.vectorPresetId).trim() === presetId) current.vectorEnabled = false;
     const applied = Object.fromEntries(keys.map(key => [key, current[key]]));
     return persistApiEdit(true, options, () => {
@@ -574,7 +580,13 @@ export function createSettingsStore({ extensionSettings, save = () => {}, now, r
     update,
     processingPrompt: () => getSharedProcessingPrompt(extensionSettings),
     wrappers: () => getSharedBodyWrappers(extensionSettings),
-    updateWrappers: patch => { updateSharedBodyWrappers(extensionSettings, patch); notify(); },
+    updateWrappers: (patch, options = {}) => {
+      const current=getSharedBodyWrappers(extensionSettings),before={...current};
+      if(options.expected&&['keepTags','extraTags'].some(key=>current[key]!==options.expected[key]))throw Error('共享正文清洗规则已变化，请重新核对');
+      updateSharedBodyWrappers(extensionSettings,patch);
+      const applied={...current};
+      return persistApiEdit(undefined,options,()=>restoreApiFields(current,before,applied));
+    },
     localConfig,
     mainConfig,
     presets,

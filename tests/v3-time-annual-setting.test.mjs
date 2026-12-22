@@ -1,3 +1,4 @@
+import { timeRecallProjection } from '../src/v3/time-recall-projection.js';
 import { BASE_PROCESSING_PROMPT } from '../src/internal-processing-prompt.js';
 import test from 'node:test';
 import { processingTransport } from './fixtures/processing-transport.mjs';
@@ -5,7 +6,7 @@ import assert from 'node:assert/strict';
 import { normalizeStoryCalendar } from '../src/v3/calendar-rules.js';
 import { ANNUAL_SETTING_SYSTEM_PROMPT, buildAnnualSettingSources, compileAnnualSettingResponse, projectAnnualSettings } from '../src/v3/time-annual-setting.js';
 import { createTimeRuntime, createTimeStore } from '../src/v3/time-runtime.js';
-import { projectTime, timeRecallProjection } from '../src/v3/time-engine.js';
+import { projectTime } from '../src/v3/time-engine.js';
 import { buildRecallAnnualCandidatePool, buildRecallQueryContext, selectRecall } from '../src/v3/recall-selector.js';
 import { selectRecallWithLlm } from '../src/v3/recall-llm-selector.js';
 import { scanAssistantCandidates, createFloorRecord } from '../src/v3/foundation-domain.js';
@@ -35,8 +36,21 @@ test('每来源恰好一个结果才留痕，合法空结果可保存且坏来�
   assert.deepEqual(compiled.succeeded[1].items[0], { category: 'anniversary', label: '相识纪念日', originalDate: '每年10月2日', month: 10, day: 2, note: '相识周年' });
   assert.doesNotMatch(ANNUAL_SETTING_SYSTEM_PROMPT, /calendar|历法|公历/u, '年度提取提示与新条目不再要求分类日期体系');
   assert.equal(Object.hasOwn(compiled.succeeded[1].items[0], 'calendar'), false);
+  const mixed = compileAnnualSettingResponse({ sources: [
+    { sourceId: 'S1', items: [{ category: 'birthday', label: '生日', originalDate: '1月1日', note: {} }, {}, ...Array(20).fill(null)] },
+    { sourceId: 'S2', items: [{ category: 'birthday', label: {}, originalDate: '2月2日' }] },
+  ] }, { sources });
+  assert.deepEqual(mixed.succeeded.map(row => row.items.map(item => [item.label, item.note])), [[['生日', '']]]);
+  assert.deepEqual(mixed.errors.map(row => row.sourceKey), ['two']);
   const partial = compileAnnualSettingResponse({ sources: [{ sourceId: 'S1', items: [] }, { sourceId: 'S2', items: [] }, { sourceId: 'S2', items: [] }] }, { sources });
   assert.deepEqual(partial.succeeded.map(row => row.sourceKey), ['one']); assert.equal(partial.errors[0].sourceKey, 'two');
+  const wrapped = compileAnnualSettingResponse({ responseText: JSON.stringify({ data: { sources: [
+    { source_id: 'S1', items: [{ category: 'birthday', label: '生日', originalDate: '1月1日', original_date: '1月2日' }] },
+    { source_id: 'S2', items: [{ category: 'anniversary', label: '相识纪念日', original_date: '每年10月2日', note: '相识周年' }] },
+  ] } }) }, { sources });
+  assert.deepEqual(wrapped.succeeded, [compiled.succeeded[1]]);
+  assert.deepEqual(wrapped.errors.map(row => row.sourceKey), ['one']);
+
 });
 
 test('确认历法后年度中文日期与正文共用解析，原文、去重和未知跨年保持', () => {

@@ -4,7 +4,9 @@ import { createVectorApiClient, normalizeVectorConfig, resolveVectorConfig, vect
 import { createVectorIndex, rawSourceChunks, VECTOR_INDEX_ID, VECTOR_SHARD_PREFIX } from '../src/v3/vector-index.js';
 import { createVectorAutoUpdater } from '../src/v3/vector-auto-update.js';
 import { createRawSourceLookup, projectVectorSources, rawWitnessValid, summaryCandidateText, summaryWitnessValid } from '../src/v3/vector-source.js';
-import { readVectorSource } from '../src/v3/vector-source-reader.js';
+import { readVectorSource, vectorScheduleSourceKey } from '../src/v3/vector-source-reader.js';
+import { assessMemoryCoverageFromHost } from '../src/v3/memory-coverage.js';
+import { MESSAGE_MEMORY_EXCLUSION_KEY } from '../src/v3/memory-exclusion.js';
 import { projectRecallSource, selectRecallMemories } from '../src/v3/recall-source.js';
 import { selectRecallWithLlm } from '../src/v3/recall-llm-selector.js';
 import { addSemanticHistory, buildRecallHistoryCandidatePool, buildRecallQueryContext, historySelectionContext, mergeSemanticHistoryPool } from '../src/v3/recall-selector.js';
@@ -13,6 +15,8 @@ import { classifyStorageRecords } from '../src/storage-management.js';
 import { sha256 } from '../src/identity.js';
 import { createBackendClient } from '../src/backend-client.js';
 import { projectPrivateRecallDiagnostic } from '../src/private-recall-diagnostics.js';
+import { createIndexedDbVectorCache } from '../src/v3/indexeddb-vector-cache.js';
+import { localForageHarness } from './helpers/indexeddb-harness.mjs';
 
 const hash = async text => `sha256:${await sha256(text)}`;
 const flush = () => new Promise(resolve => setImmediate(resolve));
@@ -198,6 +202,73 @@ async function rawFloor(source, seq, content = `第${seq}楼的原文苹果内�
     memoryAssistantSeq: seq, canonicalContent: content, fingerprint: await hash(content) };
 }
 
+test('全部重建不复用热缓存或磁盘分片，重复执行仍逐段请求，之后普通续建和增量继续复用', async () => {
+  const source = await sourceFixture();
+  source.rawSources = await Promise.all(Array.from({ length: 17 }, (_, i) => rawFloor(source, i + 1)));
+  const sent = [];
+  let generation = 0;
+  const api = { embed: async (_, texts) => { sent.push(...texts); return texts.map(() => generation ? [0, 1] : [1, 0]); } };
+  const h = harness(source, { api });
+  const freshIndex = () => createVectorIndex({ client: h.client, api, configProvider: () => config,
+    identityProvider: () => ({ chatId: source.chatId }), sourceProvider: async () => source });
+  const manifest = () => h.records.get(VECTOR_INDEX_ID).data;
+  await h.index.build();
+  let prior = manifest();
+  for (const index of [h.index, freshIndex()]) {
+    sent.length = 0; generation++;
+    assert.deepEqual(await index.rebuild(), { status: 'ready', chunkCount: 17 });
+    assert.deepEqual(sent, source.rawSources.map(row => row.canonicalContent));
+    assert.equal(index.getState().buildDiagnostic.reusedChunks, 0);
+    assert.equal(index.getState().buildDiagnostic.newChunks, 17);
+    assert.ok(manifest().shardIds.every(id => !prior.shardIds.includes(id)));
+    assert.notEqual(manifest().rebuildId, prior.rebuildId);
+    prior = manifest();
+    sent.length = 0;
+    assert.equal((await freshIndex().updateIncrementally()).status, 'unchanged');
+    await freshIndex().build();
+    assert.deepEqual(sent, []);
+    assert.deepEqual(manifest().shardIds, prior.shardIds);
+  }
+  source.rawSources.push(await rawFloor(source, 18));
+  await freshIndex().updateIncrementally();
+  assert.deepEqual(sent, [source.rawSources.at(-1).canonicalContent]);
+  assert.equal(manifest().rebuildId, prior.rebuildId);
+  assert.equal(manifest().shardIds[0], prior.shardIds[0]);
+});
+
+test('重建途中取消、断网、换聊、来源增减、提交冲突或无正文均不改动上版分片', async t => {
+  for (const mode of ['cancel', 'disconnect', 'switch', 'edit', 'add', 'delete', 'conflict', 'empty']) await t.test(mode, async () => {
+    const source = await sourceFixture();
+    source.rawSources = await Promise.all(Array.from({ length: 17 }, (_, i) => rawFloor(source, i + 1)));
+    let rebuilding = false, batch = 0;
+    const h = harness(source, { api: { embed: async (_, texts) => {
+      if (rebuilding && ++batch === 2) {
+        if (mode === 'cancel') h.index.abortAll({ userInitiated: true });
+        if (mode === 'disconnect') throw new Error('offline');
+        if (mode === 'switch') h.setIdentity({ chatId: 'other' });
+        if (mode === 'edit') h.setSource({ ...source, rawSources: [await rawFloor(source, 1, '迟到的修改'), ...source.rawSources.slice(1)] });
+        if (mode === 'add') h.setSource({ ...source, rawSources: [...source.rawSources, await rawFloor(source, 18)] });
+        if (mode === 'delete') h.setSource({ ...source, rawSources: source.rawSources.slice(1) });
+      }
+      return texts.map(() => rebuilding ? [0, 1] : [1, 0]);
+    } } });
+    await h.index.build();
+    const previous = structuredClone(h.records);
+    if (mode === 'empty') h.setSource({ ...source, rawSources: [] });
+    if (mode === 'conflict') {
+      const put = h.client.put;
+      h.client.put = async (...args) => { if (args[1] === VECTOR_INDEX_ID) throw Object.assign(new Error('conflict'), { status: 409 }); return put(...args); };
+    }
+    rebuilding = true;
+    const expected = { cancel: 'VECTOR_ABORTED', disconnect: 'VECTOR_EMBEDDING_FAILED', switch: 'VECTOR_ABORTED',
+      conflict: 'VECTOR_SAVE_FAILED', empty: 'VECTOR_SOURCE_EMPTY' }[mode] ?? 'VECTOR_SOURCE_CHANGED';
+    await assert.rejects(h.index.rebuild(), { code: expected });
+    assert.equal(batch, mode === 'empty' ? 0 : 2);
+    for (const [id, row] of previous) assert.deepEqual(h.records.get(id), row);
+    assert.equal(h.index.getState().active, false);
+  });
+});
+
 async function vectorReachableFixture() {
   const content1 = '林在第一楼说苹果烘焙计划。';
   const content2 = '第二楼继续记录配方和实际准备。';
@@ -252,6 +323,14 @@ function committedMemoryState(source, floors = source.rawSources) {
     activeExtraction: false, qianshiHistoryActive: false,
     floors: floors.map(raw => ({ floorId: raw.floorId, assistantSeq: raw.assistantSeq, canonicalFingerprint: raw.fingerprint,
       rawFingerprint: raw.fingerprint, memoryId: raw.floorMemoryId, status: 'ready' })) };
+}
+function autoMemoryFixture(getState, listeners) {
+  return { getState, subscribe: fn => { listeners.add(fn); return () => listeners.delete(fn); },
+    getVectorScheduleKey: () => {
+      const state = getState();
+      return JSON.stringify([state.narrativeGeneration, state.floors.filter(floor => floor.status === 'ready')
+        .map(floor => [floor.floorId, floor.assistantSeq, floor.canonicalFingerprint])]);
+    } };
 }
 async function waitFor(predicate, timeoutMs = 2000) {
   const deadline = Date.now() + timeoutMs;
@@ -378,11 +457,84 @@ test('正式vector build两阶段都复用命中快照，不读完整图或完�
   assert.equal(records.get(VECTOR_INDEX_ID).data.chunkCount > 0, true);
 });
 
+test('向量调度使用正式原文资格、序号和聚合锚点，忽略千事与摘要版本', async t => {
+  const graph = await vectorReachableFixture();
+  let latest = graph, listener;
+  const calls = [];
+  const state = () => committedMemoryState({ ...latest.root, rawSources: [] });
+  const memoryRuntime = { getState: state, getVectorScheduleKey: () => vectorScheduleSourceKey(latest),
+    subscribe: fn => { listener = fn; } };
+  const auto = createVectorAutoUpdater({ memoryRuntime, configProvider: () => config, vectorRuntime: {
+    updateIncrementally: async task => { calls.push(task); return { status: 'unchanged' }; },
+  } });
+  t.after(() => auto.dispose());
+  await waitFor(() => calls.length === 1);
+  latest = structuredClone(graph);
+  latest.floorMemories[0].id = 'edited-memory';
+  latest.floorMemories[0].summary.userText = '更新摘要';
+  latest.floorMemories[0].qianshi = { manual: true };
+  listener(state()); await flush();
+  assert.equal(calls.length, 1);
+  let checked = 1;
+  for (const modify of [
+    value => { value.floors[0].content.canonicalContent = value.floors[0].content.canonicalContent.replace('苹果', '梨子');
+      value.floorMemories[0].sourceFloorSnapshots[0].canonicalContent = value.floors[0].content.canonicalContent; },
+    value => { value.floors[0].id = 'another-reply'; value.floorMemories[0].sourceFloorIds[0] = 'another-reply';
+      value.floorMemories[0].sourceFloorSnapshots[0].floorId = 'another-reply'; },
+    value => { value.floorMemories[0].sourceFloorIds.reverse(); },
+    value => { value.floorMemories[0].floorId = 'another-reply'; },
+    value => { value.floorMemories[0].recordStatus = 'invalidated'; },
+    value => { value.root.narrativeGeneration = 'new-generation'; },
+  ]) {
+    latest = structuredClone(latest);
+    modify(latest);
+    listener(state()); await flush();
+    assert.equal(calls.length, ++checked);
+  }
+});
+
+test('向量调度与重建共享当前正文的排除、换回复和唯一定位', async () => {
+  const graph = await vectorReachableFixture();
+  const root = { status: 'ready', revision: graph.rootRevision, data: graph.root };
+  const targetIdentity = { chatId: graph.root.chatId };
+  const store = { readRoot: async () => root, readReachable: async () => graph };
+  const chat = [];
+  for (const [index, floor] of graph.floors.entries()) {
+    const text = floor.content.canonicalContent;
+    floor.hostLocator = { messageIndex: index * 2, swipeId: null, selectedSwipeIndex: null };
+    floor.content.rawFingerprint = floor.content.canonicalFingerprint = await hash(text);
+    chat.push({ is_user: false, mes: text }, { is_user: true, mes: '确认' });
+  }
+  const snapshot = { context: { chatMetadata: { qianqianjie: { chatId: graph.root.chatId } } }, chat };
+  const pair = async () => {
+    const coverage = await assessMemoryCoverageFromHost({ reachable: graph, snapshot });
+    const key = vectorScheduleSourceKey(graph, coverage);
+    const source = await readVectorSource({ store, targetIdentity, cachedReachable: graph, currentBody: true,
+      getHostSnapshot: () => snapshot, getCoverage: () => coverage });
+    return { key, source };
+  };
+  const original = await pair();
+  assert.equal(original.source.status, 'ready');
+  assert.deepEqual(original.source.rawSources.map(value => value.floorId), ['floor-1', 'floor-2']);
+  // 宿主回复已经换过，但对应的新正文还未提交，不能借用旧对位。
+  const first = chat[0];
+  const alternate = first.mes.replace('苹果', '梨子');
+  chat[0] = { ...first, mes: alternate, swipe_id: 1, swipes: [first.mes, alternate] };
+  const changed = await pair();
+  assert.notEqual(changed.key, original.key);
+  assert.equal(changed.source.status, 'unmatched');
+  chat[0] = first;
+  chat[0].extra = { [MESSAGE_MEMORY_EXCLUSION_KEY]: true };
+  const excluded = await pair();
+  assert.notEqual(excluded.key, original.key);
+  assert.deepEqual(excluded.source.rawSources.map(value => value.floorId), ['floor-2']);
+});
+
 test('updater按目标保留一个最新轻量待处理项，不复制memory state', async t => {
   const source = await sourceFixture();
   let state = committedMemoryState(source), listeners = new Set(), releaseFirst, firstStarted;
   const started = new Promise(resolve => { firstStarted = resolve; });
-  const memoryRuntime = { getState: () => state, subscribe: fn => { listeners.add(fn); return () => listeners.delete(fn); } };
+  const memoryRuntime = autoMemoryFixture(() => state, listeners);
   const received = [];
   const vectorRuntime = { getState: () => ({}), updateIncrementally: async task => {
     received.push(task);
@@ -521,6 +673,171 @@ test('冷态自动检查完整内容目录一致时不读分片，首次查询�
   } finally { globalThis.atob = decode; }
 });
 
+test('IndexedDB 向量缓存跨刷新复用旧楼分片，目录增量仅读缺片，损坏回源', async () => {
+  const source = await sourceFixture(); source.rawSources = [];
+  for (let seq = 1; seq <= 16; seq++) source.rawSources.push(await rawFloor(source, seq));
+  const remote = harness(source); await remote.index.build();
+  const browser = localForageHarness(), gets = [], batches = [], embeddings = [];
+  let account = 'person-a', current = source, route = config;
+  const create = () => {
+    const vectorCache = createIndexedDbVectorCache({ localForage: browser.localForage, accountHandleProvider: () => account,
+      originProvider: () => 'https://tavern.invalid' });
+    const client = { ...remote.client,
+      get: (collection, id) => { gets.push(id); return remote.client.get(collection, id); },
+      async getMany(collection, ids) {
+        batches.push([...ids]);
+        return Promise.all(ids.map(async recordId => ({ recordId, status: 200, envelope: await remote.client.get(collection, recordId) })));
+      } };
+    return createVectorIndex({ client, api: { embed: async (_config, texts) => { embeddings.push(...texts); return vectors(texts); } },
+      accountHandleProvider: () => account, configProvider: () => route, sourceProvider: async () => current,
+      identityProvider: () => ({ chatId: current.chatId }), vectorCache });
+  };
+  const query = index => index.query({ source: current, queryContext: { text: '苹果' } });
+  const published = async count => {
+    for (let iteration = 0; iteration < 100 && browser.writes.filter(key => key.startsWith('slot-')).length < count; iteration++) await new Promise(resolve => setTimeout(resolve, 2));
+    assert.equal(browser.writes.filter(key => key.startsWith('slot-')).length, count);
+  };
+  const original = await query(create());
+  assert.equal(original.diagnostic.status, 'ready');
+  assert.deepEqual(batches, [remote.records.get(VECTOR_INDEX_ID).data.shardIds]);
+  await published(1);
+
+  current = { ...source, rawSources: source.rawSources.map(raw => ({ ...raw, floorMemoryId: `edited-${raw.floorMemoryId}` })) };
+  const refreshed = create();
+  gets.length = batches.length = embeddings.length = 0;
+  assert.deepEqual(await refreshed.updateIncrementally(), { status: 'unchanged', chunkCount: 16 });
+  assert.ok(gets.length && gets.every(id => id === VECTOR_INDEX_ID));
+  assert.deepEqual(batches, []);
+  assert.deepEqual(embeddings, []);
+  assert.deepEqual((await query(refreshed)).candidates.map(row => row.text), original.candidates.map(row => row.text));
+
+  await waitFor(() => browser.writes.some(key => key.startsWith('source-')));
+  const repeat = create();
+  gets.length = browser.reads.length = 0;
+  const originalAtob = globalThis.atob;
+  let decoded = 0;
+  try {
+    globalThis.atob = value => { decoded += 1; return originalAtob(value); };
+    assert.deepEqual(await repeat.updateIncrementally(), { status: 'unchanged', chunkCount: 16 });
+    assert.deepEqual(gets, [VECTOR_INDEX_ID]);
+    assert.equal(browser.reads.length, 1);
+    assert.match(browser.reads[0], /^source-slot-/u);
+    assert.equal(decoded, 0, '刷新不解码旧分片');
+    gets.length = browser.reads.length = 0;
+    assert.deepEqual((await query(repeat)).candidates, (await query(refreshed)).candidates);
+    assert.deepEqual(gets, [VECTOR_INDEX_ID]);
+    assert.ok(browser.reads.some(key => key.startsWith('slot-')) && decoded > 0, '首轮召回仍核对目录和分片');
+  } finally { globalThis.atob = originalAtob; }
+
+  current = { ...source, rawSources: [...source.rawSources, await rawFloor(source, 17)] };
+  remote.setSource(current);
+  await remote.index.updateIncrementally();
+  batches.length = 0;
+  assert.equal((await query(create())).diagnostic.status, 'ready');
+  assert.deepEqual(batches, [remote.records.get(VECTOR_INDEX_ID).data.shardIds.slice(1)]);
+  await published(2);
+
+  const persisted = [...browser.data.values()][0];
+  persisted.body = persisted.body.slice(0, -1);
+  batches.length = 0;
+  assert.equal((await query(create())).diagnostic.status, 'ready');
+  assert.deepEqual(batches, [remote.records.get(VECTOR_INDEX_ID).data.shardIds]);
+  await published(3);
+  const damaged = [...browser.data.values()][0];
+  const damagedRows = JSON.parse(damaged.body);
+  damagedRows[1][1].rows[0].vector = 'AAAA';
+  damaged.body = JSON.stringify(damagedRows);
+  damaged.digest = await sha256(damaged.body);
+  batches.length = 0;
+  assert.equal((await query(create())).diagnostic.status, 'ready');
+  assert.deepEqual(batches, [remote.records.get(VECTOR_INDEX_ID).data.shardIds.slice(1)]);
+  await published(4);
+  const prior = create();
+  await query(prior);
+  batches.length = 0;
+  account = 'person-b';
+  await query(prior);
+  assert.deepEqual(batches, [remote.records.get(VECTOR_INDEX_ID).data.shardIds], '换账号不借用内存或落盘索引');
+  await published(5);
+  batches.length = 0;
+  route = { ...config, key: 'different-credentials' };
+  await query(prior);
+  assert.deepEqual(batches, [remote.records.get(VECTOR_INDEX_ID).data.shardIds], '换配置不借用同模型的旧本地索引');
+  await published(6);
+});
+
+test('普通建库、全部重建与增量提交后，首轮召回复用本地正式分片', async () => {
+  const source = await sourceFixture(); source.rawSources = [];
+  for (let seq = 1; seq <= 16; seq++) source.rawSources.push(await rawFloor(source, seq));
+  const remote = harness(source), browser = localForageHarness(), gets = [], embedCalls = [];
+  const create = () => createVectorIndex({ client: { ...remote.client, get: (collection, id) => { gets.push(id); return remote.client.get(collection, id); } },
+    api: { embed: async (_config, texts) => { embedCalls.push([...texts]); return vectors(texts); } },
+    configProvider: () => config, accountHandleProvider: () => 'person', identityProvider: () => ({ chatId: source.chatId }),
+    sourceProvider: async () => source, vectorCache: createIndexedDbVectorCache({ localForage: browser.localForage,
+      accountHandleProvider: () => 'person', originProvider: () => 'https://tavern.invalid' }) });
+  const seed = create();
+  for (const [i, method] of ['build', 'rebuild'].entries()) {
+    const before = embedCalls.length;
+    assert.equal((await seed[method]()).status, 'ready');
+    assert.equal(embedCalls.length, before + 1);
+    for (let j = 0; j < 100 && browser.writes.filter(key => key.startsWith('slot-')).length < i + 1; j++) await new Promise(resolve => setTimeout(resolve, 2));
+    assert.equal(browser.writes.filter(key => key.startsWith('slot-')).length, i + 1);
+    gets.length = 0;
+    const result = await create().query({ source, queryContext: { text: '苹果' } });
+    assert.equal(result.diagnostic.status, 'ready');
+    assert.deepEqual(gets, [VECTOR_INDEX_ID]);
+  }
+  source.rawSources.push(await rawFloor(source, 17));
+  const [stableShard] = remote.records.get(VECTOR_INDEX_ID).data.shardIds;
+  assert.deepEqual(await seed.updateIncrementally(), { status: 'ready', chunkCount: 17 });
+  assert.equal(remote.records.get(VECTOR_INDEX_ID).data.shardIds[0], stableShard);
+  for (let j = 0; j < 100 && browser.writes.filter(key => key.startsWith('slot-')).length < 3; j++) await new Promise(resolve => setTimeout(resolve, 2));
+  assert.equal(browser.writes.filter(key => key.startsWith('slot-')).length, 3);
+  gets.length = 0;
+  assert.equal((await create().query({ source, queryContext: { text: '苹果' } })).diagnostic.status, 'ready');
+  assert.deepEqual(gets, [VECTOR_INDEX_ID], '增量后的本地目录同时可用原分片和新上传分片');
+});
+
+test('向量 IndexedDB 独立限额，拒绝其它目录、浏览器驱动和账号跨用', async () => {
+  const browser = localForageHarness();
+  let account = 'account-a';
+  const options = { localForage: browser.localForage, accountHandleProvider: () => account, originProvider: () => 'https://tavern.invalid', maxSlotBytes: 128 };
+  const cache = createIndexedDbVectorCache(options);
+  const ctx = { chatId: 'a', account, configSignature: 'private-config' };
+  const manifest = { generationId: 'manifest-generation', data: { narrativeGeneration: 'story', shardIds: ['shard'], modelKey: 'model', dimensions: 2 } };
+  await cache.write(ctx, manifest, [['shard', { data: 'x'.repeat(200) }]]);
+  assert.equal(browser.data.size, 0);
+  await cache.write(ctx, manifest, [['shard', { data: 'safe' }]]);
+  assert.deepEqual(await createIndexedDbVectorCache(options).read(ctx, manifest), new Map([['shard', { data: 'safe' }]]));
+  assert.deepEqual(browser.configs[0], { name: 'qqj-v3-vector-cache', storeName: 'vector_shards', driver: 'INDEXEDDB' });
+  assert.doesNotMatch(JSON.stringify([...browser.data]), /private-config|account-a/u);
+  assert.equal(await cache.read(ctx, { ...manifest, generationId: 'a-new-record-generation' }), null);
+  assert.equal(await cache.read(ctx, { ...manifest, data: { ...manifest.data, rebuildId: 'manual-rebuild' } }), null);
+  const bigger = { ...manifest, data: { ...manifest.data, shardIds: ['shard','extra'] } };
+  await cache.write(ctx, bigger, [['shard', { data: 'safe' }],['extra', { data: 'x'.repeat(200) }]]);
+  assert.deepEqual(await cache.read(ctx, bigger), new Map([['shard', { data: 'safe' }]]));
+  const official = { ...manifest, revision: 3, data: { ...manifest.data, chunkCount: 1 } };
+  await cache.rememberSource(ctx, official, 'source-a');
+  assert.equal(await cache.matchesSource(ctx, official, 'source-a'), true);
+  assert.equal(await cache.matchesSource(ctx, official, 'source-b'), false);
+  assert.equal(await cache.matchesSource(ctx, { ...official, revision: 4 }, 'source-a'), false);
+  assert.equal(await cache.matchesSource(ctx, { ...official, data: { ...official.data, shardIds: ['other-shard'] } }, 'source-a'), false);
+  assert.equal(await cache.matchesSource({ ...ctx, configSignature: 'other-key' }, official, 'source-a'), false);
+  account = 'account-b';
+  await cache.invalidateIdentity(ctx);
+  assert.equal(await cache.read(ctx, manifest), null);
+  assert.equal(await cache.matchesSource(ctx, official, 'source-a'), null);
+  account = 'account-a';
+  assert.ok(await cache.read(ctx, manifest));
+  assert.equal(await cache.matchesSource(ctx, official, 'source-a'), true);
+  await cache.invalidateIdentity(ctx);
+  assert.equal(await cache.read(ctx, manifest), null);
+  assert.equal(await cache.matchesSource(ctx, official, 'source-a'), false);
+  const unusable = createIndexedDbVectorCache({ ...options, localForage: { INDEXEDDB: 'INDEXEDDB',
+    createInstance: () => ({ ready: async () => {}, driver: () => 'localStorage', getItem: () => assert.fail('不读非 IndexedDB') }) } });
+  assert.equal(await unusable.read(ctx, manifest), null);
+});
+
 test('冷态目录内容、顺序或旧摘要身份不一致仍走原增量复用', async () => {
   for (const change of ['content', 'order', 'summary']) {
     const source = await sourceFixture(); source.rawSources = [];
@@ -586,11 +903,12 @@ test('摘要记录ID变化但原文锚点不变时手动重建保留旧shard见�
 test('自动增量只跟随正式记忆快照；无需首次触发，无落盘前缀、重复通知或摘要ID重试', async t => {
   const source = await sourceFixture();
   const h = harness(source); let state = committedMemoryState(source), listeners = new Set();
-  const memoryRuntime = { getState: () => state, subscribe: fn => { listeners.add(fn); return () => listeners.delete(fn); } };
+  const memoryRuntime = autoMemoryFixture(() => state, listeners);
   const emit = () => { for (const fn of listeners) fn(state); };
   let calls = 0;
-  let sourceReads = 0;
-  const index = createVectorIndex({ client: h.client, configProvider: () => config, identityProvider: () => ({ chatId: source.chatId }),
+  let sourceReads = 0, indexReads = 0;
+  const client = { ...h.client, get: (...args) => { indexReads += 1; return h.client.get(...args); } };
+  const index = createVectorIndex({ client, configProvider: () => config, identityProvider: () => ({ chatId: source.chatId }),
     sourceProvider: async () => { sourceReads += 1; return h.latest ?? source; }, api: { embed: async (_config, texts) => { calls += 1; return vectors(texts); } } });
   h.latest = source;
   const auto = createVectorAutoUpdater({ memoryRuntime, vectorRuntime: index, configProvider: () => config });
@@ -618,8 +936,11 @@ test('自动增量只跟随正式记忆快照；无需首次触发，无落盘�
   const putsBeforeSummaryRevision = h.calls.length;
   h.latest = { ...h.latest, rawSources: h.latest.rawSources.map(raw => ({ ...raw, floorMemoryId: `revised-${raw.floorMemoryId}` })) };
   state = { ...state, cseRevision: 9, floors: state.floors.map(floor => ({ ...floor, memoryId: `revised-${floor.memoryId}` })) };
-  emit(); await waitFor(() => index.getState().updating); await waitFor(() => !index.getState().updating);
-  assert.equal(calls, initialCalls + 1, '摘要/CSE和FloorMemory ID变化只做原文差集核验，不重算');
+  const readsBeforeSummaryRevision = sourceReads, getsBeforeSummaryRevision = indexReads;
+  emit(); await flush();
+  assert.equal(sourceReads, readsBeforeSummaryRevision, '原文和资格未变，摘要或千事修订无需读取向量来源');
+  assert.equal(indexReads, getsBeforeSummaryRevision, '摘要版本变化不检查正式目录');
+  assert.equal(calls, initialCalls + 1);
   assert.equal(h.calls.length, putsBeforeSummaryRevision, '纯摘要修订不重写shard或manifest');
 
   const third = await rawFloor(source, 3);
@@ -643,7 +964,7 @@ test('自动增量只跟随正式记忆快照；无需首次触发，无落盘�
 test('主楼生成门控后由结束/停止单次唤醒；同快照折叠且生成期间不启动', async () => {
   const source = await sourceFixture(), h = harness(source);
   let state = committedMemoryState(source), listeners = new Set(), generationActive = true, apiCalls = 0;
-  const memoryRuntime = { getState: () => state, subscribe: fn => { listeners.add(fn); return () => listeners.delete(fn); } };
+  const memoryRuntime = autoMemoryFixture(() => state, listeners);
   const emit = () => { for (const fn of listeners) fn(state); };
   const index = createVectorIndex({ client: h.client, configProvider: () => config, identityProvider: () => ({ chatId: source.chatId }),
     sourceProvider: async () => h.latest ?? source, api: { embed: async (_config, texts) => { apiCalls += 1; return vectors(texts); } } });
@@ -666,7 +987,7 @@ test('主楼生成门控后由结束/停止单次唤醒；同快照折叠且生�
 test('源读取暂未ready不锁住同源快照；真实API失败仍不会循环重试', async () => {
   const source = await sourceFixture(), h = harness(source); await h.index.build();
   let state = committedMemoryState(source), listeners = new Set(), sourceReady = false, sourceReads = 0;
-  const memoryRuntime = { getState: () => state, subscribe: fn => { listeners.add(fn); return () => listeners.delete(fn); } };
+  const memoryRuntime = autoMemoryFixture(() => state, listeners);
   const emit = () => { for (const fn of listeners) fn(state); };
   const outcomes = [];
   const index = createVectorIndex({ client: h.client, configProvider: () => config, identityProvider: () => ({ chatId: source.chatId }),
@@ -689,7 +1010,7 @@ test('源读取暂未ready不锁住同源快照；真实API失败仍不会循环
 
 test('自动更新遇到挂起的新楼会串行合并，释放后继续处理最新稳定快照', async () => {
   const source = await sourceFixture(), h = harness(source); let state = committedMemoryState(source), listeners = new Set();
-  const memoryRuntime = { getState: () => state, subscribe: fn => { listeners.add(fn); return () => listeners.delete(fn); } };
+  const memoryRuntime = autoMemoryFixture(() => state, listeners);
   const emit = () => { for (const fn of listeners) fn(state); };
   let calls = 0, active = 0, maximumActive = 0, release, entered;
   const started = new Promise(resolve => { entered = resolve; });
@@ -716,7 +1037,7 @@ test('自动更新遇到挂起的新楼会串行合并，释放后继续处理�
 
 test('显式手动取消锁住同快照；内部重置与后续真实新来源都可继续', async t => {
   const source = await sourceFixture(), h = harness(source); let state = committedMemoryState(source), listeners = new Set();
-  const memoryRuntime = { getState: () => state, subscribe: fn => { listeners.add(fn); return () => listeners.delete(fn); } };
+  const memoryRuntime = autoMemoryFixture(() => state, listeners);
   const emit = () => { for (const fn of listeners) fn(state); };
   let entered; const started = new Promise(resolve => { entered = resolve; }); let apiCalls = 0;
   let sourceReads = 0;
@@ -741,7 +1062,7 @@ test('显式手动取消锁住同快照；内部重置与后续真实新来源�
 test('取消标记只通知一次；用户取消不吞新楼，普通配置/生命周期重置不冒充人工取消', async () => {
   for (const userInitiated of [true, false]) {
     const source = await sourceFixture(), h = harness(source); let state = committedMemoryState(source), listeners = new Set();
-    const memoryRuntime = { getState: () => state, subscribe: fn => { listeners.add(fn); return () => listeners.delete(fn); } };
+    const memoryRuntime = autoMemoryFixture(() => state, listeners);
     const emit = () => { for (const fn of listeners) fn(state); };
     let calls = 0, firstPending = true, entered;
     const started = new Promise(resolve => { entered = resolve; });
@@ -813,7 +1134,7 @@ test('增量失败或manifest CAS冲突保留旧提交；同源不重试，来�
 
 test('同一原文改向量认证配置后会按新配置键核验，不被取消状态吞掉', async () => {
   const source = await sourceFixture(), h = harness(source); let state = committedMemoryState(source), listeners = new Set(), route = config;
-  const memoryRuntime = { getState: () => state, subscribe: fn => { listeners.add(fn); return () => listeners.delete(fn); } };
+  const memoryRuntime = autoMemoryFixture(() => state, listeners);
   const emit = () => { for (const fn of listeners) fn(state); };
   const outcomes = [];
   let resolveFirstOutcome, resolveSecondOutcome;

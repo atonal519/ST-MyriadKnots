@@ -1,3 +1,5 @@
+import { commitmentSpeakers } from './memory-schema.js';
+import { manualRawCopy } from './exact-anchor.js';
 import { cseQuantificationFields } from './cse-quantification.js';
 import { identityBriefFields } from './identity-brief.js';
 import { formatChronologyAnchor, projectRecallSource, readRecallSource } from './recall-source.js';
@@ -27,10 +29,11 @@ function actionText(value, entityById) {
 }
 
 function commitmentText(value, entityById) {
-  const speaker = entityName(value.speakerEntityId, entityById);
-  const targets = entityNames(value.targetEntityIds, entityById);
+  const speakers = commitmentSpeakers(value);
+  const speaker = entityNames(speakers, entityById);
+  const targets = entityNames(value.coSpeakerEntityIds ? value.targetEntityIds.filter(id => !speakers.includes(id)) : value.targetEntityIds, entityById);
   const status = ({ accepted: '已接受', refused: '已拒绝', pending: '待定', uncertain: '是否成立未定' })[value.status] ?? clean(value.status, 100);
-  const kind = value.kind === 'plan' ? '计划' : '承诺';
+  const kind = value.coSpeakerEntityIds ? '共同约定' : value.kind === 'plan' ? '计划' : '承诺';
   return `${speaker}${targets ? ` → ${targets}` : ''}：${kind}「${value.content}」${status ? `（${status}；不代表已履行）` : '（不代表已履行）'}`;
 }
 
@@ -69,7 +72,7 @@ export function formatPublicMemoryProjection(source) {
       const details = [];
       for (const event of memory.events ?? []) details.push(`事件：${event.title}${event.description ? `——${event.description}` : ''}`);
       for (const action of memory.actions ?? []) details.push(`行动：${actionText(action, entityById)}`);
-      for (const commitment of memory.commitments ?? []) details.push(`承诺/计划：${commitmentText(commitment, entityById)}`);
+      for (const commitment of memory.commitments ?? []) if (!manualRawCopy(memory.exactAnchors, commitment.content, commitment.speakerEntityId, commitment)) details.push(`承诺/计划：${commitmentText(commitment, entityById)}`);
       for (const loop of memory.openLoops ?? []) {
         const owners = entityNames(loop.ownerEntityIds, entityById);
         details.push(`未结事项${owners ? `（相关人物：${owners}）` : ''}：${loop.description}`);
@@ -84,7 +87,9 @@ export function formatPublicMemoryProjection(source) {
 
   if (states.length) {
     const coverage = source.coverage ?? {};
-    lines.push('', coverage.cseCurrent ? '[当前人物状态]' : `[已保存人物状态（仅连续到 AI #${coverage.cseThroughAssistantSeq || 0}，不代表当前完整状态）]`);
+    const through = coverage.cseThroughAssistantSeq || 0;
+    lines.push('', coverage.cseCurrent && through >= (coverage.stableThroughAssistantSeq ?? 0)
+      ? `[已保存人物状态（截至 AI #${through}）]` : `[已保存人物状态（仅连续到 AI #${through}，不代表当前完整状态）]`);
     for (const subject of states) {
       const subjectName = entityName(subject.subjectEntityId, entityById);
       for (const [layer, values] of [['Core', subject.core], ['Adaptive', subject.adaptive], ['Situational', subject.situational]]) {
@@ -490,8 +495,16 @@ export function createPublicMemoryBridge({ session, store, hostAdapter, foundati
       let peopleState;
       try { peopleState = typeof peopleRuntime?.getState === 'function' ? peopleRuntime.getState() : null; }
       catch { peopleState = { status: 'error', people: [] }; }
+      let placeProjection = null;
+      if (typeof identityProjectionProvider === 'function') {
+        try { placeProjection = await identityProjectionProvider(before, { allowUnavailable: true }); }
+        catch { placeProjection = { unavailableSources: ['places'] }; }
+        const after = localStatus();
+        if (after.status !== 'ready') return empty(after);
+        if (!sameIdentity(before, session.identity())) return empty({ status: 'stale', message: '读取期间当前聊天身份已变化。', identity: after.identity });
+      }
       const requested = Array.isArray(entityIds) ? entityIds.filter(id => typeof id === 'string').slice(0, 100) : [];
-      const result = buildPublicContext({ reachable, peopleState, identity: status.identity,
+      const result = buildPublicContext({ reachable, peopleState, placeProjection, identity: status.identity,
         currentStateProvider: ids => typeof memoryRuntime?.getCurrentSubjectStates === 'function'
           ? memoryRuntime.getCurrentSubjectStates(ids) : { status: 'not-ready', subjects: [] },
         query: String(query ?? '').slice(0, 8000), focusQuery, entityIds: requested, participantNames,

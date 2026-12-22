@@ -7,11 +7,8 @@
  * CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
  * Full upstream notice: docs/lucide-license.txt. Full icon catalog described in docs/qianchuang-assets.md. */
 import {LUCIDE_ICONS} from './qianchuang-lucide-data.js';
-export const qianchuangIconNames = Object.freeze(Object.keys(LUCIDE_ICONS));
-const normalize = value => String(value??'').normalize('NFKC').toLocaleLowerCase().replace(/[\s_-]+/gu,'');
-const names = new Map(qianchuangIconNames.map(name=>[normalize(name),name]));
-const legacy = {bath:'Bath',laundry:'WashingMachine',kitchen:'CookingPot',dining:'Utensils',rest:'BedDouble',storage:'Archive',work:'BriefcaseBusiness',building:'Building2',place:'MapPin'};
-export const qianchuangIconName = value => legacy[value]??names.get(normalize(value))??null;
+import { qianchuangIconNames, qianchuangIconName } from './qianchuang-icon-directory.js';
+export { qianchuangIconNames, qianchuangIconName } from './qianchuang-icon-directory.js';
 const shapes=new Map(),canonical=new Map();
 for(const name of qianchuangIconNames){const shape=JSON.stringify(LUCIDE_ICONS[name]);if(!shapes.has(shape))shapes.set(shape,name);canonical.set(name,shapes.get(shape));}
 export const qianchuangIconCanonicalName = value => canonical.get(qianchuangIconName(value))??null;

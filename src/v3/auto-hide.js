@@ -1,5 +1,5 @@
 import { normalizeAutoHideKeepAiCount } from '../settings.js';
-import { isHostNarratorMessage } from './foundation-domain.js';
+import { isConfirmedGenerationPlaceholder, isHostNarratorMessage } from './foundation-domain.js';
 import { publicErrorMessage } from '../public-error.js';
 
 const MARKER_KEY = 'qianqianjieAutoHide';
@@ -10,7 +10,8 @@ const autoHideError = (code, message) => { const error = new Error(message); err
 const isSystemEvent = message => isHostNarratorMessage(message) || (message?.is_system === true && Boolean(message?.extra?.type));
 const isAssistantMessage = message => message?.is_user === false && !isSystemEvent(message);
 // Visibility is restored only for messages carrying this plugin's valid marker for the same chat.
-const ownsMessage = (message, chatId) => message?.extra?.[MARKER_KEY]?.schemaVersion === 1 && message.extra[MARKER_KEY].chatId === chatId;
+export const ownsAutoHideMarker = (extra, chatId) => extra?.[MARKER_KEY]?.schemaVersion === 1 && extra[MARKER_KEY].chatId === chatId;
+const ownsMessage = (message, chatId) => ownsAutoHideMarker(message?.extra, chatId);
 const contiguousRanges = indexes => {
   const ranges = [];
   for (const value of [...indexes].sort((left, right) => left - right)) {
@@ -27,7 +28,7 @@ export function planAutoHide({ chat = [], memoryState = null, keepAiCount = 3, r
   if (!restoreAll && memoryState?.memorySnapshotStatus !== 'ready') return Object.freeze({ status: memoryState?.memorySnapshotStatus ?? 'unavailable', chatId: stableChatId, hideRanges: Object.freeze([]), unhideRanges: Object.freeze([]), hideThrough: null, keepFrom: null });
   if (!restoreAll && (memoryState?.memoryWorkBusy || memoryState?.activeAutoMemory || memoryState?.activeExtraction || memoryState?.activeCse)) return Object.freeze({ status: 'busy', chatId: stableChatId, hideRanges: Object.freeze([]), unhideRanges: Object.freeze([]), hideThrough: null, keepFrom: null });
   const source = Array.isArray(chat) ? chat : [];
-  const assistants = source.map((message, messageIndex) => isAssistantMessage(message) ? { message, messageIndex } : null).filter(Boolean);
+  const assistants = source.map((message, messageIndex) => isAssistantMessage(message) && !isConfirmedGenerationPlaceholder(source, messageIndex) ? { message, messageIndex } : null).filter(Boolean);
   const owned = source.map((message, messageIndex) => ownsMessage(message, stableChatId) ? messageIndex : null).filter(Number.isInteger);
   // Reserve the current reply for a possible roll; recall body matching remains at the user-set N.
   const retainedAiCount = normalizeAutoHideKeepAiCount(keepAiCount) + 1;
@@ -65,7 +66,7 @@ export function planAutoHide({ chat = [], memoryState = null, keepAiCount = 3, r
         || ids.length !== seqs.length || ids.length !== indexes.length) break;
       for (let member = 0; member < ids.length; member += 1) {
         const messageIndex = indexes[member];
-        if (!ids[member] || seqs[member] !== expectedSeq || !Number.isInteger(messageIndex) || !isAssistantMessage(source[messageIndex])) break coverage;
+        if (!ids[member] || seqs[member] !== expectedSeq || !Number.isInteger(messageIndex) || !isAssistantMessage(source[messageIndex]) || isConfirmedGenerationPlaceholder(source, messageIndex)) break coverage;
         reliableThrough = messageIndex;
         expectedSeq += 1;
       }
@@ -75,7 +76,7 @@ export function planAutoHide({ chat = [], memoryState = null, keepAiCount = 3, r
   const desired = new Set();
   if (hideThrough >= 0) for (let index = 0; index <= hideThrough; index += 1) {
     const message = source[index];
-    if (!message || isSystemEvent(message)) continue;
+    if (!message || isSystemEvent(message) || isConfirmedGenerationPlaceholder(source, index)) continue;
     if (message.is_system !== true || ownsMessage(message, stableChatId)) desired.add(index);
   }
   const hideIndexes = [...desired].filter(index => source[index]?.is_system !== true);
@@ -127,7 +128,7 @@ export function createAutoHideController({ hostAdapter, memoryRuntime, settings,
   if (!hostAdapter?.snapshot || !memoryRuntime?.getState || !settings?.get) throw new TypeError('自动隐藏控制器依赖无效');
   let disposed = false;
   let epoch = 0;
-  let tail = Promise.resolve();
+  let tail = Promise.resolve(), pendingAutomatic = null;
 
   const assertSameHost = hostChatId => {
     const current = hostAdapter.snapshot();
@@ -181,15 +182,22 @@ export function createAutoHideController({ hostAdapter, memoryRuntime, settings,
     }
   }
 
-  const enqueue = options => {
+  const enqueue = (options, started = null) => {
     const operationEpoch = epoch;
-    const task = tail.catch(() => {}).then(() => apply({ ...options, operationEpoch }));
+    const task = tail.catch(() => {}).then(() => {
+      started?.();
+      return apply({ ...options, operationEpoch });
+    });
     tail = task.catch(() => {});
     return task;
   };
   const unsubscribe = typeof memoryRuntime.subscribe === 'function' ? memoryRuntime.subscribe(() => {
+    if (disposed || pendingAutomatic?.epoch === epoch) return;
     const config = settings.get();
-    if (!disposed && config.pluginEnabled !== false && config.autoHideEnabled === true) void enqueue().catch(() => {});
+    if (config.pluginEnabled === false || config.autoHideEnabled !== true) return;
+    const entry = { epoch }; pendingAutomatic = entry;
+    // 只合并尚未开始的通知。已有命令执行时，后续变化仍可排一次最新核验。
+    void enqueue({}, () => { if (pendingAutomatic === entry) pendingAutomatic = null; }).catch(() => {});
   }) : null;
 
   return Object.freeze({

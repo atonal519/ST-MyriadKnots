@@ -57,6 +57,30 @@ test('地图只画有明确下级的根场地，未归属单例完整保留且�
  assert.equal(snapshot.places.length,3);
 });
 
+test('已明确独立的空城市进入目录根，不列入待归属也不开空地图', async () => {
+ const {projectQianchuangSheets,snapshotForCitySheet,unassignedQianchuangPlaceIds}=await import('../src/ui/qianchuang-city-sheets.js');
+ const value=graph([memory(1)], [entity(1,'甲城'),entity(2,'无法归属的旧站')]);
+ const workspace={chatId:id(90),placesByEntityId:{[id(1)]:{mapLevel:'city',scopes:{}}}};
+ const snapshot=project(value,{identityProjection:{placeWorkspace:workspace}});
+ assert.deepEqual(snapshot.unassignedPlaceIds,[id(2)]);
+ const sheets=projectQianchuangSheets(snapshot);
+ assert.equal(sheets.sheets.length,0);
+ const directory=snapshotForCitySheet(snapshot,sheets,null);
+ assert.deepEqual(directory.outsideRootIds,[id(1),id(2)]);
+ assert.deepEqual(unassignedQianchuangPlaceIds(snapshot),[id(2)]);
+});
+
+test('历史地点树保留前序已有楼层，排除之后才取入的库位置',()=>{
+  const entities = [entity(1,'甲馆',{firstSeenFloorId:null}),entity(2,'二层',{firstSeenFloorId:null}),entity(3,'观景台',{firstSeenFloorId:null})];
+  const source = graph([memory(1), memory(2), memory(3)], entities);
+  const fact = (n, place, floor) => ({itemId:id(n),kind:'containment',placeEntityId:id(place),parentEntityId:id(1),
+    knownFromFloorId:id(100+floor),source:{kind:'worldbook',locator:'library',quote:'分层资料'}});
+  const workspace = {chatId:id(90),foundation:{version:1,entities,facts:[fact(51,2,1),fact(52,3,3)]}};
+  const snapshot = project(source,{throughAssistantSeq:2,identityProjection:{placeWorkspace:workspace}});
+  assert.equal(snapshot.places.find(p=>p.entityId===id(2)).parentEntityId,id(1));
+  assert.equal(snapshot.places.some(p=>p.entityId===id(3)),false);
+});
+
 test('canonical合并与删除同时投影名称、父边及设施，同名不同身份不合并',()=>{
  const entities=[entity(1,'青石馆'),entity(2,'书房'),entity(3,'书房'),entity(4,'旧书房',{status:'merged',mergedIntoEntityId:id(2)}),entity(5,'已删除地点')];
  const snapshot=project(graph([memory(1,{containments:[edge(300,4,1),edge(301,5,1)],features:[feature(302,4,'靠窗设有书桌'),feature(303,5,'不应回显')]})],entities),{identityProjection:{deletedEntityIds:[id(5)]}});

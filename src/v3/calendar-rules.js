@@ -52,7 +52,7 @@ export function axisPrefix(raw, calendar) {
   return labels.filter(Boolean).flatMap(label => [label, `【${label}】`])
     .sort((a,b) => b.length - a.length).find(label => raw.startsWith(label)) ?? '';
 }
-export function axisDateParts(raw, calendar, { namedMonth, numberMonthsByPosition = false } = {}) {
+export function axisDateParts(raw, calendar, { namedMonth, shortMonthSpan, numberMonthsByPosition = false } = {}) {
   if (!calendar?.axis) return undefined;
   const label = axisPrefix(raw, calendar);
   const input = label ? raw.slice(label.length).replace(/^[\s:：,，·]+/u, '')
@@ -67,7 +67,8 @@ export function axisDateParts(raw, calendar, { namedMonth, numberMonthsByPositio
   const match = input.match(yearPart), year = match ? cnNumber(match[1]) : null;
   calendar = calendarForYear(calendar,year);
   if (match && !validCalendarYear(year, calendar)) return null;
-  const body = input.slice(match?.[0].length ?? 0).trim();
+  const afterYear = input.slice(match?.[0].length ?? 0);
+  const body = afterYear.trim();
   const numericToken = body.match(monthPart);
   let month = 0, length = 0;
   if (!numberMonthsByPosition || !numericToken) {
@@ -94,7 +95,11 @@ export function axisDateParts(raw, calendar, { namedMonth, numberMonthsByPositio
     if (matchParts) return null;
     matchParts = [calendar.prefix,year,index+1,cnNumber(day[1])];
   }
-  if (matchParts) namedMonth?.(calendar.axis[matchParts[2]-1].name);
+  if (matchParts) {
+    const name = calendar.axis[matchParts[2]-1].name;
+    namedMonth?.(name);
+    shortMonthSpan?.({ name, index: raw.length - afterYear.trimStart().length, length: axisMonthShortName(name).length });
+  }
   return matchParts ?? (length ? null : undefined);
 }
 

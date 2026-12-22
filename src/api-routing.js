@@ -22,7 +22,7 @@ const withTaskMetadata = (result, route) => {
   const finishReason = result?.taskMetadata?.finishReason || result?.finishReason;
   const metadata = taskMetadata(route, finishReason, result?.taskMetadata?.transportAttempts);
   for (const key of ['processingPromptFingerprint', 'systemPromptFingerprint']) if (/^sha256:[a-f0-9]{64}$/i.test(result?.taskMetadata?.[key] ?? '')) metadata[key] = result.taskMetadata[key];
-  if (result && typeof result === 'object' && !Array.isArray(result) && (Object.hasOwn(result, 'jsonData') || Object.hasOwn(result, 'textData'))) return { ...result, taskMetadata: metadata };
+  if (result && typeof result === 'object' && !Array.isArray(result) && (Object.hasOwn(result, 'jsonData') || Object.hasOwn(result, 'textData') || result.message?.role === 'assistant')) return { ...result, taskMetadata: metadata };
   return { jsonData: result, taskMetadata: metadata };
 };
 
@@ -68,14 +68,21 @@ export function createApiResolver({ settings } = {}) {
     // A broken recall preset fails closed; recall material must not silently move to a different API.
     return { kind: 'unavailable', source: 'shared-recall-preset', sourceLabel: preset?.name || '失效预设', config: null, reason: 'preset_missing', selectedPresetId };
   };
-  return { resolve, resolveUtility, resolveRecall, describe, describeSevenDaysPresets };
+  const resolveQianyu = () => {
+    const selectedPresetId = String(settings.get().qianyuPresetId ?? '').trim();
+    if (!selectedPresetId) return resolve();
+    const preset = sevenDaysPresets(settings.sevenDaysSettings()).find(item => item.id === selectedPresetId);
+    if (preset && validConfig(preset)) return { kind: 'independent', source: 'shared-qianyu-preset', sourceLabel: preset.name, config: { ...preset } };
+    return { kind: 'unavailable', source: 'shared-qianyu-preset', sourceLabel: preset?.name || '失效预设', config: null, reason: 'preset_missing', selectedPresetId };
+  };
+  return { resolve, resolveUtility, resolveRecall, resolveQianyu, describe, describeSevenDaysPresets };
 }
 
 export function createTaskRouter({ resolver, compactClient, isEnabled = () => true } = {}) {
   if (!resolver?.resolve || !compactClient?.generateTask) throw new Error('API 路由依赖不可用');
   const active = new Set(), budgetRoutes = new WeakMap(); let epoch = 0;
   const abortAll = () => { epoch += 1; for (const controller of active) controller.abort(); active.clear(); };
-  const run = async (options, resolveRoute) => {
+  const run = async (options, resolveRoute, method = 'generateTask') => {
     if (!isEnabled()) throw disabledError();
     const mine = epoch, transportBudget = options?.transportBudget ?? { remaining: 0, used: 0 };
     let route = budgetRoutes.get(transportBudget);
@@ -98,7 +105,7 @@ export function createTaskRouter({ resolver, compactClient, isEnabled = () => tr
     const onExternalAbort = () => controller.abort();
     if (externalSignal?.aborted) controller.abort(); else externalSignal?.addEventListener?.('abort', onExternalAbort, { once: true });
     try {
-      const result = await compactClient.generateTask({ ...options, transportBudget, config: route.config, signal: controller.signal });
+      const result = await compactClient[method]({ ...options, transportBudget, config: route.config, signal: controller.signal });
       if (!isEnabled() || mine !== epoch) throw abortError();
       return withTaskMetadata(result, route);
     }
@@ -120,7 +127,8 @@ export function createTaskRouter({ resolver, compactClient, isEnabled = () => tr
   });
   const generateAnalysisTask = options => run(options, () => resolver.resolve());
   const generateRecallTask = options => run(options, () => resolver.resolveRecall());
-  return { generateAnalysisTask, generateUtilityTask, generateRecallTask, abortAll, getActiveCount: () => active.size };
+  const generateQianyuTask = options => run(options, () => resolver.resolveQianyu(), 'generateToolTask');
+  return { generateAnalysisTask, generateUtilityTask, generateRecallTask, generateQianyuTask, abortAll, getActiveCount: () => active.size };
 }
 
 export function createApiTools({ resolver, compactClient, processingPrompt = () => '', isEnabled = () => true } = {}) {

@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { createCompactApiClient, normalizeApiUrl, parseJsonOutput } from '../src/compact-api-client.js';
 import { parseJsonWithSafeTrailingCommas, parseJsonWithSymbolRepair, repairJsonWithUniqueMissingObjectClose } from '../src/json-symbol-repair.js';
 import { createApiTools, createTaskRouter } from '../src/api-routing.js';
+import { readCombinedPacket } from '../src/v3/combined-task.js';
 import { buildExtractorSystemPrompt } from '../src/v3/extractor.js';
 import { BASE_PROCESSING_PROMPT, resolveProcessingPrompt, withBaseProcessingPrompt } from '../src/internal-processing-prompt.js';
 import { publicErrorMessage } from '../src/public-error.js';
@@ -951,4 +952,43 @@ test('运行保存解耦：重试释放弃用HTTP正文，默认backoff结束清
     : jsonResponse({ choices: [{ message: { content: '{"ok":true}' } }] }) });
   assert.deepEqual((await client.generateTask({ config: config({ qqjRetryCount: 1 }), taskMessages: [], signal: controller.signal })).jsonData, { ok: true });
   assert.equal(calls, 2); assert.equal(cancelled, 1); assert.equal(listeners.size, 0);
+});
+
+test('合并整理沿用单对象解析，前言和代码围栏可用，竞争对象和未闭合外壳整体拒绝', () => {
+  const packet = { history: {}, followup: {} }, raw = JSON.stringify(packet);
+  for (const textData of [raw, '整理结果如下' + raw, '```json\n' + raw + '\n```']) {
+    assert.deepEqual(readCombinedPacket({ textData }), packet);
+  }
+  for (const textData of [raw + raw, raw.slice(0, -1), '[' + raw, raw + ' [', '{"data":' + raw]) {
+    assert.throws(() => readCombinedPacket({ textData }), error => error.retryableRecognitionFormat);
+  }
+  assert.throws(() => readCombinedPacket({ textData: raw, taskMetadata: { finishReason: 'length' } }), { code: 'QQJ_OUTPUT_TRUNCATED' });
+});
+
+test('千语原生工具入口保留 assistant/tool 历史，工具-only 与普通中文无需 JSON',async()=>{
+  const tools=[{type:'function',function:{name:'lookup',description:'查资料',parameters:{type:'object',properties:{ref:{type:'string'}},required:['ref']}}}];
+  const bodies=[], responses=[{choices:[{finish_reason:'tool_calls',message:{role:'assistant',content:null,tool_calls:[{id:'call_1',type:'function',function:{name:'lookup',arguments:'{"ref":"M1"}'}}]}}]}, {choices:[{finish_reason:'stop',message:{role:'assistant',content:'已查证，原话在这一楼。'}}]}];
+  const client=createCompactApiClient({fetchImpl:async(path,options)=>{assert.equal(path,'/api/backends/chat-completions/generate');bodies.push(JSON.parse(options.body));return jsonResponse(responses.shift());}});
+  const cfg=config({qqjRetryCount:0,qqjAdditionalParams:'{"temperature":0.7,"tools":[],"tool_choice":"none"}',excludeParams:['tools','tool_choice']});
+  const first=await client.generateToolTask({config:cfg,systemPrompt:'读工具再答',taskMessages:[{role:'user',content:'查一下'}],tools});
+  assert.equal(first.message.tool_calls[0].id,'call_1');assert.equal(first.message.content,'');
+  const second=await client.generateToolTask({config:cfg,systemPrompt:'读工具再答',taskMessages:[{role:'user',content:'查一下'},first.message,{role:'tool',tool_call_id:'call_1',content:'证据'}],tools});
+  assert.equal(second.message.content,'已查证，原话在这一楼。');assert.deepEqual(bodies[0].tools,tools);assert.equal(bodies[0].tool_choice,'auto');assert.equal(JSON.parse(bodies[0].custom_include_body).tools,undefined);assert.equal(bodies[0].json_schema,undefined);
+  assert.equal(bodies[1].messages[2].tool_calls[0].function.arguments,'{"ref":"M1"}');assert.deepEqual(bodies[1].messages[3],{role:'tool',tool_call_id:'call_1',content:'证据'});
+});
+
+test('千语流式并行 tool_calls 碎片按 index 合并，普通流式答复及 JSON 回退正常',async()=>{
+  const tools=[{type:'function',function:{name:'lookup',parameters:{type:'object'}}}];const chunks=[{choices:[{delta:{content:'先查。',tool_calls:[{index:0,id:'a',function:{name:'look',arguments:'{"ref":'}},{index:1,id:'b',function:{name:'lookup',arguments:'{"ref":"M'}}]}}]},
+    {choices:[{delta:{tool_calls:[{index:0,function:{name:'up',arguments:'"M1"}'}},{index:1,function:{arguments:'2"}'}}]}}]}, {choices:[{finish_reason:'tool_calls',delta:{}}]}];
+  const events=chunks.map(x=>`data: ${JSON.stringify(x)}\n\n`).join('')+'data: [DONE]\n\n';const stream=()=>new Response(new ReadableStream({start(c){const bytes=new TextEncoder().encode(events);for(let i=0;i<bytes.length;i+=7)c.enqueue(bytes.slice(i,i+7));c.close();}}),{headers:{'Content-Type':'text/event-stream'}});
+  let response=stream();const client=createCompactApiClient({fetchImpl:async()=>response});const options={config:config({stream:true,qqjRetryCount:0}),systemPrompt:'工具',taskMessages:[{role:'user',content:'查证'}],tools};
+  const result=await client.generateToolTask(options);assert.equal(result.message.content,'先查。');assert.deepEqual(result.message.tool_calls.map(c=>[c.id,c.function.name,JSON.parse(c.function.arguments).ref]),[['a','lookup','M1'],['b','lookup','M2']]);
+  response=new Response('data: {"choices":[{"delta":{"content":"已核对。"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',{headers:{'Content-Type':'text/event-stream'}});assert.equal((await client.generateToolTask(options)).message.content,'已核对。');
+  response=new Response(JSON.stringify({choices:[{message:{content:'JSON HTTP 包装中的普通答复'},finish_reason:'stop'}]}),{headers:{'Content-Type':'application/json'}});assert.equal((await client.generateToolTask(options)).message.content,'JSON HTTP 包装中的普通答复');
+});
+
+test('千语历史非法 arguments 按有效对象重放，原工具错误仍与调用ID相连',async()=>{
+ let body;const client=createCompactApiClient({fetchImpl:async(_url,options)=>{body=JSON.parse(options.body);return jsonResponse({choices:[{message:{content:'我会修正参数。'}}]});}});
+ const result=await client.generateToolTask({config:config({qqjRetryCount:0}),systemPrompt:'使用工具',tools:[{type:'function',function:{name:'lookup',parameters:{type:'object'}}}],taskMessages:[{role:'user',content:'查资料'},{role:'assistant',content:'',tool_calls:[{id:'bad',type:'function',function:{name:'lookup',arguments:'{"ref":'}}]},{role:'tool',tool_call_id:'bad',content:'参数 JSON 不完整，请修正'}]});
+ assert.equal(body.messages[2].tool_calls[0].function.arguments,'{}');assert.deepEqual(body.messages[3],{role:'tool',tool_call_id:'bad',content:'参数 JSON 不完整，请修正'});assert.equal(result.message.content,'我会修正参数。');
 });

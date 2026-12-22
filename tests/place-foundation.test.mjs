@@ -12,6 +12,28 @@ const source={sourceKey:'worldbook-1',locator:'地图:18',fingerprint:'sha256:ab
 const envelope={scope:{chatId:id(90),narrativeGeneration:id(91),batchId:id(92),floorId:id(93),placeCatalogBindings:[{entityKey:'place-1',entityId:id(1),labels:['宿舍']},{entityKey:'place-2',entityId:id(2),labels:['客房']}],parentEntityIdsByPlaceId:new Map([[id(2),new Set([id(1)])]]),placeWorldbookSources:[source]}};
 const path={path:[{name:'宿舍',sameAsPlaceKey:'place-1'},{name:'一楼'},{name:'客房',sameAsPlaceKey:'place-2'}],source:'worldbook',sourceKey:'worldbook-1',exactQuote:'宿舍一楼设有客房。客房内有独立浴室。',description:'内有独立浴室。'};
 
+test('整理短路径容纳显式父键，跨区域归档需要同一场景的地址依据', async () => {
+  const existingEntities = [seed(1,'宿舍'),seed(2,'客房')];
+  const rows = [
+    {evidenceKey:'evidence-1',floorId:id(93),sourceType:'assistant',canonicalContent:'客房向东开窗。',placeKeys:['place-2']},
+    {evidenceKey:'evidence-2',floorId:id(93),sourceType:'locationReference',canonicalContent:'宿舍',placeKeys:['place-1'],sourceSnapshotIndex:0},
+    {evidenceKey:'evidence-3',floorId:id(93),sourceType:'assistant',canonicalContent:'宿舍东侧设有这间客房。',placeKeys:['place-1','place-2']},
+  ];
+  const run = (mapRole,evidence) => foundation.expandPlacePaths({
+    packet:{placePaths:[{path:[{sameAsPlaceKey:'place-2'}],parentPlaceKey:'place-1',evidence}]},
+    envelope:{request:{task:'organizePlaces',payload:{mode:'organize',knownPlaces:[{entityKey:'place-1',mapRole}]}},
+      scope:{...envelope.scope,parentEntityIdsByPlaceId:new Map(),sourceFloorBindings:rows}},
+    existingEntities,now:'2026-11-01T00:00:00Z',persistBodyPaths:true,
+  });
+  const ordinary=await run('site',['evidence-1','evidence-2']);
+  assert.ok(ordinary.foundationPatch.facts.some(fact=>fact.kind==='containment'&&fact.parentEntityId===id(1)));
+  const unrelated=await run('area',['evidence-1','evidence-2']);
+  assert.deepEqual(unrelated.isolated.map(item=>item.code),['QQJ_PLACE_PATH_SOURCE_UNRELATED']);
+  assert.deepEqual(unrelated.foundationPatch.facts,[]);
+  const addressed=await run('area',['evidence-3']);
+  assert.ok(addressed.foundationPatch.facts.some(fact=>fact.kind==='containment'&&fact.parentEntityId===id(1)));
+});
+
 test('父级显式修订可改回祖先或撤销，普通粗述保细链，finite与人工及后续新父各守范围', () => {
   const f1=id(81),f2=id(82),f3=id(83),seq=new Map([[f1,1],[f2,2],[f3,3]]);
   const edge=(n,child,parent,floor)=>({itemId:id(n),placeEntityId:id(child),parentEntityId:id(parent),evidenceRefs:[{floorId:floor}]});
@@ -546,4 +568,168 @@ test('主动整理纯标签补缺父但不替换已有正文归属，不借修�
  }
  const result=await foundation.expandPlacePaths({packet:{placePaths:[{path:[{name:'别馆'},{sameAsPlaceKey:'place-2'}],source:'storedPlaceEvidence',sourceKey:'tag-1',exactQuote:text}]},envelope:{request:{task:'organizePlaces'},scope:{...scope,parentEntityIdsByPlaceId:new Map(),placeParentFactBindings:[],identityProjection:{placeWorkspace:emptyPlaceWorkspace(id(90))}}},existingEntities:entities,now:'2026-11-14T00:00:00Z',persistBodyPaths:true});
  assert.deepEqual(result.isolated,[]);const edge=result.foundationPatch.facts.find(f=>f.kind==='containment');assert.equal(Object.hasOwn(edge,'replacesItemIds'),false);assert.equal(Object.hasOwn(edge,'identityChange'),false);assert.equal(result.foundationPatch.replaceFields.some(f=>f.kind==='containment'),false);
+});
+
+test('整理以同一存档地址为既有粗链补中间层，长短路径共用，拒绝跨区域和人工改父', async () => {
+  const entities = ['王城', '王城皇宫', '皇宫西翼', '西翼寝室', '别城'].map((name, index) => seed(index + 1, name));
+  const bindings = entities.map((entity, index) => ({ entityKey: `place-${index + 1}`, entityId: entity.id, labels: [entity.displayName] }));
+  const parents = new Map([[id(2), new Set([id(1)])], [id(3), new Set([id(1)])], [id(4), new Set([id(3)])]]);
+  const text = '王城·皇宫·西翼·寝室';
+  const floors = [id(81), id(82)], seq = new Map([[id(80), 1], [floors[0], 2], [floors[1], 3]]);
+  const sources = floors.map((floorId, index) => ({ floorId, sourceType: 'locationReference', sourceSnapshotIndex: 0,
+    canonicalContent: text, evidenceKey: `tag-${index + 1}`, placeKeys: bindings.slice(0, 4).map(row => row.entityKey), rawFingerprint: 'tag' }));
+  const evidence = sources.map(row => row.evidenceKey);
+  const short = { path: ['place-2', 'place-3'], evidence }, long = { path: ['place-2', 'place-3', 'place-4'], evidence };
+  const knownPlaces = bindings.map(binding => ({ entityKey: binding.entityKey, displayName: binding.labels[0] }));
+  const run = (placePaths = [long, short], overrides = {}, known = knownPlaces) => foundation.expandPlacePaths({ packet: { placePaths },
+    envelope: { request: { task: 'organizePlaces', payload: { mode: 'organize', knownPlaces: known } }, scope: {
+      ...envelope.scope, placeCatalogBindings: bindings, parentEntityIdsByPlaceId: parents,
+      sourceFloorBindings: sources, placeOrganizationPrefixWitnesses: new Map(), ...overrides,
+    } }, existingEntities: entities, now:'2026-11-01T00:00:00Z', persistBodyPaths: true });
+  const previous = { ...emptyPlaceWorkspace(id(90)), foundation: { schemaVersion: 1, entities, facts: [...parents].map(([child, values], index) => ({
+    itemId: id(400 + index), kind: 'containment', placeEntityId: child, parentEntityId: [...values][0], knownFromFloorId: id(80),
+    source: { kind: 'body', floorId: id(80), locator: 'floor:base', fingerprint: 'base', quote: '原来的粗链。' },
+  })) } };
+  for (const paths of [[long, short], [short, long], [long], [short]]) {
+    const result = await run(paths);
+    assert.deepEqual(result.isolated, []);
+    assert.equal(result.freshEntities.length, 0);
+    const saved = foundation.mergePlaceFoundation(previous, result.foundationPatch);
+    const links = foundation.projectPlaceParentLinks([], saved, seq);
+    assert.deepEqual([...links.get(id(3)).parents.keys()], [id(2)]);
+    assert.deepEqual([...links.get(id(4)).parents.keys()], [id(3)]);
+    assert.deepEqual([...links.get(id(2)).parents.keys()], [id(1)]);
+    assert.ok(saved.foundation.facts.filter(fact => fact.kind === 'containment' && fact.placeEntityId === id(3)).some(fact => fact.source.kind === 'body'), '保留原粗链正文来源');
+  }
+  for (const overrides of [
+    { parentEntityIdsByPlaceId: new Map([...parents, [id(3), new Set([id(5)])]]) },
+    { sourceFloorBindings: sources.map(row => ({ ...row, placeKeys: row.placeKeys.filter(key => key !== 'place-2') })) },
+    { sourceFloorBindings: sources.map(row => ({ ...row, canonicalContent: '王城·西翼·寝室·皇宫' })) },
+    ...[null, id(1)].map(parentEntityId => ({ identityProjection: { placeWorkspace: { ...previous, placesByEntityId: { [id(3)]: { parentEntityId } } } } })),
+  ]) {
+    const result = await run([long, short], overrides);
+    assert.equal(result.isolated.length, 2);
+    assert.ok(!result.foundationPatch.facts.some(fact => fact.kind === 'containment' && fact.placeEntityId === id(3)));
+  }
+  const sameLevel = await run([short], {}, knownPlaces.map(row => ['place-2', 'place-3'].includes(row.entityKey) ? { ...row, mapLevel: 'city' } : row));
+  assert.equal(sameLevel.isolated.length, 1);
+});
+
+test('截去国级的旧地点链按已存连续路径识别，独立同名根和显式新地点不被套用', async t => {
+  const places = ['甲国','甲城','河西区','旧宅','卧室','浴室','甲城','河西区','旧宅','旁馆'].map((name,index)=>seed(index+1,name));
+  const base = new Map([[2,1],[3,2],[4,3],[5,4],[6,5]].map(([child,parent])=>[id(child),new Set([id(parent)])]));
+  const labelPath = ['甲城','河西区','旧宅','浴室'];
+  const tag = '甲城河西区旧宅 · 浴室', text = '甲城河西区旧宅有浴室，另一个甲城有旁馆。';
+  const run = async ({path=labelPath.map(name=>({name})),parents=base,entities=places.slice(0,6),body=false,more=[],spatialFacts,projection,extra={}}={}) => {
+    const evidence = body ? {source:'canonicalContent',sourceFloorKey:'floor-1',exactQuote:text}
+      : {source:'locationReference',sourceFloorKey:'floor-1',sourceSnapshotIndex:0,exactQuote:tag};
+    return foundation.expandPlacePaths({ packet:{...(spatialFacts?{spatialFacts}:{}),placePaths:[{path,...evidence},...more.map(path=>({path,...evidence}))]},
+      envelope:{request:{task:'extractFloorSemantics'},scope:{...envelope.scope,identityProjection:projection,
+        placeCatalogBindings:entities.map(entity=>({entityKey:`place-${Number.parseInt(entity.id.slice(0,8),16)}`,entityId:entity.id,labels:[entity.displayName]})),
+        parentEntityIdsByPlaceId:parents, sourceFloorBindings:[{floorKey:'floor-1',floorId:id(93),rawFingerprint:'sha256:abc',
+          canonicalContent:text,locationReference:[tag]}],...extra}},existingEntities:entities,now:'2026-11-09T00:00:00Z'});
+  };
+  await t.test('标签无键复用旧前缀与显式旧浴室可识别略去的中层',async()=>{
+    const simplified=await run({path:labelPath.slice(0,3).map(name=>({name}))});
+    assert.equal(simplified.freshEntities.length,0);
+    assert.deepEqual(simplified.isolated,[]);
+    assert.ok(simplified.foundationPatch.facts.some(fact=>fact.kind==='containment'&&fact.placeEntityId===id(3)&&fact.parentEntityId===id(2)));
+    const anchored = await run({path:labelPath.map((name,index)=>index===3?{name,sameAsPlaceKey:'place-6'}:{name})});
+    assert.equal(anchored.freshEntities.length,0);
+    assert.deepEqual(anchored.isolated,[]);
+    assert.ok(anchored.foundationPatch.facts.every(fact=>fact.kind!=='containment'||fact.placeEntityId!==id(6)||fact.parentEntityId!==id(4)),
+      '弱标签略去已有中层时不会改粗旧父级');
+  });
+  await t.test('正文使用相同的旧ID，同批另一条根地址保持独立',async()=>{
+    const result=await run({body:true,entities:[...places.slice(0,7),places[9]],path:labelPath.slice(0,3).map(name=>({name})),
+      more:[[{name:'甲城'},{name:'旁馆'}]]});
+    assert.equal(result.freshEntities.filter(entity=>entity.displayName==='甲城').length,0);
+    assert.deepEqual(result.isolated,[]);
+    const idByKey = new Map(result.envelope.scope.placeCatalogBindings.map(binding=>[binding.entityKey,binding.entityId]));
+    const placeMentions = new Map(result.packet.spatialFacts.places.map(place=>[place.key,idByKey.get(place.sameAsPlaceKey)]));
+    const parentPairs = result.packet.spatialFacts.containments.map(edge=>[placeMentions.get(edge.placeKey),placeMentions.get(edge.parentPlaceKey)]);
+    assert.ok(parentPairs.some(([child,parent])=>child===id(3)&&parent===id(2)));
+    const annex=placeMentions.get(result.packet.spatialFacts.places.find(place=>place.name==='旁馆').key);
+    assert.ok(parentPairs.some(([child,parent])=>child===annex&&parent===id(7)));
+  });
+  await t.test('同样完整的两条链暂不猜，也不新建第三条',async()=>{
+    const parents=new Map([...base,[id(8),new Set([id(7)])],[id(9),new Set([id(8)])]]);
+    const path=labelPath.slice(0,3).map(name=>({name}));
+    const result=await run({parents,entities:places.slice(0,9),path});
+    assert.equal(result.freshEntities.length,0);
+    assert.deepEqual(result.isolated.map(row=>row.code),['QQJ_PLACE_PATH_SCOPE_CONFLICT']);
+    const explicit=await run({parents,entities:places.slice(0,9),path:[...path.slice(0,2),{name:'旧宅',sameAsPlaceKey:'place-4'}]});
+    assert.deepEqual(explicit.isolated,[]);
+    assert.equal(explicit.freshEntities.length,0);
+    assert.ok(explicit.foundationPatch.facts.some(fact=>fact.kind==='containment'&&fact.placeEntityId===id(3)&&fact.parentEntityId===id(2)));
+    const offCatalog=await run({parents,path,extra:{placeIdentityLabels:[['甲城',[id(2),id(7)]],['河西区',[id(3),id(8)]],['旧宅',[id(4),id(9)]]]}});
+    assert.equal(offCatalog.freshEntities.length,0);
+    assert.equal(offCatalog.isolated.length,1,'未入模型目录的同等身份也参与歧义判断');
+    const sameRoot=await run({parents:new Map([...base,[id(8),new Set([id(2)])],[id(9),new Set([id(8)])]]),entities:places.slice(0,9),path});
+    assert.equal(sameRoot.freshEntities.length,0);
+    assert.equal(sameRoot.isolated.length,1,'同一根下重复区名也不会再登记一支');
+    const hiddenName=await run({path:[...path.slice(0,2),{name:'屋里'}],extra:{placeIdentityLabels:[['屋里',[id(4)]]]}});
+    assert.deepEqual(hiddenName.isolated,[]);
+    const newRoom=hiddenName.freshEntities.find(entity=>entity.displayName==='屋里');
+    assert.ok(newRoom,'未送入本次目录的泛称不自动绑定旧地点');
+    assert.equal(hiddenName.freshEntities.length,1);
+    assert.ok(hiddenName.foundationPatch.facts.some(fact=>fact.kind==='containment'&&fact.placeEntityId===newRoom.id&&fact.parentEntityId===id(3)),
+      '新地点照常挂入已核实的前缀');
+    const explicitHiddenName=await run({path:[...path.slice(0,2),{name:'屋里',sameAsPlaceKey:'place-4'}]});
+    assert.equal(explicitHiddenName.freshEntities.length,0);
+    assert.deepEqual(explicitHiddenName.isolated,[],'显式选择旧身份仍有效');
+    const deleted=await run({parents,entities:places.slice(0,9),path,extra:{deletedPlaceIds:[id(7),id(8),id(9)]}});
+    assert.equal(deleted.freshEntities.length,0);
+    assert.deepEqual(deleted.isolated,[]);
+    assert.ok(deleted.foundationPatch.facts.every(fact=>![id(7),id(8),id(9)].includes(fact.placeEntityId)));
+  });
+  await t.test('显式新地点不套入旧路径，已重定向身份不进入推断',async()=>{
+    const spatialFacts={places:[{key:'place-mention-1',name:'甲城',identity:'new',source:'canonicalContent',sourceFloorKey:'floor-1',exactQuote:text}]};
+    const explicitNew=await run({body:true,spatialFacts,path:[{name:'甲城',placeKey:'place-mention-1'},{name:'河西区'},{name:'旧宅'}]});
+    assert.equal(explicitNew.freshEntities.filter(entity=>entity.displayName==='甲城').length,1);
+    const parents=new Map([...base,[id(7),new Set([id(1)])],[id(8),new Set([id(7)])],[id(9),new Set([id(8)])]]);
+    const projection={identityRedirectsByEntityId:{[id(7)]:id(2),[id(8)]:id(3),[id(9)]:id(4)}};
+    const redirected=await run({parents,projection,entities:places.slice(0,9),path:labelPath.slice(0,3).map(name=>({name}))});
+    assert.equal(redirected.freshEntities.length,0);
+    assert.deepEqual(redirected.isolated,[]);
+    assert.ok(redirected.foundationPatch.facts.every(fact=>![id(7),id(8),id(9)].includes(fact.placeEntityId)));
+  });
+});
+
+test('同批世界书截短路径共用同源明确上级，输入顺序无关，同名异地仍各自独立',async()=>{
+ const book={...source,content:'王国北端是霜冠山脉。霜冠山脉深处有深渊裂隙。甲村有酒馆。乙村也有酒馆。酒馆内设客房。'};
+ const entry=(names,exactQuote)=>({path:names.map(name=>({name})),source:'worldbook',sourceKey:book.sourceKey,exactQuote});
+ const paths=[entry(['王国','霜冠山脉'],'王国北端是霜冠山脉。'),entry(['霜冠山脉','深渊裂隙'],'霜冠山脉深处有深渊裂隙。'),entry(['甲村','酒馆'],'甲村有酒馆。'),entry(['乙村','酒馆'],'乙村也有酒馆。'),entry(['酒馆','客房'],'酒馆内设客房。')];
+ const run=placePaths=>foundation.expandPlacePaths({packet:{placePaths},envelope:{scope:{...envelope.scope,placeCatalogBindings:[],parentEntityIdsByPlaceId:new Map(),placeWorldbookSources:[book]}},now:'2026-11-01T00:00:00Z'});
+ for(const placePaths of [paths,[...paths].reverse()]){
+  const result=await run(placePaths),nodes=result.freshEntities,parents=result.foundationPatch.facts.filter(f=>f.kind==='containment');
+  const find=name=>nodes.find(node=>node.displayName===name),parent=node=>parents.find(f=>f.placeEntityId===node.id)?.parentEntityId;
+  assert.equal(nodes.filter(node=>node.displayName==='霜冠山脉').length,1);
+  assert.equal(parent(find('霜冠山脉')),find('王国').id);assert.equal(parent(find('深渊裂隙')),find('霜冠山脉').id);
+  const taverns=nodes.filter(node=>node.displayName==='酒馆');assert.equal(taverns.length,3);
+  assert.deepEqual(new Set(taverns.map(parent)),new Set([find('甲村').id,find('乙村').id,undefined]));
+  assert.equal(parent(find('客房')),taverns.find(node=>!parent(node)).id);
+ }
+});
+
+test('整理复用省略首段上级的旧身份，仍只补旧地点归属并核对区域来源', async () => {
+  const entities = [seed(1, '甲国'), seed(2, '甲城'), seed(3, '旧书店')];
+  const parentEntityIdsByPlaceId = new Map([[id(2), new Set([id(1)])]]);
+  const placeCatalogBindings = entities.map((entity, index) => ({ entityKey: `place-${index+1}`, entityId: entity.id, labels: [entity.displayName] }));
+  const knownPlaces = [{ entityKey:'place-2', mapLevel:'city', mapRole:'area' }, { entityKey:'place-3' }];
+  const content = '甲城内的旧书店新开业。';
+  const run = (leaf, placeKeys) => foundation.expandPlacePaths({
+    packet: { placePaths: [{ path: [{ name:'甲城' }, leaf], source:'storedPlaceEvidence', sourceKey:'evidence-1', exactQuote:content }] },
+    envelope: { request:{ task:'organizePlaces', payload:{ mode:'organize', knownPlaces } }, scope:{ ...envelope.scope,
+      placeCatalogBindings, parentEntityIdsByPlaceId, sourceFloorBindings:[{ evidenceKey:'evidence-1', floorId:id(93), canonicalContent:content, sourceType:'assistant', placeKeys }] } },
+    existingEntities:entities, persistBodyPaths:true, now:'2026-11-14T00:00:00Z',
+  });
+  const valid = await run({sameAsPlaceKey:'place-3'}, ['place-2','place-3']);
+  assert.deepEqual(valid.isolated, []);
+  assert.equal(valid.freshEntities.length, 0);
+  assert.deepEqual(valid.foundationPatch.facts.filter(fact=>fact.kind==='containment').map(fact=>[fact.placeEntityId,fact.parentEntityId]), [[id(3),id(2)]]);
+  assert.equal((await run({sameAsPlaceKey:'place-3'}, ['place-3'])).isolated[0].code, 'QQJ_PLACE_PATH_SOURCE_UNRELATED');
+  const newLeaf = await run({name:'新地点'}, ['place-2','place-3']);
+  assert.equal(newLeaf.isolated[0].code, 'QQJ_PLACE_PATH_SCOPE_CONFLICT');
+  assert.equal(newLeaf.freshEntities.length, 0);
 });

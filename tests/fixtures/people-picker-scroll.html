@@ -16,7 +16,11 @@
   <header>人物选择 · 底部菜单测试</header>
   <main class="body">
     <section class="qqj-profile-picker">
-      <div class="qqj-profile-picker-heading"><strong>更多人物</strong></div>
+      <header class="qqj-profile-picker-heading">
+        <input class="settings-input qqj-profile-picker-search" type="search" placeholder="搜索人物" aria-label="搜索更多人物">
+        <button class="secondary-action qqj-people-order-open" type="button">排序</button>
+        <button class="secondary-action qqj-temporary-people-toggle" type="button" aria-label="显示临时人物（1）" aria-pressed="false">临时人物（1）</button>
+      </header>
       <div class="qqj-more-people-list"></div>
     </section>
   </main>

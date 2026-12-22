@@ -1,9 +1,10 @@
-import { sha256 } from '../identity.js';
+import { newIdentityUuid, sha256 } from '../identity.js';
 import { recordWriteBatches } from '../backend-client.js';
 import { normalizeVector, vectorRequestBatchSize } from '../vector-api.js';
 import { rawWitnessShape, rawWitnessValid, vectorWitnessShape } from './vector-source.js';
 import { createRawSourceLookup, projectVectorSources, rawSourceKey } from './vector-source.js';
 import { selectRecallMemories } from './recall-source.js';
+import { assessMemoryCoverageFromHost, memoryCoverageHostBindings } from './memory-coverage.js';
 
 export const VECTOR_INDEX_ID = 'qqj-vector-index';
 export const VECTOR_SHARD_PREFIX = 'qqj-vector-shard-';
@@ -12,7 +13,31 @@ const MAX_QUERY_CHARACTERS = 6000;
 const hash = async value => `sha256:${await sha256(value)}`;
 const configKey = config => JSON.stringify([config.url, config.model, config.dimensions]);
 const ownerKey = (source, modelKey) => JSON.stringify([source.chatId, source.narrativeGeneration, modelKey]);
+const warmKey = (owner, configSignature, account) => JSON.stringify([owner, configSignature, account]);
 const rawChunkKey = value => JSON.stringify([rawSourceKey(value), value.offset, value.length]);
+const sameDirectory = (left, right) => Boolean(left && right && left.revision === right.revision
+  && left.generationId === right.generationId && left.data.rebuildId === right.data.rebuildId
+  && left.data.dimensions === right.data.dimensions && left.data.chunkCount === right.data.chunkCount
+  && left.data.shardIds.length === right.data.shardIds.length && left.data.shardIds.every((id, index) => id === right.data.shardIds[index]));
+// 此版本标识同时约束原文切片规则。本地校对只存指纹，不存正文。
+const vectorSourceFingerprint = source => hash(JSON.stringify(['raw-chunks-v1',
+  source.rawSources.map(raw => [rawSourceKey(raw), raw.canonicalContent])]));
+
+async function verifiedDirectoryRows(chunks, rows) {
+  if (rows.length !== chunks.length) return false;
+  for (const [index, chunk] of chunks.entries()) {
+    const { witness } = rows[index];
+    if (!rawWitnessShape(witness) || rawChunkKey(witness) !== rawChunkKey(chunk.witness)
+      || witness.textFingerprint !== await hash(chunk.text)) return false;
+  }
+  return true;
+}
+// 每次全部重建使用独立的分片地址，写到一半失败或取消也不会改动旧目录引用的分片。
+async function shardKey(generation, modelKey, witnesses, rebuildId) {
+  const parts = [generation, modelKey, witnesses];
+  if (rebuildId) parts.push(rebuildId);
+  return VECTOR_SHARD_PREFIX + (await sha256(JSON.stringify(parts))).slice(0, 40);
+}
 const bindRawWitness = (raw, witness) => ({ floorId: raw.floorId, assistantSeq: raw.assistantSeq, floorMemoryId: raw.floorMemoryId,
   memoryFloorId: raw.memoryFloorId, memoryAssistantSeq: raw.memoryAssistantSeq, fingerprint: raw.fingerprint,
   offset: witness.offset, length: witness.length, textFingerprint: witness.textFingerprint });
@@ -44,6 +69,7 @@ export function vectorRecordOwned(record) {
     || typeof data.narrativeGeneration !== 'string' || !/^sha256:[a-f0-9]{64}$/u.test(data.modelKey ?? '')) return false;
   const shardId = id => /^qqj-vector-shard-[a-f0-9]{40}$/u.test(id);
   if (record.recordId === VECTOR_INDEX_ID) return Number.isSafeInteger(data.dimensions) && data.dimensions > 0 && data.dimensions <= 8192
+    && (data.rebuildId === undefined || typeof data.rebuildId === 'string' && /^[a-zA-Z0-9_-]{1,100}$/u.test(data.rebuildId))
     && Number.isSafeInteger(data.chunkCount) && data.chunkCount >= 0 && Array.isArray(data.shardIds) && data.shardIds.every(shardId) && new Set(data.shardIds).size === data.shardIds.length;
   return shardId(record.recordId) && Array.isArray(data.rows) && data.rows.length > 0 && data.rows.length <= BATCH
     && data.rows.every(row => vectorWitnessShape(row?.witness) && typeof row.vector === 'string' && row.vector.length > 0 && row.vector.length <= 44000 && /^[A-Za-z0-9+/]+={0,2}$/u.test(row.vector));
@@ -130,8 +156,9 @@ function safeBuildDiagnostic(value) {
   });
 }
 
-// 索引是可删除的派生缓存；保存向量与片段见证，原文始终从当前可达 FloorMemory 读取。
-export function createVectorIndex({ client, api, configProvider, sourceProvider, identityProvider, isEnabled = () => true } = {}) {
+// 分片只保存向量与片段见证，不保存正文。
+export function createVectorIndex({ client, api, configProvider, sourceProvider, identityProvider, isEnabled = () => true, newUuid = newIdentityUuid, sanitizerOptions = () => ({}), vectorCache = null, accountHandleProvider = () => '' } = {}) {
+  const accountHandle = () => String(accountHandleProvider() ?? '').trim();
   let cached = null, lastQuery = null, loading = null, active = null, updating = null, queryOperation = null, querySnapshot = null, querySerial = 0, epoch = 0;
   let lastIncrementalFailureKey = null, lastIncrementalCancelledKey = null;
   const requestScopes = new WeakMap();
@@ -145,10 +172,10 @@ export function createVectorIndex({ client, api, configProvider, sourceProvider,
   let state = { status: 'idle', completed: 0, total: 0, error: null, cancelled: false, userCancelled: false, buildDiagnostic: null };
   const subscribers = new Set();
   // Cancellation markers describe this notification only; query progress must not replay an old cancel.
-  const notify = patch => {
+  const notify = (patch, event = {}) => {
     state = { ...state, ...patch, cancelled: patch?.cancelled === true, userCancelled: patch?.userCancelled === true };
     for (const fn of subscribers) {
-      try { fn({ ...state }); } catch { /* A view failure does not own the vector task or other subscribers. */ }
+      try { fn({ ...state, ...event }); } catch { /* A view failure does not own the vector task or other subscribers. */ }
     }
   };
   const updateBuildDiagnostic = (operation, patch) => {
@@ -194,7 +221,7 @@ export function createVectorIndex({ client, api, configProvider, sourceProvider,
       } else witness = { ...chunk.witness, textFingerprint: await hash(chunk.text) };
       witnesses.push(witness);
     }
-    const id = `${VECTOR_SHARD_PREFIX}${(await sha256(JSON.stringify([source.narrativeGeneration, modelKey, witnesses]))).slice(0, 40)}`;
+    const id = await shardKey(source.narrativeGeneration, modelKey, witnesses, source.rebuildId);
     return { witnesses, id };
   }
   async function validSavedBatch(record, source, modelKey, batch, witnesses, expectedId, expectedDimensions = null) {
@@ -216,8 +243,19 @@ export function createVectorIndex({ client, api, configProvider, sourceProvider,
     }
     return { rows, dimensions };
   }
-  function load(source, config, modelKey, diagnostic = null, { allowActive = false } = {}) {
-    const key = ownerKey(source, modelKey), captured = epoch;
+  function persistLocalIndex(context, manifest, records, current) {
+    if (!vectorCache || !manifest.data.shardIds.length) return;
+    void Promise.resolve().then(() => {
+      if (current()) return vectorCache.write(context, manifest, records());
+    }).catch(() => {});
+  }
+
+  function load(source, config, modelKey, diagnostic = null, { allowActive = false, account = accountHandle() } = {}) {
+    const owner = ownerKey(source, modelKey), configSignature = JSON.stringify(config), captured = epoch;
+    const key = warmKey(owner, configSignature, account);
+    const cacheContext = { chatId: source.chatId, configSignature, account };
+    const current = () => isEnabled() && captured === epoch && (!active || allowActive)
+      && account === accountHandle() && configSignature === JSON.stringify(configProvider());
     const reportLoad = value => { if (diagnostic) { diagnostic.load = value; diagnostic.onLoadProgress?.(); } };
     if (loading?.key === key && loading.epoch === captured) return loading.promise;
     const job = { key, epoch: captured, promise: null }; loading = job;
@@ -226,67 +264,76 @@ export function createVectorIndex({ client, api, configProvider, sourceProvider,
         notify({});
         if (!isEnabled()) { reportLoad({ pending: null, shardsRead: 0, shardCount: null, exitReason: 'disabled', backendCode: null, httpStatus: null }); return; }
         reportLoad({ pending: 'manifest', shardsRead: 0, shardCount: null, exitReason: null, backendCode: null, httpStatus: null });
-        const manifest = await readRecord(`chat-${source.chatId}`, VECTOR_INDEX_ID);
-        if (!manifest) {
-          reportLoad({ ...diagnostic?.load, pending: null, exitReason: 'missing' });
-          if (isEnabled() && captured === epoch && (!active || allowActive) && configKey(configProvider()) === configKey(config)) cached = { key, rows: [], dimensions: 1024 };
+        const collection = `chat-${source.chatId}`;
+        const manifest = await readRecord(collection, VECTOR_INDEX_ID);
+        const exitReason = !manifest ? 'missing' : !vectorRecordOwned(manifest) ? 'invalid'
+          : ownerKey(manifest.data, manifest.data.modelKey) !== owner ? 'ownerMismatch' : null;
+        if (exitReason) {
+          reportLoad({ ...diagnostic?.load, pending: null, exitReason });
+          if (current()) cached = { key, rows: [], dimensions: 1024 };
           return;
         }
-        if (!vectorRecordOwned(manifest)) {
-          reportLoad({ ...diagnostic?.load, pending: null, exitReason: 'invalid' });
-          if (isEnabled() && captured === epoch && (!active || allowActive) && configKey(configProvider()) === configKey(config)) cached = { key, rows: [], dimensions: 1024 };
-          return;
-        }
-        if (ownerKey(manifest.data, manifest.data.modelKey) !== key) {
-          reportLoad({ ...diagnostic?.load, pending: null, exitReason: 'ownerMismatch' });
-          if (isEnabled() && captured === epoch && (!active || allowActive) && configKey(configProvider()) === configKey(config)) cached = { key, rows: [], dimensions: 1024 };
-          return;
-        }
-        const rows = [];
-        const dimensions = manifest.data.dimensions;
-        reportLoad({ ...diagnostic?.load, pending: 'shard', shardCount: manifest.data.shardIds.length });
-        if (!Number.isSafeInteger(dimensions) || dimensions < 1 || dimensions > 8192) { reportLoad({ ...diagnostic?.load, pending: null, exitReason: 'invalid' }); return; }
-        const shardIds = manifest.data.shardIds, shards = new Array(shardIds.length);
-        let nextShard = 0, shardsRead = 0, exitReason = null, readError = null;
+        const { dimensions, shardIds } = manifest.data;
+        reportLoad({ ...diagnostic?.load, pending: 'shard', shardCount: shardIds.length });
+        const shards = new Array(shardIds.length), persisted = vectorCache ? new Array(shardIds.length) : null;
+        let nextShard = 0, shardsRead = 0, failed = null, readError = null, fetched = false;
         const acceptShard = (shard, index, id) => {
-          if (!shard) { exitReason = 'missing'; return; }
-          if (!vectorRecordOwned(shard)) { exitReason = 'invalid'; return; }
-          if (ownerKey(shard.data, shard.data.modelKey) !== key) { exitReason = 'ownerMismatch'; return; }
+          if (!shard) return 'missing';
+          if (!vectorRecordOwned(shard)) return 'invalid';
+          if (ownerKey(shard.data, shard.data.modelKey) !== owner) return 'ownerMismatch';
           shards[index] = shard.data.rows.map(row => ({ witness: row.witness, vector: decodeVector(row.vector, dimensions), shardId: id }));
+          if (persisted) persisted[index] = [id, shard.data];
           shardsRead += 1;
           reportLoad({ ...diagnostic?.load, shardsRead });
+          return null;
         };
+        let local = null;
+        if (vectorCache && current() && shardIds.length) {
+          try { local = await vectorCache.read(cacheContext, manifest); } catch { /* 正式分片仍可读取。 */ }
+        }
+        if (!current()) return;
+        const missing = shardIds.flatMap((id, index) => {
+          try {
+            const data = local?.get(id);
+            if (data && !acceptShard({ recordId: id, data }, index, id)) return [];
+          } catch { /* 本地该分片无效，按原路径回源。 */ }
+          return [{ id, index }];
+        });
         const readShard = async () => {
-          while (!exitReason && !readError) {
-            if (!isEnabled() || captured !== epoch || active && !allowActive) { exitReason = 'cancelled'; return; }
-            const index = nextShard++;
-            if (index >= shardIds.length) return;
-            const id = shardIds[index];
+          while (!failed && !readError) {
+            if (!current()) { failed = 'cancelled'; return; }
+            const target = missing[nextShard++];
+            if (!target) return;
             try {
-              acceptShard(await readRecord(`chat-${source.chatId}`, id), index, id);
-            } catch (error) {
-              readError = error;
-            }
+              fetched = true;
+              const reason = acceptShard(await readRecord(collection, target.id), target.index, target.id);
+              failed ??= reason;
+            } catch (error) { readError = error; }
           }
         };
         if (typeof client.getMany === 'function') {
-          for (let start = 0; start < shardIds.length && !exitReason && !readError; start += COPY_BATCH) {
-            if (!isEnabled() || captured !== epoch || active && !allowActive) { exitReason = 'cancelled'; break; }
-            const ids = shardIds.slice(start, start + COPY_BATCH);
+          for (let start = 0; start < missing.length && !failed && !readError; start += COPY_BATCH) {
+            if (!current()) { failed = 'cancelled'; break; }
+            const targets = missing.slice(start, start + COPY_BATCH);
             try {
-              const records = await readRecords(`chat-${source.chatId}`, ids, { negotiate: true });
-              for (let index = 0; index < records.length && !exitReason; index++) acceptShard(records[index], start + index, ids[index]);
+              fetched = true;
+              const records = await readRecords(collection, targets.map(target => target.id), { negotiate: true });
+              for (const [position, { id, index }] of targets.entries()) {
+                failed = acceptShard(records[position], index, id);
+                if (failed) break;
+              }
             } catch (error) { readError = error; }
           }
-        } else await Promise.all(Array.from({ length: Math.min(4, shardIds.length) }, () => readShard()));
+        } else await Promise.all(Array.from({ length: Math.min(4, missing.length) }, () => readShard()));
         if (readError) throw readError;
-        if (exitReason) {
-          if (exitReason !== 'cancelled') reportLoad({ ...diagnostic?.load, pending: null, exitReason });
+        if (failed) {
+          if (failed !== 'cancelled') reportLoad({ ...diagnostic?.load, pending: null, exitReason: failed });
           return;
         }
-        for (const shardRows of shards) rows.push(...shardRows);
-        if (isEnabled() && captured === epoch && (!active || allowActive) && configKey(configProvider()) === configKey(config)) {
-          cached = { key, rows, dimensions, manifest: { revision: manifest.revision, shardIds: [...manifest.data.shardIds], chunkCount: manifest.data.chunkCount } };
+        const rows = shards.flat();
+        if (current()) {
+          cached = { key, rows, dimensions, rebuildId: manifest.data.rebuildId, manifest };
+          if (fetched && rows.length === manifest.data.chunkCount) persistLocalIndex(cacheContext, manifest, () => persisted, current);
           if (!active && !updating) notify({ status: 'ready', completed: rows.length, total: rows.length, error: null });
         }
         if (diagnostic && !diagnostic.load?.exitReason) reportLoad({ ...diagnostic.load, pending: null, exitReason: 'ready' });
@@ -294,7 +341,7 @@ export function createVectorIndex({ client, api, configProvider, sourceProvider,
         if (diagnostic) reportLoad({ ...diagnostic?.load, pending: null, exitReason: 'readFailed',
           backendCode: /^(?:BACKEND_|ROOT_|QQJ_)[A-Z0-9_]{1,80}$/u.test(error?.code ?? '') ? error.code : null,
           httpStatus: Number.isSafeInteger(error?.status) && error.status >= 100 && error.status <= 599 ? error.status : null });
-        /* 缓存读取失败仍按既有行为退回无索引召回；快照只保留安全错误元数据。 */
+        /* 索引读取失败沿用无向量召回。 */
       }
       finally { if (loading === job) loading = null; notify({}); }
     });
@@ -306,32 +353,70 @@ export function createVectorIndex({ client, api, configProvider, sourceProvider,
     const guard = source => {
       if (!owner() || operation.controller.signal.aborted || epoch !== operation.epoch || !isEnabled()
         || source?.chatId !== operation.targetIdentity.chatId
-        || JSON.stringify(configProvider()) !== operation.config) throw errorWith('VECTOR_ABORTED', '索引建立已取消。');
+        || operation.rebuild && identityProvider()?.chatId !== operation.targetIdentity.chatId
+        || operation.account !== accountHandle() || JSON.stringify(configProvider()) !== operation.config) throw errorWith('VECTOR_ABORTED', '索引建立已取消。');
     };
     let phase = 'source';
     try {
-      if (!incremental) notify({ status: 'building', completed: 0, total: 0, error: null, background: false, cancelled: false, buildTarget: null });
+      if (!incremental) notify({ status: 'building', completed: 0, total: 0, error: null, background: false, cancelled: false, buildTarget: null, rebuilding: operation.rebuild });
       updateBuildDiagnostic(operation, { status: 'building', phase, batchNumber: 0, completedChunks: 0, totalChunks: 0, reusedChunks: 0, newChunks: 0,
         inputCount: 0, inputCharacters: 0, longestInputCharacters: 0, errorCode: null, httpStatus: null, request: null });
-      const source = await sourceProvider({ targetIdentity: operation.targetIdentity, stage: 'source', sourceKey: operation.sourceKey });
+      const collection = `chat-${operation.targetIdentity.chatId}`;
+      phase = 'cache';
+      const previous = await readRecord(collection, VECTOR_INDEX_ID);
+      guard(operation.targetIdentity);
+      if (previous && previous.data?.chatId !== operation.targetIdentity.chatId) throw errorWith('VECTOR_CACHE_OWNER_MISMATCH', '向量索引归属与当前聊天不一致。');
+      const rebuildId = operation.rebuild ? newUuid() : previous?.data?.rebuildId;
+      if (operation.rebuild && (typeof rebuildId !== 'string' || !/^[a-zA-Z0-9_-]{1,100}$/u.test(rebuildId)
+        || rebuildId === previous?.data?.rebuildId)) throw errorWith('VECTOR_REBUILD_ID', '无法创建独立重建任务，请重试。');
+      const readSource = stage => sourceProvider({ targetIdentity: operation.targetIdentity, stage, sourceKey: operation.sourceKey,
+        currentBody: Boolean(rebuildId), incremental });
+      phase = 'source';
+      const initial = await readSource('source');
+      const source = rebuildId ? { ...initial, rebuildId } : initial;
       if (source?.status !== 'ready') {
         if (incremental) { updateBuildDiagnostic(operation, { status: 'skipped', phase: 'source' }); return { status: 'notReady' }; }
+        if (source?.status === 'unmatched') throw errorWith('VECTOR_SOURCE_UNMATCHED', '有已记忆楼层未对应到正文。请完整加载聊天，在记忆管理中刷新状态后重试。');
         throw errorWith('VECTOR_SOURCE_UNAVAILABLE', '当前聊天记忆尚未准备好。');
       }
-      const chunks = vectorSourceChunks(source), modelKey = await hash(configKey(operation.configValue)), key = ownerKey(source, modelKey);
+      const modelKey = await hash(configKey(operation.configValue)), owner = ownerKey(source, modelKey);
+      const key = warmKey(owner, operation.config, operation.account);
       guard(source);
+      if (incremental && (!previous || !vectorRecordOwned(previous) || ownerKey(previous.data, previous.data.modelKey) !== owner)) {
+        updateBuildDiagnostic(operation, { status: 'skipped', phase: 'cache' }); return { status: 'notIndexed' };
+      }
+      if (!operation.rebuild && cached?.key === key && (cached.rebuildId !== rebuildId
+        || incremental && !sameDirectory(cached.manifest, previous))) { cached = null; lastQuery = null; }
+      const cacheContext = { chatId: source.chatId, account: operation.account, configSignature: operation.config };
+      const current = () => epoch === operation.epoch && !operation.controller.signal.aborted && isEnabled()
+        && accountHandle() === operation.account && JSON.stringify(configProvider()) === operation.config;
+      let fingerprint;
+      const rawFingerprint = () => fingerprint ??= vectorSourceFingerprint(source);
+      const rememberSource = manifest => {
+        if (operation.account && vectorCache?.rememberSource) {
+          void rawFingerprint().then(value => {
+            if (current()) return vectorCache.rememberSource(cacheContext, manifest, value);
+          }).catch(() => {});
+        }
+      };
+      const unchanged = chunkCount => {
+        updateBuildDiagnostic(operation, { status: 'ready', phase: 'complete', completedChunks: chunkCount, totalChunks: chunkCount });
+        return { status: 'unchanged', chunkCount };
+      };
+      phase = 'cache';
+      if (incremental && operation.account && vectorCache?.matchesSource) {
+        const matches = await vectorCache.matchesSource(cacheContext, previous, await rawFingerprint());
+        guard(source);
+        if (matches) return unchanged(previous.data.chunkCount);
+      }
+      const chunks = vectorSourceChunks(source);
+      if (operation.rebuild && !chunks.length) throw errorWith('VECTOR_SOURCE_EMPTY', '当前没有可重建的已记忆正文，索引未替换。');
       notify({ buildTarget: { chatId: source.chatId, narrativeGeneration: source.narrativeGeneration } });
       updateBuildDiagnostic(operation, { phase: 'cache', totalChunks: chunks.length });
       operation.signature = JSON.stringify([key, chunks.map(value => rawChunkKey(value.witness))]);
       guard(source);
       if (incremental && (lastIncrementalFailureKey === operation.signature || lastIncrementalCancelledKey === operation.signature)) {
         updateBuildDiagnostic(operation, { status: 'skipped', phase: 'cache' }); return { status: 'suppressed' };
-      }
-      const collection = `chat-${source.chatId}`;
-      phase = 'cache';
-      const previous = await readRecord(collection, VECTOR_INDEX_ID);
-      if (incremental && (!previous || !vectorRecordOwned(previous) || ownerKey(previous.data, previous.data.modelKey) !== key)) {
-        updateBuildDiagnostic(operation, { status: 'skipped', phase: 'cache' }); return { status: 'notIndexed' };
       }
       if (incremental && cached?.key !== key && previous.data.chunkCount === chunks.length
         && previous.data.shardIds.length === Math.ceil(chunks.length / BATCH)) {
@@ -344,18 +429,18 @@ export function createVectorIndex({ client, api, configProvider, sourceProvider,
         }
         guard(source);
         if (matches) {
-          updateBuildDiagnostic(operation, { status: 'ready', phase: 'complete', completedChunks: chunks.length, totalChunks: chunks.length });
-          return { status: 'unchanged', chunkCount: chunks.length };
+          rememberSource(previous);
+          return unchanged(chunks.length);
         }
       }
       // 后台先恢复完整旧缓存；手动建立在下方逐片读回，坏派生片可独立重建。
-      if (incremental && cached?.key !== key) await load(source, operation.configValue, modelKey, null);
+      if (incremental && cached?.key !== key) await load(source, operation.configValue, modelKey, null, { account: operation.account });
       guard(source);
       if (incremental && cached?.key !== key) {
         updateBuildDiagnostic(operation, { status: 'skipped', phase: 'cache' });
         return { status: 'notIndexed' };
       }
-      const cachedRawRows = cached?.key === key ? cached.rows.filter(row => rawWitnessShape(row.witness)) : [];
+      const cachedRawRows = !operation.rebuild && cached?.key === key ? cached.rows.filter(row => rawWitnessShape(row.witness)) : [];
       if (incremental && previous.data.chunkCount > 0 && cachedRawRows.length === 0) {
         updateBuildDiagnostic(operation, { status: 'skipped', phase: 'cache' });
         return { status: 'legacySummaryOnly' };
@@ -363,11 +448,17 @@ export function createVectorIndex({ client, api, configProvider, sourceProvider,
       const reusable = new Map(cachedRawRows.map(row => [rawChunkKey(row.witness), row]));
       const currentKeys = new Set(chunks.map(value => rawChunkKey(value.witness)));
       if (incremental && currentKeys.size === reusable.size && [...currentKeys].every(value => reusable.has(value))) {
-        updateBuildDiagnostic(operation, { status: 'ready', phase: 'complete', completedChunks: chunks.length, totalChunks: chunks.length });
-        return { status: 'unchanged', chunkCount: chunks.length };
+        const index = cached;
+        // 旧分片 ID 包含摘要版本。只有逐片原文、顺序和证据与已读目录一致才记下对应关系。
+        if (operation.account && vectorCache?.rememberSource && index.manifest?.data.chunkCount === chunks.length
+          && await verifiedDirectoryRows(chunks, index.rows)) rememberSource(index.manifest);
+        guard(source);
+        return unchanged(chunks.length);
       }
-      notify({ status: 'building', completed: 0, total: chunks.length, error: null, background: incremental, cancelled: false });
+      operation.building = true;
+      notify({ status: 'building', completed: 0, total: chunks.length, error: null, background: incremental, cancelled: false, rebuilding: Boolean(operation.rebuild) });
       const rows = [], shardIds = [];
+      const localRecords = vectorCache ? [] : null;
       const previousShardIds = new Set(previous?.data?.shardIds ?? []);
       const requestBatchSize = vectorRequestBatchSize(operation.configValue);
       let dimensions = null;
@@ -388,7 +479,7 @@ export function createVectorIndex({ client, api, configProvider, sourceProvider,
           }
         }
         // A failed build may already have persisted this exact batch; check its deterministic ID before re-embedding.
-        if (!savedBatch || !previousShardIds.has(expectedId)) {
+        if (!operation.rebuild && (!savedBatch || !previousShardIds.has(expectedId))) {
           phase = 'cache';
           existingBatch = await readRecord(collection, expectedId); guard(source);
           const persisted = await validSavedBatch(existingBatch, source, modelKey, batch, witnesses, expectedId, dimensions);
@@ -430,14 +521,17 @@ export function createVectorIndex({ client, api, configProvider, sourceProvider,
             witness: witnesses[index], vector: vectors[index],
           }));
         }
-        const id = `${VECTOR_SHARD_PREFIX}${(await sha256(JSON.stringify([source.narrativeGeneration, modelKey, batchRows.map(row => row.witness)]))).slice(0, 40)}`;
+        const id = expectedId;
+        let stored = persistedBatch ? existingBatch.data : null;
         if (!persistedBatch && (!savedBatch || !previousShardIds.has(id))) {
           const storedRows = batchRows.map(row => ({ witness: row.witness, vector: encodeVector(row.vector) }));
           phase = 'cache';
           const existing = id === expectedId ? existingBatch : await readRecord(collection, id); guard(source);
           phase = 'save';
-          await client.put(collection, id, { schemaVersion: SCHEMA, recordType: 'vectorCache', chatId: source.chatId, narrativeGeneration: source.narrativeGeneration, modelKey, rows: storedRows }, existing?.revision ?? 0, { signal: operation.controller.signal });
+          stored = { schemaVersion: SCHEMA, recordType: 'vectorCache', chatId: source.chatId, narrativeGeneration: source.narrativeGeneration, modelKey, rows: storedRows };
+          await client.put(collection, id, stored, existing?.revision ?? 0, { signal: operation.controller.signal });
         }
+        if (stored) localRecords?.push([id, stored]);
         rows.push(...batchRows.map(row => ({ ...row, shardId: id })));
         shardIds.push(id);
         updateBuildDiagnostic(operation, { phase: 'cache', completedChunks: rows.length, totalChunks: chunks.length,
@@ -447,18 +541,25 @@ export function createVectorIndex({ client, api, configProvider, sourceProvider,
       // 先完整写入新 shard，再核验原文并 CAS 切换 manifest；失败时旧索引仍可查询。
       phase = 'verification';
       updateBuildDiagnostic(operation, { phase, completedChunks: rows.length, totalChunks: chunks.length });
-      const fresh = await sourceProvider({ targetIdentity: operation.targetIdentity, stage: 'verification', sourceKey: operation.sourceKey }); guard(source);
+      const fresh = await readSource('verification'); guard(source);
       const valid = new Set((fresh?.rawSources ?? []).map(rawSourceKey));
-      if (fresh?.chatId !== source.chatId || fresh?.narrativeGeneration !== source.narrativeGeneration
+      if (fresh?.status !== 'ready' || fresh.chatId !== source.chatId || fresh.narrativeGeneration !== source.narrativeGeneration
+        || rebuildId && (fresh.rawSources.length !== source.rawSources.length || source.rawSources.some(raw => !valid.has(rawSourceKey(raw))))
         || rows.some(row => !valid.has(rawSourceKey(row.witness)))) throw errorWith('VECTOR_SOURCE_CHANGED', '来源已变化，请重新建立索引。');
       phase = 'save';
       updateBuildDiagnostic(operation, { phase, completedChunks: rows.length, totalChunks: chunks.length });
-      await client.put(collection, VECTOR_INDEX_ID, { schemaVersion: SCHEMA, recordType: 'vectorCache', chatId: source.chatId, narrativeGeneration: source.narrativeGeneration, modelKey, dimensions: dimensions ?? cached?.dimensions ?? operation.configValue.dimensions ?? 1024, shardIds, chunkCount: rows.length }, previous?.revision ?? 0, { signal: operation.controller.signal });
+      const data = { schemaVersion: SCHEMA, recordType: 'vectorCache', chatId: source.chatId,
+        narrativeGeneration: source.narrativeGeneration, modelKey, ...(rebuildId ? { rebuildId } : {}),
+        dimensions: dimensions ?? cached?.dimensions ?? operation.configValue.dimensions ?? 1024, shardIds, chunkCount: rows.length };
+      const published = await client.put(collection, VECTOR_INDEX_ID, data, previous?.revision ?? 0, { signal: operation.controller.signal });
       guard(source);
-      cached = { key, rows, dimensions: dimensions ?? cached?.dimensions ?? operation.configValue.dimensions ?? 1024,
-        manifest: { revision: (previous?.revision ?? 0) + 1, shardIds, chunkCount: rows.length } };
+      const manifest = { data, revision: published?.revision ?? (previous?.revision ?? 0) + 1, generationId: published?.generationId };
+      cached = { key, rows, rebuildId, dimensions: data.dimensions, manifest };
+      if (localRecords?.length) persistLocalIndex(cacheContext, manifest, () => localRecords, current);
+      rememberSource(manifest);
       lastIncrementalFailureKey = null; lastIncrementalCancelledKey = null;
       updateBuildDiagnostic(operation, { status: 'ready', phase: 'complete', completedChunks: rows.length, totalChunks: chunks.length, errorCode: null, httpStatus: null });
+      if (operation.rebuild) lastQuery = null;
       notify({ status: 'ready', error: null, background: false }); return { status: 'ready', chunkCount: rows.length };
     } catch (error) {
       // 只公开阶段与 HTTP 状态，不把后端正文或网络异常中的凭证放进提示。
@@ -481,7 +582,6 @@ export function createVectorIndex({ client, api, configProvider, sourceProvider,
       if (incremental && updating === operation) {
         updating = null; notify({});
       }
-      if (!incremental && active === operation) { active = null; notify(state.status === 'building' ? { status: cached?.rows?.length ? 'ready' : 'idle', background: false } : {}); }
     }
   }
 
@@ -506,7 +606,8 @@ export function createVectorIndex({ client, api, configProvider, sourceProvider,
     if (!savedIds.size && !matches) return { status: 'ready', chunkCount: 0 };
     // IDs bind generation, model and every source witness, including the text hash.
     // Compare that small directory with the current source; never load vectors for a status label.
-    const source = await sourceProvider({ targetIdentity: { chatId }, stage: 'status' });
+    const rebuildId = manifest?.data.rebuildId;
+    const source = { ...await sourceProvider({ targetIdentity: { chatId }, stage: 'status', currentBody: Boolean(rebuildId) }), rebuildId };
     if (source?.status !== 'ready' || source.chatId !== chatId || source.narrativeGeneration !== narrativeGeneration) return { status: 'unavailable' };
     if (!stillCurrent()) return { status: 'unavailable' };
     const chunks = vectorSourceChunks(source);
@@ -520,14 +621,31 @@ export function createVectorIndex({ client, api, configProvider, sourceProvider,
       chunkCount, totalChunks: chunks.length };
   }
 
-  async function build() {
-    if (active || updating) return { status: 'busy' };
-    queryOperation?.controller.abort();
-    const config = configProvider();
-    if (!config || !isEnabled()) throw errorWith('VECTOR_DISABLED', '请先启用向量 API。');
-    const operation = { controller: new AbortController(), epoch, targetIdentity: targetIdentity(), configValue: config, config: JSON.stringify(config), sourceKey: null };
-    active = operation; lastIncrementalFailureKey = null; lastIncrementalCancelledKey = null;
-    return executeBuild(operation, false);
+  async function build({ rebuild = false, saveConfiguration } = {}) {
+    if (active || updating?.building) return { status: 'busy' };
+    const operation = { controller: new AbortController(), sourceKey: null, rebuild };
+    // 先占用手动任务位置，设置生效的通知才不会让自动补齐抢先。后台准备阶段只有读取。
+    active = operation;
+    try {
+      const changed = saveConfiguration?.() === true;
+      queryOperation?.controller.abort();
+      // 迟到的索引读取不能覆盖重建完成的缓存。
+      if (rebuild || changed || updating) epoch += 1;
+      if (updating) {
+        updating.controller.abort('manualBuild');
+        updating = null;
+      }
+      if (changed) { cached = null; lastQuery = null; }
+      const config = configProvider();
+      if (!config || !isEnabled()) throw errorWith('VECTOR_DISABLED', '请先启用向量 API。');
+      Object.assign(operation, { epoch, targetIdentity: targetIdentity(), configValue: config, config: JSON.stringify(config), account: accountHandle() });
+      lastIncrementalFailureKey = null; lastIncrementalCancelledKey = null;
+      notify({}, { manualBuildStarted: true });
+      return await executeBuild(operation, false);
+    } finally {
+      active = null;
+      notify(state.status === 'building' ? { status: cached?.rows?.length ? 'ready' : 'idle', background: false } : {});
+    }
   }
 
   async function updateIncrementally(task = {}) {
@@ -536,7 +654,7 @@ export function createVectorIndex({ client, api, configProvider, sourceProvider,
     const config = task.config ?? configProvider();
     if (!config || !isEnabled()) return { status: 'disabled' };
     const operation = { controller: new AbortController(), epoch, targetIdentity: targetIdentity(task.targetIdentity),
-      configValue: config, config: JSON.stringify(config), sourceKey: task.sourceKey ?? null, signature: null };
+      configValue: config, config: JSON.stringify(config), account: accountHandle(), sourceKey: task.sourceKey ?? null, signature: null };
     updating = operation;
     operation.promise = executeBuild(operation, true);
     return operation.promise;
@@ -570,7 +688,14 @@ export function createVectorIndex({ client, api, configProvider, sourceProvider,
     if (branchPrefix) {
       const retained = new Set(options.retainedFloorIds);
       const targetSelected = selectRecallMemories(options.targetReachable);
-      const targetProjection = await projectVectorSources(targetSelected.activeMemories, targetSelected.floors, { includeSummaries: false });
+      let currentCandidates = null;
+      if (sourceManifest.data.rebuildId && options.targetSnapshot) {
+        const coverage = await assessMemoryCoverageFromHost({ reachable: options.targetReachable, snapshot: options.targetSnapshot,
+          sanitizerOptions: sanitizerOptions() });
+        currentCandidates = memoryCoverageHostBindings(coverage)?.candidateByFloorId;
+        if (!currentCandidates) return Object.freeze([]);
+      }
+      const targetProjection = await projectVectorSources(targetSelected.activeMemories, targetSelected.floors, { includeSummaries: false, currentCandidates });
       rawSources = targetProjection.rawSources.filter(raw => retained.has(raw.floorId) && retained.has(raw.memoryFloorId));
     } else {
       const selected = selectRecallMemories(sourceReachable);
@@ -608,7 +733,7 @@ export function createVectorIndex({ client, api, configProvider, sourceProvider,
       for (let offset = start; offset < Math.min(rows.length, start + BATCH * 64); offset += BATCH) {
         const copiedRows = rows.slice(offset, offset + BATCH).map(row => ({ ...row, witness: orderedRawWitness(row.witness) }));
         const witnesses = copiedRows.map(row => row.witness);
-        const id = `${VECTOR_SHARD_PREFIX}${(await sha256(JSON.stringify([targetNarrativeGeneration, modelKey, witnesses]))).slice(0, 40)}`;
+        const id = await shardKey(targetNarrativeGeneration, modelKey, witnesses, sourceManifest.data.rebuildId);
         work.push({ id, copiedRows, witnesses });
       }
       const saved = await readRecords(targetCollection, work.map(item => item.id));
@@ -660,6 +785,7 @@ export function createVectorIndex({ client, api, configProvider, sourceProvider,
     }
     const manifest = { schemaVersion: SCHEMA, recordType: 'vectorCache',
       chatId: targetIdentity.chatId, narrativeGeneration: targetNarrativeGeneration, modelKey,
+      ...(sourceManifest.data.rebuildId ? { rebuildId: sourceManifest.data.rebuildId } : {}),
       dimensions: sourceManifest.data.dimensions, shardIds, chunkCount: rows.length };
     try { await client.put(targetCollection, VECTOR_INDEX_ID, manifest, 0); }
     catch {
@@ -686,9 +812,17 @@ export function createVectorIndex({ client, api, configProvider, sourceProvider,
       && record.data.narrativeGeneration === root.narrativeGeneration && record.data.modelKey === modelKey
       && !referenced.has(record.recordId)).map(record => [record.recordId, record]));
     if (!candidates.size) return Object.freeze([]);
-    const selected = selectRecallMemories(reachable);
-    const { rawSources } = await projectVectorSources(selected.activeMemories, selected.floors, { includeSummaries: false });
-    const source = { status: 'ready', chatId: root.chatId, narrativeGeneration: root.narrativeGeneration, rawSources };
+    let source;
+    if (manifest?.data.rebuildId) {
+      if (identityProvider?.()?.chatId !== root.chatId) return Object.freeze([]);
+      const current = await sourceProvider({ targetIdentity: { chatId: root.chatId }, stage: 'status', currentBody: true });
+      if (current?.status !== 'ready' || current.chatId !== root.chatId || current.narrativeGeneration !== root.narrativeGeneration) return Object.freeze([]);
+      source = { ...current, rebuildId: manifest.data.rebuildId };
+    } else {
+      const selected = selectRecallMemories(reachable);
+      const { rawSources } = await projectVectorSources(selected.activeMemories, selected.floors, { includeSummaries: false });
+      source = { status: 'ready', chatId: root.chatId, narrativeGeneration: root.narrativeGeneration, rawSources };
+    }
     const chunks = vectorSourceChunks(source), resumable = [];
     for (let start = 0; start < chunks.length; start += BATCH) {
       const batch = chunks.slice(start, start + BATCH);
@@ -708,7 +842,7 @@ export function createVectorIndex({ client, api, configProvider, sourceProvider,
     const legacyResult = (status, candidates = []) => ({ candidates, diagnostic: { status, candidateCount: candidates.length, durationMs: Date.now() - started,
       ...(requestDiagnostic ? { request: requestDiagnostic } : {}) } });
     if (active || queryOperation) return legacyResult('busy');
-    const captured = epoch;
+    const captured = epoch, account = accountHandle();
     const operation = { id: `vq-${started}-${++querySerial}`, controller: new AbortController(), source, epoch: captured,
       started, step: null, lastCompletedStep: null, timings: {}, request: requestScope.requestAttempts.at(-1) ? { ...requestScope.requestAttempts.at(-1) } : null, requestAttempts: requestScope.requestAttempts.slice(0, 2),
       requestCount: requestScope.requestCount, retryOutcome: requestScope.retryOutcome,
@@ -761,7 +895,7 @@ export function createVectorIndex({ client, api, configProvider, sourceProvider,
     const abortQuery = () => operation.controller.abort(signal?.reason);
     if (signal?.aborted) abortQuery(); else signal?.addEventListener('abort', abortQuery, { once: true });
     const changed = signature => operation.controller.signal.aborted || active || captured !== epoch || !isEnabled()
-      || signature !== JSON.stringify(configProvider());
+      || account !== accountHandle() || signature !== JSON.stringify(configProvider());
     const requestSnapshot = value => {
       const id = typeof value?.requestId === 'string' && /^[a-z0-9-]{1,80}$/iu.test(value.requestId) ? value.requestId : null;
       const fingerprint = typeof value?.inputSha256 === 'string' && /^sha256:[a-f0-9]{64}$/u.test(value.inputSha256) ? value.inputSha256 :
@@ -841,7 +975,8 @@ export function createVectorIndex({ client, api, configProvider, sourceProvider,
       const config = configProvider();
       if (!config || !isEnabled()) return complete('disabled');
       if (operation.controller.signal.aborted) return complete('cancelled');
-      const signature = JSON.stringify(config), modelKey = await hash(configKey(config)), key = ownerKey(source, modelKey);
+      const signature = JSON.stringify(config), modelKey = await hash(configKey(config));
+      const key = warmKey(ownerKey(source, modelKey), signature, account);
       requestConfig = config;
       if (changed(signature)) return complete('changed');
       if (cached?.key !== key) {
@@ -849,7 +984,7 @@ export function createVectorIndex({ client, api, configProvider, sourceProvider,
         // 索引读取单独受十五秒 deadline 约束；这不是向量 API timeout。
         let timer, onAbort;
         try {
-        await Promise.race([load(source, config, modelKey, operation), new Promise((_, reject) => {
+        await Promise.race([load(source, config, modelKey, operation, { account }), new Promise((_, reject) => {
             onAbort = () => reject(errorWith('VECTOR_ABORTED', '向量请求已取消。'));
             if (operation.controller.signal.aborted) onAbort(); else operation.controller.signal.addEventListener('abort', onAbort, { once: true });
             timer = setTimeout(() => reject(errorWith('VECTOR_INDEX_LOAD_TIMEOUT', '向量索引读取超时。')), INDEX_LOAD_TIMEOUT_MS);
@@ -971,9 +1106,11 @@ export function createVectorIndex({ client, api, configProvider, sourceProvider,
     }
   }
   return Object.freeze({
+    getCurrentChatId: () => identityProvider?.()?.chatId ?? null,
     getActivityState: () => ({ busy: Boolean(active || updating || loading || queryOperation), phase: queryOperation ? 'selecting' : active || updating ? 'building' : loading ? 'loading' : null }),
-    build, updateIncrementally, query, readIndexStatus, getState: () => ({ ...state, active: Boolean(active || updating && state.status === 'building'), updating: Boolean(updating), background: Boolean(updating && state.status === 'building'), query: querySnapshot }), subscribe(fn) { subscribers.add(fn); return () => subscribers.delete(fn); },
+    build, rebuild: options => build({ ...options, rebuild: true }), updateIncrementally, query, readIndexStatus, getState: () => ({ ...state, active: Boolean(active || updating && state.status === 'building'), updating: Boolean(updating), background: Boolean(updating && state.status === 'building'), query: querySnapshot }), subscribe(fn) { subscribers.add(fn); return () => subscribers.delete(fn); },
     cancelIncrementally,
+    invalidateLocalCache: identity => vectorCache?.invalidateIdentity(identity),
     copyPrefix,
     getResumableShardIds,
     abortAll({ userInitiated = false } = {}) {

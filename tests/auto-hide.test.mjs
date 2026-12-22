@@ -47,14 +47,15 @@ function harness({ chat, enabled = true, keepAiCount = 1, execute } = {}) {
     chatId: 'host-chat', chat, chatMetadata: { qianqianjie: { schemaVersion: 2, chatId: CHAT } },
     executeSlashCommandsWithOptions: execute,
   };
-  const hostAdapter = { snapshot: () => ({ context, chat: context.chat, chatId: context.chatId }) };
+  const reads = { host: 0, memory: 0 };
+  const hostAdapter = { snapshot: () => { reads.host++; return { context, chat: context.chat, chatId: context.chatId }; } };
   let memoryState = stateFor(context.chat);
-  const memoryRuntime = { getState: () => memoryState, subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener); } };
+  const memoryRuntime = { getState: () => { reads.memory++; return memoryState; }, subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener); } };
   const values = { pluginEnabled: true, autoHideEnabled: enabled, autoHideKeepAiCount: keepAiCount };
   const settings = { get: () => values };
   const notices = [];
   const controller = createAutoHideController({ hostAdapter, memoryRuntime, settings, notifyUser: value => notices.push(value), logger: { warn() {} } });
-  return { controller, context, values, notices, emit() { for (const listener of listeners) listener(memoryRuntime.getState()); }, setMemoryState(value) { memoryState = value; } };
+  return { controller, context, values, notices, reads, emit() { for (const listener of listeners) listener(memoryState); }, setMemoryState(value) { memoryState = value; } };
 }
 
 function commandExecutor(chat, commands, { failOnce = false } = {}) {
@@ -68,6 +69,36 @@ function commandExecutor(chat, commands, { failOnce = false } = {}) {
     if (shouldFail) { shouldFail = false; throw new Error('模拟宿主持久化失败'); }
   };
 }
+
+test('160楼的同批普通通知只读取一次，显式核对仍按各次请求运行', async () => {
+  const chat = Array.from({length:160}, (_, index) => [assistant(`第${index+1}楼`),user('继续')]).flat(), commands=[];
+  const h=harness({chat,keepAiCount:50,execute:commandExecutor(chat,commands)});
+  await h.controller.reconcile();
+  const previous=commands.length; h.reads.host=0; h.reads.memory=0;
+  for(let index=0;index<10;index++) h.emit();
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.deepEqual(h.reads,{host:1,memory:1});
+  assert.equal(commands.length,previous);
+  await Promise.all([h.controller.reconcile(),h.controller.reconcile()]);
+  assert.deepEqual(h.reads,{host:3,memory:3});
+});
+
+test('自动隐藏在途时合并后续通知，结束后仍按新的连续来源核对', async () => {
+  const chat=[assistant('旧一'),user('继续'),assistant('旧二'),user('继续'),assistant('旧三')], commands=[];
+  const started=Promise.withResolvers(), gate=Promise.withResolvers(), execute=commandExecutor(chat,commands);
+  let first=true;
+  const h=harness({chat,execute:async command=>{
+    if(first){first=false;started.resolve();await gate.promise;}
+    return execute(command);
+  }});
+  h.emit(); await started.promise;
+  chat.push(user('新的用户输入'),assistant('新回复'));h.setMemoryState(stateFor(chat));
+  for(let index=0;index<10;index++)h.emit();
+  gate.resolve();await new Promise(resolve=>setImmediate(resolve));
+  assert.deepEqual(commands,['/hide 0','/hide 1-2']);
+  assert.equal(h.reads.memory,2);
+  assert.equal(chat.at(-1).is_system,false);
+});
 
 test('计划按最近 N 个真实 AI 的上一 AI 边界保留整段用户上下文，并受连续摘要+CSE上界约束', () => {
   const chat = [assistant('旧一'), user('连续输入一'), user('连续输入二'), assistant('旧二'), user('新输入'), assistant('最新')];

@@ -1,10 +1,11 @@
-import {subscribeQianchuangMapCatalog,qianchuangMapCatalogRevision} from '../qianchuang-map-catalog.js';
-import {projectQianchuangSheets,snapshotForCitySheet,placeMapLevel} from './qianchuang-city-sheets.js';
+import {startQianchuangMapCatalog,subscribeQianchuangMapCatalog,qianchuangMapCatalogRevision} from '../qianchuang-map-catalog.js';
+import {projectQianchuangSheets,snapshotForCitySheet,placeMapLevel,unassignedQianchuangPlaceIds} from './qianchuang-city-sheets.js';
 import {CITY_MAPS,createCityMapLoader,citySchematicLayout} from './qianchuang-city-maps.js';
 import { projectQianchuangBrowse } from './qianchuang-browse.js';
 import { createOperationMenuController } from './operation-menu-controller.js';
 import { qianchuangIcon } from './qianchuang-icons.js';
 import { createInlineSelect } from './inline-select.js';
+import { createPlacePicker, createPlacePickerIndex } from './qianchuang-place-picker.js';
 import { QIANCHUANG_BASEMAPS } from './qianchuang-basemaps.js';
 import { qianchuangMapLayout } from './qianchuang-map-layout.js';
 import { publicErrorMessage } from '../public-error.js';
@@ -17,27 +18,42 @@ export {qianchuangFacilityTags};
 const legacyBasemapAssets=Object.freeze({modern:'modern-inland',town:'old-town-inland',palace:'palace-axial','modern-town':'modern-town-plain','old-town':'old-town-plain','sci-fi':'sci-fi-linear'});
 const osmMapAssetIds=new Set(['modern-inland','modern-coast','modern-radial','modern-town-plain','modern-town-river','modern-town-coast','old-town-inland','old-town-river','old-town-coast','old-town-plain','terrain-forest','terrain-coast','terrain-mountain','terrain-coast-relief','terrain-desert','terrain-snow','palace-axial','palace-courtyard-garden','palace-courtyard-honmaru','campus-compact','campus-garden','campus-university']);
 const displayText = value => String(value ?? '').replace(/\s+/gu,' ').trim();
+function placeRelationDisplayRows(rows = []) {
+  const byMeaning = new Map();
+  for (const row of rows) {
+    const text = displayText(row.text).replace(/[。.]$/u, '').trimEnd();
+    if (!text) continue;
+    const key = JSON.stringify([row.kind ?? null, row.referencePlaceEntityIds ?? [], text]);
+    const prior = byMeaning.get(key);
+    if (!prior || (row.sourceAssistantSeq ?? 0) > (prior.sourceAssistantSeq ?? 0)) byMeaning.set(key, row);
+  }
+  return [...byMeaning.values()];
+}
 const defaultPlaceMapRole = ({mapLevel=null,parentRole=null}={}) =>
  ['city','country','scope'].includes(mapLevel)?'area':['site','interior'].includes(parentRole)?'interior':'site';
 
-export function createQianchuangView({ runtime, settings, sessionStateProvider = null, prepareSession = null, dialog = null, userAvatarProvider = () => null, moduleUrl, loadCityMap = createCityMapLoader({moduleUrl}), loadGenericMap=createGenericMapLoader({moduleUrl}), documentRef = globalThis.document } = {}) {
+export function createQianchuangView({ runtime, settings, sessionStateProvider = null, prepareSession = null, dialog = null, userAvatarProvider = () => null, moduleUrl, sanitizeMapSvg, loadCityMap = createCityMapLoader({moduleUrl}), loadGenericMap=createGenericMapLoader({moduleUrl}), documentRef = globalThis.document } = {}) {
   if (!runtime || ['getQianchuangSnapshot','prepareCurrent','subscribe'].some(key => typeof runtime[key] !== 'function')) throw new TypeError('千窗 runtime 无效');
   const operationMenus = createOperationMenuController(documentRef);
   const visitMenus = (node, action) => { if (String(node?.className ?? '').split(/\s+/u).includes('qqj-window-operation-menu')) operationMenus[action](node); for (const child of node?.children ?? []) visitMenus(child, action); };
   let container = null, active = false, unsubscribe = null, unsubscribeCatalog = null, epoch = 0, chatId = null, selectedPlaceId = null, renderedRevision = null;
-  let page, health, toolbar, search, searchClear, navigation, mapGroup, map, regions, areas, points, copyright, contents, position, rootRegion, drawer, drawerHead, directory, basemap = 'modern', preparing = false, failure = null;
-  let snapshot = runtime.getQianchuangSnapshot(), byId = new Map(), openIds = new Set(), unassignedOpen = false, rootEntries = new Map(), orphanEntries = new Map(), markers = new Map();
+  let page, health, toolbar, search, searchClear, searchResults, navigation, mapGroup, map, regions, areas, points, copyright, contents, position, rootRegion, drawer, drawerHead, directory, basemap = 'modern', preparing = false, failure = null;
+  let snapshot = runtime.getQianchuangSnapshot(), byId = new Map(), openIds = new Set(), outsideOpen = false, rootEntries = new Map(), outsideEntries = new Map(), markers = new Map();
   let markerKey=null,positionKey=null,browseScopeId=undefined,browse=null,mapBrowse=null,query='';
   let organizationController=null,organizationMode=null,organizeAction=null,initializeAction=null;
+  let organizationNotice='',organizationNoticeTimer=null;
   let sheets=null,activeSheetId=null,sheetSnapshot=null,displayById=new Map(),sheetRow=null,assetDrawKey=null;
-  let sharedDirectory=null,linkedSection=null;
+  let outsideSnapshot=null;
   let sheetSwitcher=null,sheetScrollLeft=0,lastCurrentSheetId=null;
   let sheetProjectionSource=null,sheetProjection=null,basemapGeometry=null,catalogRevision=qianchuangMapCatalogRevision();
+  let placePickerSource = null, placePickerIndex = null;
   const currentSheet=()=>sheets?.sheets.find(sheet=>sheet.id===activeSheetId);
   const browseFor=id=>{
     const source=sheetSnapshot??snapshot,root=currentSheet()?.rootPlaceId??currentSheet()?.cityId;
-    const legacyBoundary=root&&!source.places.some(place=>!place.directoryOnly&&['area','site'].includes(place.mapRole));
-    return projectQianchuangBrowse(source,id===undefined&&legacyBoundary?root:id);
+    const legacyBoundary=root&&!source.places.some(place=>['area','site'].includes(place.mapRole));
+    const browse=projectQianchuangBrowse(source,id===undefined&&legacyBoundary?root:id);
+    return id===undefined&&root&&!browse.groups.some(group=>group.entityId||group.siteIds.length)
+      ?projectQianchuangBrowse(source,root):browse;
   };
   const el = (tag, cls = '', text = '') => { const node = documentRef.createElement(tag); node.className = cls; if (text) node.textContent = text; return node; };
   const button = (cls, text, action) => { const node = el('button', cls, text); node.type = 'button'; node.addEventListener('click', action); return node; };
@@ -93,7 +109,7 @@ export function createQianchuangView({ runtime, settings, sessionStateProvider =
     animateUserAvatar(state,true);
   }
   function drawBasemap() {
-    if(!currentSheet()){assetDrawKey=null;mapGroup.hidden=true;map.replaceChildren(regions,areas,points);copyright.replaceChildren();copyright.hidden=true;return;}
+    if(!currentSheet()||!mapBrowse?.groups.some(group=>group.entityId||group.siteIds.length)){assetDrawKey=null;mapGroup.hidden=true;map.replaceChildren(regions,areas,points);copyright.replaceChildren();copyright.hidden=true;return;}
     mapGroup.hidden=false;
     const real=CITY_MAPS[currentSheet()?.assetId],generic=QIANCHUANG_MAP_ASSETS[basemap],asset=real??generic??QIANCHUANG_BASEMAPS[basemap],key=chatId+':'+activeSheetId+':'+(real?.id??basemap);
     if(assetDrawKey===key)return;assetDrawKey=key;
@@ -111,29 +127,65 @@ export function createQianchuangView({ runtime, settings, sessionStateProvider =
   function selectSheet(id){
     if(!sheets?.sheets.some(sheet=>sheet.id===id))return;
     closeUserAvatar(true);
-    activeSheetId=id;browseScopeId=undefined;query='';search.value='';selectedPlaceId=null;openIds.clear();unassignedOpen=false;markerKey=null;renderData();update();
+    activeSheetId=id;browseScopeId=undefined;query='';search.value='';selectedPlaceId=null;openIds.clear();outsideOpen=false;markerKey=null;renderedRevision=null;update();
   }
   function renderSheets(){
     if(sheetSwitcher?.parentNode===sheetRow)sheetScrollLeft=Number(sheetSwitcher.scrollLeft)||0;
-    const currentSheetId=snapshot.userPosition?.isCurrent===true?sheets.sheets.find(sheet=>sheet.id===sheets.placeSheets.get(snapshot.userPosition.placeEntityId))?.id:null;
+    const topSheet=id=>{let sheet=sheets.sheets.find(sheet=>sheet.id===id);while(sheet?.parentSheetId)sheet=sheets.sheets.find(candidate=>candidate.id===sheet.parentSheetId);return sheet?.id;};
+    const currentSheetId=snapshot.userPosition?.isCurrent===true?topSheet(sheets.placeSheets.get(snapshot.userPosition.placeEntityId)):null;
+    const topSheets=sheets.sheets.filter(sheet=>!sheet.parentSheetId),activeTopId=topSheet(activeSheetId);
+    if(currentSheetId){const index=topSheets.findIndex(sheet=>sheet.id===currentSheetId);if(index>0)topSheets.unshift(...topSheets.splice(index,1));}
     if(currentSheetId&&currentSheetId!==lastCurrentSheetId){sheetScrollLeft=0;lastCurrentSheetId=currentSheetId;}
     sheetSwitcher=null;
-    sheetRow.replaceChildren();sheetRow.hidden=sheets.sheets.length<2;page.setAttribute('data-city-sheet',activeSheetId??'');
-    if(!sheetRow.hidden){const bar=el('nav','qqj-profile-switcher qqj-window-city-switcher');bar.setAttribute('aria-label','地图');for(const sheet of sheets.sheets){const tab=button('qqj-profile-tab qqj-window-city-tab'+(sheet.id===activeSheetId?' active':''),sheet.label,()=>selectSheet(sheet.id));tab.setAttribute('data-city-sheet-target',sheet.id);tab.setAttribute('aria-pressed',String(sheet.id===activeSheetId));bar.append(tab);}sheetRow.append(bar);bar.scrollLeft=sheetScrollLeft;sheetScrollLeft=Number(bar.scrollLeft)||0;sheetSwitcher=bar;bar.addEventListener('scroll',()=>{if(sheetSwitcher===bar)sheetScrollLeft=Number(bar.scrollLeft)||0;});}
+    sheetRow.replaceChildren();sheetRow.hidden=topSheets.length<2;page.setAttribute('data-city-sheet',activeSheetId??'');
+    if(sheetRow.hidden)return;
+    const labels=new Map();
+    for(const sheet of topSheets)labels.set(sheet.label,(labels.get(sheet.label)??0)+1);
+    const bar=el('nav','qqj-profile-switcher qqj-window-city-switcher');bar.setAttribute('aria-label','地图');
+    for(const sheet of topSheets){
+      const root=byId.get(sheet.rootPlaceId),label=root&&labels.get(sheet.label)>1?placePath(root):sheet.label;
+      const tab=button('qqj-profile-tab qqj-window-city-tab'+(sheet.id===activeTopId?' active':''),label,()=>selectSheet(sheet.id));
+      tab.setAttribute('data-city-sheet-target',sheet.id);tab.setAttribute('aria-pressed',String(sheet.id===activeTopId));bar.append(tab);
+    }
+    sheetRow.append(bar);bar.scrollLeft=sheetScrollLeft;sheetScrollLeft=Number(bar.scrollLeft)||0;sheetSwitcher=bar;
+    bar.addEventListener('scroll',()=>{if(sheetSwitcher===bar)sheetScrollLeft=Number(bar.scrollLeft)||0;});
   }
   function resetChat(next) {
     if (chatId === next) return;
     if(active && !(preparing && chatId===null && next!==null)) { epoch++; preparing=false; failure=null; }
-    organizationController?.abort();closeUserAvatar(true);userAvatar=null;
-    sheetProjectionSource=null;sheetProjection=null;sharedDirectory=null;linkedSection=null;basemapGeometry=null;
-    chatId = next;sheets=null;activeSheetId=null;sheetSnapshot=null;displayById=new Map();assetDrawKey=null;sheetSwitcher=null;sheetScrollLeft=0;lastCurrentSheetId=null; selectedPlaceId = null; renderedRevision = null; openIds = new Set(); unassignedOpen=false;query='';if(search)search.value='';browseScopeId=undefined;browse=null;mapBrowse=null;markerKey=null;positionKey=null;byId = new Map();
+    clearOrganizationNotice();organizationController?.abort();closeUserAvatar(true);userAvatar=null;
+    sheetProjectionSource=null;sheetProjection=null;outsideSnapshot=null;basemapGeometry=null;
+    placePickerSource = null; placePickerIndex = null;
+    chatId = next;sheets=null;activeSheetId=null;sheetSnapshot=null;displayById=new Map();assetDrawKey=null;sheetSwitcher=null;sheetScrollLeft=0;lastCurrentSheetId=null; selectedPlaceId = null; renderedRevision = null; openIds = new Set(); outsideOpen=false;query='';if(search)search.value='';browseScopeId=undefined;browse=null;mapBrowse=null;markerKey=null;positionKey=null;byId = new Map();
     const savedBasemap=settings?.get?.()?.qianchuangBasemaps?.[chatId];basemap=legacyBasemapAssets[QIANCHUANG_BASEMAPS[savedBasemap]?savedBasemap:'modern'];
     drawBasemap();
+  }
+  function clearOrganizationNotice() {
+    clearTimeout(organizationNoticeTimer);organizationNoticeTimer=null;organizationNotice='';
+  }
+  function showOrganizationNotice(result) {
+    clearOrganizationNotice();
+    const placed=result.placedCount??0;
+    const otherParents=Math.max(0,(result.hierarchyCount??0)-placed);
+    const changes=[
+      result.mergedCount&&`合并 ${result.mergedCount} 处`,
+      otherParents&&`调整 ${otherParents} 处归属`,
+      (result.updatedCount||result.addedCount||result.mapChanged)&&'更新资料',
+      result.prunedCount&&`清理 ${result.prunedCount} 处`,
+    ].filter(Boolean);
+    const placement=(placed||result.unassignedCount)?`归位 ${placed} 处${result.unassignedCount?`，余 ${result.unassignedCount} 处未归属`:''}`:'';
+    organizationNotice=[placement||'整理完成',changes.join('、')||(!placement?'无变化':'')].filter(Boolean).join(' · ');
+    update();
+    organizationNoticeTimer=setTimeout(()=>{clearOrganizationNotice();if(active)update();},8000);
   }
   function textFor(node, target) {
     const supplements=node.manualDescription?[]:node.worldInfoDescriptions??[],tags=node.facilities?.map(({icon,label})=>({key:icon,label}))??qianchuangFacilityTags(node.features,supplements),seen=new Set();
     if(tags.length){const row=el('div','qqj-window-tags');for(const tag of tags){const pill=el('span','qqj-window-tag'),icon=el('span','qqj-window-tag-icon');icon.innerHTML=qianchuangIcon(tag.key);pill.append(icon,el('span','',tag.label));row.append(pill);}target.append(row);}
-    for(const items of [node.features,supplements,node.relations??[]])for(const item of items){const text=displayText(item.text);if(text&&!seen.has(text)){seen.add(text);target.append(el('p','qqj-window-copy',item.text));}}
+    for(const items of [node.features,supplements])for(const item of items){const text=displayText(item.text);if(text&&!seen.has(text)){seen.add(text);target.append(el('p','qqj-window-copy',item.text));}}
+    for (const item of placeRelationDisplayRows(node.relations)) {
+      if (!item.referencePlaceEntityIds?.length && seen.has(displayText(item.text))) continue;
+      target.append(el('p', 'qqj-window-copy', item.text));
+    }
   }
   function placeOperationMenu(node) {
     const menu = operationMenus.register(el('details', 'qqj-profile-menu qqj-window-operation-menu'));
@@ -157,37 +209,175 @@ export function createQianchuangView({ runtime, settings, sessionStateProvider =
       try{await runtime.savePlace(node.entityId,{parentEntityId:null},runtime.getPlaceEditContext(node.entityId));}
       catch(error){await dialog.info?.({title:'设置失败',body:publicErrorMessage(error,{fallback:'地点保存失败，请重试。'})});}
     });top.setAttribute('data-place-top-level',node.entityId);
-    body.append(edit, top, remove); menu.append(trigger, body); return menu;
-  }
-  function orderedPlaces(){
-    const ordered=[],seen=new Set(),visit=id=>{if(seen.has(id)||!byId.has(id))return;seen.add(id);const place=byId.get(id);ordered.push(place);for(const child of place.childEntityIds)visit(child);};
-    for(const id of snapshot.mapRootIds??[])visit(id);for(const id of snapshot.unassignedPlaceIds??[])visit(id);for(const id of byId.keys())visit(id);return ordered;
-  }
-  function placePath(place){const names=[place.displayName],seen=new Set([place.entityId]);let parent=byId.get(place.parentEntityId);while(parent&&!seen.has(parent.entityId)){seen.add(parent.entityId);names.unshift(parent.displayName);parent=byId.get(parent.parentEntityId);}return names.join(' / ');}
-  function childPicker(parent,selected){
-    const excluded=new Set([parent.entityId]),form=el('div','qqj-profile-field qqj-window-child-picker');
-    let ancestor=byId.get(parent.parentEntityId);while(ancestor&&!excluded.has(ancestor.entityId)){excluded.add(ancestor.entityId);ancestor=byId.get(ancestor.parentEntityId);}
-    form.append(el('p','settings-hint','选中的地点连同下级一起移入。'));
-    const searchRow=el('div','qqj-inline-select-search-row'),input=el('input','settings-input qqj-inline-select-search-input');input.type='search';input.placeholder='搜索地点名称或路径';input.setAttribute('aria-label',input.placeholder);
-    input.addEventListener('keydown',event=>{if(event.key==='Enter'&&!event.isComposing&&event.keyCode!==229){event.preventDefault?.();event.stopPropagation?.();}});
-    const choices=el('div','qqj-qianshi-people-choices'),rows=[],empty=el('p','qqj-qianshi-people-empty','没有匹配的地点。');empty.setAttribute('role','status');
-    const filter=()=>{const words=displayText(input.value).toLocaleLowerCase().split(/\s+/u).filter(Boolean);let count=0;for(const item of rows){item.row.hidden=!words.every(word=>item.text.includes(word));if(!item.row.hidden)count++;}empty.hidden=count>0;};
-    const clear=button('secondary-action compact qqj-inline-select-search-clear','清空',()=>{input.value='';filter();input.focus?.({preventScroll:true});});clear.setAttribute('aria-label','清空搜索');input.addEventListener('input',filter);searchRow.append(input,clear);form.append(searchRow);
-    for(const place of orderedPlaces())if(!excluded.has(place.entityId)&&place.parentEntityId!==parent.entityId){
-      const row=el('label','qqj-qianshi-person-choice'),checkbox=el('input'),label=placePath(place);checkbox.type='checkbox';checkbox.checked=false;checkbox.setAttribute('data-child-place',place.entityId);
-      checkbox.addEventListener('change',()=>{if(checkbox.checked)selected.add(place.entityId);else selected.delete(place.entityId);});row.append(checkbox,el('span','',label));choices.append(row);rows.push({row,text:[label,...(place.aliases??[])].join(' ').toLocaleLowerCase()});
+    body.append(edit);
+    for (const [mode, copy, enabled] of [['move', '移动到', runtime.movePlace], ['merge', '合并到', runtime.mergePlaces && runtime.previewPlaceMerge]]) {
+      if (!enabled) continue;
+      const action = button('qqj-profile-menu-action', copy, event => {
+        event?.preventDefault?.(); event?.stopPropagation?.(); menu.open = false; openPlaceChange(node, mode);
+      });
+      action.disabled = snapshot.status !== 'ready';
+      action.setAttribute(`data-place-${mode}`, node.entityId); body.append(action);
     }
-    if(!rows.length)empty.textContent='暂无可添加的地点。';choices.append(empty);form.append(choices);filter();
-    return {node:form,search:input};
+    body.append(top, remove); menu.append(trigger, body); return menu;
+  }
+  function pickerIndex() {
+    if (placePickerSource !== snapshot.places) {
+      placePickerSource = snapshot.places;
+      placePickerIndex = createPlacePickerIndex(snapshot.places, { rootIds: snapshot.mapRootIds, unassignedIds: snapshot.unassignedPlaceIds });
+    }
+    return placePickerIndex;
+  }
+  function descendants(index, id) {
+    const result = new Set(id ? [id] : []);
+    for (const item of result) for (const child of index.children.get(item) ?? []) result.add(child);
+    return result;
+  }
+  function placeAncestors(id) {
+    const path=[],seen=new Set([id]);
+    for(let node=byId.get(byId.get(id)?.parentEntityId);node&&!seen.has(node.entityId);node=byId.get(node.parentEntityId)){
+      seen.add(node.entityId);path.unshift(node);
+    }
+    return path;
+  }
+  const placePath=place=>[...placeAncestors(place.entityId),place].map(node=>node.displayName).join(' / ');
+  function placeLink(id, label=byId.get(id).displayName) {
+    const link=button('qqj-window-scope-link',label,()=>locate(id));
+    link.setAttribute('data-place-link',id);return link;
+  }
+  function childMapLinks(id) {
+    const owner=sheets.placeSheets.get(id);
+    return (byId.get(id)?.childEntityIds??[]).filter(child=>{
+      const page=sheets.placeSheets.get(child);return page&&page!==owner&&!displayById.has(child);
+    }).map(child=>placeLink(child));
+  }
+  function placeCaption(index, id) {
+    if (!id) return '顶层';
+    const item = index.label(id);
+    return [item.path, item.name, item.hint].filter(Boolean).join(' / ');
+  }
+  function openPlaceChange(node, mode) {
+    const merging = mode === 'merge', context = runtime.getPlaceEditContext(node.entityId);
+    const isUnassigned = snapshot.unassignedPlaceIds?.includes(node.entityId);
+    const index = pickerIndex(), subtree = descendants(index, node.entityId), owner = epoch;
+    const eligible = id => !subtree.has(id);
+    const form = el('form', 'qqj-editor-dialog qqj-profile-form qqj-place-editor');
+    const preview = el('section', 'qqj-place-change-preview');
+    preview.setAttribute('aria-live', 'polite');
+    let target, plan, resolutions = {}, suggestionPage = 0, transferPage = 0;
+    const rechoose = button('secondary-action compact qqj-place-change-choose', '重新选择', () => {
+      target = undefined; plan = null; resolutions = {}; suggestionPage = 0; transferPage = 0;
+      preview.replaceChildren(); rechoose.hidden = true; picker.node.hidden = false;
+      picker.search.focus?.({ preventScroll: true });
+    });
+    rechoose.hidden = true;
+    const appendPage = (rows, page, renderRow, changePage) => {
+      const size = 24, currentPage = Math.min(page, Math.max(0, Math.ceil(rows.length / size) - 1));
+      const section = el('div', 'qqj-place-merge-part');
+      for (const row of rows.slice(currentPage * size, (currentPage + 1) * size)) section.append(renderRow(row));
+      if (rows.length > size) {
+        const navigation = el('div', 'qqj-place-picker-tools');
+        const previous = button('secondary-action compact', '上一页', () => changePage(currentPage - 1));
+        const next = button('secondary-action compact', '下一页', () => changePage(currentPage + 1));
+        previous.disabled = currentPage === 0; next.disabled = (currentPage + 1) * size >= rows.length;
+        navigation.append(previous, el('span', '', `${currentPage * size + 1}–${Math.min(rows.length, (currentPage + 1) * size)} / ${rows.length}`), next);
+        section.append(navigation);
+      }
+      preview.append(section);
+    };
+    const refreshPreview = (id, selectedIds = null) => {
+      if (selectedIds === null) { resolutions = {}; suggestionPage = 0; transferPage = 0; }
+      target = id; plan = null;
+      picker.node.hidden = true; rechoose.hidden = false;
+      preview.replaceChildren(el('p', 'qqj-place-change-summary', `${merging ? '保留' : '移入'}：${placeCaption(index, id)}`));
+      if (!merging) {
+        if (subtree.size > 1) preview.append(el('p', 'settings-hint', `${subtree.size - 1} 个下级随地点一起移动。`));
+        return;
+      }
+      try { plan = runtime.previewPlaceMerge(node.entityId, id, context, selectedIds ?? []); }
+      catch (error) {
+        preview.append(el('p', 'settings-hint', publicErrorMessage(error, { fallback: '无法合并这两个地点。' })));
+        return;
+      }
+      const selected = new Set(plan.selectedIds), enabledParents = new Set([node.entityId, ...selected]);
+      const suggestions = plan.suggestions.filter(item => enabledParents.has(item.parentSourceId));
+      if (suggestions.length) {
+        preview.append(el('p', 'qqj-place-change-summary', '可一并合并的同名下级'));
+        appendPage(suggestions, suggestionPage, item => {
+          const label = el('label', 'qqj-qianshi-person-choice'), checkbox = el('input');
+          checkbox.type = 'checkbox'; checkbox.checked = selected.has(item.sourceId);
+          checkbox.setAttribute('data-place-merge-child', item.sourceId);
+          checkbox.addEventListener('change', () => {
+            if (checkbox.checked) selected.add(item.sourceId);
+            else {
+              selected.delete(item.sourceId);
+              for (const child of plan.suggestions) if (child.parentSourceId !== node.entityId && !selected.has(child.parentSourceId)) {
+                selected.delete(child.sourceId); delete resolutions[child.sourceId];
+              }
+              delete resolutions[item.sourceId];
+            }
+            refreshPreview(id, [...selected]);
+          });
+          label.append(checkbox, el('span', '', `${placeCaption(index, item.sourceId)} → ${placeCaption(index, item.targetId)}`));
+          return label;
+        }, page => { suggestionPage = page; refreshPreview(id, [...selected]); });
+      }
+      const transfers = plan.transfers.filter(item => item.childIds.length);
+      if (transfers.length) {
+        preview.append(el('p', 'qqj-place-change-summary', '其余下级随原层级移入'));
+        appendPage(transfers, transferPage, item => {
+          const labels = item.childIds.slice(0, 3).map(id => index.label(id).name);
+          return el('p', 'settings-hint', `${labels.join('、')}${item.childIds.length > labels.length ? `等 ${item.childIds.length} 处` : ''} → ${placeCaption(index, item.targetId)}`);
+        }, page => { transferPage = page; refreshPreview(id, [...selected]); });
+      }
+      const labels = { name: '名称', description: '描述', relations: '方位说明', parentEntityId: '所属地点', mapLevel: '地图层级', mapRole: '地点类型' };
+      const values = { city:'城市',country:'国家',scope:'独立地图',area:'区域',site:'场地',interior:'室内' };
+      for (const item of plan.conflicts) {
+        const group = el('div', 'qqj-place-change-conflict');
+        const renderValue = value => item.field === 'parentEntityId' ? placeCaption(index, value)
+          : ['mapLevel', 'mapRole'].includes(item.field) && Object.hasOwn(values, value) ? values[value]
+            : value === null || value === '' ? '已清空' : value;
+        const title = `${labels[item.field]} · ${placeCaption(index, item.source)}`;
+        group.append(el('strong', '', title),
+          el('p', '', `来源：${renderValue(item.before)}`), el('p', '', `保留方：${renderValue(item.after)}`));
+        if (item.allowed.length === 1) {
+          (resolutions[item.source] ??= {})[item.field] = item.allowed[0];
+          group.append(el('p', '', `合并后保留原归属：${renderValue(item.after)}`));
+          preview.append(group);
+          continue;
+        }
+        const options = [{ value: '', label: '选择如何处理' }, ...item.allowed.map(value => ({
+          value, label: value === 'source' ? '采用来源资料' : item.field === 'parentEntityId' ? '保留目标归属' : '保留目标资料',
+        }))];
+        const picker = createInlineSelect({ documentRef, options, value: resolutions[item.source]?.[item.field] ?? '', ariaLabel: `处理${title}冲突`,
+          onChange: value => { (resolutions[item.source] ??= {})[item.field] = value; } });
+        group.append(picker.node); preview.append(group);
+      }
+    };
+    const picker = createPlacePicker({ index, documentRef, eligible, allowTop: !merging,
+      suggestions: merging ? index.suggest(node.entityId, eligible) : null, onChange: refreshPreview });
+    form.append(el('p', 'qqj-place-change-summary', `来源：${placeCaption(index, node.entityId)}`), picker.node, preview, rechoose);
+    void dialog.custom({ title: merging ? '合并地点' : '移动地点', content: form, confirmText: merging ? '确认合并' : '确认移动', submit: async () => {
+      if (!active || epoch !== owner) throw new Error('地点所在聊天已变化，请重新打开。');
+      if (target === undefined) throw new Error('请先选择地点。');
+      if (merging) {
+        if (!plan) throw new Error('请重新选择可合并的地点。');
+        await runtime.mergePlaces(plan, resolutions);
+      } else if ((target || null) !== node.parentEntityId || !target && isUnassigned) {
+        await runtime.movePlace(node.entityId, target || null, context);
+      }
+      if (active && epoch === owner) { update(); locate(merging ? target : node.entityId); }
+      return true;
+    } });
   }
   function openPlaceEditor(node = null) {
     if (!dialog?.custom || !runtime.getPlaceEditContext) return;
     const context = runtime.getPlaceEditContext(node?.entityId ?? null);
     const original = { name: node?.displayName ?? '', parentEntityId: node?.parentEntityId ?? null,
       description: [...new Set([...(node?.features ?? []), ...(node?.worldInfoDescriptions ?? [])].map(item => item.text))].join('\n'),
-      relations: (node?.relations ?? []).map(item => item.text).join('\n'),mapLevel:node?placeMapLevel(node):null,mapRole:node?.manualMapRole?node.mapRole:null };
+      relations: placeRelationDisplayRows(node?.relations).map(item => item.text).join('\n'),mapLevel:node?placeMapLevel(node):null,mapRole:node?.manualMapRole?node.mapRole:null };
     const draft = { ...original,...(!node?{mapRole:defaultPlaceMapRole()}: {}) }, childIds = new Set(), form = el('form', 'qqj-editor-dialog qqj-profile-form qqj-place-editor');
-    let roleTouched=false,rolePicker;
+    const isUnassigned = snapshot.unassignedPlaceIds?.includes(node?.entityId);
+    let roleTouched=false,rolePicker,parentTouched=false;
     const syncDefaultRole=()=>{if(!node&&!roleTouched){draft.mapRole=defaultPlaceMapRole({mapLevel:draft.mapLevel,parentRole:byId.get(draft.parentEntityId)?.mapRole});rolePicker?.setValue(draft.mapRole);}};
     const field = (key, labelText, tag) => {
       const label = el('label', 'qqj-profile-field'), input = el(tag, 'settings-input');
@@ -198,11 +388,11 @@ export function createQianchuangView({ runtime, settings, sessionStateProvider =
     };
     field('name', '名称', 'input');
     const parentField = el('div', 'qqj-profile-field'); parentField.append(el('span', '', '所属地点'));
-    const parentOptions = [{ value: '', label: '无（顶层地点）' }];
-    const descendants = new Set(node ? [node.entityId] : []);
-    for (const id of descendants) for (const child of byId.get(id)?.childEntityIds ?? []) descendants.add(child);
-    for (const place of orderedPlaces()) if (!descendants.has(place.entityId)) parentOptions.push({ value: place.entityId, label: placePath(place) });
-    const parent = createInlineSelect({ documentRef, options: parentOptions, value: original.parentEntityId ?? '', ariaLabel: '所属地点', searchable: true, searchPlaceholder: '搜索地点名称或路径', showChevron: false, onChange: value => { draft.parentEntityId = value || null; syncDefaultRole(); } });
+    const index = pickerIndex(), excluded = descendants(index, node?.entityId);
+    const parent = createPlacePicker({ index, documentRef, eligible: id => !excluded.has(id), value: original.parentEntityId ?? '',
+      label: '所属地点', allowTop: true, collapsed: true, onChange: value => {
+        parentTouched = true; draft.parentEntityId = value || null; syncDefaultRole();
+      } });
     parent.node.setAttribute('data-place-field', 'parentEntityId'); parentField.append(parent.node); form.append(parentField);
     {
       const levelField=el('div','qqj-profile-field qqj-place-level-field');levelField.append(el('span','','地图层级'));
@@ -215,7 +405,14 @@ export function createQianchuangView({ runtime, settings, sessionStateProvider =
       rolePicker.node.setAttribute('data-place-field','mapRole');roleField.append(rolePicker.node);form.append(roleField);
     }
     if(node){
-      const field=el('div','qqj-profile-field qqj-place-children-field'),picker=childPicker(node,childIds);
+      const ancestors = new Set([node.entityId]);
+      let ancestor = node.parentEntityId;
+      while (index.byId.has(ancestor) && !ancestors.has(ancestor)) {
+        ancestors.add(ancestor); ancestor = index.byId.get(ancestor).parentEntityId;
+      }
+      const field = el('div', 'qqj-profile-field qqj-place-children-field');
+      const picker = createPlacePicker({ index, documentRef, eligible: id => !ancestors.has(id) && index.byId.get(id).parentEntityId !== node.entityId, selected: childIds });
+      picker.node.className += ' qqj-window-child-picker';
       const add=button('secondary-action compact qqj-window-add-children','添加子地点',()=>{picker.node.hidden=!picker.node.hidden;add.setAttribute('aria-expanded',String(!picker.node.hidden));if(!picker.node.hidden)picker.search.focus?.({preventScroll:true});});
       add.setAttribute('data-place-add-children',node.entityId);add.setAttribute('aria-expanded','false');picker.node.hidden=true;field.append(add,picker.node);form.append(field);
     }
@@ -223,7 +420,8 @@ export function createQianchuangView({ runtime, settings, sessionStateProvider =
     let saving = false;
     void dialog.custom({ title: node ? `编辑地点 · ${node.displayName}` : '新增地点', content: form, confirmText: '保存', cancelText: '取消', submit: async () => {
       if (saving) throw new Error('正在保存地点资料。');
-      const changed = Object.fromEntries(Object.entries(draft).filter(([key,value])=>(node||key!=='mapLevel'||value!==null)&&(!node||value!==original[key])));
+      const changed = Object.fromEntries(Object.entries(draft).filter(([key,value]) => (node || key !== 'mapLevel' || value !== null)
+        && (!node || value !== original[key] || key === 'parentEntityId' && value === null && parentTouched && isUnassigned)));
       if (!Object.keys(changed).length&&!childIds.size) return true;
       saving = true;
       try { if (node) await runtime.savePlace(node.entityId, changed, context,...(childIds.size?[{childIds:[...childIds]}]:[])); else await runtime.createPlace(changed, context); return true; }
@@ -231,6 +429,7 @@ export function createQianchuangView({ runtime, settings, sessionStateProvider =
     } });
   }
   function mapAnchor(id) {
+    if(!activeSheetId)return null;
     let node=byId.get(id);while(node){if(mapBrowse?.pinIds.includes(node.entityId))return node.entityId;node=byId.get(node.parentEntityId);}return null;
   }
   function userMapAnchor() {
@@ -243,30 +442,36 @@ export function createQianchuangView({ runtime, settings, sessionStateProvider =
     // 一次只选中一个地点。搜索时不必为目录中每个地点回溯父链、遍历地图点。
     const highlightedMapRootId=selectedPlaceId?mapAnchor(selectedPlaceId):null;
     for(const[id,node]of markers)node.setAttribute('aria-pressed',String(id===highlightedMapRootId));
-    for(const node of areas?.children??[])node.setAttribute('aria-pressed',String(node.getAttribute('data-scope-id')===browse?.scopeId));
-    for(const entries of [rootEntries,orphanEntries])for(const[id,{group,summary}]of entries){
+    for(const node of areas?.children??[])node.setAttribute('aria-pressed',String([browse?.scopeId,highlightedMapRootId?null:selectedPlaceId].includes(node.getAttribute('data-scope-id'))));
+    for(const entries of [rootEntries,outsideEntries])for(const[id,{group,summary}]of entries){
       const selected=String(id===selectedPlaceId);
       if(group.getAttribute('data-selected')===selected)continue;
       summary.setAttribute('aria-current',selected);group.setAttribute('data-selected',selected);
     }
   }
   function expandTo(id) {
-    let current=byId.get(id);
-    while(current){const entry=rootEntries.get(current.entityId)??orphanEntries.get(current.entityId);if(entry)openIds.add(current.entityId);current=byId.get(current.parentEntityId);}
-    if(orphanEntries.has(id)){unassignedOpen=true;drawer.open=true;}
+    const outside=!sheets.placeSheets.get(id),entries=outside?outsideEntries:rootEntries;
+    for(const node of [...placeAncestors(id),byId.get(id)])if(entries.has(node.entityId))openIds.add(node.entityId);
+    if(outside){outsideOpen=true;drawer.open=true;}
     filterTree();chooseChild(id);
   }
   function selectRoot(id) {
     closeUserAvatar();
     if(!byId.has(id))return;
-    const sheetId=sheets?.placeSheets.get(id);if(sheetId&&sheetId!==activeSheetId)selectSheet(sheetId);
-    openIds.clear();unassignedOpen=false;query='';search.value='';
-    if(!rootEntries.has(id)&&!orphanEntries.has(id)){browseScopeId=undefined;renderData();update();}
+    const sheetId=sheets.placeSheets.get(id);
+    if(!sheetId&&!outsideEntries.has(id))return;
+    if(sheetId&&sheetId!==activeSheetId)selectSheet(sheetId);
+    openIds.clear();outsideOpen=false;query='';search.value='';
+    if(sheetId&&!rootEntries.has(id)){
+      const path=new Set([id,...placeAncestors(id).map(node=>node.entityId)]);
+      browseScopeId=browseFor(undefined).treeRootIds.some(root=>path.has(root))?undefined:null;
+      renderData();update();
+    }
     expandTo(id);
   }
   function selectScope(id) {
     closeUserAvatar();
-    browseScopeId=id;query='';search.value='';selectedPlaceId=null;openIds.clear();unassignedOpen=false;
+    browseScopeId=id;query='';search.value='';selectedPlaceId=null;openIds.clear();outsideOpen=false;
     if(browse?.scopeId===browseFor(id).scopeId)filterTree();else renderData();update();
   }
   function clearOnBlank(event) {
@@ -280,62 +485,69 @@ export function createQianchuangView({ runtime, settings, sessionStateProvider =
   function locate(id) {
     const place=byId.get(id);if(!place)return;
     selectRoot(id);
-    const entry=rootEntries.get(id)??orphanEntries.get(id);entry?.summary?.scrollIntoView?.({block:'nearest'});
+    const entry=(sheets.placeSheets.get(id)?rootEntries:outsideEntries).get(id);entry?.summary?.scrollIntoView?.({block:'nearest'});
   }
-  function treeNode(id,registry,label) {
-    const node=byId.get(id),childIds=displayById.get(id)?.childEntityIds??node.childEntityIds,hasContent=childIds.length||node.features.length||(node.worldInfoDescriptions??[]).length||(node.relations??[]).length,group=el('details',`qqj-window-entry${childIds.length?' qqj-window-parent':' qqj-window-leaf'}${hasContent?' qqj-window-has-content':''}`),summary=el('summary','qqj-window-summary');
-    const icon=el('span','qqj-window-title-icon');icon.innerHTML=qianchuangIcon('place');summary.append(icon,el('span','qqj-window-entry-name',label??node.displayName));if(dialog?.custom&&runtime.savePlace)summary.append(placeOperationMenu(node));
+  function treeNode(id,registry,treeById) {
+    const node=byId.get(id),childIds=treeById.get(id).childEntityIds,context=registry===outsideEntries&&Boolean(sheets.placeSheets.get(id));
+    const childMap=registry===rootEntries&&sheets.placeSheets.get(id)!==activeSheetId;
+    const links=context||childMap?[placeLink(id,'进入地图')]:childMapLinks(id);
+    const hasContent=childIds.length||links.length||node.features.length||(node.worldInfoDescriptions??[]).length||(node.relations??[]).length;
+    const group=el('details',`qqj-window-entry${childIds.length?' qqj-window-parent':' qqj-window-leaf'}${hasContent?' qqj-window-has-content':''}`),summary=el('summary','qqj-window-summary');
+    const icon=el('span','qqj-window-title-icon');icon.innerHTML=qianchuangIcon(registry===outsideEntries?(childIds.length?'Folder':'FileText'):'place');summary.append(icon,el('span','qqj-window-entry-name',currentSheet()?.kind==='sites'&&registry===rootEntries&&!treeById.get(id).parentEntityId?placePath(node):node.displayName));
+    if(!context&&dialog?.custom&&runtime.savePlace)summary.append(placeOperationMenu(node));
     group.setAttribute('data-place-id',id);summary.setAttribute('data-place-id',id);group.open=openIds.has(id);
-    summary.addEventListener('click',()=>{if(!query.trim()){if(group.open)openIds.delete(id);else openIds.add(id);}chooseChild(id);});group.addEventListener('toggle',()=>{if(!query.trim()){if(group.open)openIds.add(id);else openIds.delete(id);}});
-    const detail=el('div','qqj-window-inline-detail');textFor(node,detail);group.append(summary,detail);registry.set(id,{group,summary});
-    if(childIds.length){const children=el('div','qqj-window-children');for(const child of childIds)children.append(treeNode(child,registry));group.append(children);}return group;
+    summary.addEventListener('click',()=>{if(!query.trim()){if(group.open)openIds.delete(id);else openIds.add(id);}if(!context)chooseChild(id);});group.addEventListener('toggle',()=>{if(!query.trim()){if(group.open)openIds.add(id);else openIds.delete(id);}});
+    const detail=el('div','qqj-window-inline-detail');
+    if(!context)textFor(node,detail);
+    if(links.length){const nav=el('div','qqj-window-place-links');nav.append(...links);detail.append(nav);}
+    group.append(summary,detail);registry.set(id,{group,summary});
+    if(childIds.length){const children=el('div','qqj-window-children');for(const child of childIds)children.append(treeNode(child,registry,treeById));group.append(children);}return group;
   }
   function filterTree() {
-    const entries=new Map([...rootEntries,...orphanEntries]),words=query.trim().toLocaleLowerCase().split(/\s+/u).filter(Boolean),visible=new Set();
-    if(words.length)for(const [id]of entries){
-      const node=byId.get(id),names=[node.displayName,...(node.aliases??[])];let ancestor=byId.get(node.parentEntityId);
-      while(ancestor){names.unshift(ancestor.displayName);ancestor=byId.get(ancestor.parentEntityId);}
+    const words=query.trim().toLocaleLowerCase().split(/\s+/u).filter(Boolean),visibleMap=new Set(),visibleOutside=new Set(),otherMatches=[];
+    if(words.length)for(const node of byId.values()){
+      const path=[...placeAncestors(node.entityId),node],names=path.flatMap(place=>[place.displayName,...(place.aliases??[])]);
       const haystack=[...names,...node.features.map(item=>item.text),...(node.worldInfoDescriptions??[]).map(item=>item.text)].join(' ').toLocaleLowerCase();
-      if(words.every(word=>haystack.includes(word))){let current=node;while(current){if(entries.has(current.entityId))visible.add(current.entityId);current=byId.get(current.parentEntityId);}}
+      if(!words.every(word=>haystack.includes(word)))continue;
+      const id=node.entityId,insideMap=Boolean(sheets.placeSheets.get(id)),entries=insideMap?rootEntries:outsideEntries;
+      if(entries.has(id)){for(const place of path)(insideMap?visibleMap:visibleOutside).add(place.entityId);}
+      else if(sheets.placeSheets.get(id))otherMatches.push(placeLink(id,placePath(node)));
     }
-    for(const [id,{group}]of entries){group.hidden=Boolean(words.length)&&!visible.has(id);group.open=words.length?visible.has(id):openIds.has(id);}
-    if(linkedSection)linkedSection.hidden=Boolean(words.length)&&!sharedDirectory.directoryRootIds.some(id=>visible.has(id));
-    if(words.length&&[...orphanEntries.keys()].some(id=>visible.has(id)))drawer.open=true;else drawer.open=unassignedOpen;
+    for(const [entries,visible]of [[rootEntries,visibleMap],[outsideEntries,visibleOutside]])for(const [id,{group}]of entries){group.hidden=Boolean(words.length)&&!visible.has(id);group.open=words.length?visible.has(id):openIds.has(id);}
+    drawer.open=words.length?visibleOutside.size>0:outsideOpen;
+    searchResults.hidden=!otherMatches.length;searchResults.replaceChildren(...otherMatches);
     searchClear.hidden=!query;syncSelection();
   }
   function renderTree() {
     visitMenus(rootRegion,'unregister');rootEntries=new Map();
-    const nodes=browse.treeRootIds.map(id=>{const node=treeNode(id,rootEntries);node.className+=' qqj-window-top-level';return node;});
-    linkedSection=null;
-    if(sharedDirectory.directoryRootIds?.length){
-      linkedSection=el('section','qqj-window-linked');
-      linkedSection.append(el('div','settings-hint','地点目录'));
-      for(const id of sharedDirectory.directoryRootIds)linkedSection.append(treeNode(id,rootEntries,placePath(byId.get(id))));
-      nodes.push(linkedSection);
-    }
+    const nodes=browse.treeRootIds.map(id=>{const node=treeNode(id,rootEntries,displayById);node.className+=' qqj-window-top-level';return node;});
     rootRegion.hidden=!nodes.length;rootRegion.replaceChildren(...nodes);visitMenus(rootRegion,'register');
   }
   function renderNavigation() {
-    const trail=el('div','qqj-window-breadcrumbs');
-    for(const id of browse.trail){const node=byId.get(id);trail.append(button('qqj-window-scope-link',node.displayName,()=>selectScope(id)));}
-    const actions=el('div','qqj-window-navigation-actions');if(browse.scopeId&&dialog?.custom&&runtime.savePlace)actions.append(placeOperationMenu(byId.get(browse.scopeId)));
+    const trail=el('div','qqj-window-breadcrumbs'),root=currentSheet()?.rootPlaceId;
+    for(const node of placeAncestors(root))trail.append(sheets.placeSheets.get(node.entityId)||outsideEntries.has(node.entityId)
+      ?placeLink(node.entityId):el('span','qqj-window-scope-text',node.displayName));
+    for(const id of browse.trail)trail.append(button('qqj-window-scope-link',byId.get(id).displayName,()=>selectScope(id)));
+    const actions=el('div','qqj-window-navigation-actions');
+    if(browse.scopeId){
+      if(dialog?.custom&&runtime.savePlace)actions.append(placeOperationMenu(byId.get(browse.scopeId)));
+      actions.append(...childMapLinks(browse.scopeId));
+    }
     visitMenus(navigation,'unregister');navigation.replaceChildren(trail,actions);navigation.hidden=!trail.children.length&&!actions.children.length;visitMenus(navigation,'register');
   }
   function renderData() {
     if(sheets!==sheetProjection){
       sheets=sheetProjection;
       byId=sheets.byId??new Map((snapshot.places??[]).map(node=>[node.entityId,node]));
-      sharedDirectory=snapshotForCitySheet(snapshot,sheets,null);
+      outsideSnapshot=snapshotForCitySheet(snapshot,sheets,null);
     }
     if(!sheets.sheets.some(sheet=>sheet.id===activeSheetId)){activeSheetId=sheets.defaultSheetId;browseScopeId=undefined;}
-    sheetSnapshot=activeSheetId?snapshotForCitySheet(snapshot,sheets,activeSheetId):sharedDirectory;
-    const drawerIds=sharedDirectory.unassignedPlaceIds??[];
-    displayById=new Map(sharedDirectory.places.map(node=>[node.entityId,node]));
-    if(sheetSnapshot!==sharedDirectory)for(const node of sheetSnapshot.places)displayById.set(node.entityId,node);
+    sheetSnapshot=activeSheetId?snapshotForCitySheet(snapshot,sheets,activeSheetId):outsideSnapshot;
+    const drawerIds=outsideSnapshot.outsideRootIds;
+    displayById=new Map(sheetSnapshot.places.map(node=>[node.entityId,node]));
     mapBrowse=browseFor(undefined);browse=browseScopeId===undefined?mapBrowse:browseFor(browseScopeId);
     if(currentSheet()?.rootPlaceId&&!browse.treeRootIds.length)browse={...browse,treeRootIds:[currentSheet().rootPlaceId]};
     renderSheets();drawBasemap();
-    renderNavigation();
     const user=snapshot.userPosition,userAnchor=userMapAnchor();
     const nextMarkerKey=JSON.stringify([activeSheetId,currentSheet()?.assetId??basemap,mapBrowse.groups.map(group=>[group.entityId,byId.get(group.entityId)?.displayName,group.siteIds.map(id=>[id,byId.get(id)?.displayName])]),[userAnchor,Boolean(userAnchor&&user?.isCurrent)]]);
     if(nextMarkerKey!==markerKey){
@@ -353,7 +565,7 @@ export function createQianchuangView({ runtime, settings, sessionStateProvider =
           label.style.setProperty('--qqj-window-area-width',`${available}cqw`);areas.append(label);
         }
         for(const {id,x,y} of region.points){
-          const marker=button('qqj-window-marker','',()=>{const current=snapshot.userPosition;if(userMapAnchor()===id){if(userAvatar?.marker!==marker||!userAvatar.open)selectRoot(current.placeEntityId);toggleUserAvatar(marker);}else selectRoot(id);});
+          const marker=button('qqj-window-marker','',()=>{const current=snapshot.userPosition;if(sheets.placeSheets.get(id)!==activeSheetId){selectRoot(id);return;}if(userMapAnchor()===id){const sheetBefore=activeSheetId;if(userAvatar?.marker!==marker||!userAvatar.open)selectRoot(current.placeEntityId);if(activeSheetId===sheetBefore)toggleUserAvatar(marker);}else selectRoot(id);});
           marker.setAttribute('aria-label',byId.get(id).displayName);marker.setAttribute('data-place-id',id);marker.setAttribute('data-label-align',x<30?'start':x>70?'end':'center');marker.setAttribute('data-label-above',String(y>70));marker.style.left=`${x}%`;marker.style.top=`${y}%`;const isUser=userAnchor===id,symbol=el('span',isUser?'qqj-window-current-pin':'qqj-window-dot');if(isUser){const label=userPositionLabel();marker.setAttribute('data-user-position',user.isCurrent?'current':'last');marker.setAttribute('aria-expanded','false');marker.setAttribute('aria-label',`${label}，展开用户头像`);marker.style.setProperty('--qqj-window-user-label-width',`${x<30?100-x:x>70?x:2*Math.min(x,100-x)}cqw`);symbol.innerHTML=qianchuangIcon('place');symbol.setAttribute('role','img');symbol.setAttribute('aria-label',label);symbol.setAttribute('title',label);}marker.append(symbol,el('span','qqj-window-marker-label',isUser?userPositionLabel():byId.get(id).displayName));points.append(marker);markers.set(id,marker);
         }
       }
@@ -369,9 +581,10 @@ export function createQianchuangView({ runtime, settings, sessionStateProvider =
       if(user?.placeEntityId&&byId.has(user.placeEntityId)&&user.status!=='leftUnknown')position.append(button('qqj-window-position',userPositionLabel(),()=>locate(snapshot.userPosition?.placeEntityId)));
       if(user?.status==='leftUnknown')position.append(el('p','settings-hint','已离开，去向未知。'));position.hidden=!position.children.length;
     }
-    renderTree();orphanEntries=new Map();
-    drawer.hidden=!drawerIds.length;drawer.open=unassignedOpen;drawerHead.textContent=`未归属地点（${drawerIds.length}）`;
-    visitMenus(directory,'unregister');directory.replaceChildren(...drawerIds.map(id=>treeNode(id,orphanEntries)));filterTree();
+    renderTree();outsideEntries=new Map();
+    drawer.hidden=!drawerIds.length;drawerHead.textContent=`地图外地点（${sheets.outside.size}）`;
+    const outsideById=new Map(outsideSnapshot.places.map(node=>[node.entityId,node]));
+    visitMenus(directory,'unregister');directory.replaceChildren(...drawerIds.map(id=>treeNode(id,outsideEntries,outsideById)));renderNavigation();filterTree();
   }
   function update() {
     if(!container)return;
@@ -394,10 +607,13 @@ export function createQianchuangView({ runtime, settings, sessionStateProvider =
     if(needsRender){renderedRevision=base.projectionRevision;renderData();}
     const status=failure?'error':preparing?'loading':snapshot.status;
     health.className=`qqj-page-health ${['error','needsReview'].includes(status)?'error':status==='ready'||status==='empty'?'healthy':'checking'}`;
-    const copy=failure ?? snapshot.error ?? (status==='disabled'?'千千结已关闭':status==='loading'?'正在读取地点资料':status==='ready'?`${snapshot.places.length} 处地点 · 当前范围 ${browse?.pinIds.length??0} 处场地`:status==='empty'?'尚无地点，可点“初始化”补入世界书地点，或继续对话记录。':'当前聊天尚无地点资料。');
+    const copy=failure ?? snapshot.error ?? (status==='disabled'?'千千结已关闭':status==='loading'?'正在读取地点资料':status==='ready'?
+      (!snapshot.syncing&&organizationNotice||`${snapshot.places.length} 处地点 · 当前范围 ${browse?.pinIds.length??0} 处场地`)
+      :status==='empty'?'尚无地点，可点“初始化”补入世界书地点，或继续对话记录。':'当前聊天尚无地点资料。');
     health.textContent=copy;
   }
   function mount(target) {
+    if(typeof sanitizeMapSvg==='function')startQianchuangMapCatalog({genericAssets:QIANCHUANG_MAP_ASSETS,cityAssets:CITY_MAPS,sanitizeSvg:sanitizeMapSvg});
     closeUserAvatar(true);userAvatar=null;operationMenus.deactivate();container=target;page=el('section','qqj-window-page');health=el('div','qqj-page-health');toolbar=el('div','qqj-window-toolbar');navigation=el('div','qqj-window-navigation');
     const searchRow=el('div','qqj-history-search');search=el('input','settings-input qqj-history-search-input');search.type='search';search.value=query;search.placeholder='搜索地点、描述或层级';search.setAttribute('aria-label',search.placeholder);
     searchClear=button('secondary-action qqj-history-search-clear','清除',()=>{selectScope(undefined);search.focus?.({preventScroll:true});});searchClear.hidden=!query;
@@ -407,12 +623,15 @@ export function createQianchuangView({ runtime, settings, sessionStateProvider =
       const syncActions=()=>{for(const [mode,node]of [['initialize',initializeAction],['organize',organizeAction]])if(node){const label=mode==='initialize'?'初始化':'整理';node.textContent=organizationController&&organizationMode===mode?`取消${label}`:label;node.disabled=Boolean(organizationController&&organizationMode!==mode);}};
       const action=mode=>async()=>{
         if(organizationController){if(organizationMode===mode)organizationController.abort();return;}
+        clearOrganizationNotice();update();
+        const owner=chatId,startedEpoch=epoch;
         const label=mode==='initialize'?'初始化':'整理',controller=new AbortController();organizationController=controller;organizationMode=mode;syncActions();
         try{
-          const body=mode==='initialize'?'通读当前允许读取的世界书，补入尚未登记的地点与明确层级。有可处理材料时调用摘要模型，保留已有剧情变化、人工修订和删除。可重复使用。':'根据已有地点及其已保存来源，合并同一地点的别名和重复资料，校对归属、简介、设施与底图。可补明确缺失上级，清理明确已离场且无后续用途的一次性临时地点。沿同一次摘要模型调用，保留人工修订。';
+          const body=mode==='initialize'?'通读当前允许读取的世界书，补入尚未登记的地点与明确层级。有可处理材料时调用摘要模型，保留已有剧情变化、人工修订和删除。可重复使用。':'根据已有地点及其已保存来源，先核对未归属地点，再校对归属、简介、设施与底图，合并同一地点的别名和重复资料。可补明确缺失上级，清理明确已离场且无后续用途的一次性临时地点。沿同一次摘要模型调用，保留人工修订。';
           if(!await dialog.confirm({title:`${label}地点`,body,confirmText:label,cancelText:'取消'})||controller.signal.aborted)return;
-          const result=await runtime.organizePlaces({mode,signal:controller.signal});
-          if(result?.status==='saved'&&result.prunedCount>0)await dialog.info?.({title:'整理地点',body:`已清理 ${result.prunedCount} 处临时地点。`});
+          const result=await runtime.organizePlaces({mode,signal:controller.signal,...(mode==='organize'?{unassignedPlaceIdsFor:unassignedQianchuangPlaceIds}:{})});
+          if(mode==='organize'&&['saved','unchanged'].includes(result?.status)&&active&&epoch===startedEpoch
+            &&!controller.signal.aborted&&runtime.getQianchuangSnapshot().chatId===owner)showOrganizationNotice(result);
           if(result?.status==='skipped')await dialog.info?.({title:`${label}地点`,body:result.reason==='no-worldbook'?'当前允许读取的世界书没有可用条目。':result.reason==='no-places'?'当前没有可整理的地点。可先初始化或继续对话记录。':'地点资料已变化，本次结果未保存，请重新操作。'});
         }catch(error){if(error?.name!=='AbortError')await dialog.info?.({title:`${label}失败`,body:publicErrorMessage(error,{fallback:`地点${label}失败，原资料已保留。`})});}
         finally{if(organizationController===controller){organizationController=null;organizationMode=null;}syncActions();}
@@ -423,9 +642,10 @@ export function createQianchuangView({ runtime, settings, sessionStateProvider =
     }
     if(dialog?.custom&&runtime.createPlace){const add=button('secondary-action compact qqj-window-add','新增',()=>openPlaceEditor());add.setAttribute('data-place-create','');actions.append(add);}
     map=el('div','qqj-window-map');regions=el('div','qqj-window-regions');areas=el('div','qqj-window-areas');points=el('div','qqj-window-points');copyright=el('small','qqj-window-copyright');contents=el('div','qqj-window-contents');
-    markerKey=null;positionKey=null;assetDrawKey=null;rootRegion=el('section','qqj-window-active-place');drawer=el('details','qqj-window-unassigned');drawerHead=el('summary','qqj-window-unassigned-summary');directory=el('div','qqj-window-directory');drawerHead.addEventListener('click',()=>{unassignedOpen=!drawer.open;});drawer.addEventListener('toggle',()=>{unassignedOpen=drawer.open;});drawer.append(drawerHead,directory);contents.append(rootRegion,drawer);
+    markerKey=null;positionKey=null;assetDrawKey=null;rootRegion=el('section','qqj-window-active-place');drawer=el('details','qqj-window-unassigned');drawerHead=el('summary','qqj-window-unassigned-summary');directory=el('div','qqj-window-directory');drawerHead.addEventListener('click',()=>{outsideOpen=!drawer.open;});drawer.addEventListener('toggle',()=>{outsideOpen=drawer.open;});drawer.append(drawerHead,directory);contents.append(rootRegion,drawer);
     mapGroup=el('div','qqj-window-map-group');const viewport=el('div','qqj-window-map-viewport');viewport.append(map);mapGroup.append(viewport,copyright);
-    sheetRow=el('div','qqj-window-sheet-row');page.append(health,searchRow,toolbar,sheetRow,mapGroup,navigation,contents);container.replaceChildren(page);renderedRevision=null;update();
+    searchResults=el('section','qqj-window-search-results');searchResults.setAttribute('aria-label','按路径定位搜索结果');searchResults.hidden=true;
+    sheetRow=el('div','qqj-window-sheet-row');page.append(health,searchRow,searchResults,toolbar,sheetRow,mapGroup,navigation,contents);container.replaceChildren(page);renderedRevision=null;update();
   }
   async function activate() {
     if(active){update();return {status:snapshot.status};}active=true;visitMenus(page,'register');operationMenus.activate();const mine=++epoch;
@@ -441,6 +661,6 @@ export function createQianchuangView({ runtime, settings, sessionStateProvider =
     }catch(error){if(active&&mine===epoch)failure=publicErrorMessage(error,{fallback:'地点资料暂时无法读取，请重试。'});return {status:'error'};}
     finally{if(active&&mine===epoch){preparing=false;update();}}
   }
-  function deactivate(){closeUserAvatar(true);if(sheetSwitcher)sheetScrollLeft=Number(sheetSwitcher.scrollLeft)||0;sheetSwitcher=null;operationMenus.deactivate();active=false;epoch++;unsubscribe?.();unsubscribe=null;unsubscribeCatalog?.();unsubscribeCatalog=null;}
-  return Object.freeze({mount,activate,deactivate});
+  function deactivate(){clearOrganizationNotice();closeUserAvatar(true);if(sheetSwitcher)sheetScrollLeft=Number(sheetSwitcher.scrollLeft)||0;sheetSwitcher=null;operationMenus.deactivate();active=false;epoch++;unsubscribe?.();unsubscribe=null;unsubscribeCatalog?.();unsubscribeCatalog=null;}
+  return Object.freeze({mount,activate,deactivate,locate});
 }

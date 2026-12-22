@@ -1268,6 +1268,9 @@ test('完整重整按人物标题与主次关键词选材，原样保留条件�
     make('title', '人物1的人物小传', [], '<profile>标题命中</profile>'),
     make('primary', '无归属小标题', ['人物1'], '<setting>主键命中</setting>'),
     make('secondary', '另一个条目', [], '<setting>次键命中</setting>', { secondaryKeys: ['人物1别名'] }),
+    make('profile', '娃娃', [], '```yaml\nchar_name:"人物1"\n```'),
+    make('hobbies', '生活', [], '<% if (condition) { %>\n<人物1的兴趣爱好＞\n喜爱文学\n</人物1的兴趣爱好>\n<% } %>'),
+    make('mention', '另一人物', [], '<人物10的朋友>\n姓名:"人物10"\n曾见过人物1\n</人物10的朋友>'),
     make('other', '人物10的资料', ['人物10'], '不应进入'),
     make('dynamic', '人物1条件资料', ['人物1'], '<% if (condition) { %>条件资料不可直接当成事实<% } %>'),
     make('disabled', '人物1禁用资料', ['人物1'], '禁用不应进入', { hostEnabled: false, availability: 'disabled' }),
@@ -1284,10 +1287,10 @@ test('完整重整按人物标题与主次关键词选材，原样保留条件�
   const fragments = request.people[0].sourceFragments.filter(item => item.kind === 'allowedWorldInfo');
   const content = fragments.map(item => item.content).join('');
   assert.equal(request.allowedWorldInfo.length, 0);
-  const expected = `<profile>标题命中</profile><setting>主键命中</setting><setting>次键命中</setting><% if (condition) { %>条件资料不可直接当成事实<% } %><unknown>开头<inner>${'设'.repeat(41000)}尾端</inner></unknown><think>排除块</think>`;
+  const expected = candidates.filter(candidate => !['mention', 'other', 'disabled', 'excluded'].includes(candidate.uid)).map(candidate => candidate.content).join('');
   assert.equal(content, expected);
   assert.doesNotMatch(content, /禁用不应进入|排除书不应进入|不应进入/u);
-  assert.equal(h.runtime.getState().lastGenerationReport.worldInfoMatched, 5);
+  assert.equal(h.runtime.getState().lastGenerationReport.worldInfoMatched, 7);
   assert.equal('worldInfoSkippedDynamic' in h.runtime.getState().lastGenerationReport, false);
 });
 
@@ -1635,12 +1638,14 @@ test('新增选择只为真实空档自动首次整理，并排除宿主关闭�
     return { jsonData: { profiles: [{ personKey: 'person-1' }] } };
   }, sourceCandidates: [
     { id: 'worldbook:open', kind: 'worldbook', world: '人物设定', label: '人物1经历', primaryKeys: ['人物1'], hostEnabled: true, availability: 'enabled', content: '允许的设定片段' },
-    { id: 'worldbook:closed', kind: 'worldbook', world: '人物设定', label: '人物1隐藏', primaryKeys: ['人物1'], hostEnabled: false, availability: 'disabled', content: '宿主已关闭的秘密' },
+    { id: 'worldbook:profile', kind: 'worldbook', world: '人物设定', label: '主设', hostEnabled: true, availability: 'enabled', content: 'char_name:"人物1"\n仅正文归属' },
+    { id: 'worldbook:closed', kind: 'worldbook', world: '人物设定', label: '未启用', hostEnabled: false, availability: 'disabled', content: 'char_name:"人物1"\n宿主已关闭的秘密' },
   ], permissionSettings: {} });
   const target = h.peopleEntities[0]; await h.runtime.refresh({ refreshMemory: false });
   await h.runtime.setSelectedEntityIds([target.id]); h.setMainGenerationActive(false);
   await waitFor(() => Boolean(h.runtime.getState().profileMaterialProgressByEntityId[target.id]) && h.runtime.getState().active === null);
   assert.equal(requests.length, 1); assert.match(JSON.stringify(requests[0]), /允许的设定片段/);
+  assert.match(JSON.stringify(requests[0]), /仅正文归属/u);
   assert.doesNotMatch(JSON.stringify(requests[0]), /宿主已关闭的秘密/);
   assert.equal(h.runtime.getState().profilesByEntityId[target.id], undefined, '合法空结果只留下完成见证，不创建空壳档案');
   await h.runtime.setSelectedEntityIds([]); await h.runtime.setSelectedEntityIds([target.id]);
@@ -2325,6 +2330,8 @@ test('真实人物runtime生成头像使用最新保存提示词且不写头像�
   assert.equal(h.runtime.getPeopleAvatars([ids[0]]).avatarsByEntityId[ids[0]],'data:image/webp;base64,T0xE');
   assert.equal(requests[0].prompt,DEFAULT_AVATAR_PROMPT);assert.equal(h.db.calls.length,before,'生成本身不写存储');
   await h.runtime.saveProfile(ids[0],{notes:'生成中仍可手动编辑'});assert.equal(activity.getState().busy,true);
+  const manualBatch=await h.runtime.applyManualChanges([{id:'a',kind:'profile_update',entityId:ids[0],fields:{notes:'生成中批量编辑'}},{id:'b',kind:'profile_update',entityId:ids[1],fields:{occupation:'绘图员'}}],{expectedRevision:h.runtime.getState().revision});
+  assert.deepEqual(manualBatch.applied,['a','b']);assert.equal(activity.getState().busy,true);
   release();assert.equal((await first).dataUrl,'data:image/png;base64,AAAA');assert.equal(activity.getState().busy,false);
   await h.runtime.saveProfile(ids[0],{clothingStyle:'青色长衫'},{manualFields:['clothingStyle']});
   settings.update({avatarPrompt:'new composition'});const second=h.runtime.generateAvatar(ids[0],{character:choice.characters[0]});assert.equal(requests[1].prompt,'new composition');assert.ok(requests[1].characters[0].nl.startsWith('Outfit for this image:'));assert.ok(requests[1].characters[0].nl.endsWith('Clothing reference (verbatim): 青色长衫. 外貌'));release();await second;
@@ -2858,4 +2865,25 @@ test('获证真名同步自动旧称呼资料的只读姓名投影，人工及�
   assert.equal(person.displayName,expected);assert.equal(person.profile.name,expected);assert.equal(person.profile.occupation,'药师');
   assert.equal(state.profilesByEntityId[original.id].name,name,'展示投影不重写存档姓名');
  }
+});
+
+test('人物整理只接受外部绑定的人物键，字段包装保留旧值和人工优先', async () => {
+  let calls = 0;
+  const h = harness({ generate: async () => {
+    calls++;
+    return { responseText: JSON.stringify({ result: { profiles: [
+      { person_key: 'person-1', occupation: '', fields: { occupation: '新职业', hair: '深棕短发', notes: '覆盖人工' } },
+      { fields: { personKey: 'person-1', notes: '错误归属' } },
+    ] } }) };
+  } });
+  const target = h.peopleEntities[0];
+  await h.runtime.refresh();
+  await h.runtime.setSelectedEntityIds([target.id]);
+  await h.runtime.saveProfile(target.id, { name: '人物1', occupation: '旧职业', notes: '人工笔记' }, { manualFields: ['notes'] });
+  await h.runtime.regenerateProfile(target.id);
+  const profile = h.runtime.getState().profilesByEntityId[target.id];
+  assert.equal(calls, 1);
+  assert.equal(profile.occupation, '旧职业');
+  assert.equal(profile.hair, '深棕短发');
+  assert.equal(profile.notes, '人工笔记');
 });

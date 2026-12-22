@@ -1,45 +1,63 @@
 import { sha256 } from '../identity.js';
 import { memorySourceFloorIds } from './memory-schema.js';
 
-// 原文向量资格独立于摘要来源；summarySources 只供旧回执核验历史摘要见证。
-export async function projectVectorSources(memories, floors, { includeSummaries = true } = {}) {
-  const floorById = new Map(floors.map(floor => [floor.id, floor]));
-  const sources = [], summarySources = [];
+// 调度和向量读取使用相同的原文资格、聚合成员与正文来源。
+export function collectRawVectorSources(memories, floorById, currentCandidates = null) {
+  const sources = [];
   for (const memory of memories) {
     const anchor = floorById.get(memory.floorId);
-    if (!anchor) continue;
-    if (includeSummaries && memory.summary?.effectiveSource === 'user') {
-      const userText = String(memory.summary.userText ?? '').replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 4000);
-      const canonicalContent = summaryCandidateText(userText);
-      if (canonicalContent) summarySources.push(Object.freeze({
-        sourceKind: 'userSummary', floorId: anchor.id, assistantSeq: anchor.assistantSeq, floorMemoryId: memory.id,
-        memoryFloorId: anchor.id, memoryAssistantSeq: anchor.assistantSeq, canonicalContent,
-        fingerprint: `sha256:${await sha256(canonicalContent)}`,
-      }));
-    }
+    if (!anchor || currentCandidates?.get(anchor.id)?.memoryExcluded) continue;
     const sourceFloorIds = memorySourceFloorIds(memory);
     for (const floorId of sourceFloorIds) {
       const floor = floorById.get(floorId);
+      // 只使用宿主已唯一对位的当前候选。迁移的冻结楼仍沿用归档，聚合记忆逐个成员取正文。
+      const candidate = currentCandidates?.get(floorId);
+      if (!floor || currentCandidates && (!candidate || candidate.memoryExcluded)) continue;
+      const witness = { floorId, assistantSeq: floor.assistantSeq, floorMemoryId: memory.id,
+        memoryFloorId: anchor.id, memoryAssistantSeq: anchor.assistantSeq };
+      if (candidate && !candidate.archiveCandidate) {
+        if (candidate.canonicalContent?.trim()) sources.push({ ...witness,
+          canonicalContent: candidate.canonicalContent, fingerprint: candidate.canonicalFingerprint });
+        continue;
+      }
       const snapshot = memory.sourceFloorSnapshots?.find(value => value.floorId === floorId);
       const singleFloor = sourceFloorIds.length === 1 && floorId === memory.floorId;
       // 旧单楼可用同楼已保存原文补缺；聚合楼仍只信各成员的专用快照。
-      const canonicalContent = snapshot?.canonicalContent ?? (singleFloor ? memory.sourceCanonicalContent ?? floor?.content?.canonicalContent : null);
+      const canonicalContent = snapshot?.canonicalContent ?? (singleFloor ? memory.sourceCanonicalContent ?? floor.content?.canonicalContent : null);
       const rawFingerprint = snapshot?.rawFingerprint ?? (singleFloor ? memory.sourceRawFingerprint : null);
-      const sameRaw = /^sha256:[a-f0-9]{64}$/u.test(rawFingerprint ?? '') && rawFingerprint === floor?.content?.rawFingerprint;
-      if (!floor || typeof canonicalContent !== 'string' || !canonicalContent.trim()
+      const sameRaw = /^sha256:[a-f0-9]{64}$/u.test(rawFingerprint ?? '') && rawFingerprint === floor.content?.rawFingerprint;
+      if (typeof canonicalContent !== 'string' || !canonicalContent.trim()
         || typeof floor.content?.canonicalContent === 'string' && canonicalContent !== floor.content.canonicalContent && !sameRaw) continue;
-      // Store-validated floor fingerprints may be reused only for the exact canonical text; legacy inputs still hash normally.
-      const knownFingerprint = floor.content?.canonicalContent === canonicalContent
-        && /^sha256:[a-f0-9]{64}$/u.test(floor.content?.canonicalFingerprint ?? '')
-        ? floor.content.canonicalFingerprint : null;
-      sources.push(Object.freeze({
-        floorId, assistantSeq: floor.assistantSeq, floorMemoryId: memory.id,
-        memoryFloorId: anchor.id, memoryAssistantSeq: anchor.assistantSeq, canonicalContent,
-        fingerprint: knownFingerprint ?? `sha256:${await sha256(canonicalContent)}`,
-      }));
+      // Store-validated floor fingerprints may be reused only for the exact canonical text.
+      const fingerprint = floor.content?.canonicalContent === canonicalContent
+        && /^sha256:[a-f0-9]{64}$/u.test(floor.content?.canonicalFingerprint ?? '') ? floor.content.canonicalFingerprint : null;
+      sources.push({ ...witness, canonicalContent, fingerprint });
     }
   }
-  return Object.freeze({ rawSources: Object.freeze(sources), summarySources: Object.freeze(summarySources) });
+  return sources;
+}
+
+export async function projectVectorSources(memories, floors, { includeSummaries = true, currentCandidates = null } = {}) {
+  const floorById = new Map(floors.map(floor => [floor.id, floor]));
+  const rawSources = collectRawVectorSources(memories, floorById, currentCandidates);
+  for (const raw of rawSources) {
+    raw.fingerprint ??= `sha256:${await sha256(raw.canonicalContent)}`;
+    Object.freeze(raw);
+  }
+  // 历史摘要见证只供旧回执核验。
+  const summarySources = [];
+  if (includeSummaries) for (const memory of memories) {
+    const anchor = floorById.get(memory.floorId);
+    if (!anchor || currentCandidates?.get(anchor.id)?.memoryExcluded || memory.summary?.effectiveSource !== 'user') continue;
+    const userText = String(memory.summary.userText ?? '').replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 4000);
+    const canonicalContent = summaryCandidateText(userText);
+    if (canonicalContent) summarySources.push(Object.freeze({
+      sourceKind: 'userSummary', floorId: anchor.id, assistantSeq: anchor.assistantSeq, floorMemoryId: memory.id,
+      memoryFloorId: anchor.id, memoryAssistantSeq: anchor.assistantSeq, canonicalContent,
+      fingerprint: `sha256:${await sha256(canonicalContent)}`,
+    }));
+  }
+  return Object.freeze({ rawSources: Object.freeze(rawSources), summarySources: Object.freeze(summarySources) });
 }
 
 export function summaryCandidateText(value) {

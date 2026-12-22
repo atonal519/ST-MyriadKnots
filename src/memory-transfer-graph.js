@@ -5,7 +5,7 @@ import {
 } from './v3/foundation-schema.js';
 import {
   validateFloorMemory, validateEntityRecord, memorySourceFloorIds,
-  collectFloorMemoryEntityIds, collectStateDeltaEntityIds,
+  commitmentSpeakers, collectFloorMemoryEntityIds, collectStateDeltaEntityIds,
 } from './v3/memory-schema.js';
 import { validateBaselineRecord, validateStateDeltaRecord, validateCurrentStateRecord, stateFingerprint } from './v3/cse-schema.js';
 import { validateMigrationDescriptor, migrationDescriptorRecordKey } from './v3/migration-prefix.js';
@@ -148,7 +148,7 @@ export async function validateTransferGraph({ chatId, recordIds, readRecord, rea
       const fields = [['locations', item => [item.entityId, ...(item.participantEntityIds ?? [])]],
         ['participants', item => [item.entityId]], ['actions', item => [item.actorEntityId, ...(item.targetEntityIds ?? [])]],
         ['observations', item => [item.subjectEntityId]], ['informationTransfers', item => [item.fromEntityId, ...(item.toEntityIds ?? [])]],
-        ['privateCognition', item => [item.ownerEntityId]], ['commitments', item => [item.speakerEntityId, ...(item.targetEntityIds ?? [])]],
+        ['privateCognition', item => [item.ownerEntityId]], ['commitments', item => [...commitmentSpeakers(item), ...(item.targetEntityIds ?? [])]],
         ['openLoops', item => item.ownerEntityIds ?? []], ['cseSignals', item => [item.subjectEntityId, item.objectEntityId]]];
       for (const [field, idsFor] of fields) for (const item of memory[field]) addEvidenceBounds(item.evidenceRefs, idsFor(item));
       for (const anchor of memory.exactAnchors) addEvidenceBounds([{ floorId: anchor.sourceFloorId ?? memory.floorId }], [anchor.speakerEntityId, ...(anchor.knownEntityIds ?? [])]);

@@ -1,3 +1,23 @@
+// An anchored surface must fit both the visual viewport and vertically clipping scroll ancestors.
+export function visibleAnchorBounds(anchor, view) {
+  const viewport = view.visualViewport;
+  const left = viewport?.offsetLeft ?? 0;
+  let top = viewport?.offsetTop ?? 0;
+  let bottom = top + (viewport?.height ?? view.innerHeight);
+  const right = left + (viewport?.width ?? view.innerWidth);
+  const parent = node => node.parentElement ?? node.parentNode?.host ?? node.parentNode;
+  for (let node = parent(anchor); node; node = parent(node)) {
+    if (!node.getBoundingClientRect) continue;
+    const style = view.getComputedStyle(node);
+    // A display:contents ancestor has no box with which to clip its descendants.
+    if (style.display === 'contents' || !/auto|scroll|hidden|clip/u.test(style.overflowY)) continue;
+    const rect = node.getBoundingClientRect(), edge = rect.top + (node.clientTop ?? 0);
+    top = Math.max(top, edge);
+    bottom = Math.min(bottom, edge + (node.clientHeight ?? rect.height));
+  }
+  return { left, right, top, bottom };
+}
+
 export function createOperationMenuController(documentRef) {
   const menus = new Map(), positioned = new WeakSet();
   let listening = false;
@@ -24,14 +44,7 @@ export function createOperationMenuController(documentRef) {
     for (const key of ['top','bottom','maxHeight','overflowY','boxSizing']) body.style[key] = '';
     const anchor = menu.getBoundingClientRect(), natural = body.getBoundingClientRect();
     const gap = Math.max(0, natural.top - anchor.bottom);
-    const viewport = view.visualViewport;
-    let top = viewport?.offsetTop ?? 0, bottom = top + (viewport?.height ?? view.innerHeight);
-    const parent = node => node.parentElement ?? node.parentNode?.host ?? node.parentNode;
-    for (let node = parent(menu); node; node = parent(node)) {
-      if (!node.getBoundingClientRect || !/auto|scroll|hidden|clip/u.test(view.getComputedStyle(node).overflowY)) continue;
-      const rect = node.getBoundingClientRect(), edge = rect.top + (node.clientTop ?? 0);
-      top = Math.max(top, edge); bottom = Math.min(bottom, edge + (node.clientHeight ?? rect.height));
-    }
+    const { top, bottom } = visibleAnchorBounds(menu, view);
     const above = Math.max(0, anchor.top - top - gap), below = Math.max(0, bottom - anchor.bottom - gap);
     const up = natural.height > below && above > below;
     body.style.top = up ? 'auto' : `${anchor.height + gap}px`;

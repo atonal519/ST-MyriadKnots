@@ -1,10 +1,10 @@
+import { createEffectiveMemoryView } from './effective-memory.js';
 import { parseStoryClockSpan, isStoryClockOnly, storyClockEndpointSpan, storyClockRangeSpan } from '../story-time-clock.js';
-import { estimateRecallTokens } from './recall-selector.js';
+import { estimateRecallTokens } from './recall-text.js';
 import { rankRecallDocuments } from './recall-ranking.js';
 import { sha256 } from '../identity.js';
 import { buildEntityIdentityDirectory, deriveUserIdentityProjection, isIdentityDeleted, resolveIdentityEntityId } from './entity-identity.js';
-import { projectAnnualSettings } from './time-annual-setting.js';
-import { parseJsonOutput } from '../compact-api-client.js';
+import { MODEL_FIELD_CONFLICT, normalizeModelFields, readModelTaskPacket } from './model-output.js';
 import { BUILTIN_CALENDAR, TWELVE_MONTHS, calendarDateText, calendarForYear, knownMonthSpan, calendarKey, calendarMonthDays, fixedCalendarDate, normalizeStoryCalendar, shiftCalendarDate,
   axisDateParts, axisMonthShortName, axisPrefix, cnNumber, CN_DIGITS, CN_NUMBER } from './calendar-rules.js';
 
@@ -99,6 +99,9 @@ const PERIOD_TEXT = `(?:(?![0-9${CN_DIGITS}十拾百佰千仟廿卄卅卌初月�
 const APPROXIMATE_DATE_PREFIX = new RegExp(`^(?:大约|大約|大概|约莫|约|約)(?=\\s|[0-9${CN_DIGITS}]|(?:公元|公历|公曆|西历|西曆|闰|閏|正月|冬月|腊月|臘月|今天|当日|当天|今日|昨天|昨日|前一天|前天|前日|明天|明日|次日|翌日|后天|後天|去年|今年|明年|前年|后年|後年))`, 'u');
 const RELATIVE_DATE_WORDS = new Set(['今天', '当日', '当天', '今日', '昨天', '昨日', '前一天', '前天', '前日', '明天', '明日', '次日', '翌日', '后天', '後天', '去年', '今年', '明年', '前年', '后年', '後年']);
 const normalizeDateDigits = value => value.replace(/[０-９]/gu, char => String(char.charCodeAt(0) - 0xFF10)).replace(/：/gu, ':');
+const DEADLINE_PERIODS = { 今早: '早上', 今晚: '晚上', 今夜: '夜间', 明早: '早上', 明晚: '晚上', 明夜: '夜间' };
+const deadlinePeriod = value => /^(今早|今晚|今夜|明早|明晚|明夜)(?:\s*(?:[01]?\d|2[0-3]):[0-5]\d)?$/u.exec(normalizeDateDigits(String(value ?? '').trim()))?.[1];
+const TRAILING_WEEKDAY = /(?:[\s，,]+|(?<=[日号]))(?:星期|周|週)[一二三四五六日天]\s*$|[\s，,]*[（(](?:星期|周|週)[一二三四五六日天][）)]\s*$/u;
 
 // 预览、失焦补全和直接保存共用当年的月表。完整月名优先，不给四季或其他历法强加“月”。
 export function completeStoryMonth(fields, calendar) {
@@ -113,20 +116,27 @@ export function completeStoryMonth(fields, calendar) {
   return matches.length === 1 ? matches[0].name : month;
 }
 
-// 人工时间五格只负责固定格式；复用中文数字解析，不把具名月或纪年前缀解释成公历规则。
+// 改日期时按五格重组。只改钟点时沿用旧日期的原文和附注。
 export function formatStoryTimeFields(fields = {}, calendar = null, previous = null) {
   const clean = key => String(fields[key] ?? '').normalize('NFKC').trim();
   const clock = formatStoryClockField(clean('clock'));
   const oldRaw = previous?.raw?.trim();
   if (oldRaw && !/^(?:时间未知|未知|未明确)$/u.test(oldRaw)
-    && ['prefix', 'year', 'month', 'day'].every(key => fields[key] === previous.fields[key])
-    && !projectTime(oldRaw, null, { allowShortGregorianYear: true, calendar }).date) {
-    // 月表改过后，旧日期可能无法预填。只改钟点时替换原文的钟点，保留日期和注释。
-    const span = storyClockRangeSpan(oldRaw) ?? storyClockEndpointSpan(oldRaw);
-    const start = span ? span.index + span.match.length - span.match.trimStart().length : oldRaw.length;
-    const before = oldRaw.slice(0,start);
-    const suffix = span ? oldRaw.slice(span.index + span.match.length) : '';
-    const prefix = clock ? before + (before && !/[\sT]$/u.test(before) ? ' ' : '') : before.trimEnd().replace(/(?<=\d)T$/u,'');
+    && ['prefix', 'year', 'month', 'day'].every(key => fields[key] === previous.fields[key])) {
+    const { body } = splitTrailingParentheticals(oldRaw);
+    const candidate = storyClockRangeSpan(oldRaw) ?? storyClockEndpointSpan(oldRaw);
+    const span = candidate && candidate.index < body.length ? candidate : null;
+    const start = span ? span.index + span.match.length - span.match.trimStart().length : body.length;
+    let before = oldRaw.slice(0, start);
+    const suffix = oldRaw.slice(span ? span.index + span.match.length : start);
+    if (calendar?.axis) {
+      const date = splitTrailingParentheticals(before.trimEnd()).body.replace(TRAILING_WEEKDAY, '').trimEnd();
+      axisDateParts(normalizeDateDigits(date), calendar, { shortMonthSpan: ({ name, index, length }) => {
+        if (name === fields.month) before = before.slice(0, index) + name + before.slice(index + length);
+      } });
+    }
+    const prefix = !clock ? before.trimEnd().replace(/(?<=\d)T$/u, '')
+      : !span && before && !/[\sT]$/u.test(before) ? before + ' ' : before;
     return `${prefix}${clock}${suffix}`.trim() || null;
   }
   const integer = (value, label) => {
@@ -214,7 +224,7 @@ const APPROXIMATE_PARENTHESES = /(?:\(\s*(?:左右|上下|前后|前後|大约|�
 // Old observations gain a calculation/input view; their stored objects and keys stay intact.
 export function effectiveTime(value, calendar = value?.calendar) {
   if (value && calendar) {
-    const input = isRelativeStoryTime(value.raw) || value.date && isStoryClockOnly(value.raw) ? value.date : value.raw || value.date;
+    const input = isRelativeStoryTime(value.raw) || value.date && (isStoryClockOnly(value.raw) || deadlinePeriod(value.raw)) ? value.date : value.raw || value.date;
     const parsed = projectTime(input, null, { calendar });
     return { ...parsed, raw: value.raw || input, minute: value.minute === undefined ? parsed.minute : value.minute, clock: value.clock === undefined ? parsed.clock : value.clock };
   }
@@ -283,15 +293,38 @@ function hasClock(value, minute) {
 export function formatStoryTime(value, sourceText = '') {
   if (!value) return '时间未知';
   const raw = text(sourceText || value.raw, 500);
+  const period = value.date && deadlinePeriod(raw);
+  if (period) return `${value.date} ${value.clock || DEADLINE_PERIODS[period]}`;
   const relative = isRelativeStoryTime(raw);
   const date = relative ? value.date || raw || '时间未知' : raw || value.date || '时间未知';
   const formatted = !relative ? String(date).replace(/(?<=日)(?=(?:[01]?\d|2[0-3]):[0-5]\d(?:$|\s))/u, ' ') : date;
   return `${formatted}${value.clock && !hasClock(formatted, value.minute) ? ` ${value.clock}` : ''}`;
 }
+
+function projectDeadline(value, observation, calendar) {
+  const parsed = projectTime(value, observation, { calendar });
+  const period = !parsed.date && deadlinePeriod(parsed.raw);
+  if (!period) return parsed;
+  const numeric = normalizeDateDigits(parsed.raw).slice(period.length).trim();
+  const clock = numeric ? parseClock(`${DEADLINE_PERIODS[period]}${numeric}`) : null;
+  if (numeric && (!clock || period.endsWith('早') && Number(numeric.split(':')[0]) >= 12
+    || !period.endsWith('早') && clock.minute < 17 * 60)) return parsed;
+  const anchor = effectiveTime(observation, calendar);
+  if (!anchor?.date) return parsed;
+  let date = period.startsWith('今') ? anchor : projectTime('明天', anchor, { calendar });
+  // “初几”提供同月的月初位置，即使旧档没有可推算月末的历法。
+  if (!date.date && !anchor.calendar && anchor.monthIdentity && anchor.yearIdentityKnown && Number.isInteger(anchor.monthDay) && anchor.monthDay < 10
+    && /月\s*初(?:[1-9一二三四五六七八九])(?=(?:日|号|號)?(?:\s|$))/u.test(normalizeDateDigits(String(anchor.raw ?? '')))
+    && /\d+日$/u.test(anchor.date)) {
+    const monthDay = anchor.monthDay + 1;
+    date = { ...anchor, monthDay, date: anchor.date.replace(/\d+日$/u, `${monthDay}日`) };
+  }
+  return date.date ? { ...date, raw: parsed.raw, minute: clock?.minute ?? null, clock: clock?.clock ?? null } : parsed;
+}
 const STANDARD_DATE_PREFIXES = ['公元','公历','公曆','西历','西曆'];
 function flexibleDate(raw, anchor, options = {}) {
   // A trailing weekday annotates a date; ordinal weekdays remain the date itself.
-  const dateText = (options.calendar ? calendarDateText(raw) : raw).replace(/(?:[\s，,]+|(?<=[日号]))(?:星期|周|週)[一二三四五六日天]\s*$|[\s，,]*[（(](?:星期|周|週)[一二三四五六日天][）)]\s*$/u, '').trim();
+  const dateText = (options.calendar ? calendarDateText(raw) : raw).replace(TRAILING_WEEKDAY, '').trim();
   const unknown = () => ({ raw: raw || '时间未知', date: null, day: null, year: null, month: null, monthDay: null });
   const calendar = normalizeStoryCalendar(options.calendar);
   if (calendar) {
@@ -576,7 +609,7 @@ export function mainlineTimeText(memory) {
 export function evaluateTimeBatches(batches, reachable) {
   const floorById = new Map((reachable.floors ?? []).map(floor => [floor.id, floor]));
   const floors = new Set(floorById.keys());
-  const items = new Map(), processedSourceKeys = new Set(), bodyReads = new Map(), validBatches = [];
+  const items = new Map(), deadlineObservations = new Map(), processedSourceKeys = new Set(), bodyReads = new Map(), validBatches = [];
   for (const batch of batches) {
     if (!floors.has(batch.cutoffFloorId) || !(batch.dependencies ?? []).every(ref => floors.has(ref.floorId))) continue;
     let complete = true;
@@ -589,6 +622,14 @@ export function evaluateTimeBatches(batches, reachable) {
       const prior = items.get(item.id);
       // An update depends on the previously retained observation, including across a second fork.
       if (invalidGroupIds.has(item.id) || item.previousObservationKey && prior?.observationKey !== item.previousObservationKey) { complete = false; continue; }
+      if (item.type === 'deadline' && deadlinePeriod(item.dueTime?.raw)) {
+        const saved = deadlineObservations.get(item.id);
+        if (item.dueTime.date || saved?.dueTime.raw !== item.dueTime.raw
+          || batch.manualEdit && Array.isArray(item.manualFields) && item.manualFields.includes('dueTime')) {
+          // 旧期限原样续写时仍用它第一次出现的观察日。
+          deadlineObservations.set(item.id, { dueTime: item.dueTime, observationTime: item.observationTime });
+        }
+      } else deadlineObservations.delete(item.id);
       items.set(item.id, structuredClone(item));
     }
     if (complete) {
@@ -605,9 +646,11 @@ export function evaluateTimeBatches(batches, reachable) {
   // 规则只改变读时计算视图；旧增量、观察键和正文来源指纹保持原样。
   const projectedItems = [...items.values()].map(item => {
     const calendar = reachable.calendar;
-    if (!calendar) return item;
-    const observationTime = effectiveTime(item.observationTime, calendar);
+    const originalDeadline = item.dueTime?.date ? null : deadlineObservations.get(item.id);
+    if (!calendar && !originalDeadline) return item;
+    const observationTime = calendar ? effectiveTime(item.observationTime, calendar) : item.observationTime;
     const projectItemTime = value => {
+      if (!calendar) return value;
       if ((calendar.axis || calendar.yearTables || value?.calendar?.yearTables) && observationTime?.calendar && isRelativeStoryTime(value?.raw)
         && calendarKey(value?.calendar) !== calendarKey(calendar)) {
         // 续记可能保留更早的发生日，只重算能由本次观察复现的相对日期。
@@ -618,9 +661,11 @@ export function evaluateTimeBatches(batches, reachable) {
     };
     const occurrenceTime = projectItemTime(item.occurrenceTime);
     // 周期截止日是按间隔推得的，月长变化时不能把旧的推算结果当成事实日期。
-    const cycle = (calendar.axis || calendar.yearTables || item.dueTime?.calendar?.yearTables) && item.type === 'cycle' && item.periodDays > 0 && occurrenceTime?.calendar
+    const cycle = calendar && (calendar.axis || calendar.yearTables || item.dueTime?.calendar?.yearTables) && item.type === 'cycle' && item.periodDays > 0 && occurrenceTime?.calendar
       && item.dueTime?.raw === `${item.periodDays}天后`;
-    const dueTime = cycle ? shiftTime(occurrenceTime, item.periodDays) : projectItemTime(item.dueTime);
+    const repairedDeadline = originalDeadline && (originalDeadline.dueTime.date ? projectItemTime(originalDeadline.dueTime)
+      : projectDeadline(originalDeadline.dueTime.raw, originalDeadline.observationTime, calendar ?? originalDeadline.observationTime?.calendar));
+    const dueTime = repairedDeadline?.date ? repairedDeadline : cycle ? shiftTime(occurrenceTime, item.periodDays) : projectItemTime(item.dueTime);
     return { ...item, observationTime, occurrenceTime, dueTime };
   });
   return { items: projectedItems, processedSourceKeys, bodyReads, validBatches };
@@ -771,6 +816,7 @@ export async function compileTimeEdit(item, fields, reachable, batchId, items = 
   if (periodDays !== null && periodDays !== undefined && (!Number.isInteger(periodDays) || periodDays <= 0 || periodDays > 3660)) throw fail('周期天数需为1到3660的整数，或留空。');
   const dueTime = fields.occurrenceTime === undefined && fields.periodDays === undefined && fields.dueTime === undefined ? item.dueTime
     : item.type === 'cycle' && periodDays && effectiveTime(occurrenceTime)?.date ? shiftTime(occurrenceTime, periodDays)
+    : item.type === 'deadline' && fields.dueTime !== undefined ? projectDeadline(fields.dueTime, observationTime, reachable.calendar ?? observationTime?.calendar)
     : fields.dueTime === undefined ? item.dueTime : projectTime(fields.dueTime, observationTime, { calendar: reachable.calendar ?? observationTime?.calendar });
   const factsChanged = label !== item.label || observation !== item.observation || status !== item.status
     || JSON.stringify([observationTime, occurrenceTime, dueTime, periodDays ?? null]) !== JSON.stringify([item.observationTime, item.occurrenceTime, item.dueTime, item.periodDays ?? null]);
@@ -968,6 +1014,31 @@ function rankTimeCandidates(candidates, { queryText, validBatches, cutoffAssista
 }
 
 // Association ownership stays in Qianshi; this is only the effective read-time choice.
+// Keep the recorded observation intact. A manually cleared or conflicting
+// schedule cannot support an automatic countdown.
+export function linkedDeadline(item, matter, edit) {
+  const original = effectiveTime(item.dueTime);
+  if (item.type !== 'deadline' || !matter) return { due: original };
+  const timeEdited = item.manualFields?.includes('dueTime') || Object.hasOwn(edit?.fields ?? {}, 'dueTime');
+  if (matter.scheduleChange === 'cleared' && !matter.scheduleManuallyEdited) return { due: timeEdited ? original : null, manual: Boolean(timeEdited) };
+  if (matter.scheduleChange === 'replaced' && !matter.scheduleManuallyEdited && !timeEdited) {
+    const anchor = matter.scheduleAnchor;
+    return { due: projectDeadline(matter.scheduledTime, anchor, anchor?.calendar) };
+  }
+  if (!matter.scheduleManuallyEdited && (timeEdited || !matter.scheduledTime)) return { due: original, manual: timeEdited };
+  const anchor = matter.parsedStoryTime?.date ? matter.parsedStoryTime : item.observationTime;
+  const revised = matter.scheduledTime ? projectDeadline(matter.scheduledTime, anchor, anchor?.calendar) : null;
+  if (!matter.scheduleManuallyEdited) {
+    // A link identifies a matter, not necessarily one shared deadline. Keep
+    // both sources visible on disagreement, without asserting a countdown.
+    const differs = revised?.date && original?.date && (revised.date !== original.date ||
+      Number.isInteger(revised.minute) && Number.isInteger(original.minute) && revised.minute !== original.minute);
+    return { due: original, ...(differs ? { alternateSchedule: matter.scheduledTime } : {}) };
+  }
+  if (timeEdited && (original?.date !== revised?.date || original?.minute !== revised?.minute)) return { due: null, manual: true, conflict: true };
+  return { due: revised, manual: true };
+}
+
 export function linkedTimeFollowing(item, qianshiProjection) {
   if (item.type !== 'deadline' || !item.qianshiRef) return null;
   const matter = qianshiProjection?.matters?.find(value => value.matterId === item.qianshiRef.matterId);
@@ -988,6 +1059,7 @@ export async function prepareTimeBatch(reachable, batches = [], { fragments = []
     .map(person=>({entityId:person.entityId,name:person.displayName,aliases:person.aliases}));
   const replay = evaluateTimeBatches(batches, reachable), items = replay.items.filter(item=>!isIdentityDeleted(item.subjectEntityId,identityProjection))
     .map(item=>({...item,subjectEntityId:resolveIdentityEntityId(item.subjectEntityId,identityProjection)}));
+  const manualDates = items.some(item => item.qianshiRef) ? manualTimeEdits(batches) : null;
   const candidatePool = currentReview ? items.filter(item => item.status === 'active' && linkedTimeFollowing(item, qianshiProjection) !== false) : items.filter(item => !item.mergedInto);
   const queryText = fragments.length ? fragments.map(fragment => fragment.description).filter(Boolean).join('\n') : currentReview ? cutoffBody?.content ?? '' : '';
   const candidates = rankTimeCandidates(candidatePool, { queryText, validBatches: replay.validBatches, cutoffAssistantSeq: cutoff?.assistantSeq });
@@ -1011,7 +1083,10 @@ export async function prepareTimeBatch(reachable, batches = [], { fragments = []
       && (projectionDistance === null || projectionDistance >= 0)
       && timeIsNotEarlier(projectionTime, currentTime, projectionSequence === cutoff?.assistantSeq)
       ? { text: text(item.projection.text, 120), applicableTime: projectionTime } : null;
-    const dto = { ...item, ...(linkedTimeFollowing(item, qianshiProjection) === false ? { following: false } : {}), keywords: undefined, tags: undefined, observationTime: effectiveTime(item.observationTime), occurrenceTime: effectiveTime(item.occurrenceTime), dueTime: effectiveTime(item.dueTime), sourceRefs: undefined, stateRefs: undefined, projection: undefined, ...(previousEstimate ? { previousEstimate } : {}), sourceIdentity: undefined, reviewAssessment: undefined, mergeEvidenceKey: undefined, qianshiRef: undefined,
+    const linked = linkedTimeFollowing(item, qianshiProjection);
+    const matter = linked === null ? null : qianshiProjection.matters.find(row => row.matterId === item.qianshiRef.matterId);
+    const deadline = linkedDeadline(item, matter, manualDates?.get(item.id));
+    const dto = { ...item, ...(linked === false ? { following: false } : {}), keywords: undefined, tags: undefined, observationTime: effectiveTime(item.observationTime), occurrenceTime: effectiveTime(item.occurrenceTime), dueTime: deadline.due, sourceRefs: undefined, stateRefs: undefined, projection: undefined, ...(previousEstimate ? { previousEstimate } : {}), sourceIdentity: undefined, reviewAssessment: undefined, mergeEvidenceKey: undefined, qianshiRef: undefined,
       elapsedDays: timeDistance(item.occurrenceTime, currentTime), elapsedHours: timeHours(item.occurrenceTime, currentTime), ...hoursRangeField('elapsedHoursRange', item.occurrenceTime, currentTime),
       observationElapsedDays: timeDistance(item.observationTime, currentTime), observationElapsedHours: timeHours(item.observationTime, currentTime), ...hoursRangeField('observationElapsedHoursRange', item.observationTime, currentTime) };
     if (item.mergedItemIds?.length) dto.mergedObservations = item.mergedItemIds.map(id => items.find(member => member.id === id && member.mergedInto === item.id)).filter(Boolean)
@@ -1020,8 +1095,12 @@ export async function prepareTimeBatch(reachable, batches = [], { fragments = []
     if (estimateTimeRequestTokens(request, systemPrompt) > inputTokens - 300) { request.trackedItems.pop(); continue; }
     trackedRecords.push(item);
   }
-  for (const memory of reachable.floorMemories ?? []) if (memory.recordStatus === 'active' && fragments.some(row => row.floorId === memory.floorId)) {
-    const row = { floorId: memory.floorId, summary: text(memory.summary?.effectiveSource === 'user' ? memory.summary.userText : memory.summary?.aiText, 300) };
+  const fragmentIds = new Set(fragments.map(row => row.floorId));
+  const contextualMemories = (reachable.floorMemories ?? []).filter(memory => memory.recordStatus === 'active' && fragmentIds.has(memory.floorId));
+  const context = createEffectiveMemoryView(contextualMemories, identityProjection.placeWorkspace, { eligibleFloorIds: fragmentIds,
+    entities: reachable.entities, resolve: id => resolveIdentityEntityId(id, identityProjection), deletedIds: new Set(identityProjection.deletedEntityIds ?? []) });
+  for (const memory of contextualMemories) {
+    const row = { floorId: memory.floorId, summary: text(context.projectSummary(memory), 300) };
     request.context.push(row); if (estimateTimeRequestTokens(request, systemPrompt) > inputTokens - 300) request.context.pop();
   }
   while (people.length && estimateTimeRequestTokens(request, systemPrompt) > inputTokens - 300) people.pop();
@@ -1041,7 +1120,7 @@ export async function prepareTimeBatch(reachable, batches = [], { fragments = []
 const TIME_MERGE_CONTRACT = `每次先检查同人物同类型事项是否来自同一场景、相近时间与共同原因；优先把共同经历造成的多部位同类轻微影响归成一项跟进，不按每个部位拆条，不强凑数量。不同原因（如亲密接触影响与之后碎杯划伤）、明显不同程度、处理或恢复过程必须独立；反复不同日期保留分期，不能把旧起点刷新成当前。以trackedItems实际已保存版本（含人工修订）为准，不凭旧材料撤销纠正；mergeDescription/mergedObservations供跟进共同经历和差异，主项progression必须评估该共同经历的全部相关影响并保必要差异，不能只更新原主项一个部位；已归并成员不再重复登记。manualMergeRestored表示手动解除过归并，无新观察时不要重新归并。
 同一JSON回复可选merges数组，每组形状{"itemId":"输入主项ID","mergedItemIds":["其他输入事项ID"],"description":"共同经历、部位与时间/程度必要区别，200字以内"}。只用明确输入的同人物同类型ID；选一现主项继续，其余仅因归并退出追踪，绝不等于痊愈或履约。每项最多属于一组，不自归并；已有归并成员算主项的一部分。新来源先关联或更新已有itemId；当前收尾只需返回各主项的当前估计或不足原因，被归并成员不必重复回答。`;
 
-const TIME_QIANSHI_LINK_CONTRACT = `qianshiCandidates仅供deadline可选同一事项：change可写qianshiCandidateKey，措辞不必逐字相同；无合适项就省略（保留旧关联），确认旧关联错误可写null。不得据此改状态、造事实或新增change。`;
+const TIME_QIANSHI_LINK_CONTRACT = `先按实际目标核对旧期限和千事。相同约定的准备步骤、换称呼或复述不另建期限。标题与观察写清称谓基于谁的视角，优先用明确姓名，指向不明保留原视角，不推断亲属关系。qianshiCandidates仅供deadline可选同一事项：change可写qianshiCandidateKey，措辞不必逐字相同；无合适项就省略（保留旧关联），确认旧关联错误可写null。不得据此改状态、造事实或新增change。`;
 
 const TIME_KEYWORDS_CONTRACT = `keywords为可选字符串数组，仅作界面分类标签；只概括事项类型与宽泛主题（如“持续状态”“疲惫”或“约定”“出行”），依据标题和描述中的明确内容。不得摘录具体动作、部位细节、当前地点、时间、人名或“未描写”，不得把推算结论当标签。最多4个、每个不超过16字，不凑数；没有合适标签时返回[]。`;
 const TIME_PREVIOUS_ESTIMATE_CONTRACT = `previousEstimate若存在，是上次模型在applicableTime给出的未确认估计，只作参考，不是新事实；不得直接照抄为结论。`;
@@ -1076,9 +1155,8 @@ ${TIME_QIANSHI_LINK_CONTRACT}
 ${TIME_MERGE_CONTRACT}`;
 
 export async function compileTimeResponse(response, prepared, batches = []) {
-  let data = response?.jsonData ?? response?.textData ?? response;
-  if (typeof data === 'string') data = parseJsonOutput(data, { finishReason: response?.taskMetadata?.finishReason });
-  if (!data || !Array.isArray(data.changes) || data.changes.length > 40 || data.merges !== undefined && (!Array.isArray(data.merges) || data.merges.length > 40)) throw fail('时间事项结果格式无效。');
+  const data = readModelTaskPacket(response, [['changes'], ['merges']]);
+  if (!data || !Array.isArray(data.changes)) throw fail('时间事项结果格式无效。');
   const sourceObservations = prepared.sourceObservations ?? prepared.request.observations;
   const sources = new Map(sourceObservations.map(item => [item.sourceKey, item]));
   sourceObservations.forEach((item, index) => sources.set(`S${index + 1}`, item));
@@ -1091,8 +1169,14 @@ export async function compileTimeResponse(response, prepared, batches = []) {
   const currentReview = prepared.request.currentReview === true;
   const manualEdits = manualTimeEdits(batches);
   const changes = [], itemErrors = [], ids = new Set();
-  for (const [index, original] of data.changes.entries()) {
+  const changesInput = data.changes.slice(0, 40).map(row => normalizeModelFields(row, [
+    ['itemId', 'item_id'], ['sourceKeys', 'source_keys'], ['subjectEntityId', 'subject_entity_id'], ['subjectName', 'subject_name'],
+    ['qianshiCandidateKey', 'qianshi_candidate_key'],
+  ]));
+  const refersToItem = itemId => changesInput.some(row => row?.itemId === itemId || row?.item_id === itemId);
+  for (const [index, original] of changesInput.entries()) {
     try {
+      if (Object.values(original ?? {}).includes(MODEL_FIELD_CONFLICT)) throw itemFail('时间事项返回了互相冲突的身份或来源字段。');
       const raw = original?.itemId && mergedTargets.has(original.itemId) ? { ...original, itemId: mergedTargets.get(original.itemId) } : original;
       const retirementReason = text(original?.retirementReason, 150);
       const selected = currentReview ? prior.get(raw?.itemId) : null;
@@ -1141,7 +1225,8 @@ export async function compileTimeResponse(response, prepared, batches = []) {
       const observedOccurrence = projectTime(value.occurrenceTime, observationTime, { calendar });
       const occurrenceTime = old && !(value.type === 'cycle' && hasObservation && observedOccurrence.date) ? old.occurrenceTime : observedOccurrence;
       const periodDays = hasObservation && Number.isInteger(value.periodDays) && value.periodDays > 0 && value.periodDays <= 3660 ? value.periodDays : old?.periodDays ?? null;
-      const dueTime = !hasObservation ? old.dueTime : value.type === 'cycle' && periodDays && effectiveTime(occurrenceTime)?.date ? shiftTime(occurrenceTime, periodDays) : projectTime(value.dueTime, observationTime, { calendar });
+      const dueTime = !hasObservation ? old.dueTime : value.type === 'cycle' && periodDays && effectiveTime(occurrenceTime)?.date ? shiftTime(occurrenceTime, periodDays)
+        : value.type === 'deadline' ? projectDeadline(value.dueTime, observationTime, calendar) : projectTime(value.dueTime, observationTime, { calendar });
       const id = old?.id ?? candidateId;
       if (ids.has(id)) throw itemFail('时间事项重复。');
       if (hasObservation && !text(value.observation)) throw itemFail('时间事项缺少原观察。');
@@ -1211,7 +1296,7 @@ export async function compileTimeResponse(response, prepared, batches = []) {
     }
   }
   const mergeGroups = [], rejectedMergeIds = new Set();
-  const proposals = data.merges ?? [];
+  const proposals = Array.isArray(data.merges) ? data.merges.slice(0, 40) : [];
   const memberships = new Map();
   for (const proposal of proposals) for (const id of [proposal?.itemId, ...(Array.isArray(proposal?.mergedItemIds) ? proposal.mergedItemIds : [])]) memberships.set(id, (memberships.get(id) ?? 0) + 1);
   for (const [index, proposal] of proposals.entries()) {
@@ -1225,7 +1310,7 @@ export async function compileTimeResponse(response, prepared, batches = []) {
       const members = memberIds.map(id => prior.get(id));
       if (members.some(item => !item || item.subjectEntityId !== primary.subjectEntityId || item.type !== primary.type)) throw itemFail('归并成员来源不完整。');
       const compiled = new Map(changes.map(item => [item.id, item]));
-      if ([primary, ...members].some(item => data.changes.some(value => value?.itemId === item.id) && !compiled.has(mergedTargets.get(item.id) ?? item.id))) throw itemFail('归并组含无效事项更新。');
+      if ([primary, ...members].some(item => refersToItem(item.id) && !compiled.has(mergedTargets.get(item.id) ?? item.id))) throw itemFail('归并组含无效事项更新。');
       const updatedPrimary = compiled.get(primary.id) ?? primary;
       if (currentReview && !compiled.has(primary.id)) throw itemFail('归并主项缺少当前评估。');
       const currentMembers = members.map(item => compiled.get(item.id) ?? item);
@@ -1258,7 +1343,7 @@ export async function compileTimeResponse(response, prepared, batches = []) {
   for (const group of mergeGroups) if (group.itemIds.some(id => rejectedMergeIds.has(id))) for (const id of group.itemIds) rejectedMergeIds.add(id);
   for (let index = mergeGroups.length - 1; index >= 0; index--) if (mergeGroups[index].itemIds.some(id => rejectedMergeIds.has(id))) mergeGroups.splice(index, 1);
   for (let index = changes.length - 1; index >= 0; index--) if (rejectedMergeIds.has(changes[index].id)) { ids.delete(changes[index].id); changes.splice(index, 1); }
-  if (currentReview) for (const [index, item] of prepared.request.trackedItems.entries()) if (!ids.has(item.id) && !data.changes.some(value => value?.itemId === item.id)) itemErrors.push({ index: index + 1, reason: '本次未返回该事项的有效当前评估。', itemIds: [item.id] });
+  if (currentReview) for (const [index, item] of prepared.request.trackedItems.entries()) if (!ids.has(item.id) && !refersToItem(item.id)) itemErrors.push({ index: index + 1, reason: '本次未返回该事项的有效当前评估。', itemIds: [item.id] });
   if (itemErrors.length && !changes.length) throw Object.assign(fail('本批时间事项均无效。'), { itemErrors });
   const futureRefs = (prepared.trackedRecords ?? []).flatMap(item => item.sourceRefs ?? []).filter(ref => ref.sourceKey && (prepared.floorSequences?.get(ref.floorId) ?? 0) > prepared.cutoffAssistantSeq);
   const dependencies = [...new Map([...changes.flatMap(item => item.sourceRefs), ...(prepared.bodyReads ?? []), ...(prepared.reviewWitness ? [prepared.reviewWitness] : []), ...futureRefs, ...(prepared.futureContextRefs ?? [])].map(ref => [JSON.stringify(timeDependency(ref)), timeDependency(ref)])).values()];
@@ -1268,60 +1353,4 @@ export async function compileTimeResponse(response, prepared, batches = []) {
     ...(itemErrors.length ? { status: 'partial', itemErrors } : {}),
     clockWitnesses: prepared.clockWitnesses ?? [],
     ...(currentReview ? { currentReview: { selectedItemIds: prepared.trackedRecords.map(item => item.id), updated: changes.filter(item => item.status === 'active' && !item.reviewAssessment).length, insufficient: changes.filter(item => item.status === 'active' && item.reviewAssessment).length, retired: changes.filter(item => item.status === 'paused' && item.retirementReason).length, merged: changes.filter(item => item.mergedInto && item.status === 'paused').length, omitted: prepared.omitted } } : {}) };
-}
-
-export function timeRecallProjection(items, source, currentTime, annualRecords = [], qianshiProjection = null) {
-  const names = new Map(source.entities.map(entity => [entity.entityId, entity.displayName]));
-  const qianshiMatters = new Map((qianshiProjection?.matters ?? []).map(matter => [matter.matterId, matter]));
-  const deletedQianshiEvents = new Map((qianshiProjection?.deletedEvents ?? []).map(event => [event.eventId, event.matterId]));
-  const states = source.currentState.flatMap(subject => ['core', 'adaptive', 'situational'].flatMap(layer => subject[layer].filter(state => state.origin !== 'manual').map(state => ({ ...state, subjectEntityId: subject.subjectEntityId }))));
-  const corrections = {}, reminders = [];
-  const mapped = items.map(item => ({ ...item, observationTime: effectiveTime(item.observationTime), occurrenceTime: effectiveTime(item.occurrenceTime), dueTime: effectiveTime(item.dueTime), ...(item.projection ? { projection: { ...item.projection, applicableTime: effectiveTime(item.projection.applicableTime) } } : {}), subjectEntityId: resolveIdentityEntityId(item.subjectEntityId, source.identityProjection) }));
-  for (const item of mapped) {
-    if (item.status !== 'active' || !names.has(item.subjectEntityId) && !item.subjectName) continue;
-    const personName = names.get(item.subjectEntityId) ?? item.subjectName;
-    // 原起点被人工删除只沿同一稳定事项继续；整线删空则撤提醒，不降成无关联刻度。
-    const deletedOrigin = item.qianshiRef && deletedQianshiEvents.get(item.qianshiRef.originEventId) === item.qianshiRef.matterId;
-    if (item.type === 'deadline' && deletedOrigin && !qianshiMatters.has(item.qianshiRef.matterId)) continue;
-    const linkedMatter = item.qianshiRef && (qianshiMatters.get(item.qianshiRef.matterId)?.origin?.eventId === item.qianshiRef.originEventId || deletedOrigin)
-      ? qianshiMatters.get(item.qianshiRef.matterId) : null;
-    const qianshiFollowing = linkedTimeFollowing(item, qianshiProjection) ?? true;
-    const qianshiSignature = linkedMatter ? [linkedMatter.matterId, linkedMatter.origin.eventId, linkedMatter.status, linkedMatter.trackingOverride ?? null, qianshiFollowing,
-      linkedMatter.title, linkedMatter.description, linkedMatter.storyTime, linkedMatter.scheduledTime] : null;
-    const sourceSignature = JSON.stringify([item.subjectEntityId, item.observationKey, item.sourceRefs ?? [], qianshiSignature]);
-    const since = timeDistance(item.occurrenceTime, currentTime);
-    const timeText = value => formatStoryTime(value);
-    const elapsedText = (days, hours, range) => range && range.min !== range.max ? (range.min >= 0 ? `约${Math.round(range.min * 10) / 10}–${Math.round(range.max * 10) / 10}小时` : null) : days !== null && days >= 1 ? `${days}天`
-      : hours !== null && hours >= 0 ? `${Math.round(hours * 10) / 10}小时`
-        : days === 0 ? '0天' : null;
-    const observationAt = timeText(item.observationTime);
-    const occurrenceAt = item.occurrenceTime?.date || item.occurrenceTime?.raw && item.occurrenceTime.raw !== '时间未知' ? timeText(item.occurrenceTime) : null;
-    const sourceState = `${item.label}${item.mergeDescription ? `（归并：${item.mergeDescription}）` : ''}`;
-    const hours = timeHours(item.occurrenceTime, currentTime);
-    const observationDays = timeDistance(item.observationTime, currentTime), observationHours = timeHours(item.observationTime, currentTime);
-    const occurrenceElapsed = elapsedText(since, hours, timeHoursRange(item.occurrenceTime, currentTime)), observationElapsed = elapsedText(observationDays, observationHours, timeHoursRange(item.observationTime, currentTime));
-    const timing = occurrenceAt
-      ? `${occurrenceAt === observationAt ? `观察/发生于${observationAt}` : `观察于${observationAt}；发生于${occurrenceAt}`}；${occurrenceElapsed ? `距发生${occurrenceElapsed}` : '距发生时长未知'}`
-      : `观察于${observationAt}；发生时间未知；${observationElapsed ? `距观察${observationElapsed}` : '观察后时长未知'}`;
-    const validProjection = validTimeProjection(item, currentTime);
-    const corrected = `${sourceState}：${timing}；${validProjection ? `当前推测（${timeText(item.projection.applicableTime)}）：${item.projection.text}` : '当前状态待新观察确认'}`;
-    for (const ref of item.stateRefs ?? []) {
-      const match = states.find(state => state.stateId === ref.stateId && state.sourceFloorId === ref.sourceFloorId && state.subjectEntityId === item.subjectEntityId && (ref.stateText === undefined || state.text === ref.stateText) && (ref.sourceDeltaId === undefined || (state.sourceDeltaId ?? null) === ref.sourceDeltaId));
-      if (match) { corrections[`${ref.stateId}|${item.subjectEntityId}|${ref.sourceFloorId}`] = { itemId: item.id, text: corrected, sourceSignature }; }
-    }
-    if (item.type === 'body' && validProjection) reminders.push({ itemId: item.id, type: item.type, subjectEntityId: item.subjectEntityId, rankText: `${item.observation} ${item.mergeDescription ?? ''} ${item.projection.text}`, distance: 0, text: `时间状态参考 / ${personName} / ${corrected}`, sourceSignature });
-    const due = nextCycleTime(item, currentTime);
-    const distance = timeDistance(currentTime, due);
-    if (item.type === 'deadline' && linkedMatter && !qianshiFollowing) continue;
-    if (['cycle', 'deadline'].includes(item.type) && distance !== null && distance <= 7) {
-      const qianshiContext = linkedMatter ? `${linkedMatter.origin.title}${linkedMatter.object ? `（${linkedMatter.object}）` : ''}${linkedMatter.title !== linkedMatter.origin.title ? `；当前进展：${linkedMatter.title}` : ''}` : null;
-      reminders.push({ itemId: item.id, type: item.type, subjectEntityId: item.subjectEntityId, label: item.label, observation: item.observation, dueTime: due,
-        rankText: `${item.observation} ${item.mergeDescription ?? ''} ${validProjection ? item.projection.text : ''} ${qianshiContext ?? ''}`, distance, sourceSignature,
-        ...(linkedMatter && item.type === 'deadline' ? { qianshiRef: { ...item.qianshiRef } } : {}),
-        text: `${qianshiContext ? `千事事项 / ${qianshiContext}；刻度 / ` : ''}${personName} / ${sourceState}：${timing}；${item.type === 'cycle' ? '预计周期日' : '约定期限'} ${timeText(due)}${item.type === 'cycle' && due.date !== item.dueTime.date ? `（上次预计 ${timeText(item.dueTime)} 尚未确认）` : ''}，${distance > 0 ? `还有${distance}天` : distance === 0 ? '已到本日' : `已过${-distance}天`}。` });
-    }
-  }
-  reminders.push(...projectAnnualSettings(annualRecords.map(record => ({ ...record, subjectEntityId: resolveIdentityEntityId(record.subjectEntityId, source.identityProjection) })), currentTime, reminders).reminders);
-  reminders.sort((a, b) => (Number.isFinite(a.distance) ? Math.abs(a.distance) : Infinity) - (Number.isFinite(b.distance) ? Math.abs(b.distance) : Infinity));
-  return { corrections, reminders, currentTime };
 }

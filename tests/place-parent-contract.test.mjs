@@ -88,15 +88,15 @@ for (const coarsePath of [false, true]) test(`raw细链与粗path${coarsePath}`,
   assert.deepEqual(result.parents['客房'], ['二楼']);
 });
 
-async function organize(label, paths, workspace = baseWorkspace()) {
+async function organize(label, paths, workspace = baseWorkspace(), scope = {}) {
   const bindings = seeds.map((entity, index) => ({ entityKey: `place-${index + 1}`, entityId: entity.id, labels: [entity.displayName] }));
-  const key = name => bindings.find(binding => binding.labels[0] === name).entityKey;
+  const key = name => bindings.find(binding => binding.labels[0] === name)?.entityKey;
   const book = '甲馆原二楼内有客房，别院内有书房。甲馆二楼内设有客房。别院内设有画室。甲馆在乙馆内部。乙馆在甲馆内部。';
   const parents = new Map([[id(3), new Set([id(4)])], [id(4), new Set([id(1)])], [id(6), new Set([id(5)])]]);
-  const expanded = await expandPlacePaths({ packet: { placePaths: paths(key).map(entry => ({ ...entry, evidence: [{ source: 'worldbook', sourceKey: 'worldbook-1', exactQuote: book }] })) },
+  const expanded = await expandPlacePaths({ packet: { placePaths: paths(key).map(entry => ({ evidence: [{ source: 'worldbook', sourceKey: 'worldbook-1', exactQuote: book }], ...entry })) },
     envelope: { request: { task: 'organizePlaces', payload: { knownPlaces: bindings.map(binding => ({ entityKey: binding.entityKey, displayName: binding.labels[0] })) } },
       scope: { chatId: id(90), narrativeGeneration: id(91), batchId: id(92), floorId: id(93), identityProjection: { placeWorkspace: workspace },
-        placeCatalogBindings: bindings, parentEntityIdsByPlaceId: parents, placeWorldbookSources: [{ sourceKey: 'worldbook-1', sourceName: '地图', locator: '地图:1', fingerprint: 'sha256:probe', content: book }] } }, existingEntities: seeds, now, persistBodyPaths: true });
+        placeCatalogBindings: bindings, parentEntityIdsByPlaceId: parents, placeWorldbookSources: [{ sourceKey: 'worldbook-1', sourceName: '地图', locator: '地图:1', fingerprint: 'sha256:probe', content: book }], ...scope } }, existingEntities: seeds, now, persistBodyPaths: true });
   const merged = mergePlaceFoundation(workspace, expanded.foundationPatch);
   const final = projectPlaceParentLinks([], merged, new Map([[id(94), 1], [id(93), 2]]));
   const result = { label, isolated: expanded.isolated, parents: parentNames(final, expanded.entities), addedContainments: expanded.foundationPatch.facts.filter(fact => fact.kind === 'containment').length };
@@ -104,6 +104,19 @@ async function organize(label, paths, workspace = baseWorkspace()) {
 }
 
 const before = parentNames(projectPlaceParentLinks([], baseWorkspace(), new Map([[id(94), 1]])), seeds);
+test('手动整理只允许有独立原证的已有中间节点换父，支持短直接纠错与多级新上级', async () => {
+  const ownership='原二楼实际划归乙馆。',room='客房仍在原二楼。',fresh='甲馆新增门厅内有夹层，现有客房归夹层。';
+  const scope={placeOrganizationPrefixWitnesses:new Map([[JSON.stringify([id(4),id(2)]),[{key:'old-body',quote:ownership}]]]),
+    sourceFloorBindings:[{evidenceKey:'old-body',floorId:id(93),canonicalContent:ownership+room},{evidenceKey:'new-body',floorId:id(93),canonicalContent:fresh}]};
+  const compile=(labels,exactQuote,sourceKey='old-body')=>organize('organize-prefix',key=>[{path:labels.map(name=>key(name)?{sameAsPlaceKey:key(name)}:{name}),
+    evidence:[{source:'storedPlaceEvidence',sourceKey,exactQuote}]}],baseWorkspace(),scope);
+  assert.deepEqual((await compile(['乙馆','原二楼','客房'],room)).parents,before,'同一来源键中的其他原句不能当作原父级证据');
+  assert.deepEqual((await compile(['乙馆','原二楼','客房'],ownership+room)).parents['原二楼'],['乙馆']);
+  assert.deepEqual((await compile(['乙馆','原二楼'],ownership)).parents['原二楼'],['乙馆']);
+  const added=await compile(['甲馆','新增门厅','夹层','客房'],fresh,'new-body');
+  assert.deepEqual(added.parents['客房'],['夹层']);assert.deepEqual(added.parents['夹层'],['新增门厅']);
+  assert.deepEqual(added.parents['新增门厅'],['甲馆']);
+});
 for (const mapLevel of ['scope', 'city', null]) test(`mapLevel独立${mapLevel}`, async () => {
   const result = await organize(`organize-mapLevel-${mapLevel}`, key => [{ path: [{ sameAsPlaceKey: key('客房'), mapLevel }] }]);
   assert.deepEqual(result.parents, before); assert.equal(result.addedContainments, 0);

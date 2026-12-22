@@ -1,15 +1,18 @@
+import { manualFactLookup } from './fact-provenance.js';
+import { deliveryRecipients } from './delivery-evidence.js';
+import { effectiveSummary } from './memory-snapshot.js';
 import { cseQuantificationFields, isCseQuantificationOnlyChange } from './cse-quantification.js';
 import { identityBriefFields } from './identity-brief.js';
 import { memoriesBySourceFloor, selectedUserInput, storedSourceUserInput } from './user-input-source.js';
 import { newIdentityUuid, sha256 } from '../identity.js';
 import { buildFoundationIndexes } from './foundation-runtime.js';
-import { createCheckpointInputFingerprints, deterministicUuid, selectAssistantMessage } from './foundation-domain.js';
+import { createCheckpointInputFingerprints, deterministicUuid, isConfirmedGenerationPlaceholder, precedingStoryMessageIndex, selectAssistantMessage } from './foundation-domain.js';
 import { validateFoundationCheckpoint, validateFoundationRoot, validateFoundationRun, V3_INDEX_LAYOUT_FLOOR_ORDER } from './foundation-schema.js';
 import { validateCseGraph, validateStateDeltaRecord } from './cse-schema.js';
 import { diagnosticsWithRealtimeOrigin, realtimeOriginFromReachable } from './memory-coverage.js';
 import {
   CSE_COMPILER_VERSION, CSE_PROMPT_VERSION, buildCseSystemPrompt, captureCseBaseline, createBaselineRoleEntities, cseReferencedEntityIds,
-  createCseEnvelope, createManualCseCorrection, mergeManualCseEdits, preserveManualCseDelta, deriveCseTimeline, filterReachableDeltas, replayCurrentState, runCseRequest, selectTrackedSubjects, verifyCseBaselineFingerprint,
+  createCseEnvelope, createManualCseCorrection, locateEvidenceQuote, mergeManualCseEdits, preserveManualCseDelta, deriveCseTimeline, filterReachableDeltas, replayCurrentState, runCseRequest, selectTrackedSubjects, verifyCseBaselineFingerprint,
 } from './cse-engine.js';
 import { sanitizeDiagnosticValue, sanitizeSensitiveText } from './safe-metadata.js';
 import {
@@ -18,8 +21,9 @@ import {
 } from './entity-identity.js';
 import { captureCseRequestSources } from '../cse-source-selection.js';
 import { PREQUEL_METADATA_KEY, selectPrequel } from './recall-prequel.js';
-import { collectStateDeltaEntityIds, memorySourceFloorIds, validateEntityRecord } from './memory-schema.js';
+import { commitmentSpeakers, collectStateDeltaEntityIds, memorySourceFloorIds, validateEntityRecord } from './memory-schema.js';
 import { floorProvenanceForReachable, migrationPartition } from './migration-prefix.js';
+import { rankRecallDocuments } from './recall-ranking.js';
 import { studioInputBoundary } from './studio-rewrite-blocker.js';
 import { recordStudioKnotsTiming, timeStudioKnotsStep } from './studio-message.js';
 
@@ -30,7 +34,6 @@ const hash = async value => `sha256:${await sha256(JSON.stringify(value))}`;
 const errorWith = (code, message) => { const error = new Error(message ?? code); error.code = code; return error; };
 
 const coreMeaning = items => JSON.stringify((items ?? []).map(item => [item.text, item.visibility, item.towardEntityId ?? null]));
-const effectiveMemorySummary = memory => memory?.summary?.effectiveSource === 'user' ? memory.summary.userText : memory?.summary?.aiText;
 const archivedStoryClockSignature = (value, floorId) => value?.floorMemories?.find(item => item.floorId === floorId && item.recordStatus === 'active')?.sourceStoryClockSignature
   ?? floorProvenanceForReachable(value)[floorId]?.storyClockSignature ?? '';
 
@@ -45,7 +48,7 @@ export function selectUserAdaptiveHistory({ floors = [], floorMemories = [], tar
     const hasUserSignal = memory.actions?.some(item => isUser(item.actorEntityId))
       || memory.privateCognition?.some(item => isUser(item.ownerEntityId))
       || memory.informationTransfers?.some(item => isUser(item.fromEntityId))
-      || memory.commitments?.some(item => isUser(item.speakerEntityId))
+      || memory.commitments?.some(item => commitmentSpeakers(item).some(isUser))
       || memory.cseSignals?.some(item => isUser(item.subjectEntityId));
     if (!hasUserSignal) continue;
     const snapshot = memory.sourceFloorSnapshots?.find(item => item.floorId === floor.id);
@@ -80,54 +83,141 @@ export function selectUserAdaptiveHistory({ floors = [], floorMemories = [], tar
   return selected.sort((left, right) => left.index - right.index).map(({ index, ordinal, ...entry }) => entry);
 }
 
+const RELATION_HISTORY_SECTIONS = ['actions', 'informationTransfers', 'commitments'];
+const relationPairKey = (left, right) => [left, right].sort().join(':');
+const interactionWords = (section, item) => section === 'actions' ? [item.action, item.result]
+  : section === 'informationTransfers' ? [item.claimText] : section === 'commitments' ? [item.content] : [item.description];
+
+function relationSourceQuote(ref, memory, floor) {
+  if (!['explicit', 'witnessed'].includes(ref.evidenceMode) || typeof ref.quotedText !== 'string' || ref.quotedText.length > 2000) return null;
+  const snapshot = memory.sourceFloorSnapshots?.find(entry => entry.floorId === ref.floorId);
+  const source = ref.sourceType === 'precedingUser'
+    ? storedSourceUserInput(memory, ref.floorId)?.messages?.[ref.sourceSnapshotIndex]?.content
+    : snapshot?.canonicalContent ?? (memorySourceFloorIds(memory).length === 1 ? memory.sourceCanonicalContent ?? floor.content?.canonicalContent : null);
+  return typeof source === 'string' ? locateEvidenceQuote([source], ref.quotedText) : null;
+}
+
+function rankPlayerRelationRows(rows, playerPairs, previousState, currentMemory, pairsFor, name) {
+  const currentTexts = new Map(), currentCommitments = new Map();
+  for (const section of [...RELATION_HISTORY_SECTIONS, 'cseSignals']) for (const item of currentMemory?.[section] ?? []) {
+    for (const pair of pairsFor(section, item)) {
+      const key = relationPairKey(...pair);
+      if (!playerPairs.has(key)) continue;
+      const materials = section === 'commitments' ? currentCommitments : currentTexts;
+      materials.set(key, [...(materials.get(key) ?? []), ...interactionWords(section, item).filter(Boolean)]);
+    }
+  }
+  const states = new Map((previousState?.subjects ?? []).map(subject => [subject.subjectEntityId, subject.situational ?? []]));
+  const scores = new Map();
+  for (const key of playerPairs) {
+    const pairRows = rows.filter(row => row.directedPairs?.some(pair => relationPairKey(...pair) === key));
+    const directions = new Map(pairRows.flatMap(row => row.directedPairs.filter(pair => relationPairKey(...pair) === key)
+      .map(pair => [pair.join(':'), pair])));
+    for (const [actor, target] of directions.values()) {
+      const names = [name(actor), name(target)].filter(value => typeof value === 'string' && value.length > 1).sort((a, b) => b.length - a.length);
+      const actionTerms = value => names.reduce((text, label) => text.replaceAll(label, ' '), value);
+      const prior = (states.get(actor) ?? []).filter(item => item.towardEntityId === target && item.origin !== 'manual');
+      const queries = [{ key: 'priorState', text: actionTerms(prior.map(item => item.text).join(' ')), weight: 1 },
+        { key: 'currentInteraction', text: actionTerms((currentTexts.get(key) ?? []).join(' ')), weight: 1 },
+        { key: 'currentCommitment', text: actionTerms((currentCommitments.get(key) ?? []).join(' ')), weight: 3 }];
+      const scoped = pairRows.filter(row => row.directedPairs.some(pair => pair[0] === actor && pair[1] === target));
+      for (const rank of rankRecallDocuments({ documents: scoped.map(row => ({ id: row.source, text: actionTerms(row.interactionText) })), queries })) {
+        const matches = rank.branchMatchCounts;
+        const currentMatches = Math.max(matches.currentCommitment ?? 0, matches.currentInteraction ?? 0);
+        const corroborated = matches.priorState > 0;
+        if (currentMatches < 2 || currentMatches === 2 && !corroborated) continue;
+        const score = rank.score + (corroborated ? 0.12 : 0);
+        scores.set(rank.id, Math.max(scores.get(rank.id) ?? 0, score));
+      }
+    }
+  }
+  return rows.filter(row => scores.has(row.source)).sort((left, right) => scores.get(right.source) - scores.get(left.source)
+    || right.assistantSeq - left.assistantSeq);
+}
+
 // These records supplement the same CSE request; they do not create shared character knowledge.
-export function selectRelationHistory({ floors = [], floorMemories = [], targetIndex, floorMemory, entities = [], trackedSubjectEntityIds = [] }) {
-  const people = new Map(entities.filter(entity => entity.entityType === 'person' && entity.specialRole !== 'user'
+export function selectRelationHistory({ floors = [], floorMemories = [], targetIndex, floorMemory, entities = [],
+  trackedSubjectEntityIds = [], userEntityId = null, previousState = null, manualFacts=()=>[] }) {
+  const people = new Map(entities.filter(entity => entity.entityType === 'person' && (entity.specialRole !== 'user' || entity.id === userEntityId)
     && entity.status !== 'invalidated' && entity.status !== 'merged' && (!entity.recordStatus || entity.recordStatus === 'active')).map(entity => [entity.id, entity]));
-  const tracked = new Set(trackedSubjectEntityIds), pairKey = (left, right) => [left, right].sort().join(':');
-  const pairsFor = (section, item) => {
+  const tracked = new Set(trackedSubjectEntityIds);
+  const floorById = new Map(floors.slice(0, targetIndex + 1).map(floor => [floor.id, floor]));
+  const pairsFor = (section, item, memory = floorMemory) => {
     const actor = section === 'actions' ? item.actorEntityId : section === 'informationTransfers' ? item.fromEntityId
       : section === 'commitments' ? item.speakerEntityId : item.subjectEntityId;
     const targets = section === 'actions' || section === 'commitments' ? item.targetEntityIds
-      : section === 'informationTransfers' ? item.toEntityIds : [item.objectEntityId];
-    if (!people.has(actor)) return [];
-    return (targets ?? []).filter(target => target !== actor && people.has(target)).map(target => [actor, target]);
+      : section === 'informationTransfers' ? deliveryRecipients(memory, item, { floorById, manualFacts }) : [item.objectEntityId];
+    const actors = section === 'commitments' ? commitmentSpeakers(item) : [actor];
+    return actors.filter(id => people.has(id)).flatMap(id =>
+      (targets ?? []).filter(target => target !== id && people.has(target)).map(target => [id, target]));
   };
-  const currentPairs = new Set();
-  for (const section of ['actions', 'informationTransfers', 'commitments', 'cseSignals']) for (const item of floorMemory?.[section] ?? [])
-    for (const [left, right] of pairsFor(section, item)) if (tracked.has(left) || tracked.has(right)) currentPairs.add(pairKey(left, right));
-  if (!currentPairs.size) return [];
-  const priorFloors = floors.slice(0, Math.max(0, targetIndex)), floorById = new Map(priorFloors.map(floor => [floor.id, floor]));
+  const currentPairs = new Set(), playerPairs = new Set();
+  for (const section of [...RELATION_HISTORY_SECTIONS, 'cseSignals']) for (const item of floorMemory?.[section] ?? []) {
+    for (const pair of pairsFor(section, item)) if (pair.some(id => tracked.has(id))) {
+      (pair.includes(userEntityId) ? playerPairs : currentPairs).add(relationPairKey(...pair));
+    }
+  }
+  if (!currentPairs.size && !playerPairs.size) return [];
+  const priorFloorIds = new Set(floors.slice(0, Math.max(0, targetIndex)).map(floor => floor.id));
   const name = id => people.get(id)?.displayName ?? null;
   const rows = [];
   for (const memory of floorMemories) {
-    if (memory.recordStatus !== 'active' || !floorById.has(memory.floorId)) continue;
-    for (const section of ['actions', 'informationTransfers', 'commitments']) for (const [index, item] of (memory[section] ?? []).entries()) {
-      const pairEntityIds = pairsFor(section, item).filter(([left, right]) => currentPairs.has(pairKey(left, right)));
-      if (!pairEntityIds.length) continue;
-      const rawRefs = item.evidenceRefs ?? [];
-      if (rawRefs.some(ref => !floorById.has(ref.floorId) || ref.evidenceMode === 'privateCognition')) continue;
-      const refs = rawRefs;
+    if (memory.recordStatus !== 'active' || !priorFloorIds.has(memory.floorId)) continue;
+    for (const section of RELATION_HISTORY_SECTIONS) for (const [index, item] of (memory[section] ?? []).entries()) {
+      const pairs = pairsFor(section, item, memory);
+      const pairEntityIds = pairs.filter(pair => currentPairs.has(relationPairKey(...pair)));
+      const directedPairs = pairs.filter(pair => tracked.has(pair[0]) && playerPairs.has(relationPairKey(...pair)));
+      if (!pairEntityIds.length && !directedPairs.length) continue;
+      const refs = item.evidenceRefs ?? [];
+      if (refs.some(ref => !priorFloorIds.has(ref.floorId) || ref.evidenceMode === 'privateCognition')) continue;
       const sourceFloorIds = [...new Set(refs.length ? refs.map(ref => ref.floorId) : [memory.floorId])];
-      const sourceFloorId = sourceFloorIds.reduce((latest, id) => floorById.get(id).assistantSeq > floorById.get(latest).assistantSeq ? id : latest), sourceFloor = floorById.get(sourceFloorId);
-      if (!sourceFloor) continue;
-      const record = section === 'actions' ? { actor: name(item.actorEntityId), targets: (item.targetEntityIds ?? []).map(name).filter(Boolean), action: item.action, completion: item.completion, result: item.result }
-        : section === 'informationTransfers' ? { from: name(item.fromEntityId), to: (item.toEntityIds ?? []).map(name).filter(Boolean), channel: item.channel, claim: item.claimText }
-        : { speaker: name(item.speakerEntityId), targets: (item.targetEntityIds ?? []).map(name).filter(Boolean), kind: item.kind, content: item.content, status: item.status };
-      const quotes = [...new Set(refs.map(ref => ref.quotedText).filter(quote => typeof quote === 'string' && quote.length <= 2000))];
-      rows.push({ source: `relationHistory:${sourceFloorId}:${memory.id}:${section}:${index}`, floorId: sourceFloorId, floorMemoryId: memory.id,
-        assistantSeq: sourceFloor.assistantSeq, sourceFloorIds, section, record, quotes, pairEntityIds });
+      const sourceFloorId = sourceFloorIds.reduce((latest, id) => floorById.get(id).assistantSeq > floorById.get(latest).assistantSeq ? id : latest);
+      const sourceFloor = floorById.get(sourceFloorId);
+      const verifiedQuotes = directedPairs.length ? refs.map(ref => relationSourceQuote(ref, memory, floorById.get(ref.floorId))) : [];
+      // Old extractors saved attributable interaction records without a verbatim quote.
+      // Aggregates without a member witness cannot assign that interaction to a past scene.
+      const hasDirectedEvidence = directedPairs.length && (refs.length ? verifiedQuotes.every(Boolean)
+        : memorySourceFloorIds(memory).length === 1 && interactionWords(section, item).some(value => typeof value === 'string' && value.trim()));
+      if (!pairEntityIds.length && !hasDirectedEvidence) continue;
+      const recordFor = label => section === 'actions' ? { actor: label(item.actorEntityId), targets: (item.targetEntityIds ?? []).map(label).filter(Boolean), action: item.action, completion: item.completion, result: item.result }
+        : section === 'informationTransfers' ? { from: label(item.fromEntityId), to: deliveryRecipients(memory, item, { floorById, manualFacts }).map(label).filter(Boolean), channel: item.channel, claim: item.claimText }
+        : { speaker: item.coSpeakerEntityIds ? commitmentSpeakers(item).map(label).filter(Boolean) : label(item.speakerEntityId), targets: (item.targetEntityIds ?? []).map(label).filter(Boolean), kind: item.kind, content: item.content, status: item.status };
+      const base = { source: `relationHistory:${sourceFloorId}:${memory.id}:${section}:${index}`, floorId: sourceFloorId, floorMemoryId: memory.id,
+        assistantSeq: sourceFloor.assistantSeq, sourceFloorIds, section };
+      if (pairEntityIds.length) {
+        const quotes = [...new Set(refs.map(ref => ref.quotedText).filter(quote => typeof quote === 'string' && quote.length <= 2000))];
+        rows.push({ ...base, record: recordFor(id => id === userEntityId ? null : name(id)), quotes, pairEntityIds });
+      }
+      if (hasDirectedEvidence) {
+        const scene = memory.locations?.filter(location => location.change !== 'mentioned'
+          && (location.evidenceRefs?.some(ref => ref.floorId === sourceFloorId && ref.evidenceMode !== 'privateCognition')
+            || !location.evidenceRefs?.length && sourceFloorId === memory.floorId && memorySourceFloorIds(memory).length === 1))
+          .map(location => location.entityId ?? location.name).filter(Boolean).sort().join(':');
+        rows.push({ ...base, record: recordFor(name), quotes: [...new Set(verifiedQuotes)], pairEntityIds: [], directedPairs,
+          scene, interactionText: interactionWords(section, item).filter(Boolean).join(' ') });
+      }
     }
   }
-  rows.sort((left, right) => right.assistantSeq - left.assistantSeq);
+  const ordinary = rows.filter(row => row.pairEntityIds.length).sort((left, right) => right.assistantSeq - left.assistantSeq);
+  const player = rankPlayerRelationRows(rows, playerPairs, previousState, floorMemory, pairsFor, name);
   const selected = [], usedFloors = new Set(), seen = new Set(); let characters = 0;
-  for (const row of rows) {
-    if (seen.has(row.source) || row.source.length > 160 || new Set([...usedFloors, ...row.sourceFloorIds]).size > 3) continue;
-    const size = JSON.stringify(row).length;
-    if (characters + size > 6000) continue;
-    seen.add(row.source); row.sourceFloorIds.forEach(id => usedFloors.add(id)); selected.push(row); characters += size;
+  const add = (row, playerOnly = false) => {
+    if (!row || seen.has(row.source) || row.source.length > 160 || new Set([...usedFloors, ...row.sourceFloorIds]).size > 3) return false;
+    const { scene, interactionText, ...evidence } = row;
+    const size = JSON.stringify(evidence).length;
+    if (characters + size + (playerOnly ? selected.length + 2 : 0) > 6000) return false;
+    seen.add(row.source); row.sourceFloorIds.forEach(id => usedFloors.add(id)); selected.push(evidence); characters += size;
+    return true;
+  };
+  for (const row of ordinary) add(row);
+  const chosen = [];
+  for (const row of player) {
+    if (chosen.some(previous => row.scene && previous.scene ? row.scene === previous.scene
+      : Math.abs(row.assistantSeq - previous.assistantSeq) <= 2)) continue;
+    if (add(row, true)) chosen.push(row);
+    if (chosen.length === 2) break;
   }
-  return selected.reverse();
+  return selected.sort((left, right) => right.assistantSeq - left.assistantSeq).reverse();
 }
 
 function currentUserInputFromMemory(memory) {
@@ -237,8 +327,8 @@ async function reconcileCseResult(result, operation, currentDependency, previous
         const manualById = new Map(manual.map(item => [item.id, item]));
         values[category] = subject[category].filter(item => manualById.has(item.id) || item.origin === 'manual' || !invalidToward(id, item))
           .map(item => manualById.get(item.id) ?? item);
-        const returnedIds = new Set(values[category].map(item => item.id));
-        values[category].push(...manual.filter(item => !returnedIds.has(item.id)));
+        // Unchanged categories already passed the domain's temporal rules.
+        // A later scene can supersede a prior manual state without erasing its history.
         for (const change of result.delta.fixedChanges?.find(value => value.subjectEntityId === id)?.items ?? []) {
           if (change.category === category && change.after && invalidToward(id, change.after) && change.before
             && !invalidToward(id, change.before) && !values[category].some(item => item.id === change.before.id)) values[category].push(change.before);
@@ -283,6 +373,7 @@ export function createCseRuntime({ store, hostAdapter, generateAnalysisTask, isE
   if (typeof generateAnalysisTask !== 'function') throw new TypeError('V3 CSE analysis route 无效');
   if (typeof filterWorldInfoSources !== 'function') throw new TypeError('V3 CSE 世界书过滤器无效');
   let epoch = 0, active = null, reachable = null, replayed = null, lastFailure = null, replayDiagnostic = null;
+  let verifiedReplay = null;
   let analysisInFlight = 0;
   let lastRequest = null;
   const requestSnapshot = () => {
@@ -340,6 +431,11 @@ export function createCseRuntime({ store, hostAdapter, generateAnalysisTask, isE
       const selected = message.is_user === false ? selectAssistantMessage(message)?.rawContent
         : selectedUserInput(current.chat, index)?.content;
       if (typeof selected === 'string') { copy.mes = selected; copy.swipes = [selected]; copy.swipe_id = 0; }
+      if (isConfirmedGenerationPlaceholder(current.chat, index) || isConfirmedGenerationPlaceholder(current.chat, index - 1)) {
+        const { name, gen_started, gen_finished, send_date } = message;
+        const { model, api, token_count, finish_reason } = message.extra;
+        Object.assign(copy, { name, gen_started, gen_finished, send_date, extra: { ...copy.extra, model, api, token_count, finish_reason } });
+      }
       return Object.freeze(copy);
     };
     const chat = new Array(current.chat?.length ?? 0);
@@ -349,10 +445,11 @@ export function createCseRuntime({ store, hostAdapter, generateAnalysisTask, isE
         const message = current.chat?.[index];
         if (!message || typeof message !== 'object') continue;
         chat[index] = captureMessage(index);
-        if (message.is_user === false && message.extra?.type !== 'narrator' && !(message.is_system === true && message.extra?.type)) {
+        if (message.is_user === false && message.extra?.type !== 'narrator' && !(message.is_system === true && message.extra?.type)
+          && !isConfirmedGenerationPlaceholder(current.chat, index)) {
           assistantCount += 1;
-          const previous = current.chat?.[index - 1];
-          if (previous?.is_user === true) chat[index - 1] = captureMessage(index - 1);
+          const previousIndex = precedingStoryMessageIndex(current.chat, index);
+          if (current.chat?.[previousIndex]?.is_user === true) chat[previousIndex] = captureMessage(previousIndex);
         }
       }
     } else {
@@ -442,15 +539,48 @@ export function createCseRuntime({ store, hostAdapter, generateAnalysisTask, isE
     return [...protectedIds];
   }
 
-  async function calculateReplay(value) {
+  function replayInputsKey(value, deltas) {
+    const baselineRevision = value.baselineRevision;
+    const revision = id => value.deltaRevisions?.[id];
+    if (value.status !== 'ready' || value.cseUnavailable || !Number.isSafeInteger(baselineRevision) || baselineRevision < 1
+      || deltas.some(delta => !Number.isSafeInteger(revision(delta.id)) || revision(delta.id) < 1)) return null;
+    // 正式存储的增量记录不可覆写。版本与已存内容指纹共同标识快照，另比对实际影响重放的来源标志。
+    return JSON.stringify([value.root.chatId, value.root.narrativeGeneration,
+      [value.baseline.id, baselineRevision, value.baseline.fingerprint],
+      value.floors.map(floor => [floor.id, floor.assistantSeq, floor.content?.canonicalFingerprint]),
+      deltas.map(delta => [delta.id, revision(delta.id), delta.floorId, delta.fingerprint,
+        delta.source?.calibrationVersion ?? null, delta.source?.manualSubjectEntityIds ?? null])]);
+  }
+
+  function getVerifiedCurrentState(value, deltas = filterReachableDeltas(value)) {
+    const stored = value.currentStates?.[0];
+    if (!verifiedReplay || !value.baseline || value.currentStates?.length !== 1
+      || stored?.id !== verifiedReplay.id || stored.recordStatus !== 'active' || stored.fingerprint !== verifiedReplay.fingerprint
+      || value.root.activeStateRefs?.[0] !== stored.id || value.checkpoint?.producedRefs?.currentStates?.[0] !== stored.id
+      || value.currentStateRevisions?.[stored.id] !== verifiedReplay.revision) return null;
+    return replayInputsKey(value, deltas) === verifiedReplay.inputs ? stored : null;
+  }
+
+  async function calculateReplay(value, reuseVerifiedState = false) {
     const expectedEpoch = epoch;
     if (!value?.baseline) {
-      replayed = null; replayDiagnostic = null; return true;
+      replayed = null; replayDiagnostic = null; verifiedReplay = null; return true;
+    }
+    if (reuseVerifiedState) {
+      const verified = getVerifiedCurrentState(value);
+      if (expectedEpoch !== epoch || reachable !== value) return false;
+      if (verified) { replayed = verified; replayDiagnostic = null; return true; }
     }
     const stored = value.currentStates?.at(-1) ?? null;
-    const rebuilt = await replayCurrentState({ chatId: value.root.chatId, narrativeGeneration: value.root.narrativeGeneration, baselineId: value.baseline.id, floors: value.floors, floorMemories: value.floorMemories, stateDeltas: value.stateDeltas, now: nowIso(now) });
+    const deltas = filterReachableDeltas(value);
+    const rebuilt = await replayCurrentState({ chatId: value.root.chatId, narrativeGeneration: value.root.narrativeGeneration, baselineId: value.baseline.id, floors: value.floors, stateDeltas: deltas, now: nowIso(now) });
+    const matches = stored?.fingerprint === rebuilt.fingerprint;
+    // 存储校验只能证明状态自身的指纹。只有经有效增量重放得到同一状态时，才可跨千事版本复用。
+    const revision = value.currentStateRevisions?.[stored?.id];
+    const inputs = matches && Number.isSafeInteger(revision) && revision > 0 ? replayInputsKey(value, deltas) : null;
     if (expectedEpoch !== epoch || reachable !== value) return false;
-    replayed = stored?.fingerprint === rebuilt.fingerprint ? stored : rebuilt;
+    replayed = matches ? stored : rebuilt;
+    verifiedReplay = inputs ? { id: stored.id, fingerprint: stored.fingerprint, revision, inputs } : null;
     replayDiagnostic = stored && stored.fingerprint !== rebuilt.fingerprint
       ? { code: 'V3_CSE_REPLAY_MISMATCH', message: '已存当前状态与可信增量重放不一致；界面已采用本地重放结果。', storedId: stored.id, replayFingerprint: rebuilt.fingerprint }
       : null;
@@ -464,7 +594,7 @@ export function createCseRuntime({ store, hostAdapter, generateAnalysisTask, isE
     && rootResult.data?.narrativeGeneration === value?.root?.narrativeGeneration
     && rootResult.data?.sourceSnapshotFingerprint === value?.root?.sourceSnapshotFingerprint;
 
-  async function load(providedReachable = null) {
+  async function load(providedReachable = null, { reuseVerifiedState = false } = {}) {
     const expectedEpoch = epoch;
     let value = providedReachable;
     if (!value && reachable && typeof store.readRoot === 'function') {
@@ -475,13 +605,13 @@ export function createCseRuntime({ store, hostAdapter, generateAnalysisTask, isE
     value ??= await store.readReachable({ mode: 'runtime' });
     if (expectedEpoch !== epoch) return getState();
     if (!['ready', 'needsReseal'].includes(value.status)) {
-      if (value.status === 'uninitialized') { reachable = null; replayed = null; return notify(); }
+      if (value.status === 'uninitialized') { reachable = null; replayed = null; verifiedReplay = null; return notify(); }
       throw errorWith('V3_CSE_LOAD_FAILED', '人物状态读取失败，请刷新状态后重试。');
     }
     if (reachable?.root?.chatId === value.root.chatId && reachable.rootRevision > value.rootRevision) return getState();
     reachable = value;
     identityProjection = reuseIdentityProjection(identityProjection, deriveUserIdentityProjection({ ...value, identityProjection }));
-    if (!await calculateReplay(value)) return getState();
+    if (!await calculateReplay(value, reuseVerifiedState)) return getState();
     return notify();
   }
 
@@ -902,7 +1032,7 @@ export function createCseRuntime({ store, hostAdapter, generateAnalysisTask, isE
         text: prequelText,
         queryContext: {
           latestUserText: prequelQueryLabels.join(' '),
-          recentAssistantText: `${analysisFloor.content.canonicalContent ?? ''}\n${effectiveMemorySummary(projectedMemory) ?? ''}`,
+          recentAssistantText: `${analysisFloor.content.canonicalContent ?? ''}\n${effectiveSummary(projectedMemory) ?? ''}`,
           previousUserText: '',
         },
         maxCharacters: firstForAnyTracked ? 6000 : 2400,
@@ -969,9 +1099,12 @@ export function createCseRuntime({ store, hostAdapter, generateAnalysisTask, isE
       const userAdaptiveReviewEligible = userHasFloorEvidence && userBindings.length === 1 && !(previousUserForReview?.adaptive?.length);
       const userAdaptiveHistory = userAdaptiveReviewEligible
         ? selectUserAdaptiveHistory({ floors: value.floors, floorMemories: value.floorMemories, targetIndex, userEntityId, identityProjection: operation.identityProjection }) : [];
-      const relationHistory = selectRelationHistory({ floors: value.floors, floorMemories: trackedMemories, targetIndex, floorMemory: projectedMemory,
-        entities: scopedEntities, trackedSubjectEntityIds: tracked.map(entity => entity.id) });
-      const envelope = createCseEnvelope({ relationHistory, floor: analysisFloor, floorMemory: projectedMemory, baseline: projectedBaseline, currentState: projectedPreviousCurrentState, trackedSubjects: tracked, entities: scopedEntities, identityDirectory: scopedDirectory, identityBriefTargets, requestSources, currentUserInput, coreUserEditedSubjectEntityIds: coreUserEditedSubjectEntityIds.map(id => resolveIdentityEntityId(id, operation.identityProjection)), identityMemberEntityIdsBySubject, relevantPriorContext, userCoreExtraction, userAdaptiveHistory, reviewUserAdaptive: userHasFloorEvidence });
+      const manualFacts=manualFactLookup(value);
+      const relationHistory = selectRelationHistory({ manualFacts, floors: value.floors, floorMemories: trackedMemories, targetIndex, floorMemory: projectedMemory,
+        entities: scopedEntities, trackedSubjectEntityIds: tracked.map(entity => entity.id), userEntityId, previousState: projectedPreviousCurrentState });
+      const envelope = createCseEnvelope({ relationHistory, manualFacts,
+        sourceSequences: new Map(value.floors.slice(0, targetIndex + 1).map(item => [item.id, item.assistantSeq])),
+        floor: analysisFloor, floorMemory: projectedMemory, baseline: projectedBaseline, currentState: projectedPreviousCurrentState, trackedSubjects: tracked, entities: scopedEntities, identityDirectory: scopedDirectory, identityBriefTargets, requestSources, currentUserInput, coreUserEditedSubjectEntityIds: coreUserEditedSubjectEntityIds.map(id => resolveIdentityEntityId(id, operation.identityProjection)), identityMemberEntityIdsBySubject, relevantPriorContext, userCoreExtraction, userAdaptiveHistory, reviewUserAdaptive: userHasFloorEvidence });
       const deltaId = await deterministicUuid(['v3-cse-delta', operation.runId, floor.id, memory.id]);
       const promptGuidanceSnapshot = typeof promptGuidance === 'function' ? promptGuidance() : promptGuidance;
       const processingPromptSnapshot = typeof processingPrompt === 'function' ? processingPrompt() : processingPrompt;
@@ -1023,7 +1156,12 @@ export function createCseRuntime({ store, hostAdapter, generateAnalysisTask, isE
     return notify();
   }
 
-  async function correctSubjectState({ subjectEntityId, expectedChatId, anchorFloorId = replayed?.headFloorId, original, ...edits } = {}) {
+  async function correctSubjectState({ expectedChatId, expectedRootRevision = null, anchorFloorId = replayed?.headFloorId, ...correction } = {}) {
+    const result = await correctSubjectStates([correction], { expectedChatId, expectedRootRevision, anchorFloorId, single: true });
+    return result.state;
+  }
+
+  async function correctSubjectStates(corrections, { expectedChatId, expectedRootRevision = null, anchorFloorId = replayed?.headFloorId, single = false } = {}) {
     if (!enabled()) throw errorWith('V3_CSE_DISABLED', '人物状态功能当前不可用。');
     if (active) throw errorWith('V3_CSE_BUSY', '人物状态正在处理，本次修改未保存，请保留草稿。');
     const targetIdentity = captureTargetIdentity();
@@ -1042,6 +1180,7 @@ export function createCseRuntime({ store, hostAdapter, generateAnalysisTask, isE
             || (sourceReachable?.root && (current.root.chatId !== sourceReachable.root.chatId || current.root.narrativeGeneration !== sourceReachable.root.narrativeGeneration))) {
             throw errorWith('V3_CSE_MANUAL_TARGET_INVALID', '当前人物状态目标不可用，本次修改未保存。');
           }
+          if (expectedRootRevision !== null && current.rootRevision !== expectedRootRevision) throw errorWith('V3_CSE_MANUAL_STALE', '人物状态已变化，请重新预览后确认。');
           const partition = migrationPartition(current);
           const deltas = filterReachableDeltas({ floors: current.floors, stateDeltas: current.stateDeltas });
           const anchor = deltas.find(item => item.floorId === anchorFloorId) ?? (!anchorFloorId ? deltas.at(-1) : null);
@@ -1053,30 +1192,44 @@ export function createCseRuntime({ store, hostAdapter, generateAnalysisTask, isE
           const prefixState = await replayCurrentState({ chatId: current.root.chatId, narrativeGeneration: current.root.narrativeGeneration,
             baselineId: current.baseline.id, floors: prefixFloors, stateDeltas: deltas, now: nowIso(now) });
           const projectedState = projectCseStateIdentityReferences(prefixState, projection);
-          const canonicalId = resolveIdentityEntityId(subjectEntityId, projection);
           const directory = buildEntityIdentityDirectory({ entities: current.entities, identityProjection: projection }).filter(entry => entry.entityType === 'person');
-          const subject = projectedState.subjects.find(item => item.subjectEntityId === canonicalId);
-          if (!subject || !directory.some(item => item.entityId === canonicalId)) throw errorWith('V3_CSE_MANUAL_TARGET_INVALID', '所编辑人物已不可用，本次修改未保存。');
-          const manualChanges = (anchor.fixedChanges ?? []).filter(item => anchor.source?.manualSubjectEntityIds?.includes(item.subjectEntityId)
-            && resolveIdentityEntityId(item.subjectEntityId, projection) === canonicalId).flatMap(item => item.items);
-          const merged = mergeManualCseEdits({ currentSubject: subject, original, edits, manualChanges });
-          const memberIds = prefixState.subjects.filter(item => resolveIdentityEntityId(item.subjectEntityId, projection) === canonicalId).map(item => item.subjectEntityId);
-          const deltaId = await deterministicUuid(['v3-cse-manual-delta', anchor.id, canonicalId, newUuid()]);
-          const correction = await createManualCseCorrection({ anchorDelta: anchor, currentState: projectedState, subjectEntityId: canonicalId,
-            subjectMemberEntityIds: memberIds, edits: merged, allowedTowardEntityIds: directory.map(item => item.entityId), deltaId, now: nowIso(now) });
-          if (correction.status === 'unchanged') {
+          const allowedTowardEntityIds = directory.map(item => item.entityId);
+          const deltaId = await deterministicUuid(['v3-cse-manual-delta', anchor.id, newUuid()]);
+          let replacement = anchor;
+          const applied = [], failed = [];
+          for (const { id, subjectEntityId, original, ...edits } of corrections) {
+            try {
+              const canonicalId = resolveIdentityEntityId(subjectEntityId, projection);
+              const subject = projectedState.subjects.find(item => item.subjectEntityId === canonicalId);
+              if (!subject || !allowedTowardEntityIds.includes(canonicalId)) throw errorWith('V3_CSE_MANUAL_TARGET_INVALID', '所编辑人物已不可用，本次修改未保存。');
+              const manualChanges = (anchor.fixedChanges ?? []).filter(item => anchor.source?.manualSubjectEntityIds?.includes(item.subjectEntityId)
+                && resolveIdentityEntityId(item.subjectEntityId, projection) === canonicalId).flatMap(item => item.items);
+              const merged = mergeManualCseEdits({ currentSubject: subject, original, edits, manualChanges });
+              const memberIds = prefixState.subjects.filter(item => resolveIdentityEntityId(item.subjectEntityId, projection) === canonicalId).map(item => item.subjectEntityId);
+              // All corrections supersede the same persisted anchor and share the final delta ID.
+              const correction = await createManualCseCorrection({ anchorDelta: { ...replacement, id: anchor.id }, currentState: projectedState, subjectEntityId: canonicalId,
+                subjectMemberEntityIds: memberIds, edits: merged, allowedTowardEntityIds, deltaId, now: nowIso(now) });
+              if (correction.status !== 'unchanged') replacement = correction.delta;
+              applied.push({ id });
+            } catch (error) {
+              if (single) throw error;
+              failed.push({ id, code:error?.code, message: sanitizeSensitiveText(error?.message ?? '人物状态纠正失败') });
+            }
+          }
+          if (replacement === anchor) {
             publishFailureHint(current, floor.id, null);
             lastFailure = null;
             if (reachable?.root?.chatId === current.root.chatId) { reachable = current; await calculateReplay(current); }
-            return notify();
+            return { state: notify(), applied, failed };
           }
           Object.assign(operation, { floorId: floor.id, floorMemoryId: memory.id,
-            runId: await deterministicUuid(['v3-cse-manual-run', current.root.headCheckpointId, correction.delta.id]) });
+            runId: await deterministicUuid(['v3-cse-manual-run', current.root.headCheckpointId, replacement.id]) });
           try {
-            return await commitDeltaGraph({ operation, current, floor, memory, delta: correction.delta,
-              deltas: deltas.map(item => item.floorId === floor.id ? correction.delta : item), entities: current.entities,
+            const state = await commitDeltaGraph({ operation, current, floor, memory, delta: replacement,
+              deltas: deltas.map(item => item.floorId === floor.id ? replacement : item), entities: current.entities,
               diagnostics: { kind: 'cseManualCorrection', promptVersion: CSE_PROMPT_VERSION, compilerVersion: CSE_COMPILER_VERSION,
-                manualSubjectEntityIds: correction.delta.source.manualSubjectEntityIds } });
+                manualSubjectEntityIds: replacement.source.manualSubjectEntityIds } });
+            return { state, applied, failed };
           } catch (error) {
             if (error?.code !== 'V3_CSE_CAS_CONFLICT' || attempt === 1 || operation.controller.signal.aborted) throw error;
           }
@@ -1103,7 +1256,7 @@ export function createCseRuntime({ store, hostAdapter, generateAnalysisTask, isE
     notify();
     return true;
   }
-  function clearView() { lastRequest = null; reachable = null; replayed = null; historyProjectionCache = null; floorStatusCache = null; lastFailure = null; replayDiagnostic = null; notify(); }
-  function invalidate() { lastRequest = null; epoch += 1; active?.controller.abort(); active = null; reachable = null; replayed = null; historyProjectionCache = null; floorStatusCache = null; lastFailure = null; replayDiagnostic = null; notify(); }
-  return Object.freeze({ load, analyzeFloor, correctSubjectState, cancelActive, clearView, invalidate, setIdentityProjection, getState, getActivityState, getStudioRewriteWaits, getDiagnosticState, getCurrentSubjectStates, subscribe(listener) { subscribers.add(listener); return () => subscribers.delete(listener); } });
+  function clearView() { lastRequest = null; reachable = null; replayed = null; verifiedReplay = null; historyProjectionCache = null; floorStatusCache = null; lastFailure = null; replayDiagnostic = null; notify(); }
+  function invalidate() { lastRequest = null; epoch += 1; active?.controller.abort(); active = null; reachable = null; replayed = null; verifiedReplay = null; historyProjectionCache = null; floorStatusCache = null; lastFailure = null; replayDiagnostic = null; notify(); }
+  return Object.freeze({ load, getVerifiedCurrentState, analyzeFloor, correctSubjectState, correctSubjectStates, cancelActive, clearView, invalidate, setIdentityProjection, getState, getActivityState, getStudioRewriteWaits, getDiagnosticState, getCurrentSubjectStates, getManualStateAnchor: () => replayed?.headFloorId ?? null, subscribe(listener) { subscribers.add(listener); return () => subscribers.delete(listener); } });
 }

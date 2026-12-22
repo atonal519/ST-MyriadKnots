@@ -1,54 +1,97 @@
-import test from 'node:test';import assert from 'node:assert/strict';import * as world from '../src/ui/qianchuang-worldbook.js';
-const p=(id,name,aliases=[],parent=null,root=null)=>({entityId:id,displayName:name,aliases,parentEntityId:parent,mapRootEntityId:root,childEntityIds:[],features:[],relations:[]});
-const snapshot={status:'ready',chatId:'chat',places:[p('a','石桥园',['Unit K'],null,'a'),p('entry','Unit K 玄关',['玄关'],'a','a'),p('living','Penthouse Unit K 客厅',['客厅']),p('studio','二楼综合录音室',['综合录音室'],'a','a'),p('own','走廊尽头林川房间',['林川房间'],'a','a')],mapRootIds:['a'],unassignedPlaceIds:['living']};
-const candidate=(value,extra={})=>({kind:'worldbook',id:'book:1',fingerprint:'hash',hostEnabled:true,availability:'enabled',primaryKeys:[],content:JSON.stringify(value),...extra});
-const project=(value=snapshot,candidates=[],macros={})=>{assert.equal(typeof world.projectQianchuangWorldInfo,'function');return world.projectQianchuangWorldInfo(value,{candidates,macros});};
-const descriptions=(value,id)=>value.places.find(p=>p.entityId===id).worldInfoDescriptions??[];
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { indexQianchuangWorldInfo } from '../src/place-worldbook-material.js';
+import { selectPlaceWorldbookSources } from '../src/v3/place-foundation.js';
 
-test('空key多层JSON按具名节点补五处本节点物理字段，父子与人物材料不串',()=>{
- const entry=candidate({'不动产概要':{'物业名称':'Stone Bridge (石桥) Penthouse Unit K','类型':'两层住宅','开发商':'PRIVATE_COMPANY'},'下层生活区':{'1. 玄关 (Entrance)':{'特征':['感应灯','全镜面鞋柜'],'常客':['PRIVATE_PERSON']},'2. 客厅 (Living Room)':{'布局':'下沉式空间','家具':['沙发','长桌'],'特殊':'PRIVATE_PLOT'},'3. 林川的房间':{'布局':'安静角落','使用者':'PRIVATE_PERSON'}},'上层工作区':{'1. 综合录音室 (Studio)':{'设备':['专业调音台','隔音棚'],'使用者':['PRIVATE_PERSON']}}});
- const before=structuredClone(snapshot),value=project(snapshot,[entry]);assert.deepEqual(snapshot,before);assert.equal(value.places.length,5);
- for(const id of ['a','entry','living','studio','own'])assert.ok(descriptions(value,id).length,id);
- assert.deepEqual(descriptions(value,'a').map(v=>v.text),['两层住宅']);assert.deepEqual(descriptions(value,'studio').map(v=>v.text),['专业调音台','隔音棚']);assert.equal(JSON.stringify(value).includes('PRIVATE_'),false);
-});
-test('同名不同父仅按明确物理scope消歧，未知归属不猜与邻楼不串',()=>{
- const value={...snapshot,places:[p('a','石桥园',[],null,'a'),p('b','松园',[],null,'b'),p('ra','东侧书房',['书房'],'a','a'),p('rb','西侧书房',['书房'],'b','b')],mapRootIds:['a','b']};
- const result=project(value,[candidate({'石桥园':{'书房':{'描述':'甲书桌'}},'松园':{'书房':{'描述':'乙书桌'}}})]);assert.equal(descriptions(result,'ra')[0].text,'甲书桌');assert.equal(descriptions(result,'rb')[0].text,'乙书桌');
- const unknown=project(value,[candidate({'不明甲楼':{'书房':{'描述':'不应挂入'}},'不明乙楼':{'书房':{'描述':'不应挂入'}}})]);assert.equal(unknown.places.flatMap(p=>p.worldInfoDescriptions??[]).length,0);
- const sole={...value,places:value.places.filter(p=>p.entityId!=='rb')};assert.equal(project(sole,[candidate({'不明甲楼':{'书房':{'描述':'甲'}},'不明乙楼':{'书房':{'描述':'乙'}}})]).places.flatMap(p=>p.worldInfoDescriptions??[]).length,0,'多个来源父scope未知时不混贴唯一短名');
-});
-test('物业标识有完整边界，专属房间只允许完整同owner同根唯一命名变体',()=>{
- assert.equal(descriptions(project(snapshot,[candidate({'物业名称':'Other Penthouse Unit KK','类型':'不能按Unit K子串挂入'})]),'a').length,0);
- for(const [name,target] of [['林的房间','走廊尽头林川房间'],['林川的客房','走廊尽头林川房间'],['林川和林河的房间','走廊尽头林川房间'],['林川的房间','随意前缀林川房间']]){
-  const value={...snapshot,places:snapshot.places.map(p=>p.entityId==='own'?{...p,displayName:target,aliases:[]}:p)};
-  assert.equal(descriptions(project(value,[candidate({'石桥园':{[name]:{'布局':'不可猜配'}}})]),'own').length,0,name);
- }
- const missing={...snapshot,places:snapshot.places.map(p=>p.entityId==='own'?{...p,parentEntityId:null,mapRootEntityId:null}:p)};assert.equal(descriptions(project(missing,[candidate({'石桥园':{'林川的房间':{'布局':'缺父不能猜'}}})]),'own').length,0);
- const duplicate={...snapshot,places:[...snapshot.places,p('other','走廊最深处林川房间',[],'a','a')]};assert.equal(descriptions(project(duplicate,[candidate({'石桥园':{'林川的房间':{'布局':'重复不能猜'}}})]),'own').length,0);
-});
-test('宏在JSON解析后静态替换，禁用/坏JSON/人物脚本不贴，原文不改且精确文本去重',()=>{
- const user='林“川”',value={...snapshot,places:[p('a','石桥园',[],null,'a'),p('r',`${user}的房间`,[],'a','a')]};
- const entry=candidate({'石桥园':{'{{user}}的房间':{'描述':'{{char}}的书桌','设备':['书桌','书桌'],'使用者':user}}});const result=project(value,[entry],{user,char:'合成角色'});
- assert.deepEqual(descriptions(result,'r').map(x=>x.text),['合成角色的书桌','书桌']);assert.ok(result.places.find(p=>p.entityId==='r').parentEntityId==='a');
- for(const entry of [candidate({'石桥园':{'描述':'disabled'}},{hostEnabled:false}),candidate({'石桥园':{'描述':'disabled'}},{availability:'disabled'}),candidate({}, {content:'<% throw new Error("never execute") %>'}),candidate({'名称':'石桥园','性格':'PERSON','外观':'不能当地点'}),candidate({'石桥园':{'描述':'<% if (condition) { %>conditional<% } %>'}})])assert.equal(descriptions(project(snapshot,[entry]),'a').length,0);
+const candidate = (value, extra = {}) => ({ kind: 'worldbook', id: 'book:1', fingerprint: 'hash', constant: true,
+  hostEnabled: true, availability: 'enabled', primaryKeys: [], content: JSON.stringify(value), ...extra });
+
+test('千窗按同名节点的各自路径索引物理材料，保留括号别名、来源及楼层，不索引人物和剧情', () => {
+  const book = candidate({
+    甲苑: { 下层: { '1. 书房 (Study)': { 家具: ['书桌'], 使用者: ['人物甲'], 剧情: { 布局: '不可见' } } } },
+    乙苑: { 书房: { 设备: ['落地灯'] } },
+  });
+  const records = indexQianchuangWorldInfo({ candidates: [book] });
+  const rooms = records.filter(row => row.names.includes('书房'));
+  assert.deepEqual(rooms.map(row => [row.path, row.texts]), [
+    [['甲苑', '下层', '1. 书房 (Study)'], ['书桌']], [['乙苑', '书房'], ['落地灯']],
+  ]);
+  assert.ok(rooms[0].names.includes('Study'));
+  assert.deepEqual(records[rooms[0].parent].names, ['下层']);
+  assert.ok(rooms.every(row => row.sourceKey === book.id && row.fingerprint === book.fingerprint));
+  assert.doesNotMatch(JSON.stringify(records), /人物甲|不可见/);
+  assert.deepEqual(selectPlaceWorldbookSources({ candidates: [book] }).map(row => row.content), [book.content]);
 });
 
-test('独立entry精确primaryKey可给无名JSON根描述，scope可穿过中间容器而显式歧义不丢失',()=>{
- assert.equal(descriptions(project(snapshot,[candidate({'描述':'独立条目原文'},{primaryKeys:['石桥园']})]),'a')[0]?.text,'独立条目原文');
- const places=[p('a','甲苑',['Unit K'],null,'a'),p('b','乙苑',['Unit K'],null,'b'),p('ra','甲书房',['书房'],'a','a'),p('rb','乙书房',['书房'],'b','b')],value={...snapshot,places,mapRootIds:['a','b']};
- const scoped=project(value,[candidate({'甲苑':{'下层':{'书房':{'描述':'甲桌'}}},'乙苑':{'下层':{'书房':{'描述':'乙桌'}}}})]);
- assert.equal(descriptions(scoped,'ra')[0]?.text,'甲桌');assert.equal(descriptions(scoped,'rb')[0]?.text,'乙桌');
- const sole={...value,places:places.filter(p=>p.entityId!=='rb')};const ambiguous=project(sole,[candidate({'概要':{'物业名称':'Other House Unit K'},'下层':{'书房':{'描述':'不能越过物业歧义'}}})]);
- assert.equal(ambiguous.places.flatMap(p=>p.worldInfoDescriptions??[]).length,0);
+test('世界书地点筛选使用静态宏的索引结果，原始材料不改，排除禁用、脚本、坏 JSON 和人物档案', () => {
+  const book = candidate({ '{{user}}的房间': { 描述: '{{char}}的书桌' } });
+  const candidates = [book, candidate({ 大厅: { 描述: '甲' } }, { hostEnabled: false }),
+    candidate({ 大厅: { 描述: '乙' } }, { availability: 'disabled' }), candidate({}, { content: '{' }),
+    candidate({ 大厅: { 描述: '<% throw Error() %>' } }), candidate({ 人物: { 性格: '安静', 外观: '长发' } })];
+  const macros = { user: '林“川”', char: '林岚' }, before = structuredClone(candidates);
+  const indexed = indexQianchuangWorldInfo({ candidates, macros }).filter(row => row.texts.length);
+  assert.deepEqual(indexed.map(row => [row.names, row.texts]), [[['林“川”的房间'], ['林岚的书桌']]]);
+  const selected = selectPlaceWorldbookSources({ candidates, macros });
+  assert.deepEqual(selected.map(row => row.content), [book.content]);
+  assert.deepEqual(selected[0].identityAliases, macros);
+  assert.deepEqual(candidates, before);
 });
 
-test('secondaryKeys只是额外触发条件，不作地点身份或覆盖人物primaryKey',()=>{
- const value=project(snapshot,[candidate({'描述':'不应贴到地点的人物故事'},{primaryKeys:['林川'],secondaryKeys:['石桥园']})]);
- assert.equal(descriptions(value,'a').length,0);
+test('普通摘要优先用当前地点标签和树中上级的逐字材料，不发送无关长人物或脚本条目', async () => {
+  const { selectScenePlaceWorldbookSources } = await import('../src/v3/place-organization-sources.js');
+  const palaceText = '塔尔诺城皇宫位于王都北侧。皇宫内院的旁门值房设有交接柜。';
+  const palace = candidate({}, { id: 'palace', locator: 'palace', comment: '宫苑地图', content: palaceText + '\n\n' + '无关偏殿的宴会细节。'.repeat(150) });
+  const person = candidate({}, { id: 'npc', locator: 'npc', comment: '人物档案', primaryKeys: ['凯'], content: '凯旋归来的个人经历。'.repeat(200) });
+  const script = candidate({}, { id: 'script', locator: 'script', content: '<% ' + '凯旋'.repeat(1000) + ' %>' });
+  const candidates = [person, script, palace], sources = selectPlaceWorldbookSources({ candidates, organize: true });
+  const rows = selectScenePlaceWorldbookSources({ candidates, sources, texts: ['内院旁门值房，人物凯在交接柜旁。'], locationReferences: ['塔尔诺城·皇宫·内院旁门值房'], places: [{ entityId: 'palace', displayName: '塔尔诺城皇宫' }] });
+  assert.ok(rows.some(row => row.content.includes(palaceText)));
+  assert.ok(rows.every(row => row.locator === 'palace' && row.fingerprint === palace.fingerprint && palace.content.includes(row.content)));
+  assert.ok(rows.every(row => row.content.length <= 700));
+  assert.equal(selectPlaceWorldbookSources({ candidates, organize: true }).length, 3, '主动整理的全文读取保持原语义');
 });
 
-test('明确另一个已知根被拒时，其子节点不退回外层旧根',()=>{
- const value={...snapshot,places:[p('a','甲苑',[],null,'a'),p('b','乙苑',[],null,'b'),p('ra','甲书房',['书房'],'a','a'),p('rb','乙书房',['书房'],'b','b')],mapRootIds:['a','b']};
- const result=project(value,[candidate({'甲苑':{'乙苑':{'书房':{'描述':'不能落回甲书房'}}}})]);
- assert.equal(result.places.flatMap(p=>p.worldInfoDescriptions??[]).length,0);
+test('未知地点的结构化名字及同名地址分支可以首次发现，并携带原文中的设施', async () => {
+  const { selectScenePlaceWorldbookSources } = await import('../src/v3/place-organization-sources.js');
+  const book = candidate({ 甲馆: { 描述: '东区的馆', 书房: { 家具: ['栗木桌'] } }, 乙馆: { 描述: '西区的馆', 书房: { 家具: ['银台灯'] } }, 无关: { 描述: '路人'.repeat(1000) } }, { comment: '地点地图' });
+  const rows = selectScenePlaceWorldbookSources({ candidates: [book], sources: selectPlaceWorldbookSources({ candidates: [book], organize: true }), texts: ['来到书房'], locationReferences: ['书房'] });
+  const sent = rows.map(row => row.content).join('\n');
+  assert.match(sent, /甲馆/); assert.match(sent, /乙馆/); assert.match(sent, /栗木桌/); assert.match(sent, /银台灯/);
+  assert.ok(rows.every(row => book.content.includes(row.content)));
+});
+
+test('普通摘要从混合条目保留真实地点原文并排除脚本中段及仅匹配泛化标签的远处宫殿', async () => {
+  const { selectScenePlaceWorldbookSources } = await import('../src/v3/place-organization-sources.js');
+  const location = '塔尔诺城皇宫内院旁门值房位于西翼门庭。';
+  const mixed = candidate({}, { id: 'mixed', locator: 'mixed', comment: '地图', content: '<%' + '脚本内容'.repeat(60) + '塔尔诺城皇宫内院旁门值房执行动态事件。' + '脚本内容'.repeat(60) + '%>\n\n' + location });
+  const remote = candidate({}, { id: 'remote', locator: 'remote', comment: '远方宫殿', content: '另一王国的皇宫设有百座喷泉。' });
+  const candidates = [mixed, remote], sources = selectPlaceWorldbookSources({ candidates, organize: true });
+  const rows = selectScenePlaceWorldbookSources({ candidates, sources, texts: ['你走进值房。'], locationReferences: ['塔尔诺城·皇宫·内院旁门值房'] });
+  assert.ok(rows.some(row => row.content.includes(location)));
+  assert.ok(rows.every(row => row.locator === 'mixed' && !row.content.includes('脚本内容') && !row.content.includes('动态事件')));
+});
+
+test('摘要模型只收到必要世界书键与共享宏，本地来源字段仍支持逐字验证和保存', async () => {
+  const { createExtractorEnvelope } = await import('../src/v3/extractor.js');
+  const { expandPlacePaths } = await import('../src/v3/place-foundation.js');
+  const id = n => `${n.toString(16).padStart(8, '0')}-0000-4000-8000-000000000000`;
+  const content = '宿舍位于甲馆内，设有书房。';
+  const worldbook = [{ sourceKey: 'worldbook-1', kind: 'worldbook', sourceName: '地点书', locator: 'book:1', fingerprint: 'sha256:test', content,
+    identityAliases: { user: '林岚', char: '顾清和' } }];
+  const floor = { id: id(3), chatId: id(1), narrativeGeneration: id(2), assistantSeq: 1, content: { canonicalContent: '进入宿舍。' } };
+  const envelope = await createExtractorEnvelope({ batchId: id(4), chatId: floor.chatId, narrativeGeneration: floor.narrativeGeneration, floor, placeWorldbookSources: worldbook });
+  assert.deepEqual(envelope.request.payload.placeWorldbookSources, [{ sourceKey: 'worldbook-1', sourceName: '地点书', content }]);
+  assert.deepEqual(envelope.request.payload.placeWorldbookIdentityAliases, worldbook[0].identityAliases);
+  assert.deepEqual(envelope.scope.placeWorldbookSources, worldbook);
+  const patch = await expandPlacePaths({ envelope, now: '2026-11-08T00:00:00.000Z', packet: { placePaths: [{ path: [{ name: '甲馆' }, { name: '宿舍' }], source: 'worldbook', sourceKey: 'worldbook-1', exactQuote: content }] } });
+  assert.ok(patch.foundationPatch.facts.some(fact => fact.kind === 'containment' && fact.source.locator === worldbook[0].locator && fact.source.fingerprint === worldbook[0].fingerprint));
+});
+
+test('新地点的自然语言主键在到达场景且原世界书正文也命中时保留可引用材料', async () => {
+  const { selectScenePlaceWorldbookSources } = await import('../src/v3/place-organization-sources.js');
+  for (const [name, content] of [['红桦居', '青原村的红桦居在谷仓旁。'], ['琥珀堂', '北塔的琥珀堂靠近古钟。']]) {
+    const book = candidate({}, { content, primaryKeys: [name], constant: false });
+    const rows = selectScenePlaceWorldbookSources({ candidates: [book], sources: selectPlaceWorldbookSources({ candidates: [book], organize: true }), texts: [`我走进了${name}。`] });
+    assert.equal(rows[0]?.content, content);
+  }
 });

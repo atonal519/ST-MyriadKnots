@@ -202,3 +202,19 @@ test('late reads from an invalidated epoch neither block new reads nor refill th
   release(); await old;
   assert.equal((await f.store.read('one')).batches.length, 0);
 });
+
+test('分支部分写入后复用相同时间批，拒绝实际冲突', async () => {
+  const f = fixture(2), put = f.client.put;
+  for (const id of ['batch-0', 'batch-1']) f.records.get(f.key('one', id)).data.cutoffFloorId = 'floor';
+  let fail = true;
+  f.client.put = async (collection, id, ...rest) => {
+    if (f.records.has(collection + '/' + id)) throw Object.assign(new Error('conflict'), { status: 409 });
+    if (id === 'batch-1' && fail) { fail = false; throw Object.assign(new Error('interrupted'), { status: 503 }); }
+    return put(collection, id, ...rest);
+  };
+  const copy = () => f.store.copyPrefix('one', 'new', [{ id: 'floor' }]);
+  await assert.rejects(copy(), { status: 503 });
+  const batch = f.records.get(f.key('new', 'batch-0')).data;
+  batch.label = 'changed'; await assert.rejects(copy(), { status: 409 });
+  batch.label = 'one'; assert.deepEqual(await copy(), ['batch-0', 'batch-1']);
+});

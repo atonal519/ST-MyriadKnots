@@ -12,7 +12,6 @@ import { CSE_QUANTIFICATION_GUIDANCE } from '../src/v3/cse-quantification.js';
 import { compileCseResponse } from '../src/v3/cse-engine.js';
 import { MESSAGE_FLOOR_ANCHOR_KEY } from '../src/v3/message-floor-anchor.js';
 import { MIGRATION_ALIAS_KEY } from '../src/v3/migration-prefix.js';
-import { placeWorkspaceDependency } from '../src/v3/place-foundation.js';
 
 const MARKER_CHAT = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
 const OTHER_CHAT = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
@@ -165,8 +164,8 @@ test('量化说明兼容普通与剧情线的实际旧事栏，旧说明及范�
       const h = createHarness({ chat, memoryState: { floors: [], memoryEntities: [] }, projectReceipt: async () => receipt });
       const node = messageElement(0, { user: true }); h.chatRoot.append(node); h.renderer.start(); await h.flushMicrotasks();
       const card = resolveInlineAnchor(node).querySelector('[data-qqj-inline-host="true"]').__qqjInlineCard;
-      assert.ok(card.recallUi.eventEntries.length > 0);
-      const visible = card.recallUi.eventEntries.flatMap((_, index) => openEvent(card.recallUi, index).querySelectorAll('.event-copy').map(node => node.textContent)).join('\n');
+      assert.ok(openRecallUi(card).eventEntries.length > 0);
+      const visible = openRecallUi(card).eventEntries.flatMap((_, index) => openEvent(openRecallUi(card), index).querySelectorAll('.event-copy').map(node => node.textContent)).join('\n');
       assert.ok(visible.includes('甲把旧钥匙交还乙')); assert.ok(visible.includes(literal));
       assert.equal(JSON.stringify(receipt), original);
       for (const unknown of ['本轮资料范围：其他来源。', `${guidance}额外未知内容`]) {
@@ -273,8 +272,8 @@ test('原消息地点参照保留在投影数据，但事页只展示旧事', as
   const message = messageElement(0, { user: true }); h.chatRoot.append(message); h.renderer.start(); await h.flushMicrotasks();
   const view = resolveInlineAnchor(message).querySelector('[data-qqj-inline-host="true"]')?.__qqjInlineCard;
   assert.deepEqual(view.projection.locationReferenceItems, ['原消息第 4 楼：东区公寓·卧室']);
-  assert.equal(view.recallUi.events.querySelector('.time-reference'), null, '地点与时间不单独展示在正文召回卡');
-  assert.doesNotMatch(descendantText(view.recallUi.events), /本轮原消息地点参照|东区公寓·卧室|本轮时间参考/u);
+  assert.equal(openRecallUi(view).events.querySelector('.time-reference'), null, '地点与时间不单独展示在正文召回卡');
+  assert.doesNotMatch(descendantText(openRecallUi(view).events), /本轮原消息地点参照|东区公寓·卧室|本轮时间参考/u);
 });
 
 test('CSE变化前后保留对象名，同文不同对象可区分且无对象侧不补名', async () => {
@@ -290,7 +289,7 @@ test('CSE变化前后保留对象名，同文不同对象可区分且无对象�
   const h = createHarness({ chat, memoryState: { floors: [{ floorId: 'floor-object', assistantSeq: 1, messageIndex: 0 }], memoryEntities: [] }, projectReceipt: async () => receipt });
   h.chatRoot.append(messageElement(0, { user: true })); h.renderer.start(); await h.flushMicrotasks();
   const view = h.chatRoot.querySelector('[data-qqj-inline-host="true"]')?.__qqjInlineCard;
-  const ui = view.recallUi; openPerson(ui);
+  const ui = openRecallUi(view); openPerson(ui);
   const copies = openPerson(ui).querySelectorAll('.change-copy').map(node => node.textContent);
   assert.deepEqual(copies, [
     '→ 林岚 <script>alert(1)</script>：<b>仍保持同一约定</b>',
@@ -311,8 +310,8 @@ test('正文召回卡不展示完整回执原文，历史协议仍可由正式re
   const view = h.chatRoot.querySelector('[data-qqj-inline-host="true"]')?.__qqjInlineCard;
   const projection = view.projection;
   assert.equal(projection.rawReceiptAvailable, true, '历史reader仍识别旧协议回执');
-  assert.equal(view.recallUi.events.querySelector('.legacy-receipt'), null, '正文召回卡不提供整段注入回执入口');
-  assert.doesNotMatch(view.recallUi.events.textContent, /未知旧格式正文|查看回执原文/);
+  assert.equal(openRecallUi(view).events.querySelector('.legacy-receipt'), null, '正文召回卡不提供整段注入回执入口');
+  assert.doesNotMatch(openRecallUi(view).events.textContent, /未知旧格式正文|查看回执原文/);
 
   const signed = await actualCseReceipt();
   const oldSigned = structuredClone(signed.receipt);
@@ -341,7 +340,7 @@ test('正文召回卡不展示完整回执原文，历史协议仍可由正式re
     await signedHarness.flushMicrotasks();
   }
   assert.ok(signedView.projection, '正式reader仍恢复旧schema17签名回执');
-  assert.equal(signedView.recallUi.events.querySelector('.legacy-receipt'), null, '正文卡不显示旧签名整段回执');
+  assert.equal(openRecallUi(signedView).events.querySelector('.legacy-receipt'), null, '正文卡不显示旧签名整段回执');
 
   const recognized = projectInlineRecallReceipt({ schemaVersion: 4, status: 'ready', injectionText: recallInjection('AI #1：一条可识别旧事'),
     legacyReadOnly: true, selectedFloors: [{ floorId: HISTORY_FLOOR, assistantSeq: 1 }], selectedStates: [] });
@@ -378,8 +377,8 @@ test('独立时间签名文本兼容纯时间及覆盖说明后的两种历史�
   const h = createHarness({ chat, memoryState: { floors: [], memoryEntities: [] }, projectReceipt: async () => only });
   const node = messageElement(0, { user: true }); h.chatRoot.append(node); h.renderer.start(); await h.flushMicrotasks();
   const view = resolveInlineAnchor(node).querySelector('[data-qqj-inline-host="true"]').__qqjInlineCard;
-  assert.equal(view.recallUi.events.querySelector('.qianshi-progress'), null, '正文召回卡不显示独立千事进度抽屉');
-  assert.equal(view.recallUi.events.querySelector('.time-reference'), null, '正文召回卡不显示独立时间参考抽屉');
+  assert.equal(openRecallUi(view).events.querySelector('.qianshi-progress'), null, '正文召回卡不显示独立千事进度抽屉');
+  assert.equal(openRecallUi(view).events.querySelector('.time-reference'), null, '正文召回卡不显示独立时间参考抽屉');
   assert.deepEqual(view.projection.timeReferenceItems, [reminder], '时间数据仍由正式投影保留');
   assert.equal(view.projection.qianshiProgressText, '', '没有千事字段时投影仍为空');
   timeProjection.reminders[0].text = '后来后台的新推测';
@@ -492,7 +491,7 @@ async function actualCseReceipt() {
   return { chat, userMessage, receipt: userMessage.extra[RECALL_RECEIPT_KEY], floorIds };
 }
 
-function createHarness({ chat, memoryState, recallState = { recallStatus: 'idle', activeRecall: null, lastRecall: null }, projectReceipt, chatId = 'chat-a' } = {}) {
+function createHarness({ chat, memoryState, recallState = { recallStatus: 'idle', activeRecall: null, lastRecall: null }, projectReceipt, chatSurface, chatId = 'chat-a' } = {}) {
   const documentRef = new FakeDocument(), chatRoot = new FakeNode('main'); chatRoot.id = 'chat'; chatRoot.setAttribute('id', 'chat'); documentRef.body.append(chatRoot);
   const handlers = new Map(), memorySubscribers = new Set(), recallSubscribers = new Set(), extractionCalls = [];
   let memoryStateReads = 0;
@@ -524,7 +523,7 @@ function createHarness({ chat, memoryState, recallState = { recallStatus: 'idle'
   const recallRuntime = { getState: () => recallState, subscribe(handler) { recallSubscribers.add(handler); return () => recallSubscribers.delete(handler); } };
   let snapshotCalls = 0;
   const hostAdapter = { snapshot: () => { snapshotCalls += 1; return snapshot; } };
-  const renderer = createInlineRenderer({ memoryRuntime, recallRuntime, hostAdapter, documentRef, windowRef, projectReceipt, logger: { warn() {} } });
+  const renderer = createInlineRenderer({ memoryRuntime, recallRuntime, hostAdapter, chatSurface, documentRef, windowRef, projectReceipt, logger: { warn() {} } });
   const emit = (name, ...args) => { for (const handler of handlers.get(name) ?? []) handler(...args); };
   const flushMicrotasks = async () => { await Promise.resolve(); await Promise.resolve(); await new Promise(resolve => setImmediate(resolve)); };
   const runNextTimer = () => { const next = [...timers].sort((a, b) => a[0] - b[0])[0]; if (!next) return false; timers.delete(next[0]); next[1].handler(); return true; };
@@ -559,6 +558,24 @@ test('召回卡片与记忆卡片可独立隐藏和恢复，隐藏不改变记�
   assert.equal(userElement.querySelector('.mes_text').textContent, '正文节点');
   h.renderer.setVisibility({ recall: true, memory: true }); await h.flushMicrotasks();
   assert.ok(card(userElement)); assert.ok(card(assistantElement)); assert.equal(h.renderer.getDebugState().cards, 2);
+  h.renderer.destroy();
+});
+
+test('回声默认不查询来源，可独立于两类楼层卡片启停', async () => {
+  const h = createHarness({ chat: [{is_user:true,mes:'继续'}, {is_user:false,mes:'正文'}], memoryState:readyState() });
+  let reads = 0;
+  h.memoryRuntime.getStorySourceSnapshot = () => { reads++; return null; };
+  h.chatRoot.append(messageElement(0,{user:true}),messageElement(1));
+  h.renderer.start(); await h.flushMicrotasks();
+  assert.equal(reads,0);
+  assert.equal(h.renderer.getDebugState().cards,2);
+  h.renderer.setVisibility({recall:false,memory:false,echo:true}); await h.flushMicrotasks();
+  assert.ok(reads>0);
+  assert.equal(h.renderer.getDebugState().cards,0);
+  const previous=reads;
+  h.renderer.setVisibility({recall:true,memory:true,echo:false}); await h.flushMicrotasks();
+  assert.equal(reads,previous);
+  assert.equal(h.renderer.getDebugState().cards,2);
   h.renderer.destroy();
 });
 
@@ -728,7 +745,8 @@ test('renderer 为user/AI/隐藏普通楼挂透明Shadow卡，排除system，默
   const aiView = resolveInlineAnchor(elements[1]).querySelector('[data-qqj-inline-host="true"]').__qqjInlineCard;
   const pendingAiView = resolveInlineAnchor(elements[3]).querySelector('[data-qqj-inline-host="true"]').__qqjInlineCard;
   assert.equal(userView.body.hidden, true); assert.equal(aiView.body.hidden, true);
-  const ui = userView.recallUi;
+  assert.equal(userView.recallUi, undefined, '收起时不构建召回目录');
+  const ui = openRecallUi(userView);
   const recallPill = eventButtons(ui)[0];
   assert.equal(recallPill.tagName, 'BUTTON'); assert.equal(recallPill.getAttribute('aria-expanded'), 'false');
   assert.equal(eventTitles(ui)[0], '第 1 个结');
@@ -764,7 +782,7 @@ test('renderer 为user/AI/隐藏普通楼挂透明Shadow卡，排除system，默
   aiView.toggle.emit('click'); assert.equal(aiView.body.hidden, false);
   h.memorySubscribers.values().next().value(); await h.flushMicrotasks();
   assert.equal(aiView.root, rootIdentity); assert.equal(aiView.summary, summaryIdentity); assert.equal(aiView.body.hidden, false);
-  assert.equal(userView.recallUi, ui, '相同回执刷新不重建DOM');
+  assert.equal(openRecallUi(userView), ui, '相同回执刷新不重建DOM');
   assert.equal(ui.people.hidden, false); assert.equal(ui.events.hidden, true);
   assert.equal(removedPerson.hidden, false); assert.equal(recallPill.getAttribute('aria-expanded'), 'true');
   assert.equal(removedPerson.querySelectorAll('.change-entry').length, changeCount);
@@ -804,7 +822,7 @@ test('真实当前回执分为事与人，完整保留私密变化并按楼层�
   const projection = projectInlineRecallReceipt(receipt);
   assert.equal(projection.protocolRecognized, true);
   assert.equal(projection.stateItems[0]?.text, '已经回到钟楼准备赴约');
-  let ui = view.recallUi;
+  let ui = openRecallUi(view);
   assert.equal(ui.events.hidden, false); assert.equal(ui.people.hidden, true);
   let person = openPerson(ui);
   assert.match(descendantText(person.querySelector('.current-copy')), /已经回到钟楼准备赴约/);
@@ -817,7 +835,7 @@ test('真实当前回执分为事与人，完整保留私密变化并按楼层�
   assert.equal(person.querySelectorAll('.change-removed').length, 2);
   memoryState.floors[0].messageIndex = 51;
   h.memorySubscribers.values().next().value(); await h.flushMicrotasks();
-  ui = view.recallUi; person = ui.personEntries[0].detail;
+  ui = openRecallUi(view); person = ui.personEntries[0].detail;
   assert.equal(ui.people.hidden, false, '来源楼号更新后保留人物页签');
   assert.equal(person.hidden, false, '重绘保留人物原位展开状态');
   assert.ok(person.querySelectorAll('.change-caption').slice(2).every(node => /第 51 个结/.test(node.textContent)));
@@ -826,8 +844,8 @@ test('真实当前回执分为事与人，完整保留私密变化并按楼层�
   h.snapshot.chat = [otherUser]; h.context.chatMetadata.qianqianjie.chatId = OTHER_CHAT; h.snapshot.chatId = 'host-chat-b';
   h.chatRoot.replaceChildren(messageElement(0, { user:true })); h.emit('CHAT_CHANGED'); await h.flushMicrotasks();
   const otherView = h.chatRoot.querySelector('[data-qqj-inline-host="true"]').__qqjInlineCard;
-  assert.equal(otherView.recallUi.events.hidden, false, '新聊天默认旧事页签');
-  assert.ok(otherView.recallUi.personEntries.every(entry => entry.detail?.hidden !== false), '新聊天人物目录独立默认折叠');
+  assert.equal(openRecallUi(otherView).events.hidden, false, '新聊天默认旧事页签');
+  assert.ok(openRecallUi(otherView).personEntries.every(entry => entry.detail?.hidden !== false), '新聊天人物目录独立默认折叠');
 
 });
 
@@ -848,9 +866,9 @@ test('schema13 旧推演保留原回执正文，但不再生成专属投影或�
   const h = createHarness({ chat, memoryState, projectReceipt:async () => receipt });
   const userElement = messageElement(0, { user:true }); h.chatRoot.append(userElement); h.renderer.start(); await h.flushMicrotasks();
   const view = resolveInlineAnchor(userElement).querySelector('[data-qqj-inline-host="true"]').__qqjInlineCard;
-  assert.equal(view.recallUi.events.querySelector('.time-progression'), null);
-  assert.equal(view.recallUi.people.querySelector('.time-progression'), null);
-  assert.doesNotMatch(descendantText(view.recallUi.events), new RegExp(progression.suggestion.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+  assert.equal(openRecallUi(view).events.querySelector('.time-progression'), null);
+  assert.equal(openRecallUi(view).people.querySelector('.time-progression'), null);
+  assert.doesNotMatch(descendantText(openRecallUi(view).events), new RegExp(progression.suggestion.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
   assert.match(projection.injectionText, new RegExp(progression.suggestion.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
 });
 
@@ -867,7 +885,7 @@ test('refine 显示删除与新增两侧，当前状态独立常驻并使用真�
   const h = createHarness({ chat, memoryState, projectReceipt: async () => receipt });
   const userElement = messageElement(0, { user: true }); h.chatRoot.append(userElement); h.renderer.start(); await h.flushMicrotasks();
   const view = resolveInlineAnchor(userElement).querySelector('[data-qqj-inline-host="true"]').__qqjInlineCard;
-  const ui = view.recallUi;
+  const ui = openRecallUi(view);
   const person = openPerson(ui);
   assert.match(descendantText(person.querySelector('.current-copy')), /→ 辛夷：后来发短信要求辛夷回屋/);
   assert.match(descendantText(person.querySelector('.change-removed')), /放弃反锁，允许辛夷去院子/);
@@ -903,7 +921,7 @@ test('桌面扁平页签合并同楼剧情线但不丢不同正文或人物变�
   const chat = [{ is_user: true, is_system: false, mes: '当前用户楼', extra: { [RECALL_RECEIPT_KEY]: receipt } }];
   const h = createHarness({ chat, memoryState: { floors: [{ floorId: 'shared-floor', assistantSeq: 1, messageIndex: 7 }], memoryEntities: [] }, projectReceipt: async () => receipt });
   h.chatRoot.append(messageElement(0, { user: true })); h.renderer.start(); await h.flushMicrotasks();
-  const ui = h.chatRoot.querySelector('[data-qqj-inline-host="true"]').__qqjInlineCard.recallUi;
+  const ui = openRecallUi(h.chatRoot.querySelector('[data-qqj-inline-host="true"]').__qqjInlineCard);
   assert.equal(ui.eventEntries.length, 2, '同名剧情线按身份保留两个目录项');
   assert.deepEqual(eventTitles(ui), ['第 7 个结', '第 7 个结']);
   assert.deepEqual(ui.eventEntries.map((_, index) => openEvent(ui, index).querySelector('.event-copy').textContent), ['甲线同楼摘要', '乙线同楼摘要']);
@@ -954,14 +972,14 @@ test('当前状态按已知人物与目标身份去重，同名目标和同名�
       projectReceipt: async message => message.extra[RECALL_RECEIPT_KEY] });
     const userElement = messageElement(0, { user: true }); h.chatRoot.append(userElement); h.renderer.start(); await h.flushMicrotasks();
     const view = resolveInlineAnchor(userElement).querySelector('[data-qqj-inline-host="true"]')?.__qqjInlineCard;
-    view.recallUi.peopleTab.click();
-    const copies = view.recallUi.personEntries.flatMap((_, index) => openPerson(view.recallUi, index).querySelectorAll('.current-copy'));
+    openRecallUi(view).peopleTab.click();
+    const copies = openRecallUi(view).personEntries.flatMap((_, index) => openPerson(openRecallUi(view), index).querySelectorAll('.current-copy'));
     const rendered = copies.map(node => node.textContent).join('');
     assert.equal(copies.length, variant.expectedCopies,
       '不同目标与不同主体保留，完全相同身份重复合并；缺目标ID的旧条目保持既有去重');
     assert.deepEqual(projection.stateItems.map(value => value.towardEntityId), variant.selectedStates.map(value => value.towardEntityId),
       '只读投影保留存在的目标身份供展示去重使用');
-    assert.deepEqual(view.recallUi.personEntries.map(person => person.trigger.querySelector('.recall-entry-title').textContent), variant.expectedNames);
+    assert.deepEqual(openRecallUi(view).personEntries.map(person => person.trigger.querySelector('.recall-entry-title').textContent), variant.expectedNames);
     assert.doesNotMatch(rendered, /person-1|person-2|person-3|target-1|target-2/, '内部身份只参与去重，不进入可见文案');
     assert.deepEqual(receipt, original, '只读展示不修改封签输入');
     h.renderer.destroy();
@@ -1093,21 +1111,21 @@ test('楼内事页不重复展示千事或时间抽屉，但正式投影仍保�
   unrecognizedHarness.chatRoot.append(messageElement(0, { user:true })); unrecognizedHarness.renderer.start(); await unrecognizedHarness.flushMicrotasks();
   const unrecognizedView = unrecognizedHarness.chatRoot.querySelector('[data-qqj-inline-host="true"]').__qqjInlineCard;
   assert.equal(unrecognizedView.projection.qianshiProgressText, historyText);
-  assert.equal(unrecognizedView.recallUi.events.querySelector('.qianshi-progress'), null);
-  assert.equal(eventButtons(unrecognizedView.recallUi).length, 0, '未知普通部分仍不生成普通旧事');
+  assert.equal(openRecallUi(unrecognizedView).events.querySelector('.qianshi-progress'), null);
+  assert.equal(eventButtons(openRecallUi(unrecognizedView)).length, 0, '未知普通部分仍不生成普通旧事');
 
   const chat = [{ is_user:true, is_system:false, mes:'继续', extra:{ [RECALL_RECEIPT_KEY]:{ schemaVersion:15 } } }];
   const h = createHarness({ chat, memoryState:{ floors:[{ floorId:HISTORY_FLOOR, assistantSeq:1, messageIndex:7 }], memoryEntities:[] }, projectReceipt:async () => historical });
   h.chatRoot.append(messageElement(0, { user:true })); h.renderer.start(); await h.flushMicrotasks();
   const view = h.chatRoot.querySelector('[data-qqj-inline-host="true"]').__qqjInlineCard;
-  let ui = view.recallUi;
+  let ui = openRecallUi(view);
   assert.equal(view.projection.qianshiProgressText, historyText, '长千事文本仍由正式投影原样保留');
   assert.equal(view.projection.timeReferenceItems.length, 1, '时间参考仍由正式投影保留');
   assert.equal(ui.events.querySelector('.qianshi-progress'), null, '事页不显示独立千事进度');
   assert.equal(ui.events.querySelector('.time-reference'), null, '事页不显示独立时间参考');
   h.setMemory({ floors:[{ floorId:HISTORY_FLOOR, assistantSeq:1, messageIndex:8 }], memoryEntities:[] });
   h.memorySubscribers.values().next().value(); await h.flushMicrotasks();
-  ui = view.recallUi;
+  ui = openRecallUi(view);
   assert.equal(ui.events.querySelector('.qianshi-progress'), null, '来源楼号重绘不建立千事抽屉');
   ui.peopleTab.click(); ui.eventTab.click();
   assert.equal(ui.events.querySelector('.time-reference'), null, '切换人/事页签仍只呈现事/人内容');
@@ -1126,13 +1144,13 @@ test('楼内事页不重复展示千事或时间抽屉，但正式投影仍保�
   liveHarness.chatRoot.append(messageElement(0, { user:true })); liveHarness.renderer.start(); await liveHarness.flushMicrotasks();
   const liveView = liveHarness.chatRoot.querySelector('[data-qqj-inline-host="true"]').__qqjInlineCard;
   assert.equal(liveView.projection.qianshiProgressText, liveText, '即时回执保留自身千事文本投影');
-  assert.equal(liveView.recallUi.events.querySelector('.qianshi-progress'), null);
+  assert.equal(openRecallUi(liveView).events.querySelector('.qianshi-progress'), null);
   liveHarness.setRecall({ recallStatus:'ready', activeRecall:null, lastRecallBinding:{ chatId:'chat-a', userMessageIndex:0 }, lastRecall:{ ...only(reusedText), reusedReceipt:true } });
   for (const listener of liveHarness.recallSubscribers) listener();
   await liveHarness.flushMicrotasks();
   assert.equal(liveView.projection.qianshiProgressText, reusedText, '复用入口保留回执自身的千事文本投影');
-  assert.equal(eventButtons(liveView.recallUi).length, 0, '只有千事时不补造普通旧事');
-  assert.equal(liveView.recallUi.eventEntries.length, 0);
+  assert.equal(eventButtons(openRecallUi(liveView)).length, 0, '只有千事时不补造普通旧事');
+  assert.equal(openRecallUi(liveView).eventEntries.length, 0);
 });
 
 test('新剧情线格式由来源标题统领同楼旧事与变化，集中边界和时间推演仍可完整投影', () => {
@@ -1194,7 +1212,7 @@ test('旧版召回胶囊近到远共用展示区，重绘保留选择且切聊�
   const h = createHarness({ chat, memoryState, projectReceipt: async () => projectedReceipt });
   h.chatRoot.append(messageElement(0, { user: true })); h.renderer.start(); await h.flushMicrotasks();
   let view = h.chatRoot.querySelector('[data-qqj-inline-host="true"]').__qqjInlineCard;
-  let ui = view.recallUi;
+  let ui = openRecallUi(view);
   assert.deepEqual(eventTitles(ui), ['来源结号未提供', '第 76 个结', '第 76 个结']);
   assert.ok(eventButtons(ui).every(pill => pill.getAttribute('aria-expanded') === 'false'));
   eventButtons(ui)[1].click();
@@ -1204,7 +1222,7 @@ test('旧版召回胶囊近到远共用展示区，重绘保留选择且切聊�
   assert.match(descendantText(selectedEvent(ui)), /近处材料/); assert.doesNotMatch(descendantText(selectedEvent(ui)), /远处第一条/);
   memoryState.floors.push({ floorId:'floor-near', assistantSeq:3, messageIndex:6 });
   h.memorySubscribers.values().next().value(); await h.flushMicrotasks();
-  ui = view.recallUi;
+  ui = openRecallUi(view);
   assert.equal(eventTitles(ui)[0], '第 6 个结');
   assert.equal(eventButtons(ui)[0].getAttribute('aria-expanded'), 'true');
   assert.match(eventTitles(ui)[0], /第 6 个结/);
@@ -1215,7 +1233,7 @@ test('旧版召回胶囊近到远共用展示区，重绘保留选择且切聊�
   h.snapshot.chat = [{ is_user:true, is_system:false, mes:'另一聊天用户楼', extra:{ [RECALL_RECEIPT_KEY]:receipt } }];
   h.context.chatMetadata.qianqianjie.chatId = 'chat-b'; h.snapshot.chatId = 'host-chat-b'; h.chatRoot.replaceChildren(messageElement(0,{user:true}));
   h.emit('CHAT_CHANGED'); await h.flushMicrotasks(); view = h.chatRoot.querySelector('[data-qqj-inline-host="true"]').__qqjInlineCard;
-  assert.ok(eventButtons(view.recallUi).every(pill => pill.getAttribute('aria-expanded') === 'false'));
+  assert.ok(eventButtons(openRecallUi(view)).every(pill => pill.getAttribute('aria-expanded') === 'false'));
 
 });
 
@@ -1236,8 +1254,8 @@ test('memory冷加载时历史与CSE来源共用当前聊天的唯一marker宿�
   const h = createHarness({ chat, chatId: MARKER_CHAT, memoryState: { chatId: MARKER_CHAT, floors: [], memoryEntities: [] }, projectReceipt: async () => projectedReceipt });
   h.chatRoot.append(messageElement(4, { user: true })); h.renderer.start(); await h.flushMicrotasks();
   const view = h.chatRoot.querySelector('[data-qqj-inline-host="true"]').__qqjInlineCard;
-  assert.equal(eventTitles(view.recallUi)[0], '第 1 个结');
-  assert.match(openPerson(view.recallUi).querySelector('.change-caption').textContent, /第 3 个结/u);
+  assert.equal(eventTitles(openRecallUi(view))[0], '第 1 个结');
+  assert.match(openPerson(openRecallUi(view)).querySelector('.change-caption').textContent, /第 3 个结/u);
 });
 
 test('召回来源同时区分同号冻结旧楼与B新楼，点击仍按各自floorId展开', async () => {
@@ -1264,16 +1282,16 @@ test('召回来源同时区分同号冻结旧楼与B新楼，点击仍按各自f
   ], memoryEntities: [] }, projectReceipt: async () => projectedReceipt });
   h.chatRoot.append(messageElement(571, { user: true })); h.renderer.start(); await h.flushMicrotasks();
   const view = h.chatRoot.querySelector('[data-qqj-inline-host="true"]')?.__qqjInlineCard;
-  const pills = eventButtons(view.recallUi);
-  assert.deepEqual(eventTitles(view.recallUi), ['第 570 个结', '旧第 570 个结']);
+  const pills = eventButtons(openRecallUi(view));
+  assert.deepEqual(eventTitles(openRecallUi(view)), ['第 570 个结', '旧第 570 个结']);
   assert.deepEqual(pills.map(pill => pill.dataset.entryKey), [`floor:${CHANGE_FLOOR}:1`, `floor:${HISTORY_FLOOR}:0`]);
   pills[1].click();
-  assert.match(eventTitles(view.recallUi)[1], /旧第 570 个结/u);
-  assert.match(descendantText(selectedEvent(view.recallUi)), /旧楼材料/u);
+  assert.match(eventTitles(openRecallUi(view))[1], /旧第 570 个结/u);
+  assert.match(descendantText(selectedEvent(openRecallUi(view))), /旧楼材料/u);
   pills[0].click();
-  assert.match(eventTitles(view.recallUi)[0], /第 570 个结/u);
-  assert.match(descendantText(selectedEvent(view.recallUi)), /B新楼材料/u);
-  assert.deepEqual(openPerson(view.recallUi).querySelectorAll('.change-caption').map(item => item.textContent.replace(/^.*? · /, '')), ['第 570 个结', '旧第 570 个结']);
+  assert.match(eventTitles(openRecallUi(view))[0], /第 570 个结/u);
+  assert.match(descendantText(selectedEvent(openRecallUi(view))), /B新楼材料/u);
+  assert.deepEqual(openPerson(openRecallUi(view)).querySelectorAll('.change-caption').map(item => item.textContent.replace(/^.*? · /, '')), ['第 570 个结', '旧第 570 个结']);
 });
 
 test('旧 schema10 人物变化经默认历史reader保留同名目标的不同身份，不把两条变化折叠', async () => {
@@ -1308,7 +1326,7 @@ test('旧 schema10 人物变化经默认历史reader保留同名目标的不同�
   const userElement = messageElement(1, { user: true }); h.chatRoot.append(userElement); h.renderer.start();
   for (let attempt = 0; attempt < 8; attempt += 1) await h.flushMicrotasks();
   const view = resolveInlineAnchor(userElement).querySelector('[data-qqj-inline-host="true"]')?.__qqjInlineCard;
-  const person = openPerson(view.recallUi), rows = person.querySelectorAll('.change-entry');
+  const person = openPerson(openRecallUi(view)), rows = person.querySelectorAll('.change-entry');
   assert.equal(rows.length, 2);
   assert.deepEqual(projected.cseChangeItems.map(item => item.after.towardEntityId), ['person-zhou-a', 'person-zhou-b']);
   assert.deepEqual(rows.map(row => row.querySelector('.change-copy').textContent), [
@@ -1367,19 +1385,19 @@ test('marker位置随宿主移动并优先于旧memory，异步回执完成和�
   chat[1] = { is_user: false, is_system: false, mes: '原位置的新正文' }; chat[3] = sourceMessage;
   receiptResolved = true; resolveReceipt(projectedReceipt); await h.flushMicrotasks();
   let view = h.chatRoot.querySelector('[data-qqj-inline-host="true"]').__qqjInlineCard;
-  assert.equal(eventTitles(view.recallUi)[0], '第 3 个结', '异步完成不能捕获移动前marker或旧memory位置');
+  assert.equal(eventTitles(openRecallUi(view))[0], '第 3 个结', '异步完成不能捕获移动前marker或旧memory位置');
   h.setMemory({ chatId: MARKER_CHAT, floors: [{ floorId: HISTORY_FLOOR, assistantSeq: 1, messageIndex: 88 }], memoryEntities: [] });
   h.memorySubscribers.values().next().value(); await h.flushMicrotasks();
-  assert.equal(eventTitles(view.recallUi)[0], '第 3 个结', 'memory后到也不能覆盖当前宿主marker');
+  assert.equal(eventTitles(openRecallUi(view))[0], '第 3 个结', 'memory后到也不能覆盖当前宿主marker');
   chat[3] = { is_user: false, is_system: false, mes: '再次替换' }; chat[4] = sourceMessage; h.emit('MESSAGE_UPDATED', 4); await h.flushMicrotasks();
   view = h.chatRoot.querySelector('[data-qqj-inline-host="true"]').__qqjInlineCard;
-  assert.equal(eventTitles(view.recallUi)[0], '第 4 个结', '投影不变时marker位置变化仍须进入来源signature并重绘');
+  assert.equal(eventTitles(openRecallUi(view))[0], '第 4 个结', '投影不变时marker位置变化仍须进入来源signature并重绘');
 
   const foreignUser = { is_user: true, is_system: false, mes: '新聊天用户楼', extra: { [RECALL_RECEIPT_KEY]: receiptMarker } };
   h.snapshot.chat = [foreignUser, sourceMessage]; h.context.chatMetadata.qianqianjie.chatId = OTHER_CHAT; h.snapshot.chatId = 'host-chat-b';
   h.setMemory({ chatId: OTHER_CHAT, floors: [], memoryEntities: [] }); h.chatRoot.replaceChildren(messageElement(0, { user: true }));
   h.emit('CHAT_CHANGED'); await h.flushMicrotasks(); view = h.chatRoot.querySelector('[data-qqj-inline-host="true"]').__qqjInlineCard;
-  assert.equal(eventTitles(view.recallUi)[0], '来源结号未提供', '切聊后旧聊天marker必须视为foreign');
+  assert.equal(eventTitles(openRecallUi(view))[0], '来源结号未提供', '切聊后旧聊天marker必须视为foreign');
 });
 
 test('同一微任务完成的多个旧回执共享一次最新状态与来源索引读取', async () => {
@@ -1390,6 +1408,8 @@ test('同一微任务完成的多个旧回执共享一次最新状态与来源�
   const h = createHarness({ chat, memoryState: { chatId: 'chat-a', floors, memoryEntities: [] }, projectReceipt: message => pending[chat.indexOf(message)] });
   for (let index = 0; index < chat.length; index += 1) h.chatRoot.append(messageElement(index, { user: true }));
   h.renderer.start(); await h.flushMicrotasks();
+  assert.equal(h.memoryStateReads, 0, '仅收起的召回卡不读取记忆状态');
+  for (const node of h.chatRoot.querySelectorAll('[data-qqj-inline-host="true"]')) openRecallUi(node.__qqjInlineCard);
   const readsBeforeSettle = h.memoryStateReads, snapshotsBeforeSettle = h.snapshotCalls;
   for (let index = 0; index < receipts.length; index += 1) resolveReceipts[index]({ schemaVersion: 11, status: 'ready',
     injectionText: recallInjection(`AI #${index + 1}：批量回执${index + 1}`),
@@ -1399,7 +1419,7 @@ test('同一微任务完成的多个旧回执共享一次最新状态与来源�
   assert.equal(h.snapshotCalls - snapshotsBeforeSettle, 0, 'flush复用任务开始时的原目标消息数组');
   for (let index = 0; index < chat.length; index += 1) {
     const view = h.chatRoot.querySelectorAll('[data-qqj-inline-host="true"]')[index].__qqjInlineCard;
-    assert.equal(eventTitles(view.recallUi)[0], `第 ${index} 个结`);
+    assert.equal(eventTitles(openRecallUi(view))[0], `第 ${index} 个结`);
   }
   h.renderer.destroy();
 });
@@ -1418,11 +1438,11 @@ test('无marker只按同chat唯一floorId回退，CSE不再用assistantSeq猜宿
   ], memoryEntities: [] }, projectReceipt: async () => projectedReceipt });
   h.chatRoot.append(messageElement(0, { user: true })); h.renderer.start(); await h.flushMicrotasks();
   const view = h.chatRoot.querySelector('[data-qqj-inline-host="true"]').__qqjInlineCard;
-  assert.equal(eventTitles(view.recallUi)[0], '第 7 个结');
-  assert.match(openPerson(view.recallUi).querySelector('.change-caption').textContent, /来源结号未提供/u);
+  assert.equal(eventTitles(openRecallUi(view))[0], '第 7 个结');
+  assert.match(openPerson(openRecallUi(view)).querySelector('.change-caption').textContent, /来源结号未提供/u);
   h.setMemory({ chatId: OTHER_CHAT, floors: [{ floorId: HISTORY_FLOOR, assistantSeq: 1, messageIndex: 9 }], memoryEntities: [] });
   h.memorySubscribers.values().next().value(); await h.flushMicrotasks();
-  assert.equal(eventTitles(view.recallUi)[0], '来源结号未提供', '带chatId的memory列表必须与当前聊天一致');
+  assert.equal(eventTitles(openRecallUi(view))[0], '来源结号未提供', '带chatId的memory列表必须与当前聊天一致');
 });
 
 test('重复、foreign和invalid marker均不猜绑，重复floorId不会退回旧memory任选位置', async () => {
@@ -1445,7 +1465,7 @@ test('重复、foreign和invalid marker均不猜绑，重复floorId不会退回�
   const h = createHarness({ chat, chatId: MARKER_CHAT, memoryState: { chatId: MARKER_CHAT, floors: [{ floorId: HISTORY_FLOOR, assistantSeq: 1, messageIndex: 90 }], memoryEntities: [] }, projectReceipt: async () => projectedReceipt });
   h.chatRoot.append(messageElement(4, { user: true })); h.renderer.start(); await h.flushMicrotasks();
   const view = h.chatRoot.querySelector('[data-qqj-inline-host="true"]').__qqjInlineCard;
-  assert.deepEqual(eventTitles(view.recallUi), ['来源结号未提供', '来源结号未提供', '来源结号未提供']);
+  assert.deepEqual(eventTitles(openRecallUi(view)), ['来源结号未提供', '来源结号未提供', '来源结号未提供']);
 });
 
 test('楼内主题变量同步主卡与召回卡字号，75/100/150%均按单一倍率生效', async () => {
@@ -1461,6 +1481,7 @@ test('楼内主题变量同步主卡与召回卡字号，75/100/150%均按单一
   assert.equal(firstHost.style['--qqj-inline-knot'], '#112233'); assert.equal(firstHost.style['--qqj-inline-line'], '#445566');
   assert.equal(firstHost.style['--qqj-inline-fixed-scale'], String(0.75 / 0.85));
   const recallHost = h.chatRoot.querySelectorAll('[data-qqj-inline-host="true"]')[1], recallView = recallHost.__qqjInlineCard;
+  openRecallUi(recallView);
   assert.match(recallView.recallStyle.textContent, /\.recall-design \.recall-tab\{[^}]*font-size:var\(--qqj-font-subheading\)/u);
   for (const [scale, ratio] of [[0.75, 0.75 / 0.85], [0.85, 1], [1, 1 / 0.85], [1.5, 1.5 / 0.85]]) {
     h.renderer.setAppearance({ fixedScale: ratio, palette: { knot: '#112233', line: '#445566' } });
@@ -1663,7 +1684,7 @@ test('同名不同实体的人物变化不合并，切换不影响常驻状态�
   const h = createHarness({chat, memoryState, projectReceipt:async () => receipt});
   h.chatRoot.append(messageElement(0,{user:true})); h.renderer.start(); await h.flushMicrotasks();
   const view = h.chatRoot.querySelector('[data-qqj-inline-host="true"]').__qqjInlineCard;
-  let ui = view.recallUi;
+  let ui = openRecallUi(view);
   assert.equal(ui.personEntries.length, 2, '相同显示名但不同 subjectEntityId 必须保持两个独立人物');
   assert.match(descendantText(openPerson(ui, 0)), /甲的当前状态/);
   let person = openPerson(ui, 1);
@@ -1675,7 +1696,7 @@ test('同名不同实体的人物变化不合并，切换不影响常驻状态�
   assert.ok(person.querySelectorAll('.change-copy').some(node => node.textContent === text));
   assert.doesNotMatch(descendantText(person), /情境/);
   memoryState.floors[1].messageIndex = 14; h.emit('MESSAGE_UPDATED'); await h.flushMicrotasks();
-  ui = view.recallUi; person = ui.personEntries[1].detail;
+  ui = openRecallUi(view); person = ui.personEntries[1].detail;
   assert.equal(ui.people.hidden, false); assert.equal(ui.personEntries[1].trigger.getAttribute('aria-expanded'), 'true');
   assert.match(person.querySelector('.change-caption').textContent, /第 14 个结/);
   let prevented = false;
@@ -1722,7 +1743,7 @@ test('混合人工原文回执保留同异楼摘要，普通与剧情线原文�
     const chat = [{ is_user: true, mes: '继续', extra: { [RECALL_RECEIPT_KEY]: receipt } }];
     const h = createHarness({ chat, memoryState: { floors: [], memoryEntities: [] }, projectReceipt: async () => receipt });
     h.chatRoot.append(messageElement(0, { user: true })); h.renderer.start(); await h.flushMicrotasks();
-    const ui = h.chatRoot.querySelector('[data-qqj-inline-host="true"]')?.__qqjInlineCard.recallUi;
+    const ui = openRecallUi(h.chatRoot.querySelector('[data-qqj-inline-host="true"]')?.__qqjInlineCard);
     const allCopies = ui.eventEntries.flatMap((_, index) => openEvent(ui, index).querySelectorAll('.event-copy').map(node => node.textContent));
     assert.ok(allCopies.some(text => text.includes(exactText)), '目录原位展开完整原文块');
     assert.ok(allCopies.some(text => text.includes('同楼摘要')));
@@ -1740,7 +1761,7 @@ test('当前新聊skip覆盖旧持久召回卡片且不删除旧回执', async (
   h.chatRoot.append(messageElement(0, { user: true })); h.renderer.start(); await h.flushMicrotasks();
   let card = h.chatRoot.querySelector('[data-qqj-inline-host="true"]').__qqjInlineCard;
   card.toggle.click(); await h.flushMicrotasks();
-  eventButtons(card.recallUi)[0].click();
+  eventButtons(openRecallUi(card))[0].click();
   assert.match(descendantText(card.body), /旧人物状态材料/);
   h.setRecall({ recallStatus: 'skipped', activeRecall: null, lastRecallBinding: { chatId: 'chat-a', userMessageIndex: 0 },
     lastRecall: { status: 'skipped', userMessageIndex: 0, skipReasons: ['recentBodyOnly'], injectionText: '', selectedFloors: [], selectedStates: [], selectedCseChanges: [] } });
@@ -1815,27 +1836,27 @@ test('真实楼内renderer隐藏纯辅助完成卡，保留人物优先页及生
   const message = messageElement(0, { user: true }); h.chatRoot.append(message); h.renderer.start(); await h.flushMicrotasks();
   const view = message.querySelector('[data-qqj-inline-host="true"]').__qqjInlineCard;
   assert.equal(view.host.hidden, false, '本轮只有明确地点材料也保留物目录');
-  assert.equal(view.recallUi.objects.hidden, false);
+  assert.equal(openRecallUi(view).objects.hidden, false);
   assert.equal(view.projection.objectCount, displayAuxiliaryItems.length);
   assert.equal(view.projection.floorCount, 0);
-  assert.equal(eventButtons(view.recallUi).length, 0);
+  assert.equal(eventButtons(openRecallUi(view)).length, 0);
   const peopleReceipt = displayReceipt({ auxiliaryOnly: true, storyline: true, people: true });
   h.setRecall({ lastRecall: peopleReceipt, lastRecallBinding: { chatId: 'chat-a', userMessageIndex: 0 } }); h.recallSubscribers.values().next().value(); await h.flushMicrotasks();
   assert.equal(view.host.hidden, false);
-  assert.equal(view.recallUi.objects.hidden, false, '新回执仍有物时保原页签偏好');
-  view.recallUi.peopleTab.click();
-  assert.equal(view.recallUi.people.hidden, false, '人物与物分别可读');
+  assert.equal(openRecallUi(view).objects.hidden, false, '新回执仍有物时保原页签偏好');
+  openRecallUi(view).peopleTab.click();
+  assert.equal(openRecallUi(view).people.hidden, false, '人物与物分别可读');
   assert.equal(view.status.textContent, `人物 1 位 · 物 ${displayAuxiliaryItems.length} 项`, '人物人数与物条数分别计量');
-  openPerson(view.recallUi);
-  assert.match(descendantText(view.recallUi.people), /仍愿意陪你回去/u);
+  openPerson(openRecallUi(view));
+  assert.match(descendantText(openRecallUi(view).people), /仍愿意陪你回去/u);
   h.setRecall({ lastRecall: displayReceipt(), lastRecallBinding: { chatId: 'chat-a', userMessageIndex: 0 } }); h.recallSubscribers.values().next().value(); await h.flushMicrotasks();
-  assert.equal(view.recallUi.events.hidden, false, '旧自动人物优先不能让新剧情卡停在已经空的人页');
+  assert.equal(openRecallUi(view).events.hidden, false, '旧自动人物优先不能让新剧情卡停在已经空的人页');
   for (const status of ['running', 'error']) {
     h.setRecall(status === 'running' ? { activeRecall: { chatId: 'chat-a', userMessageIndex: 0, phase: 'selecting' } }
       : { lastRecall: { ...receipt, status }, lastRecallBinding: { chatId: 'chat-a', userMessageIndex: 0 } });
     h.recallSubscribers.values().next().value(); await h.flushMicrotasks();
     assert.equal(view.host.hidden, false, `${status}反馈不能因无可读旧事被隐藏`);
-    assert.doesNotMatch(descendantText(view.recallUi.events), /本轮没有需要展示的剧情回忆/u, '未完成/失败不是正常空结果');
+    assert.doesNotMatch(descendantText(openRecallUi(view).events), /本轮没有需要展示的剧情回忆/u, '未完成/失败不是正常空结果');
   }
   h.renderer.destroy();
 });
@@ -1849,12 +1870,12 @@ test('楼内过滤后清掉仅辅助的选中胶囊，历史入口同样过滤�
   const h = createHarness({ chat, memoryState: { floors: [], memoryEntities: [] }, projectReceipt: async () => current });
   const message = messageElement(0, { user: true }); h.chatRoot.append(message); h.renderer.start(); await h.flushMicrotasks();
   const view = message.querySelector('[data-qqj-inline-host="true"]').__qqjInlineCard;
-  eventButtons(view.recallUi).find(value => value.dataset.entryKey.startsWith('floor:display-floor-1:')).click();
-  assert.equal(selectedEvent(view.recallUi).hidden, false);
+  eventButtons(openRecallUi(view)).find(value => value.dataset.entryKey.startsWith('floor:display-floor-1:')).click();
+  assert.equal(selectedEvent(openRecallUi(view)).hidden, false);
   current = displayReceipt(); const before = JSON.stringify(current);
   chat[0].extra[RECALL_RECEIPT_KEY] = { schemaVersion: 11 }; h.emit('MESSAGE_UPDATED', 0); await h.flushMicrotasks();
-  assert.equal(eventButtons(view.recallUi).length, 1);
-  assert.equal(view.recallUi.eventEntries.every(entry=>entry.detail.hidden), true, '被过滤的选中来源不会留下旧正文');
+  assert.equal(eventButtons(openRecallUi(view)).length, 1);
+  assert.equal(openRecallUi(view).eventEntries.every(entry=>entry.detail.hidden), true, '被过滤的选中来源不会留下旧正文');
   assert.equal(JSON.stringify(current), before);
   h.renderer.destroy();
 });
@@ -1898,10 +1919,10 @@ test('签名历史回执走默认reader同样过滤，原封签和注入全文�
     if (view?.recallUi?.eventEntries.length === 1) break;
     await new Promise(resolve => setTimeout(resolve, 1));
   }
-  assert.equal(eventButtons(view.recallUi).length, 1);
-  eventButtons(view.recallUi)[0].click();
-  assert.match(descendantText(selectedEvent(view.recallUi)), /交还钥匙/u);
-  assert.doesNotMatch(descendantText(selectedEvent(view.recallUi)), /当前已知地点条件|持续性未标|来源楼当时/u);
+  assert.equal(eventButtons(openRecallUi(view)).length, 1);
+  eventButtons(openRecallUi(view))[0].click();
+  assert.match(descendantText(selectedEvent(openRecallUi(view))), /交还钥匙/u);
+  assert.doesNotMatch(descendantText(selectedEvent(openRecallUi(view))), /当前已知地点条件|持续性未标|来源楼当时/u);
   assert.equal(view.projection.injectionText, receipt.injectionText);
   assert.equal(JSON.stringify(receipt), before);
   assert.ok(await projectHistoricalRecallReceipt(signed.userMessage, { chatId: MARKER_CHAT, userMessageIndex: 1 }), '展示后原封签仍可验证');
@@ -1950,7 +1971,6 @@ test('199正式runtime的实时、签名历史与冻结复用回执带地点附�
   const runtime = createV3RecallRuntime({ store: { readReachable: async () => structuredClone(reachable) }, hostAdapter: { snapshot: () => ({ context, chat }) },
     sourceReader: ({ now, identityProjection }) => readRecallSource({ store: { readReachable: async () => structuredClone(reachable) }, now, identityProjection }),
     identityProjectionProvider: async () => ({ placeWorkspaceRevision: 1, placeWorkspace: workspace }),
-    placeWorkspaceDependencyProvider: () => placeWorkspaceDependency(MARKER_CHAT, 1, workspace),
     selector: input => { selections++; return selectRecall(input); }, pluginVersion: '1.0.1-test', now: () => new Date('2026-11-02T00:00:00.000Z'), logger: { warn() {} } });
   const live = (await runtime.intercept(chat, 12000, null, 'normal')).lastRecall;
   await new Promise(resolve => setImmediate(resolve));
@@ -1975,11 +1995,11 @@ test('199正式runtime的实时、签名历史与冻结复用回执带地点附�
     }
     assert.equal(view.status.textContent, '旧事 4 段 · 物 1 项');
     view.toggle.click(); assert.equal(view.body.hidden, false);
-    assert.equal(view.projection.historyCount, 4, '四个实际片段共同进入目录正文');assert.equal(view.recallUi.eventEntries.length,4,'四个实际片段分别原位阅读');
+    assert.equal(view.projection.historyCount, 4, '四个实际片段共同进入目录正文');assert.equal(openRecallUi(view).eventEntries.length,4,'四个实际片段分别原位阅读');
     const seen = [];
-    for (const pill of eventButtons(view.recallUi)) {
-      pill.click(); assert.equal(selectedEvent(view.recallUi).hidden, false);
-      const text = descendantText(selectedEvent(view.recallUi)); seen.push(text);
+    for (const pill of eventButtons(openRecallUi(view))) {
+      pill.click(); assert.equal(selectedEvent(openRecallUi(view)).hidden, false);
+      const text = descendantText(selectedEvent(openRecallUi(view))); seen.push(text);
       assert.match(text, /匿名旧闻[1-4]/);
       assert.doesNotMatch(text, /拱窗|人工校准|qqj_recalled_context/);
     }
@@ -2008,13 +2028,14 @@ test('召回目录按实际旧事片段与唯一人物分计，同名身份与�
 
 test('召回旧事与人物目录每列一项原位展开，同回执重绘保选择而新回执收起',async()=>{
  const receipt=directoryReceipt(),original=JSON.stringify(receipt),h=createHarness({chat:[{is_user:true,mes:'继续'}],memoryState:{floors:[{floorId:'directory-floor-1',assistantSeq:1,messageIndex:18},{floorId:'directory-floor-2',assistantSeq:2,messageIndex:26}],memoryEntities:[]},recallState:{lastRecall:receipt,lastRecallBinding:{chatId:'chat-a',userMessageIndex:0}}});
- h.chatRoot.append(messageElement(0,{user:true}));h.renderer.start();await h.flushMicrotasks();const card=h.chatRoot.querySelector('[data-qqj-inline-host="true"]').__qqjInlineCard,ui=card.recallUi;
- assert.equal(card.body.hidden,true);assert.equal(ui.eventTab.textContent,'旧事');assert.equal(ui.peopleTab.textContent,'人物');assert.equal(ui.eventEntries.length,4,'不同剧情线的四段均有独立目录项');assert.ok(ui.eventEntries.every(e=>e.detail.hidden));assert.equal(ui.events.querySelectorAll('.event-copy').length,0,'默认只建目录，不铺全文');
- card.toggle.click();const a=ui.eventEntries[2],b=ui.eventEntries[0];a.trigger.click();assert.equal(a.detail.parentElement,a.root);assert.equal(a.detail.hidden,false);assert.equal(a.excerpt.hidden,true);assert.deepEqual(a.detail.querySelectorAll('.event-copy').map(n=>n.textContent),['你交还了铜钥匙。']);assert.match(a.trigger.querySelector('.recall-entry-title').textContent,/第 18 个结/u);
+ h.chatRoot.append(messageElement(0,{user:true}));h.renderer.start();await h.flushMicrotasks();const card=h.chatRoot.querySelector('[data-qqj-inline-host="true"]').__qqjInlineCard;
+ assert.equal(card.body.hidden,true);
+ const ui=openRecallUi(card);assert.equal(ui.eventTab.textContent,'旧事');assert.equal(ui.peopleTab.textContent,'人物');assert.equal(ui.eventEntries.length,4,'不同剧情线的四段均有独立目录项');assert.ok(ui.eventEntries.every(e=>e.detail.hidden));assert.equal(ui.events.querySelectorAll('.event-copy').length,0,'默认只建目录，不铺全文');
+ const a=ui.eventEntries[2],b=ui.eventEntries[0];a.trigger.click();assert.equal(a.detail.parentElement,a.root);assert.equal(a.detail.hidden,false);assert.equal(a.excerpt.hidden,true);assert.deepEqual(a.detail.querySelectorAll('.event-copy').map(n=>n.textContent),['你交还了铜钥匙。']);assert.match(a.trigger.querySelector('.recall-entry-title').textContent,/第 18 个结/u);
  b.trigger.click();assert.equal(a.detail.hidden,true);assert.equal(a.excerpt.hidden,false);assert.equal(b.detail.hidden,false);b.trigger.click();assert.equal(b.detail.hidden,true);a.trigger.click();
  ui.peopleTab.click();assert.equal(ui.personEntries.length,3);const person=ui.personEntries.find(e=>e.id==='id:person-a'),removed=ui.personEntries.find(e=>e.id==='id:person-c');assert.match(descendantText(removed.trigger),/移除.*留在钟楼等候/u);person.trigger.click();assert.match(descendantText(person.detail),/仍愿意与你一起回去.*当前状态.*私密.*仍在等待回应.*已经得到回应/u);assert.match(descendantText(person.detail),/→ 周宁：仍在等待回应/u);assert.match(descendantText(person.detail),/→ 周宁：已经得到回应/u);removed.trigger.click();assert.equal(person.detail.hidden,true);assert.equal(removed.detail.hidden,false);assert.equal(removed.detail.querySelector('.current-copy'),null,'仅有移除项不伪作当前状态');
- ui.eventTab.click();assert.equal(a.detail.hidden,false);h.memorySubscribers.values().next().value();await h.flushMicrotasks();assert.equal(card.recallUi,ui);assert.equal(a.detail.hidden,false);
- h.setRecall({lastRecall:{...receipt,createdAt:'2026-11-04T00:00:01.000Z'},lastRecallBinding:{chatId:'chat-a',userMessageIndex:0}});h.recallSubscribers.values().next().value();await h.flushMicrotasks();assert.ok(card.recallUi.eventEntries.every(e=>e.detail.hidden));assert.ok(card.recallUi.personEntries.every(e=>e.detail.hidden));assert.equal(JSON.stringify(receipt),original);assert.equal(h.extractionCalls.length,0);
+ ui.eventTab.click();assert.equal(a.detail.hidden,false);h.memorySubscribers.values().next().value();await h.flushMicrotasks();assert.equal(openRecallUi(card),ui);assert.equal(a.detail.hidden,false);
+ h.setRecall({lastRecall:{...receipt,createdAt:'2026-11-04T00:00:01.000Z'},lastRecallBinding:{chatId:'chat-a',userMessageIndex:0}});h.recallSubscribers.values().next().value();await h.flushMicrotasks();assert.ok(openRecallUi(card).eventEntries.every(e=>e.detail.hidden));assert.ok(openRecallUi(card).personEntries.every(e=>e.detail.hidden));assert.equal(JSON.stringify(receipt),original);assert.equal(h.extractionCalls.length,0);
 });
 
 
@@ -2036,19 +2057,19 @@ test('正式回执createdAt与展示材料决定目录重绘，历史和冻结�
     recallState: { lastRecall: live, lastRecallBinding: { chatId: 'chat-a', userMessageIndex: 0 } } });
   h.chatRoot.append(messageElement(0, { user: true })); h.renderer.start(); await h.flushMicrotasks();
   const card = h.chatRoot.querySelector('[data-qqj-inline-host="true"]').__qqjInlineCard;
-  openEvent(card.recallUi);
+  openEvent(openRecallUi(card));
   for (const next of [historical, reused]) {
     h.setRecall({ lastRecall: next, lastRecallBinding: { chatId: 'chat-a', userMessageIndex: 0 } });
     for (const listener of h.recallSubscribers) listener();
     await h.flushMicrotasks();
-    assert.equal(card.recallUi.eventEntries[0].detail.hidden, false);
+    assert.equal(openRecallUi(card).eventEntries[0].detail.hidden, false);
   }
   h.setRecall({ lastRecall: legacy, lastRecallBinding: { chatId: 'chat-a', userMessageIndex: 0 } });
   for (const listener of h.recallSubscribers) listener(); await h.flushMicrotasks();
-  openEvent(card.recallUi);
+  openEvent(openRecallUi(card));
   h.setRecall({ lastRecall: { ...legacy, injectionText: legacy.injectionText.replace('铜钥匙', '银钥匙') }, lastRecallBinding: { chatId: 'chat-a', userMessageIndex: 0 } });
   for (const listener of h.recallSubscribers) listener(); await h.flushMicrotasks();
-  assert.ok(card.recallUi.eventEntries.every(entry => entry.detail?.hidden !== false));
+  assert.ok(openRecallUi(card).eventEntries.every(entry => entry.detail?.hidden !== false));
   assert.equal(h.extractionCalls.length, 0);
 });
 
@@ -2102,7 +2123,7 @@ test('只有物的回执仍显示卡片并自动进入物，三页签键盘和�
     recallState: { lastRecall: receipt, lastRecallBinding: { chatId: 'chat-a', userMessageIndex: 0 } } });
   h.chatRoot.append(messageElement(0, { user: true })); h.renderer.start(); await h.flushMicrotasks();
   const card = h.chatRoot.querySelector('[data-qqj-inline-host="true"]').__qqjInlineCard;
-  const ui = card.recallUi; assert.equal(card.host.hidden, false); assert.equal(ui.objects.hidden, false); assert.equal(ui.objectsTab.textContent, '物');
+  const ui = openRecallUi(card); assert.equal(card.host.hidden, false); assert.equal(ui.objects.hidden, false); assert.equal(ui.objectsTab.textContent, '物');
   assert.ok(ui.objectEntries.every(entry => entry.detail?.hidden !== false));
   const expandable = ui.objectEntries.filter(entry => entry.detail); assert.ok(expandable.length >= 2);
   expandable[0].trigger.click(); assert.equal(expandable[0].detail.hidden, false); assert.equal(expandable[0].excerpt.hidden, true);
@@ -2110,10 +2131,10 @@ test('只有物的回执仍显示卡片并自动进入物，三页签键盘和�
   ui.objectsTab.emit('keydown', { key: 'ArrowLeft', preventDefault() {} }); assert.equal(ui.people.hidden, false);
   ui.peopleTab.emit('keydown', { key: 'ArrowLeft', preventDefault() {} }); assert.equal(ui.events.hidden, false);
   ui.eventTab.emit('keydown', { key: 'End', preventDefault() {} }); assert.equal(ui.objects.hidden, false);
-  h.memorySubscribers.values().next().value(); await h.flushMicrotasks(); assert.equal(card.recallUi.objectEntries.find(entry => entry.id === expandable[1].id).detail.hidden, false);
+  h.memorySubscribers.values().next().value(); await h.flushMicrotasks(); assert.equal(openRecallUi(card).objectEntries.find(entry => entry.id === expandable[1].id).detail.hidden, false);
   h.setRecall({ lastRecall: { ...receipt, createdAt: '2026-11-04T01:00:01.000Z' }, lastRecallBinding: { chatId: 'chat-a', userMessageIndex: 0 } });
   for (const listener of h.recallSubscribers) listener(); await h.flushMicrotasks();
-  assert.ok(card.recallUi.objectEntries.every(entry => entry.detail?.hidden !== false)); assert.equal(h.extractionCalls.length, 0);
+  assert.ok(openRecallUi(card).objectEntries.every(entry => entry.detail?.hidden !== false)); assert.equal(h.extractionCalls.length, 0);
 });
 
 test('事人处分工只认完整程序包装，叙事回顾和未知旧事保留，人工原文不搬栏', () => {
@@ -2151,7 +2172,7 @@ test('旧事近期与相关两组默认直接列出，每段单开且不再有�
   const h = createHarness({ chat: [{ is_user: true, mes: '继续' }], memoryState: { floors: [], memoryEntities: [] },
     recallState: { lastRecall: receipt, lastRecallBinding: { chatId: 'chat-a', userMessageIndex: 0 } } });
   h.chatRoot.append(messageElement(0, { user: true })); h.renderer.start(); await h.flushMicrotasks();
-  const card = h.chatRoot.querySelector('[data-qqj-inline-host="true"]').__qqjInlineCard, ui = card.recallUi;
+  const card = h.chatRoot.querySelector('[data-qqj-inline-host="true"]').__qqjInlineCard, ui = openRecallUi(card);
   assert.equal(card.projection.historyCount, 10); assert.equal(ui.eventEntries.length, 10);
   assert.equal(ui.eventEntries.filter(entry => !entry.root.hidden).length, 10);
   assert.doesNotMatch(descendantText(ui.events), /相关事件进展/u);
@@ -2172,11 +2193,11 @@ test('只有历史承诺时进人物页，人数和史料分计且不冒作当�
   h.chatRoot.append(messageElement(0, { user: true })); h.renderer.start(); await h.flushMicrotasks();
   const card = h.chatRoot.querySelector('[data-qqj-inline-host="true"]').__qqjInlineCard, p = card.projection;
   assert.equal(card.host.hidden, false); assert.equal(p.historyCount, 0); assert.equal(p.personCount, 0); assert.equal(p.personHistoryCount, 1); assert.equal(p.objectCount, 0);
-  assert.equal(card.status.textContent, '人物史料 1 条'); assert.equal(card.recallUi.people.hidden, false);
-  const detail = openPerson(card.recallUi); assert.equal(detail.querySelector('.current-copy'), null);
+  assert.equal(card.status.textContent, '人物史料 1 条'); assert.equal(openRecallUi(card).people.hidden, false);
+  const detail = openPerson(openRecallUi(card)); assert.equal(detail.querySelector('.current-copy'), null);
   assert.equal(detail.querySelector('.person-history-copy').textContent, '历史承诺·当时已接受：答应归还旧信');
   assert.equal(p.personHistoryItems[0].text, promise, '只缩展示程序包装，旧票据原文保');
-  assert.doesNotMatch(descendantText(card.recallUi.people), /未提供稳定身份/u);
+  assert.doesNotMatch(descendantText(openRecallUi(card).people), /未提供稳定身份/u);
 });
 
 
@@ -2212,7 +2233,7 @@ test('非承诺private四路保原owner与正文，旧程序头缩展示且不�
     assert.equal(p.protocolRecognized,true);assert.equal(p.personCount,0);assert.equal(p.personHistoryCount,0);assert.equal(p.historyCount,1);
     assert.equal(p.historyItems[0].materialCaption,'知情：甲');assert.equal(p.historyItems[0].displayText,body);
     const h=createHarness({chat:[{is_user:true,mes:'继续'}],memoryState:{floors:[],memoryEntities:[]},recallState:{lastRecall:receipt,lastRecallBinding:{chatId:'chat-a',userMessageIndex:0}}});
-    h.chatRoot.append(messageElement(0,{user:true}));h.renderer.start();await h.flushMicrotasks();const ui=h.chatRoot.querySelector('[data-qqj-inline-host="true"]').__qqjInlineCard.recallUi;
+    h.chatRoot.append(messageElement(0,{user:true}));h.renderer.start();await h.flushMicrotasks();const ui=openRecallUi(h.chatRoot.querySelector('[data-qqj-inline-host="true"]').__qqjInlineCard);
     assert.match(descendantText(ui.eventEntries[0].trigger),/知情：甲/u);assert.ok(descendantText(ui.eventEntries[0].trigger).includes(body));
     assert.equal(openEvent(ui).querySelector('.event-copy').textContent,body);assert.equal(JSON.stringify(receipt),frozen);h.renderer.destroy();
   }
@@ -2236,7 +2257,7 @@ test('地点整包新旧三种实际包头均按票内ID合行，保各成员来
   const places = p.objectItems.filter(item => item.id.startsWith('place:'));
   assert.equal(places.length, 1, label);
   assert.equal(places[0].placeEntityId, 'room');
-  for (const text of ['书房有木书架', '院落:3', '人工确认位于东院', '人工修订优先']) assert.ok(places[0].text.includes(text), `${label}:${text}`);
+  for (const text of ['书房有木书架', '院落:3', '人工确认位于东院', '当前人工资料']) assert.ok(places[0].text.includes(text), `${label}:${text}`);
   assert.equal(p.objectItems.filter(item => item.id.startsWith('place-history:')).length, 1);
   assert.equal(p.objectItems.filter(item => item.id.startsWith('location:')).length, 1);
   assert.equal(JSON.stringify(receipt), before);
@@ -2257,7 +2278,7 @@ test('地点整包目录同名异ID不合，历史位置独立且展开不重复
  assert.equal(p.objectItems.filter(item => item.id.startsWith('location:')).length, 1);
  const h = createHarness({ chat: [{ is_user: true, mes: '继续' }], memoryState: { floors: [], memoryEntities: [] }, recallState: { lastRecall: receipt, lastRecallBinding: { chatId: 'chat-a', userMessageIndex: 0 } } });
  h.chatRoot.append(messageElement(0, { user: true }));h.renderer.start();await h.flushMicrotasks();
- const ui = h.chatRoot.querySelector('[data-qqj-inline-host="true"]').__qqjInlineCard.recallUi;
+ const ui = openRecallUi(h.chatRoot.querySelector('[data-qqj-inline-host="true"]').__qqjInlineCard);
  const entry = ui.objectEntries.find(item => item.id.startsWith('place:'));
  entry.trigger.click();assert.equal(entry.excerpt.hidden, true);
  assert.equal(entry.trigger.querySelector('.recall-entry-title').textContent, '书房');
@@ -2288,7 +2309,7 @@ test('物目录正文去确切程序标题前缀，当时地点保票内来源�
  const location = p.objectItems.find(i=>i.id.startsWith('location:'));
  assert.equal(location.title,receipt.selectedLocationReferences[0].text);assert.equal(location.sourceFloorId,'objects-floor');assert.equal(location.assistantSeq,8);assert.equal(location.caption,'当时地点');
  const h=createHarness({chat:[{is_user:true,mes:'继续'}],memoryState:{floors:[],memoryEntities:[]},recallState:{lastRecall:receipt,lastRecallBinding:{chatId:'chat-a',userMessageIndex:0}}});
- h.chatRoot.append(messageElement(0,{user:true}));h.renderer.start();await h.flushMicrotasks();const ui=h.chatRoot.querySelector('[data-qqj-inline-host="true"]').__qqjInlineCard.recallUi;
+ h.chatRoot.append(messageElement(0,{user:true}));h.renderer.start();await h.flushMicrotasks();const ui=openRecallUi(h.chatRoot.querySelector('[data-qqj-inline-host="true"]').__qqjInlineCard);
  const ref=ui.objectEntries.find(i=>i.id.startsWith('location:'));assert.equal(ref.trigger.tagName,'DIV');assert.equal(ref.detail,null);assert.match(descendantText(ref.root),/当时地点/u);assert.doesNotMatch(descendantText(ref.root),/AI #8|来源结号/u);
  const entry=ui.objectEntries.find(i=>i.id.startsWith('place:'));entry.excerpt.clientWidth=200;entry.excerpt.scrollWidth=100;entry.trigger.click();assert.equal(entry.detail.hidden,true,'完整短行不换一份相同正文');
  entry.excerpt.scrollWidth=300;entry.trigger.click();assert.equal(entry.detail.hidden,false);assert.equal(entry.detail.querySelector('.object-copy').textContent,'有木书架（已存正文地点资料）');
@@ -2302,7 +2323,7 @@ test('当前状态开闭数量取可见去重条目，两条状态保持完整�
  const receipt={schemaVersion:18,strategyVersion:RECALL_STRATEGY_VERSION,status:'ready',userMessageIndex:0,selectedFloors:[],selectedStates:[...states,states[0]],selectedCseChanges:[],storylines,
  injectionText:formatRecallInjection({coverage:{memoryComplete:true,cseCurrent:true},floors:[],states,cseChanges:[],storylines,entityById:new Map()})};
  const h=createHarness({chat:[{is_user:true,mes:'继续'}],memoryState:{floors:[],memoryEntities:[]},recallState:{lastRecall:receipt,lastRecallBinding:{chatId:'chat-a',userMessageIndex:0}}});h.chatRoot.append(messageElement(0,{user:true}));h.renderer.start();await h.flushMicrotasks();
- const ui=h.chatRoot.querySelector('[data-qqj-inline-host="true"]').__qqjInlineCard.recallUi,entry=ui.personEntries[0];assert.match(descendantText(entry.trigger),/当前状态 2 条/u);entry.trigger.click();assert.match(descendantText(entry.detail),/当前状态 2 条/u);assert.deepEqual(entry.detail.querySelectorAll('.current-copy').map(x=>x.textContent),states.map(x=>x.text));h.renderer.destroy();
+ const ui=openRecallUi(h.chatRoot.querySelector('[data-qqj-inline-host="true"]').__qqjInlineCard),entry=ui.personEntries[0];assert.match(descendantText(entry.trigger),/当前状态 2 条/u);entry.trigger.click();assert.match(descendantText(entry.detail),/当前状态 2 条/u);assert.deepEqual(entry.detail.querySelectorAll('.current-copy').map(x=>x.textContent),states.map(x=>x.text));h.renderer.destroy();
 });
 
 
@@ -2333,4 +2354,47 @@ test('稳定但尚未登记的楼内提示指向刷新登记，不误报前楼�
     unregisteredCandidates: [{ assistantSeq: 2, messageIndex: 6, reason: 'pendingRegistration' }] }, 6);
   assert.equal(result.statusText, '等待登记楼层'); assert.match(result.summary, /已符合稳定条件.*刷新状态/);
   assert.doesNotMatch(result.summary, /前面.*尚未确认/); assert.equal(result.canExtract, false);
+});
+
+
+// Exercise the actual user action before inspecting lazy recall detail.
+function openRecallUi(view) {
+  if (!view.expanded) view.toggle.click();
+  return view.recallUi;
+}
+
+test('TT 管理聊天投影按内容生命周期挂载、卸载及重新挂载，已核验回执复用且无旧DOM观察器', async () => {
+  let participant, registrations = 0, verifications = 0, disposals = 0;
+  const chatSurface = {
+    isManagedOwnershipRequired: () => true,
+    registerParticipant(value) { participant = value; registrations++; return { dispose() { disposals++; } }; },
+  };
+  const receipt = { schemaVersion: 11 };
+  const chat = [{ is_user: true, mes: '继续', extra: { [RECALL_RECEIPT_KEY]: receipt } }];
+  const h = createHarness({ chat, chatSurface, memoryState: { floors: [], memoryEntities: [] },
+    projectReceipt: async () => { verifications++; return { status: 'ready', selectedFloors: [], selectedStates: [], injectionText: '' }; } });
+  const unregister = h.renderer.registerChatSurface(); h.renderer.registerChatSurface();
+  assert.equal(registrations, 1);
+  assert.equal(participant.protocolVersion, 1);
+  h.renderer.start();
+  for (let iteration = 0; iteration < 2; iteration++) {
+    const element = messageElement(0, { user: true }), content = element.querySelector('.mes_text');
+    h.chatRoot.append(element);
+    const unmount = participant.didMount({ mesid: 0, element });
+    await h.flushMicrotasks();
+    assert.equal(h.renderer.getDebugState().cards, 0, '挂载等待正式内容提交');
+    const release = participant.didCommitContent({ mesid: 0, element, content });
+    await h.flushMicrotasks();
+    assert.equal(h.renderer.getDebugState().cards, 1);
+    assert.equal(verifications, 1);
+    assert.equal(h.memoryStateReads, 0);
+    assert.equal(h.renderer.getDebugState().observing, false);
+    release();
+    assert.equal(h.renderer.getDebugState().cards, 0);
+    unmount(); element.remove();
+  }
+  unregister();
+  assert.equal(disposals, 1);
+  h.renderer.destroy();
+  assert.equal(disposals, 1);
 });

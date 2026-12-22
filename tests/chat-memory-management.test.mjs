@@ -115,7 +115,8 @@ function fixture({ failBinding = false, failRemove = null, holdRemove = null, fa
     calls.push(['history', chatId]);
     return { status: 'ready', chatId };
   };
-  const manager = createChatMemoryManagement({ client, session, hostAdapter, foundationRuntime: runtime('foundation'), memoryRuntime, recallRuntime, peopleRuntime, timeRuntime, memoryMigration, autoHideController, isMainGenerationActive: () => mainGenerationActive, fetchImpl, coreRecordCache: { async invalidateIdentity(identity) { calls.push(['invalidateCache', identity.chatId]); } }, createHistoricalRebuild, logger: { warn() {} } });
+  const manager = createChatMemoryManagement({ client, session, hostAdapter, foundationRuntime: runtime('foundation'), memoryRuntime, recallRuntime, peopleRuntime, timeRuntime, memoryMigration, autoHideController, isMainGenerationActive: () => mainGenerationActive, fetchImpl, coreRecordCache: { async invalidateIdentity(identity) { calls.push(['invalidateCache', identity.chatId]); } },
+    vectorRuntime: { async invalidateLocalCache(identity) { calls.push(['invalidateVectorCache', identity.chatId]); } }, createHistoricalRebuild, logger: { warn() {} } });
   return { manager, client, hostAdapter, fetchImpl, records, calls, invalidated, memoryInvalidations, context, user, hidden, malformedHidden, manualHidden, receipt, floorMarker, identity, releaseHeld,
     updatePersistedHost({ metadata, messages }) { if (metadata) persistedMetadata = structuredClone(metadata); if (messages) persistedMessages = cloneMessages(messages); },
     readPersistedHost() { return [{ chat_metadata: structuredClone(persistedMetadata) }, ...cloneMessages(persistedMessages)]; } };
@@ -157,6 +158,7 @@ test('先CAS删除root使旧manifest失效，再并发清理普通记录，bindi
   assert.equal(maxActive, 4); assert.equal(result.deletedCount, 11);
   assert.deepEqual(f.calls.filter(call => call[0] === 'remove').map(call => call[2]).slice(0, 1), ['v3-root']);
   assert.equal(f.calls.filter(call => call[0] === 'remove').at(-1)[2], `binding-${CHAT_ID}`);
+  assert.deepEqual(f.calls.filter(call => call[0] === 'invalidateVectorCache'), [['invalidateVectorCache', CHAT_ID]]);
 });
 
 test('首错停止领项，所有已发删除完成才失败且累计成功数，重试仍全清', async () => {

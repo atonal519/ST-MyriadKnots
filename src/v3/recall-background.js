@@ -1,3 +1,4 @@
+import { MAX_RECALL_ITEM_TEXT } from './recall-text.js';
 import { estimateRecallTokens, formatRecallInjection, recallBudget, relationTokens } from "./recall-selector.js";
 import { tokenizeRecallText } from "./recall-ranking.js";
 const compact = (value) => String(value ?? "").normalize("NFKC").toLocaleLowerCase("zh-CN").replace(/[^\p{L}\p{N}]+/gu, "");
@@ -77,9 +78,57 @@ function summaryLines(memories, entities) {
     };
   });
 }
-/** Existing selection is complete before background uses its remaining shared budget. */
-export function appendRecallBackground({ source, selection, queryContext, historyContext = null, qianshiProgress = source?.qianshiProgress, excludedHistoryCandidates = [], excludedQianshiCandidates = [], contextSize = 8192, recallTokenLimit = 8000, reservedTokens = 0, reservedCharacters = 0 } = {}) {
-  if (source?.status !== "ready" || !selection || !queryContext?.latestUserText) return selection;
+const recordContent = record => record.text ?? record.description;
+const endpointsOf = line => line.records.length === 1
+  ? [[line.records[0], 'latest']] : [[line.records[0], 'origin'], [line.records.at(-1), 'latest']];
+const usableMemories = (source, historyContext) => (historyContext?.floorMemories ?? source.floorMemories ?? [])
+  .filter(memory => memory.assistantSeq <= source.coverage.stableThroughAssistantSeq && memory.floorMemoryId);
+const recentBodyIds = source => new Set(source.bodyMatch?.recentBodyFloorIds ?? source.bodyMatch?.coveredFloorIds ?? []);
+const preview = (text, limit) => String(text ?? '').replace(/\s+/gu, ' ').trim().slice(0, limit);
+
+export function buildRecallBackgroundCandidates({ source, historyContext, historyCandidates = [], qianshiCandidates = [], recentContinuation = [] }) {
+  if (source?.status !== 'ready') return [];
+  const memories = usableMemories(source, historyContext);
+  const memoryIds = new Set(memories.flatMap(sourceIds));
+  const bodyCovered = recentBodyIds(source);
+  const knownTexts = [...historyCandidates.map(row => row.text), ...qianshiCandidates.flatMap(({ fact }) => [fact?.description, fact?.originDescription,
+    ...(fact?.events ?? []).map(event => event.description)]),
+    ...recentContinuation.map(row => row.summary), source.qianshiProgress?.text].map(compact).filter(value => value.length >= 12);
+  const matchesKnown = (known, value) => {
+    const text = compact(value);
+    return text.length >= 12 && known.some(other => other.includes(text) || text.includes(other));
+  };
+  const knownMatters = new Set([...qianshiCandidates.flatMap(row => [...row.matterIds ?? [], ...(row.eventRows ?? []).map(event => event.matterId)]), ...(source.qianshiProgress?.matterIds ?? [])]);
+  const knownEvents = new Set([...qianshiCandidates.flatMap(row => row.eventIds ?? []), ...(source.qianshiProgress?.eventIds ?? [])]);
+  const excludedTexts = (source.qianshiBackgroundLines ?? []).filter(line => line.trackingOverride === false)
+    .flatMap(line => line.records.map(record => compact(record.description))).filter(value => value.length >= 12);
+  const qianshiLines = (source.qianshiBackgroundLines ?? []).filter(line => line.trackingOverride !== false
+    && !knownMatters.has(line.matterId) && !line.records.some(row => knownEvents.has(row.eventId))
+    && (new Set(line.records.map(row => row.floorId)).size > 1 || line.trackingOverride === true))
+    .map(line => ({ ...line, kind: 'qianshi' }));
+  const summaryMemories = memories.filter(memory => memory.summary?.trim() && !sourceIds(memory).every(id => bodyCovered.has(id))
+    && !matchesKnown(excludedTexts, memory.summary));
+  const lines = [...qianshiLines, ...summaryLines(summaryMemories, source.entities ?? [])];
+  const candidates = [];
+  let characters = 0;
+  for (const line of lines.sort((a, b) => b.records.at(-1).assistantSeq - a.records.at(-1).assistantSeq)) {
+    const endpoints = endpointsOf(line).filter(([row]) => memoryIds.has(row.floorId) && !bodyCovered.has(row.floorId));
+    if (!endpoints.some(([row, role]) => role === 'latest' && recordContent(row)?.trim())) continue;
+    if (endpoints.every(([row]) => !recordContent(row)?.trim() || matchesKnown(knownTexts, recordContent(row)))) continue;
+    const evidence = endpoints.map(([row, role]) => ({ role, assistantSeq: row.assistantSeq, fact: preview(recordContent(row), 140) }));
+    const candidate = { key: `B${candidates.length + 1}`, title: preview(line.title, 70),
+      ...(line.kind === 'qianshi' ? { status: statuses[line.status] ?? line.status } : {}), evidence };
+    const size = JSON.stringify(candidate).length;
+    if (characters + size > 1800) continue;
+    candidates.push({ ...candidate, line });
+    characters += size;
+    if (candidates.length >= 6) break;
+  }
+  return candidates;
+}
+
+export function appendRecallBackground({ source, selection, queryContext, historyContext = null, selectedBackgroundCandidates = [], qianshiProgress = source?.qianshiProgress, excludedHistoryCandidates = [], excludedQianshiCandidates = [], contextSize = 8192, recallTokenLimit = 8000, reservedTokens = 0, reservedCharacters = 0 } = {}) {
+  if (source?.status !== 'ready' || !selection || !queryContext?.latestUserText || !selectedBackgroundCandidates.length) return selection;
   const { characterLimit, tokenLimit } = recallBudget(contextSize, {
     reservedTokens,
     reservedCharacters
@@ -96,9 +145,9 @@ export function appendRecallBackground({ source, selection, queryContext, histor
     const x = normalized(a), y = normalized(b);
     return x.length >= 12 && y.length >= 12 && (x.includes(y) || y.includes(x));
   };
-  const memories = (historyContext?.floorMemories ?? source.floorMemories ?? []).filter((memory) => memory.assistantSeq <= source.coverage.stableThroughAssistantSeq && memory.floorMemoryId);
+  const memories = usableMemories(source, historyContext);
   const memoryBySource = new Map(memories.flatMap((memory) => sourceIds(memory).map((id) => [id, memory])));
-  const bodyCovered = new Set(source.bodyMatch?.recentBodyFloorIds ?? source.bodyMatch?.coveredFloorIds ?? []);
+  const bodyCovered = recentBodyIds(source);
   const excluded = excludedHistoryCandidates.map((row) => row.value ?? row);
   const excludedSummaryFloors = new Set(excluded.filter((row) => row.kind === "summary").flatMap((row) => [row.floorId, ...row.sourceFloorIds ?? []]));
   const excludedTexts = excluded.map((row) => row._coreText ?? row.text).filter(Boolean);
@@ -113,17 +162,14 @@ export function appendRecallBackground({ source, selection, queryContext, histor
     ...(selection.cseChanges ?? []).flatMap((row) => [row.before?.text, row.after?.text]),
     qianshiProgress?.text
   ].filter(Boolean);
-  const forbiddenTexts = [...excludedTexts, ...blockedTexts];
-  const summaryMemories = memories.filter((memory) => memory.summary?.trim() && !sourceIds(memory).every((id) => bodyCovered.has(id)) && !sourceIds(memory).some((id) => excludedSummaryFloors.has(id)) && !forbiddenTexts.some((text) => sameContent(text, memory.summary)) && !foregroundTexts.some((text) => sameContent(text, memory.summary)));
   const providedMatterIds = new Set(qianshiProgress?.matterIds ?? []);
   const providedEventIds = new Set(qianshiProgress?.eventIds ?? []);
   for (const candidate of source.qianshiCandidates ?? []) for (const row of candidate.eventRows ?? []) {
     if (providedEventIds.has(row.eventId) && row.matterId) providedMatterIds.add(row.matterId);
   }
-  const lines = [...qLines.filter((line) => !providedMatterIds.has(line.matterId) && !line.records.some((row) => providedEventIds.has(row.eventId)) && line.trackingOverride !== false && !excludedMatters.has(line.matterId) && !line.records.some((row) => excludedEvents.has(row.eventId)) && (new Set(line.records.map((row) => row.floorId)).size > 1 || line.trackingOverride === true)).map((line) => ({
-    ...line,
-    kind: "qianshi"
-  })), ...summaryLines(summaryMemories, source.entities ?? [])];
+  const lines = selectedBackgroundCandidates.map(candidate => candidate.line).filter(line => line.kind !== 'qianshi'
+    || !blockedLines.some(blocked => blocked.lineId === line.lineId) && !providedMatterIds.has(line.matterId)
+      && !line.records.some(row => providedEventIds.has(row.eventId)));
   const textSeen = [...foregroundTexts];
   const acceptedLines = [], floors = (selection.floors ?? []).map((floor) => ({
     ...floor,
@@ -157,18 +203,20 @@ export function appendRecallBackground({ source, selection, queryContext, histor
   let text = selection.injectionText, addedItems = 0;
   const makeRow = (line, record, role, storylineId) => {
     const memory = record.memory ?? memoryBySource.get(record.floorId);
-    const content = record.text ?? record.description;
-    if (!memory || !content?.trim() || bodyCovered.has(record.floorId) || line.kind === "summary" && sourceIds(memory).some((id) => excludedSummaryFloors.has(id)) || excludedTexts.some((value) => sameContent(value, content)) || textSeen.some((value) => sameContent(value, content) && (line.kind !== "qianshi" || role !== "latest" || value.includes(statuses[line.status] ?? line.status)))) return null;
+    const content = recordContent(record);
+    if (!memory || !content?.trim() || bodyCovered.has(record.floorId) || line.kind === "summary" && sourceIds(memory).some((id) => excludedSummaryFloors.has(id)) || excludedTexts.some((value) => sameContent(value, content)) || line.kind === "summary" && blockedTexts.some(value => sameContent(value, content)) || textSeen.some((value) => sameContent(value, content) && (line.kind !== "qianshi" || role !== "latest" || value.includes(statuses[line.status] ?? line.status)))) return null;
     const state = line.kind === "qianshi" && role === "latest" && (line.following || !["planned", "inProgress"].includes(line.status)) ? `；截至该来源的记录状态：${statuses[line.status] ?? line.status}` : "";
     const originalSource = line.kind === "qianshi" && Number.isSafeInteger(record.assistantSeq) && record.assistantSeq !== memory.assistantSeq ? `（原来源 AI #${record.assistantSeq}）` : "";
-    const prefix = role === "origin" ? line.kind === "summary" ? "较早记录（来源当时）" : "起始记录（来源当时）" : role === "latest" ? "最后记录（来源当时）" : "过程记录（来源当时）";
+    const prefix = role === "origin" ? line.kind === "summary" ? "较早记录（来源当时）" : "起始记录（来源当时）" : "最后记录（来源当时）";
+    const itemText = `${prefix}${originalSource}${state}：${content}`;
+    if (itemText.length > MAX_RECALL_ITEM_TEXT) return null;
     return {
       memory,
       content,
       item: {
         category: "narrative",
         kind: line.kind === "summary" ? "summary" : "backgroundEvent",
-        text: `${prefix}${originalSource}${state}：${content}`,
+        text: itemText,
         storylineId,
         recallSection: "distant",
         backgroundLineId: line.lineId,
@@ -223,14 +271,10 @@ export function appendRecallBackground({ source, selection, queryContext, histor
     addedItems += rows.length;
     return true;
   };
-  // 一轮只给每条线端点；所有线获得机会后，才补已存的中间证据。
-  const span = (line) => line.records.at(-1).assistantSeq - line.records[0].assistantSeq;
-  lines.sort((a, b) => Number(b.records.length > 1) - Number(a.records.length > 1) || span(b) - span(a) || b.records.length - a.records.length || b.records.at(-1).assistantSeq - a.records.at(-1).assistantSeq || a.lineId.localeCompare(b.lineId));
   for (const line of lines) {
     if (!line.records.length || storylines.length >= 256) continue;
     const storylineId = `background-${acceptedLines.length + 1}`;
-    const endpoints = line.records.length === 1 ? [[line.records[0], "latest"]] : [[line.records[0], "origin"], [line.records.at(-1), "latest"]];
-    const rows = endpoints.map(([record, role]) => makeRow(line, record, role, storylineId)).filter(Boolean);
+    const rows = endpointsOf(line).map(([record, role]) => makeRow(line, record, role, storylineId)).filter(Boolean);
     const latest = line.records.at(-1);
     const latestProvided = bodyCovered.has(latest.floorId) || foregroundTexts.some((value) => sameContent(value, latest.text ?? latest.description) && (line.kind !== "qianshi" || value.includes(statuses[line.status] ?? line.status)));
     if (!rows.length || !rows.some((row) => row.item.backgroundRole === "latest") && !latestProvided) continue;
@@ -246,10 +290,6 @@ export function appendRecallBackground({ source, selection, queryContext, histor
     });
     else storylines.pop();
     if (tokenLimit - usedTokens < minimumTokens || characterLimit - text.length < minimumShell.length + 1) break;
-  }
-  for (const line of acceptedLines) for (const record of line.records.slice(1, -1)) {
-    const row = makeRow(line, record, "detail", line.storylineId);
-    if (row) tryAdd([row]);
   }
   if (!addedItems) return selection;
   return Object.freeze({

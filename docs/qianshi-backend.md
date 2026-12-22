@@ -112,6 +112,8 @@ const bridge = globalThis.qqj_qianshi_backend_v1;
 
 `events` 字段为 `id`、`matterId`（独立日常事件为 `null`）、`updatesMatter`、`title`、`description`、`status`、`actionStatus`、`statusManuallyEdited`、`timeManuallyEdited`、`storyTime`、`scheduledTime`、`people[{entityId,name}]`、`object`、`sourceFloorId`、`sourceFloorMemoryId`、`sourceAssistantSeq`、`sourceMessageIndex`。`sourceMessageIndex` 沿用插件现有宿主楼号显示口径，`status` 表示这次进展后的整线状态，`actionStatus` 表示本条动作状态；人工覆盖标记只说明字段来源，旧调用方可忽略新增字段。
 
+一次场景可以推进一个或多个事项。单独保存的事项进展用 `narrativeEventId` 指向场景，沿用该事项的标题、人物、物件和原定时间。明确改期时优先采用对应进展里的 `scheduledTime`。年表展示场景一次，跟进提醒保留各自的进展和剩余目标。
+
 `coverage` 顶层计数继续统计当前快照中的全部楼；`coverage.processable` 只统计当前聊天的非冻结楼覆盖。`frozenFloors` 单列导入的只读历史；实际是否进入补齐计划仍由楼层状态、来源和输入预算决定。冻结历史事件仍可查看和召回，但不会因缺少千事字段显示为当前可补齐楼。
 
 历史补齐逐楼结果以 `saved-complete`、`saved-partial` 区分完整与部分保存；部分保存保留编译器给出的中文原因，`savedPartialFloors` 计入最终部分完成状态。提交后回读确认沿用相同分类。
@@ -163,7 +165,7 @@ await bridge.prepareHistory({
 
 `qianshiDelta.status` 保留编译质量，整理工作流另记本轮是否保存、哪些楼还需要处理。`partial` 且已有可用事件时可以完成历史整理，保留原值和质量诊断，不反复自动请求模型；真正缺结果、未处理或请求／保存失败的楼继续保留待续范围。
 
-“补齐旧楼”负责还没有事件记录的楼；已有记录的历史缺口在“整理”中留空继续。显式填 `0` 才重新检查全部已有记录，也可指定楼层范围。健康结果先保存；历史真实缺口完成后，沿原流程做末尾跟进复核。原值保留或局部错引不要求用户修改内部编号才能继续。
+“补齐旧楼”负责还没有事件记录的楼。已有记录的历史缺口在“整理”中选择继续未完成楼，无缺口时可仅复核跟进。指定单楼或闭合楼号范围，只重判所选楼。需要全量重判时明确选择“整理全部已存千事”。全量或续做在历史缺口处理完成后可做末尾跟进复核。原值保留或局部错引不要求用户修改内部编号才能继续。
 
 人工编辑通过原事件详情、状态和跟进操作保存。事实完成与停止跟进分别处理；已结束且无后续意义的临时事项可停止跟进，原历史仍可查。跟进复核失败单独保留接续信息，历史成功楼保持有效。
 
@@ -179,7 +181,7 @@ await bridge.prepareHistory({
 
 历史补齐和重判提示词明确列出规范状态；共用模型编译器兼容有限的明确等价词，例如 ongoing/underway→inProgress、done/finished→completed、canceled→cancelled，以及常见中文状态。等价词只改变表示方式，不推断自然剧情；无法识别的词仍拒绝。
 
-单条删除通过既有事件人工修订事务，在所属 FloorMemory 增加稳定 eventId 标记；不新增删除账本、不调用模型。首/中/尾记录被删除后，其余记录沿同一 matterId 线性接续，人工整线状态保持优先；删空后事项线不再投影。带删除标记的增量候选回建完整投影，热/冷结果一致。原起点删除后的刻度只沿相同事项继续，整线删空不降为独立提醒。
+删除通过既有事件人工修订事务，在所属 FloorMemory 增加稳定 eventId 标记，不调用模型。删除场景时，投影也会移除确认框列出的进展，其 `narrativeEventId` 指向该场景。单独删除进展会保留原场景和其他进展。首/中/尾记录被删除后，其余记录沿同一 matterId 线性接续，人工整线状态保持优先；删空后事项线不再投影。带删除标记的增量候选回建完整投影，热/冷结果一致。原起点删除后的刻度只沿相同事项继续，整线删空不降为独立提醒。
 
 同 user 的冻结召回仍不重选材；只读核对明确删除身份，撤被删事件行、受影响的待接续行及关联刻度提醒，不加入新材料，历史回执不改写。新回执仅签名保存已选事项的删除指纹，旧回执签名保持可读。
 

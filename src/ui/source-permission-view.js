@@ -45,7 +45,7 @@ export function createSourcePermissionView({ permissions, documentRef = globalTh
     const count = element('p', 'source-exclude-count');
     const search = element('input', 'settings-input'); search.type = 'search'; search.placeholder = '搜索世界书';
     const body = element('div', 'source-permission-list');
-    drawerBody.append(count, search, body);
+    drawerBody.append(element('p', 'settings-hint', '千千结和构画共用这份全局排除名单。'), count, search, body);
     let snapshot = null;
     let revision = 0;
     let savedScroll = 0;

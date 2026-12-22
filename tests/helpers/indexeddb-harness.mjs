@@ -98,19 +98,20 @@ export function indexedDbHarness(data) {
 }
 
 export function localForageHarness({ hangReady = false } = {}) {
-  const data = new Map(), configs = [], writes = [], native = indexedDbHarness(data);
+  const data = new Map(), configs = [], writes = [], reads = [], native = indexedDbHarness(data);
   const localForage = {
     INDEXEDDB: 'INDEXEDDB',
     createInstance(config) {
       configs.push(config);
       return {
+        driver() { return config.driver; },
         async ready() { if (hangReady) return new Promise(() => {}); },
-        async getItem(key) { return data.get(key) ?? null; },
+        async getItem(key) { reads.push(key); return data.get(key) ?? null; },
         async setItem(key, value) { writes.push(key); data.set(key, structuredClone(value)); return value; },
         async removeItem(key) { data.delete(key); },
         async keys() { return [...data.keys()]; },
       };
     },
   };
-  return { localForage, data, records: data, writes, configs, ...native };
+  return { localForage, data, records: data, reads, writes, configs, ...native };
 }

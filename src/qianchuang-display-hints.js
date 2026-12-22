@@ -1,4 +1,4 @@
-import {qianchuangIconNames,qianchuangIconName} from './ui/qianchuang-icons.js';
+import {qianchuangIconNames,qianchuangIconName} from './ui/qianchuang-icon-directory.js';
 import {QIANCHUANG_FACILITY_TERMS} from './ui/qianchuang-facility-terms.js';
 
 export const QIANCHUANG_MAP_STYLES = Object.freeze([

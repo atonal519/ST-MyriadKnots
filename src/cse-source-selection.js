@@ -1,7 +1,7 @@
 import { sha256 } from './identity.js';
 import { sanitizeMemoryContent } from './memory-content-sanitizer.js';
 import { scanWorldInfo } from './world-info-scanner.js';
-import { selectAssistantMessage } from './v3/foundation-domain.js';
+import { isConfirmedGenerationPlaceholder, precedingStoryMessageIndex, selectAssistantMessage } from './v3/foundation-domain.js';
 import { selectedUserInput } from './v3/user-input-source.js';
 
 export const CSE_SECONDARY_LOGIC = Object.freeze({ AND_ANY: 0, NOT_ALL: 1, NOT_ANY: 2, AND_ALL: 3 });
@@ -77,11 +77,12 @@ async function targetWindow(snapshot, floor, sanitizerOptions, sourceSnapshot = 
   let assistantCount = 0;
   for (let index = targetIndex; index >= 0 && assistantCount < 2; index -= 1) {
     const selected = selectAssistantMessage(snapshot.chat?.[index]);
-    if (!selected) continue;
+    if (!selected || isConfirmedGenerationPlaceholder(snapshot.chat, index)) continue;
     rows.push({ messageIndex: index, role: 'assistant', raw: index === targetIndex && sourceSnapshot ? sourceSnapshot.canonicalContent : selected.rawContent,
       rawFingerprint: index === targetIndex && sourceSnapshot ? sourceSnapshot.rawFingerprint : null });
-    const userRaw = selectedUserInput(snapshot.chat, index - 1)?.content;
-    if (userRaw) rows.push({ messageIndex: index - 1, role: 'user', raw: userRaw });
+    const previousIndex = precedingStoryMessageIndex(snapshot.chat, index);
+    const userRaw = selectedUserInput(snapshot.chat, previousIndex)?.content;
+    if (userRaw) rows.push({ messageIndex: previousIndex, role: 'user', raw: userRaw });
     assistantCount += 1;
   }
   rows.reverse();

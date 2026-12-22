@@ -1,7 +1,7 @@
-import { startQianchuangMapCatalog } from './src/qianchuang-map-catalog.js';
-import { QIANCHUANG_MAP_ASSETS } from './src/qianchuang-map-assets.js';
-import { CITY_MAPS } from './src/ui/qianchuang-city-maps.js';
-import { filterPlaceFoundationSources, placeWorkspaceDependency } from './src/v3/place-foundation.js';
+import { createEchoWorkspaceStore } from './src/v3/thread-echo/workspace.js';
+import { createQianyuMarkdownRenderer } from './src/ui/qianyu-markdown.js';
+import { createQianyuRuntime } from './src/v3/qianyu/runtime.js';
+import { filterPlaceFoundationSources } from './src/v3/place-foundation.js';
 import { captureQianchuangCharacterSources } from './src/place-worldbook-material.js';
 import { createPlaceWorkspaceStore } from './src/v3/place-workspace.js';
 import { normalizeIdentityProjection } from './src/v3/entity-identity.js';
@@ -39,6 +39,7 @@ import { createSourcePermissionController } from './src/source-permission.js';
 import { captureTargetChatCoordinates, createHostAdapter } from './src/v3/host-adapter.js';
 import { createFoundationStore } from './src/v3/foundation-store.js';
 import { createIndexedDbCoreRecordCache } from './src/v3/indexeddb-core-cache.js';
+import { createIndexedDbVectorCache } from './src/v3/indexeddb-vector-cache.js';
 import { createFoundationRuntime } from './src/v3/foundation-runtime.js';
 import { createTimeStore, createTimeRuntime } from './src/v3/time-runtime.js';
 import { createV3MemoryRuntime } from './src/v3/memory-runtime.js';
@@ -159,9 +160,13 @@ const initializeChatBranch = createChatBranchInitializer({ client: backendClient
   persistCalendar: (chatId, calendar) => persistStoryCalendar(chatId, calendar),
 });
 const identityCoordinator = createChatIdentityCoordinator({ client: backendClient, freshUuid: newUuid, listHostChats, initializeBranch: initializeChatBranch,
-  readTargetFile: (raw, host, { signal }) => readTargetChatFile(captureTargetChatCoordinates({ context: raw, chatId: host.hostChatId }, {
-    hostChatId: host.hostChatId, characterLocator: host.characterAvatar,
-  }), { signal, readPhase: 'identityBeforeSave' }),
+  readTargetFile: (raw, host, { signal }) => {
+    const target = captureTargetChatCoordinates({ context: raw }, { hostChatId: host.hostChatId, characterLocator: host.characterAvatar });
+    const original = target.avatarUrl !== host.characterAvatar;
+    const card = original && Object.values(raw.characters ?? {}).find(item => item?.avatar === host.characterAvatar);
+    return readTargetChatFile(original ? { ...target, avatarUrl: host.characterAvatar, characterName: card?.name || host.characterAvatar } : target,
+      { signal, readPhase: 'identityBeforeSave' });
+  },
   persist: (raw, chatId, taskInputs, signal) => {
     if (!taskInputs?.target) throw Object.assign(new Error('固定聊天保存坐标不可用。'), { code: 'QQJ_TARGET_CHAT_DESCRIPTOR_REQUIRED' });
     return persistTargetChatIdentity({ coordinates: taskInputs.target, raw, snapshot: taskInputs, chatId, listHostChats, signal });
@@ -251,6 +256,8 @@ const csePrompt = () => settings.get().csePrompt;
 const profilePrompt = () => settings.get().profilePrompt;
 const coreRecordCache = settings.get().coreCacheEnabled === false
   ? null : createIndexedDbCoreRecordCache({ localForage: localforage, accountHandleProvider: getCurrentUserHandle });
+const vectorCache = settings.get().coreCacheEnabled === false
+  ? null : createIndexedDbVectorCache({ localForage: localforage, accountHandleProvider: getCurrentUserHandle });
 const foundationStore = createFoundationStore({ client: backendClient, contextProvider: () => session.identity(), isEnabled: settings.isEnabled, coreRecordCache });
 const targetFoundationStore = identity => foundationStore.forIdentity(identity);
 const timeStore = createTimeStore({ client: backendClient });
@@ -267,8 +274,8 @@ const foundationRuntime = createFoundationRuntime({
 });
 const peopleWorkspaceStore = createPeopleWorkspaceStore({ client: backendClient });
 const placeWorkspaceStore = createPlaceWorkspaceStore({ client: backendClient });
+const echoWorkspaceStore = createEchoWorkspaceStore({client:backendClient});
 let peopleWorkspaceRuntime;
-const placeWorkspaceDependencyProvider = async () => { const identity=session.identity(),value=await placeWorkspaceStore.read(identity);return placeWorkspaceDependency(identity.chatId,value.revision,filterPlaceFoundationSources(value.data,{filterWorldInfoSources:sourcePermissions.filterWorldInfoSources})); };
 const identityProjectionProvider = async (identityValue, { includePlaces = true, allowUnavailable = false, allowUnavailablePlaces = false, onPartial = null } = {}) => {
   const identity = identityValue ?? session.identity();
   const state = peopleWorkspaceRuntime?.getState?.();
@@ -303,10 +310,14 @@ const vectorApi = createVectorApiClient({ headers: () => hostContext()?.getReque
 const vectorIndex = createVectorIndex({
   client: backendClient, api: vectorApi, configProvider: () => resolveVectorConfig(settings),
   identityProvider: () => session.identity(),
+  accountHandleProvider: getCurrentUserHandle, vectorCache,
   isEnabled: settings.isEnabled,
-  sourceProvider: ({ targetIdentity }) => readVectorSource({
+  newUuid, sanitizerOptions,
+  sourceProvider: ({ targetIdentity, currentBody, incremental, stage }) => readVectorSource({
     store: createFoundationStore({ client: backendClient, contextProvider: () => targetIdentity, isEnabled: settings.isEnabled, coreRecordCache }),
     targetIdentity, getReachable: () => foundationRuntime.getReachable(),
+    currentBody, getHostSnapshot: () => hostAdapter.snapshot(), sanitizerOptions: currentBody ? sanitizerOptions() : {},
+    getCoverage: incremental && stage === 'source' ? source => v3MemoryRuntime.getVectorCoverage(source) : null,
   }),
 });
 let v3RecallRuntime;
@@ -315,6 +326,7 @@ const timeRuntime = createTimeRuntime({
   newUuid,
   store: timeStore, foundationStore, hostAdapter, session,
   getReachable: () => foundationRuntime.getReachable(),
+  getNonQianshiSourceKey: source => v3MemoryRuntime.getNonQianshiSourceKey(source),
   getMemoryState: () => v3MemoryRuntime.getState(),
   getMemoryActivityState: () => v3MemoryRuntime.getActivityState(),
   waitForCurrentSummary: (floorId, options) => v3MemoryRuntime.waitForCurrentSummary(floorId, options),
@@ -364,8 +376,17 @@ const v3MemoryRuntime = createV3MemoryRuntime({
     const host = readHostState(contextProvider());
     return host.ok ? { chatId: host.chatId, hostChatId: host.hostChatId, characterLocator: host.characterAvatar, personaLocator: host.personaAvatar } : null;
   },
+  recoverObservedChatIdentity: () => {
+    const current = session.getState();
+    if (current.status !== 'error' || current.error?.code !== 'V3_TARGET_CHAT_CHANGED') return false;
+    // The first real user anchor can resume identity preparation after the opening save conflicted.
+    void session.prepare({ entryPoint: 'sourcePrepare' }).catch(error => recordPluginLifecycleFailure(error, 'identityPrepare'));
+    return true;
+  },
   storeForIdentity: targetFoundationStore,
   onQianshiEventDeleted: () => v3RecallRuntime?.invalidate('qianshiManuallyDeleted'),
+  historyTimeRuntime: timeRuntime,
+  onHistoryReplaced: () => v3RecallRuntime?.invalidate('historyReplaced'),
   qianshiExternalReferenceProvider: (targetChatId, targetReachable) => {
     if (!settings.get().timeEvolutionEnabled) return [];
     return targetChatId ? timeRuntime.getQianshiReferencesForChat(targetChatId, targetReachable) : timeRuntime.getQianshiReferences();
@@ -373,7 +394,7 @@ const v3MemoryRuntime = createV3MemoryRuntime({
   newUuid,
 });
 const vectorAutoUpdater = createVectorAutoUpdater({ memoryRuntime: v3MemoryRuntime, vectorRuntime: vectorIndex,
-  configProvider: () => resolveVectorConfig(settings), isEnabled: settings.isEnabled, isMainGenerationActive: isMemoryWorkBlocked });
+  accountHandleProvider: getCurrentUserHandle, configProvider: () => resolveVectorConfig(settings), isEnabled: settings.isEnabled, isMainGenerationActive: isMemoryWorkBlocked });
 const vectorWakeListeners = [];
 const vectorWakeHost = hostContext();
 let vectorWakeTimer = null, vectorWakeDisposed = false;
@@ -420,18 +441,23 @@ v3RecallRuntime = createV3RecallRuntime({
   recallTokenLimit: () => settings.get().recallTokenLimit,
   notifyUser: notification => globalThis.toastr?.[notification?.kind]?.(notification?.text),
   sanitizerOptions,
-  identityProjectionProvider, placeWorkspaceDependencyProvider,
+  identityProjectionProvider,
   timeProjectionProvider: (source, options) => timeRuntime.recallProjection(source, options),
   qianshiProgressProvider: async (source, context) => {
     // Selected Qianshi receipts replay saved IDs and do not consume current story time.
     const selectedOnly = Array.isArray(context?.selectedEventIds) || Array.isArray(context?.selectedMatterIds);
-    const storyContext = selectedOnly ? null : await timeRuntime.currentStoryContext(source);
-    return v3MemoryRuntime.getQianshiRecall({ ...context, ...(storyContext ?? {}) });
+    const time = source?.timeProjection;
+    const storyContext = selectedOnly ? null : time?.currentBodyWitness
+      ? { currentTime: time.currentTime, lastKnownTime: time.lastKnownTime }
+      : await timeRuntime.currentStoryContext(source);
+    return v3MemoryRuntime.getQianshiRecall({ ...context, ...(storyContext ?? {}), recallSchedules: source?.timeProjection?.qianshiSchedules });
   },
-  qianshiDeletionProvider: () => v3MemoryRuntime.getQianshiDeletions(),
+  qianshiDeletionProvider: scope => v3MemoryRuntime.getQianshiDeletions({ ...scope, timeEdits: timeRuntime.getQianshiTimeEdits(scope?.matterIds) }),
   pluginVersion,
 });
 // 本机私有开关启用后独立留存临时诊断；专用客户端不混入记忆存储计数，也不等待诊断写入。
+const localRecallDiagnosticsAvailable = Boolean(globalThis.location?.origin && !globalThis.__TAURITAVERN__
+  && typeof import.meta.url === 'string' && new URL(import.meta.url).pathname.includes('/ST-QianQianJie/'));
 const privateRecallDiagnostics = createPrivateRecallDiagnostics({
   client: createBackendClient({ headers: () => hostContext()?.getRequestHeaders?.() ?? {}, timeoutMs: 5000 }),
   recallRuntime: v3RecallRuntime, vectorRuntime: vectorIndex, session, isEnabled: settings.isEnabled,
@@ -439,7 +465,7 @@ const privateRecallDiagnostics = createPrivateRecallDiagnostics({
     ...(coreRecordCache?.getStats?.() ?? { available: false }), enabled: Boolean(coreRecordCache),
   } }),
 });
-if (globalThis.location?.origin) void privateRecallDiagnostics.start();
+if (localRecallDiagnosticsAvailable) void privateRecallDiagnostics.start();
 globalThis.addEventListener?.('beforeunload', privateRecallDiagnostics.dispose, { once: true });
 peopleWorkspaceRuntime = createPeopleWorkspaceRuntime({
   store: peopleWorkspaceStore,
@@ -460,6 +486,12 @@ peopleWorkspaceRuntime = createPeopleWorkspaceRuntime({
   isEnabled: settings.isEnabled,
   isMainGenerationActive: isMemoryWorkBlocked,
 });
+let qianyuConversationStore;
+const qianyuStorage = () => qianyuConversationStore ??= localforage.createInstance({ name: 'qqj-qianyu', storeName: 'conversations' });
+const qianyuRuntime = createQianyuRuntime({ identity: () => session.identity(), prepareSession: () => session.prepare({ entryPoint: 'memoryManagement' }),
+  isEnabled: settings.isEnabled, store: foundationStore, memoryRuntime: v3MemoryRuntime, peopleRuntime: peopleWorkspaceRuntime,
+  peopleStore: peopleWorkspaceStore, placeStore: placeWorkspaceStore, timeRuntime, recallRuntime: v3RecallRuntime, settings, echoStore:echoWorkspaceStore, hostSnapshot: () => hostAdapter.snapshot(), sanitizerOptions, generateQianyuTask: taskRouter.generateQianyuTask,
+  conversationStore: { getItem: key => qianyuStorage().getItem(key), setItem: (key,value) => qianyuStorage().setItem(key,value), removeItem: key => qianyuStorage().removeItem(key) }, accountHandle: getCurrentUserHandle, tokenFactory: newUuid });
 let previousPeopleTimeState = peopleWorkspaceRuntime.getState?.() ?? null;
 peopleWorkspaceRuntime.subscribe?.(state => {
   if (memoryTransfer?.getState().active) return;
@@ -471,7 +503,7 @@ peopleWorkspaceRuntime.subscribe?.(state => {
   if (previousPeopleTimeState?.chatId === state.chatId && previousPeopleTimeState.revision === state.revision
     && previousPeopleTimeState.people === state.people) return;
   previousPeopleTimeState = state;
-  void timeRuntime.runBatch({ chatId: state.chatId });
+  void timeRuntime.runBatch({ chatId: state.chatId, annualOnly: true });
 });
 const autoHideController = createAutoHideController({
   hostAdapter,
@@ -514,7 +546,10 @@ const createHistoricalRebuild = options => runHistoricalRebuildTask({
   persistAnchors: persistMessageFloorAnchors,
   fetchImpl: globalThis.fetch,
 });
-const inlineRenderer = createInlineRenderer({ memoryRuntime: v3MemoryRuntime, recallRuntime: v3RecallRuntime, hostAdapter });
+const inlineRenderer = createInlineRenderer({ memoryRuntime: v3MemoryRuntime, recallRuntime: v3RecallRuntime, hostAdapter, echoStore:echoWorkspaceStore,
+  chatSurface:globalThis.__TAURITAVERN__?.api?.chatSurface, accountHandleProvider: getCurrentUserHandle });
+// TauriTavern invokes this manifest hook before managed chat projection begins.
+export function registerChatSurface() { return inlineRenderer.registerChatSurface(); }
 const chatMemoryManagement = createChatMemoryManagement({
   contextProvider,
   client: backendClient,
@@ -580,6 +615,7 @@ memoryTransfer = createMemoryTransfer({
   pluginVersion,
   freshUuid: newUuid,
   captureCalendar: chatId => chatId ? storyCalendarProvider(chatId) : null,
+  readStoredCalendar: chatId => settings.get().storyCalendars[chatId] ?? null,
   persistCalendar: persistStoryCalendar,
   isBusy: () => isGenerating() || [session, foundationRuntime, v3MemoryRuntime, v3RecallRuntime,
     peopleWorkspaceRuntime, vectorIndex, timeRuntime, chatMemoryManagement, storageManagement]
@@ -594,6 +630,7 @@ memoryTransfer = createMemoryTransfer({
     await Promise.all([timeRuntime.stop(), autoHideController.stop()]);
   },
   onSettled: async ({ streaming = false } = {}) => {
+    echoWorkspaceStore.invalidate();
     const result = await session.prepare({ entryPoint: 'memoryTransfer' });
     if (result.status !== 'ready' || streaming) return;
     await v3MemoryRuntime.refreshStatus();
@@ -651,10 +688,6 @@ globalThis.addEventListener?.('beforeunload', inlineRenderer.destroy, { once: tr
 globalThis.addEventListener?.('beforeunload', storageManagement.dispose, { once: true });
 globalThis.qqj_v3_recall_interceptor = (coreChat, contextSize, abort, type) => timeStudioKnotsStep(contextProvider().chat,
   'recall', () => v3RecallRuntime.intercept(coreChat, contextSize, abort, type), { generationType: type });
-// Static map preparation stays outside chat/model/storage work.
-const startQianchuangMaps = () => startQianchuangMapCatalog({ genericAssets: QIANCHUANG_MAP_ASSETS, cityAssets: CITY_MAPS,
-  sanitizeSvg: svg => DOMPurify.sanitize(svg, { USE_PROFILES: { svg: true, svgFilters: true } }),
-});
 const setAllEnabled = async enabled => {
   const diagnosticRevisionAtStart = pluginLifecycleFailureRevision;
   refreshStoryClock({ announce: true });
@@ -668,9 +701,8 @@ const setAllEnabled = async enabled => {
     clearPluginLifecycleFailureIfUnchanged(diagnosticRevisionAtStart);
     return stopped[5].value ?? stopped[6].value;
   }
-  startQianchuangMaps();
   inlineRenderer.setEnabled(true);
-  if (globalThis.location?.origin) void privateRecallDiagnostics.start();
+  if (localRecallDiagnosticsAvailable) void privateRecallDiagnostics.start();
   const lifecycleResult = await lifecycle?.setEnabled(enabled);
   await v3RecallRuntime.setEnabled(enabled);
   clearPluginLifecycleFailureIfUnchanged(diagnosticRevisionAtStart);
@@ -691,13 +723,14 @@ const qianchuangWorldInfoProvider = async ({chatId,organize=false}) => {
   if(!isCurrent())throw stale();
   return {chatId,candidates:sourcePermissions.filterCandidates({chatId,candidates}),macros,...(organize?{characterCardSources}:{})};
 };
-if (settings.isEnabled()) startQianchuangMaps();
 ui = bootstrap({
   userAvatarProvider: () => user_avatar ? getUserAvatar(user_avatar) : null,
   moduleUrl: import.meta.url,
   activity: pluginActivity,
   pluginUpdates,
   renderUpdateMarkdown: text => DOMPurify.sanitize(new showdown.Converter().makeHtml(text), { FORBID_TAGS: ['img', 'iframe', 'object', 'embed', 'style', 'form'], FORBID_ATTR: ['style'] }),
+  renderAssistantMarkdown: createQianyuMarkdownRenderer({ showdown, DOMPurify }),
+  sanitizeMapSvg: svg => DOMPurify.sanitize(svg, { USE_PROFILES: { svg: true, svgFilters: true } }),
   settings,
   apiTools,
   vectorApi,
@@ -748,13 +781,13 @@ ui = bootstrap({
     currentHost.eventSource.on(eventName, handler);
     return () => currentHost.eventSource.removeListener?.(eventName, handler);
   },
-  isSevenDaysAvailable,
   isSevenDaysLedgerInjectionEnabled,
   sourcePermissions,
   v3FoundationRuntime: v3MemoryRuntime,
   v3RecallRuntime,
   peopleWorkspaceRuntime,
   qianchuangWorldInfoProvider,
+  qianyuRuntime,
   chatMemoryManagement,
   storageManagement,
   memoryTransfer,
@@ -771,8 +804,8 @@ ui = bootstrap({
 });
 lifecycle = createPluginLifecycle({
   session,
-  aborters: [taskRouter, apiTools, peopleTaskRouter, peopleWorkspaceRuntime, vectorIndex, vectorApi],
-  contextAborters: [taskRouter, apiTools, vectorIndex, vectorApi],
+  aborters: [taskRouter, apiTools, peopleTaskRouter, peopleWorkspaceRuntime, qianyuRuntime, vectorIndex, vectorApi],
+  contextAborters: [taskRouter, apiTools, qianyuRuntime, vectorIndex, vectorApi],
   isEnabled: settings.isEnabled,
   getUi: () => ui,
   onPrepared: async ({ result, isCurrent, explicitEnable }) => {

@@ -18,6 +18,8 @@ import { stableJson } from '../src/memory-transfer-json.js';
 import { writeMemoryBundle } from '../src/memory-transfer-bundle.js';
 import { MEMORY_VOLUME_BYTES } from '../src/memory-transfer-volumes.js';
 import { createTimeRuntime, createTimeStore } from '../src/v3/time-runtime.js';
+import { liveAxisCalendar } from '../src/v3/calendar-history.js';
+import { AUTO_HIDE_MARKER_KEY, planAutoHide } from '../src/v3/auto-hide.js';
 import { createMigrationDescriptor } from '../src/v3/migration-prefix.js';
 import { createPeopleWorkspaceStore } from '../src/v3/people-workspace.js';
 import { createStorageManagement } from '../src/storage-management.js';
@@ -986,7 +988,7 @@ test('hidden messages, local time records, vector cache and arbitrary non-QQJ me
   f.ctx.chat[1].extra.variables = { home: 'new home' }; f.ctx.chatMetadata.otherPlugin = { enabled: true };
   await f.backend.client.put(`chat-${SOURCE}`, 'v3-time-head', { schemaVersion: 1, chatId: SOURCE, batchIds: [], bodyStart: 0 }, 0);
   await f.backend.client.put(`chat-${SOURCE}`, 'qqj-vector-index', { schemaVersion: 1, recordType: 'vectorCache', chatId: SOURCE,
-    narrativeGeneration: f.graph.root.narrativeGeneration, modelKey: `sha256:${'a'.repeat(64)}`, dimensions: 1024, shardIds: [], chunkCount: 0 }, 0);
+    narrativeGeneration: f.graph.root.narrativeGeneration, modelKey: `sha256:${'a'.repeat(64)}`, rebuildId: 'test-rebuild', dimensions: 1024, shardIds: [], chunkCount: 0 }, 0);
   const file = await f.runtime.exportCurrent(); const target = await f.target();
   target.chatMetadata.otherPlugin = { targetValue: true }; f.api.reloadFromContext();
   await f.runtime.importPreview(await f.runtime.preview(file.text));
@@ -994,6 +996,54 @@ test('hidden messages, local time records, vector cache and arbitrary non-QQJ me
   assert.deepEqual(target.chat[1].extra.variables, { home: 'new home' }); assert.deepEqual(target.chatMetadata.otherPlugin, { targetValue: true });
   assert.equal(f.backend.records.get(`chat-${IMPORTED}/v3-time-head`).data.chatId, IMPORTED);
   assert.equal(f.backend.records.get(`chat-${IMPORTED}/qqj-vector-index`).data.modelKey, `sha256:${'a'.repeat(64)}`);
+  assert.equal(f.backend.records.get(`chat-${IMPORTED}/qqj-vector-index`).data.rebuildId, 'test-rebuild');
+});
+
+test('普通和分卷导入都保留目标的隐藏归属，撤销还原自身标记', async t => {
+  const marker = chatId => ({ schemaVersion: 1, chatId });
+  const ownedRanges = (chat, chatId) => planAutoHide({ chat, memoryState: { chatId }, restoreAll: true }).unhideRanges;
+  for (const volume of [false, true]) await t.test(volume ? '分卷' : '普通', async () => {
+    const f = await fixture();
+    const hiddenInSource = f.ctx.chat[1];
+    hiddenInSource.is_system = true;
+    hiddenInSource.extra ??= {};
+    hiddenInSource.extra[AUTO_HIDE_MARKER_KEY] = marker(SOURCE);
+    hiddenInSource.swipe_info = [{ extra: { [AUTO_HIDE_MARKER_KEY]: marker(SOURCE) } }];
+    if (volume) streamingFixture(f);
+    const exported = volume ? await volumeFiles(f.runtime) : (await f.runtime.exportCurrent()).text;
+    const target = await f.target();
+    // 同楼源档是自动隐藏，目标是手动隐藏。只在备选容器留下过时标记。
+    delete target.chat[1].extra[AUTO_HIDE_MARKER_KEY];
+    target.chat[3].is_system = true;
+    target.chat[3].extra ??= {};
+    target.chat[3].extra[AUTO_HIDE_MARKER_KEY] = marker(TARGET);
+    target.chat[3].swipe_id = 1;
+    target.chat[3].swipes = ['旧备选', target.chat[3].mes];
+    target.chat[3].swipe_info = [{ extra: { [AUTO_HIDE_MARKER_KEY]: marker(IMPORTED) } },
+      { extra: { [AUTO_HIDE_MARKER_KEY]: marker(TARGET), retained: true } }];
+    f.api.reloadFromContext();
+    assert.deepEqual(ownedRanges(target.chat, TARGET), [{ start: 3, end: 3 }]);
+    const preview = await (volume ? f.runtime.previewVolumes(exported) : f.runtime.preview(exported));
+    await f.runtime.importPreview(preview);
+    assert.equal(target.chat[1].is_system, true);
+    assert.equal(target.chat[1].extra[AUTO_HIDE_MARKER_KEY], undefined);
+    assert.equal(target.chat[1].swipe_info[0].extra[AUTO_HIDE_MARKER_KEY], undefined);
+    assert.equal(target.chat[3].is_system, true);
+    assert.deepEqual(target.chat[3].extra[AUTO_HIDE_MARKER_KEY], marker(IMPORTED));
+    assert.equal(target.chat[3].swipe_info[0].extra[AUTO_HIDE_MARKER_KEY], undefined);
+    assert.deepEqual(target.chat[3].swipe_info[1].extra, { [AUTO_HIDE_MARKER_KEY]: marker(IMPORTED), retained: true });
+    assert.deepEqual(ownedRanges(target.chat, IMPORTED), [{ start: 3, end: 3 }]);
+    assert.deepEqual(ownedRanges(f.api.persistedMessages, IMPORTED), [{ start: 3, end: 3 }]);
+    target.chat[2].is_system = true;
+    (target.chat[2].extra ??= {})[AUTO_HIDE_MARKER_KEY] = marker(IMPORTED);
+    f.api.reloadFromContext();
+    await f.runtime.undo();
+    assert.equal(target.chatMetadata.qianqianjie.chatId, TARGET);
+    assert.deepEqual(ownedRanges(target.chat, TARGET), [{ start: 2, end: 3 }]);
+    assert.deepEqual(ownedRanges(f.api.persistedMessages, TARGET), [{ start: 2, end: 3 }]);
+    assert.deepEqual(target.chat[3].swipe_info[1].extra, { [AUTO_HIDE_MARKER_KEY]: marker(TARGET), retained: true });
+    assert.equal(target.chat[1].is_system, true);
+  });
 });
 
 test('import finishes without rereading a populated collection and keeps returned auxiliary revisions', async () => {
@@ -2147,6 +2197,37 @@ test('轴历法随记忆导出、导入、再导出和撤销，不覆盖原聊�
   assert.deepEqual(target.chatMetadata['sp-store'].data,metadata);
 });
 
+test('导入后构画即时月长与自动年度记录可变化，QQJ 手填年度月表仍阻止撤销', async t => {
+  for (const volume of [false, true]) await t.test(volume ? '分卷' : '普通', async () => {
+    const sourceRule = { months: 1, prefix: '星历', axis: [{ name: '雪月', days: 30 }] };
+    const liveRule = { ...sourceRule, axis: [{ name: '雪月', days: 31 }] };
+    const stored = new Map([[SOURCE, sourceRule]]);
+    let f;
+    f = await fixture({ transferOptions: {
+      captureCalendar: id => liveAxisCalendar(stored.get(id) ?? null, id === IMPORTED && f?.host.snapshot().context.chatMetadata.qianqianjie.chatId === id ? liveRule : null),
+      readStoredCalendar: id => stored.get(id) ?? null,
+      persistCalendar: async (id, calendar) => stored.set(id, structuredClone(calendar)),
+    } });
+    if (volume) streamingFixture(f);
+    const exported = volume ? await volumeFiles(f.runtime) : (await f.runtime.exportCurrent()).text;
+    const target = await f.target();
+    await f.runtime.importPreview(await (volume ? f.runtime.previewVolumes(exported) : f.runtime.preview(exported)));
+    assert.deepEqual(stored.get(IMPORTED), sourceRule);
+    const observed = { ...liveRule, activeYear: 5, yearTables: [{ year: 4, ...sourceRule }] };
+    stored.set(IMPORTED, { ...observed, yearTables: [...observed.yearTables, { year: 5, ...sourceRule, manual: true }] });
+    await assert.rejects(f.runtime.undo(), /导入后的记忆已变化/u);
+    assert.equal(target.chatMetadata.qianqianjie.chatId, IMPORTED);
+    stored.set(IMPORTED, observed);
+    if (!volume) {
+      const reexported = await parseMemoryPackage((await f.runtime.exportCurrent()).text);
+      assert.deepEqual(reexported.value.calendar.axis, liveRule.axis, '导出继续记录生效的月长');
+    }
+    await f.runtime.undo();
+    assert.equal(target.chatMetadata.qianqianjie.chatId, TARGET);
+    assert.deepEqual(stored.get(SOURCE), sourceRule);
+  });
+});
+
 test('manual prequel calendar and explicit clears survive transfer and undo without changing other chats', async t => {
   for (const prequel of ['人工前情：旧案已结，钥匙仍在木盒。', '', null]) await t.test(String(prequel), async () => {
     const calendars = new Map([[SOURCE, { months: 4, prefix: '启航' }], [TARGET, { months: 12, prefix: '旧历' }]]);
@@ -2617,5 +2698,22 @@ test('import publishes a complete graph when only the auxiliary identity binding
     const graph = await createFoundationStore({ client: f.backend.client, contextProvider: () => f.session.identity() }).readReachable({ mode: 'full' });
     assert.equal(graph.status, 'ready');
     assert.equal(graph.floorMemories[0].summary.aiText, '钥匙在木盒里。');
+  });
+});
+
+test('回声辅助记录随普通与分卷记忆包迁移，保留原楼锚点及误配对排除',async t=>{
+  const {createEchoWorkspaceStore,emptyEchoWorkspace,ECHO_WORKSPACE_RECORD_ID}=await import('../src/v3/thread-echo/workspace.js');
+  for(const format of ['ordinary','volume'])await t.test(format,async()=>{
+    const f=await fixture({chat:[user('开场'),assistant('她把旧钥匙放进木盒。'),user('继续'),assistant('她用旧钥匙打开了木箱。'),user('下一步')]});
+    await f.memory.extractFloor(f.memory.getState().floors[1].floorId,{analyzeState:false});
+    await f.memory.analyzeNextState();
+    const graph=await f.store.readReachable({mode:'full'});
+    assert.ok(graph.floors.length>=2);
+    const nodes=graph.floors.slice(0,2).map(floor=>({floorId:floor.id,fingerprint:floor.content.canonicalFingerprint,start:floor.content.canonicalContent.indexOf('旧钥匙'),term:'旧钥匙',quoteStart:0,quote:floor.content.canonicalContent}));
+    const [source,target]=nodes,workspace={...emptyEchoWorkspace(SOURCE),chains:[{id:'test-chain',title:'旧钥匙',nodes}],rejectedPairs:[{target:{floorId:target.floorId,fingerprint:target.fingerprint,start:target.start,term:target.term},source:{floorId:source.floorId,fingerprint:source.fingerprint}}]};
+    const store=createEchoWorkspaceStore({client:f.backend.client});await store.put({chatId:SOURCE},workspace,0);
+    let input;if(format==='volume'){streamingFixture(f);input=await volumeFiles(f.runtime);}else{const exported=await f.runtime.exportCurrent();input=exported.text;assert.ok(JSON.parse(input).records.some(record=>record.id===ECHO_WORKSPACE_RECORD_ID));}
+    await f.target();await f.runtime.importPreview(format==='volume'?await f.runtime.previewVolumes(input):await f.runtime.preview(input));
+    assert.deepEqual((await store.read({chatId:IMPORTED},{fresh:true})).data,{...workspace,chatId:IMPORTED});
   });
 });

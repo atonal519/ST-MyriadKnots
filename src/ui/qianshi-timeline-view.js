@@ -1,5 +1,6 @@
 import { REDACTED, sanitizeSensitiveText } from '../v3/safe-metadata.js';
 import { publicErrorMessage } from '../public-error.js';
+import { createHistoryReplace } from './history-replace.js';
 import { hasUnfinishedQianshiHistory } from '../v3/qianshi-domain.js';
 import { createOperationMenuController } from './operation-menu-controller.js';
 import { createInlineSelect } from './inline-select.js';
@@ -20,13 +21,7 @@ function incompleteQianshiFloors(runtimeState) {
     && floor.memory?.recordStatus === 'active' && hasUnfinishedQianshiHistory(floor.memory));
 }
 
-function incompleteQianshiGuidance(runtimeState) {
-  return incompleteQianshiFloors(runtimeState).some(floor => !floor.memory.qianshiDelta?.events?.length)
-    ? '无旧记录的楼用“补齐旧楼”，已有记录的楼在“整理”中留空继续。'
-    : '点“整理”留空继续历史缺口。';
-}
-
-function coverageProjection(snapshot, runtimeState) {
+function availabilityProjection(snapshot, runtimeState) {
   if (snapshot?.status === 'not-ready') {
     if (runtimeState?.memorySnapshotStatus === 'error' || runtimeState?.memorySyncStatus === 'error' || runtimeState?.foundationStatus === 'error') return { tone: 'error', copy: publicErrorMessage(runtimeState.memorySyncError ?? runtimeState.lastError ?? runtimeState.lastExtractorError, { fallback: '千事记录读取失败，请刷新状态后重试。' }) };
     if (runtimeState?.memorySnapshotStatus === 'syncing' || runtimeState?.memorySyncStatus === 'syncing') return { tone: 'checking', copy: '正在读取千事记录。' };
@@ -35,23 +30,7 @@ function coverageProjection(snapshot, runtimeState) {
   }
   if (snapshot?.status === 'uninitialized' || snapshot?.status === 'empty') return { tone: 'checking', copy: '尚未开始记录千事。' };
   if (snapshot?.status !== 'ready') return { tone: 'error', copy: publicErrorMessage(snapshot, { fallback: '当前聊天还没有可用的千事快照。' }) };
-  const coverage = snapshot.coverage ?? {};
-  const processable = coverage.processable ?? coverage;
-  const complete = Number(processable.completeFloors) || 0, eligible = Number(processable.eligibleFloors) || 0;
-  const pending = Number(processable.pendingFloors) || 0;
-  // 已存事件和未决关联分别统计；可靠保旧的质量差异不再送审。
-  const retainedPartial = incompleteQianshiFloors(runtimeState).length;
-  const actionEligible = eligible;
-  const frozenFloors = Number(processable.frozenFloors) || 0;
-  const unavailable = Number(processable.unavailableFloors) || 0;
-  if (frozenFloors && actionEligible === 0) return { tone: 'checking', copy: '当前没有可处理楼' };
-  const uniqueIncomplete = Math.max(0, eligible - complete) + unavailable;
-  const associationReviews = Number(processable.associationReviewFloors) || 0;
-  if (associationReviews) return { tone: 'checking', copy: [`${associationReviews} 楼有记录待核对关联`, pending ? `${pending} 楼待补` : '', uniqueIncomplete > associationReviews + pending ? `${uniqueIncomplete - associationReviews - pending} 楼待核对` : ''].filter(Boolean).join('，') };
-  if (pending > 0 && (pending === uniqueIncomplete || uniqueIncomplete === 0)) return { tone: 'checking', copy: `待覆盖 ${pending} 楼` };
-  if (uniqueIncomplete > 0) return { tone: 'checking', copy: `有 ${uniqueIncomplete} 楼未确认完成` };
-  if (retainedPartial > 0) return { tone: 'checking', copy: `有 ${retainedPartial} 楼本次待继续` };
-  return { tone: 'healthy', copy: '覆盖完整' };
+  return { tone: 'healthy', copy: '' };
 }
 
 function rejudgeFailureCopy(history) {
@@ -65,7 +44,7 @@ function rejudgeFailureCopy(history) {
   if (history.commitStatus === 'saved') {
     if (failure?.stage === 'history' && history.failedFloors > 0) {
       const saved = history.savedFloors > 0 ? `已保存 ${history.savedFloors} 楼。` : '本轮无新判断，原记录保留。';
-      return `${saved}${history.failedFloors} 楼待继续。${reason}处理上述API问题后，点“整理”留空继续未完成楼。`;
+      return `${saved}${history.failedFloors} 楼待继续。${reason}处理上述API问题后，在“整理”中选择继续未完成楼。`;
     }
     const saved = history.savedFloors > 0 ? `已保存 ${history.savedFloors} 楼。` : '原记录及待续范围已保留。';
     return `${saved}${reason}请刷新酒馆页面核对展示。`;
@@ -145,8 +124,10 @@ export function createQianshiTimelineView({ runtime, dialog = null, calendarCont
       value: allowed.includes(value) ? value : '', ariaLabel, onChange: next => onChange?.(next || value) });
     picker.node.className += ' qqj-qianshi-status-select'; picker.setDisabled(disabled); return picker.node;
   };
+  const eventReplace = createHistoryReplace({ scope: 'qianshi', runtime, element, confirm: dialog?.confirm && (options => dialog.confirm(options)) });
   const resetForChat = nextChatId => {
     if (chatId === nextChatId) return;
+    eventReplace.reset();
     epoch += 1; chatId = nextChatId; query = ''; feedback = ''; textEditors.clear(); statusSaves.clear(); editableEvents.clear(); openIds.clear(); nestedOpenIds.clear(); matterOpenIds.clear(); openDayStates.clear(); undatedOpenState = false; anomalyOpenFloorIds.clear();
     if (anomalyContent || todoDialog) dialog?.cancelTop?.();
   };
@@ -316,6 +297,7 @@ export function createQianshiTimelineView({ runtime, dialog = null, calendarCont
       const fields = element('div', 'qqj-qianshi-time-fields'), preview = element('p', 'qqj-qianshi-time-preview'), controls = [];
       const clearFlag = field === 'timeDraft' ? 'clearTime' : 'clearScheduledTime';
       const dirty = () => state[clearFlag] === true || Object.keys(state[initial]).some(key => state[field][key] !== state[initial][key]);
+      // 预览和提交都用打开编辑框时的原时间，包括五格放不下的日期和附注。
       const format = () => formatStoryTimeFields(state[field], state.calendar, state[clearFlag] ? null : { raw, fields: state[initial] });
       const update = () => { try { preview.textContent = dirty() ? `保存后：${format() || '时间未知'}` : `${titleText}：${raw || '时间未知'}`; } catch (error) { preview.textContent = error.message; } };
       for (const [key, labelText, placeholder] of [['prefix', '前缀', '可留空'], ['year', '年', '2027'], ['month', '月', '3 / 夏月'], ['day', '日', '5'], ['clock', '时间', '07:45 / 卯正一刻']]) {
@@ -408,7 +390,9 @@ export function createQianshiTimelineView({ runtime, dialog = null, calendarCont
       element('p', 'qqj-qianshi-status-current', `当前：${STATUS_BADGE_COPY[currentStatus] || '状态未明'}`));
     const choices = [
       ['planned', '待办', '已经安排，尚未开始。'], ['inProgress', '进行中', '已经开始，后面还有进展。'],
-      ['completed', '已完成', wholeLine ? '整件事已经结束，无需继续跟进。' : '这条动作已经完成。'], ['occurred', '已发生', '一次性的事情已经发生，无需等待后续。'],
+      ['completed', '已完成', wholeLine ? '整件事结束，停止跟进和关联期限提醒。'
+        : event.matterId ? '只改这条动作，整件事的跟进和期限提醒保持原样。' : '这条动作已经完成。'],
+      ['occurred', '已发生', wholeLine ? '整件事已发生，停止跟进和关联期限提醒。' : '记录这次动作已经发生。'],
       ...(wholeLine ? [['automatic', '恢复自动判断', '清除整线人工状态，按已存进展判断；不调用模型。']] : []),
     ];
     let selected = wholeLine && matter.manualStatusOverride == null ? 'automatic'
@@ -466,11 +450,20 @@ export function createQianshiTimelineView({ runtime, dialog = null, calendarCont
     }
   }
 
+  const sceneEffects = event => (snapshot?.events ?? []).filter(item => item.narrativeEventId === event.id);
+
   async function deleteEvent(event) {
     const operationEpoch = epoch, operationChatId = chatId;
     try {
-      const confirmed = await dialog.confirm({ title: '删除这条千事', body: `删除“${event.title}”？`,
-        note: '只移除这条事件，其他进展仍保留；删空后整条事项线消失，关联期限提醒停止，期限记录保留。正文、摘要和双丝网保留，不调用模型。', confirmText: '删除', cancelText: '取消' });
+      const effects = sceneEffects(event);
+      const brief = value => value.length > 60 ? value.slice(0, 60) + '…' : value;
+      const body = effects.length
+        ? [`删除“${event.title}”？以下 ${effects.length} 条进展也会删除。`, ...effects.map(item => `• ${item.title}（${brief(item.description)}）`)].join('\n')
+        : event.narrativeEventId ? `删除“${event.title}”的这条进展？\n${brief(event.description)}` : `删除“${event.title}”？`;
+      const scope = effects.length ? '' : event.narrativeEventId ? '原场景和其他进展保留。' : '只移除这条事件。';
+      const impact = effects.length || event.matterId ? '相关事项可能退回此前进度。若无剩余记录，事项线消失，关联期限停止提醒，期限记录保留。' : '';
+      const confirmed = await dialog.confirm({ title: '删除这条千事', body,
+        note: scope + impact + '正文、摘要和双丝网保留，不调用模型。', confirmText: '删除', cancelText: '取消' });
       if (!active || epoch !== operationEpoch || chatId !== operationChatId
         || runtime.getQianshiSnapshot()?.identity?.qqjChatId !== operationChatId || !confirmed) return;
       runtimeState = runtime.getState();
@@ -561,7 +554,7 @@ export function createQianshiTimelineView({ runtime, dialog = null, calendarCont
     const body = element('div', 'qqj-qianshi-expanded');
     body.append(eventDetails(event, 'qqj-qianshi-event-detail'));
     const history = matterHistory(event, matterEvents); if (history) body.append(history);
-    for (const effect of snapshot?.events ?? []) if (effect.narrativeEventId === event.id) {
+    for (const effect of sceneEffects(event)) {
       const section = element('section', 'qqj-qianshi-matter'); section.dataset.effectEventId = effect.id;
       const heading = element('p', 'qqj-qianshi-matter-summary', effect.title);
       heading.append(statusBadge(effect, { currentMatter: true })); section.append(heading);
@@ -842,21 +835,47 @@ export function createQianshiTimelineView({ runtime, dialog = null, calendarCont
 
   async function prepareRejudge() {
     if (historyBusy() || otherWorkBusy() || typeof runtime.prepareQianshiRejudge !== 'function'
-      || typeof runtime.startQianshiRejudge !== 'function' || typeof dialog?.prompt !== 'function') return;
-    const operationEpoch = ++epoch, targetIdentity = runtime.captureBusinessIdentity?.() ?? null;
+      || typeof runtime.startQianshiRejudge !== 'function' || typeof dialog?.custom !== 'function') return;
+    let operationEpoch = epoch;
+    const targetIdentity = runtime.captureBusinessIdentity?.() ?? null;
     const incompleteCount = incompleteQianshiFloors(runtimeState).filter(floor => floor.memory.qianshiDelta?.events?.length).length;
     try {
       const latestMessageIndex = (snapshot?.events ?? []).reduce((latest, event) => Number.isSafeInteger(event.sourceMessageIndex)
         ? Math.max(latest, event.sourceMessageIndex) : latest, -1);
-      const input = await dialog.prompt({ title: '重新整理已存千事', body: `${incompleteCount ? `留空继续 ${incompleteCount} 个已有千事记录的未完成楼` : '当前已存千事记录无待续楼，留空仅复核跟进'}；填 0 整理全部；也可填 12~30 指定范围（按酒馆显示的楼号）。${incompleteCount ? '历史仍有缺口时先保存，全部历史完成后才复核当前跟进。' : ''}${latestMessageIndex >= 0 ? `已收录千事的最新来源为第 ${latestMessageIndex} 楼。` : ''}`,
-        placeholder: incompleteCount ? `留空继续 ${incompleteCount} 个未完成楼，或填 0 / 12~30` : '留空仅复核跟进；0 整理全部；12~30 范围', maxLength: 32, confirmText: '预览范围' });
-      if (!active || operationEpoch !== epoch || input === null) return;
-      // 一次输入同时选择两端；省略终点保留开放边界，由实际存档解析，不能转成第 0 楼。
-      const value = String(input).trim(), range = value.match(/^(\d+)(?:\s*[~～-]\s*(\d*))?$/u);
-      if (value && !range) { feedback = '请输入楼号范围，例如 12~30；留空继续未完成楼，填 0 整理全部。'; render(); return; }
-      const onlyIncomplete = value === '';
-      const plan = await runtime.prepareQianshiRejudge({ ...(targetIdentity ? { targetIdentity } : {}),
-        ...(onlyIncomplete ? { onlyIncomplete: true } : { fromMessageIndex: Number(range[1]), toMessageIndex: range[2] ? Number(range[2]) : null }) });
+      const content = element('form', 'qqj-qianshi-status-dialog');
+      if (latestMessageIndex >= 0) content.append(element('p', 'qqj-qianshi-status-current', `已收录千事的最新来源为第 ${latestMessageIndex} 楼。`));
+      const choices = element('div', 'qqj-qianshi-status-choices');
+      choices.setAttribute('role', 'radiogroup'); choices.setAttribute('aria-label', '整理范围');
+      const scopeOptions = [
+        ['remaining', incompleteCount ? `继续未完成楼（${incompleteCount} 楼）` : '仅复核跟进',
+          incompleteCount ? '继续处理已有千事记录的未完成楼。' : '复核当前事项的跟进情况。'],
+        ['range', '指定楼号', '按酒馆显示的楼号输入一楼或一段范围。'],
+        ['all', '整理全部已存千事', '重新整理所有符合条件的已有记录。'],
+      ];
+      let scope = 'remaining';
+      const rangeInput = element('input', 'sp-dialog-input qqj-qianshi-rejudge-range');
+      rangeInput.type = 'text'; rangeInput.inputMode = 'text'; rangeInput.maxLength = 32; rangeInput.hidden = true;
+      rangeInput.placeholder = '例如 74 或 12~30'; rangeInput.setAttribute('aria-label', '单个楼号或楼号范围');
+      for (const [value, title, help] of scopeOptions) {
+        const row = element('label', 'qqj-qianshi-status-choice'), radio = element('input');
+        radio.type = 'radio'; radio.name = 'qqj-qianshi-rejudge-scope'; radio.value = value; radio.checked = scope === value;
+        const copy = element('span'); copy.append(element('strong', '', title), element('span', '', help));
+        row.append(radio, copy); choices.append(row);
+        radio.addEventListener('change', () => { scope = value; rangeInput.hidden = scope !== 'range'; if (!rangeInput.hidden) rangeInput.focus(); });
+      }
+      content.append(choices, rangeInput);
+      const selected = await dialog.custom({ title: '重新整理已存千事', content, confirmText: '预览范围', submit: () => {
+        if (scope === 'remaining') return { onlyIncomplete: true };
+        if (scope === 'all') return { fromMessageIndex: 0, toMessageIndex: null };
+        const range = rangeInput.value.normalize('NFKC').trim().match(/^(\d+)(?:\s*[~–—-]\s*(\d+))?$/u);
+        const first = Number(range?.[1]), last = Number(range?.[2] ?? range?.[1]);
+        if (!Number.isSafeInteger(first) || !Number.isSafeInteger(last) || last < first) throw new Error('请输入单个楼号或从小到大的范围，例如 74 或 12~30。');
+        return { fromMessageIndex: first, toMessageIndex: last, includeFollowup: false };
+      } });
+      if (!active || operationEpoch !== epoch || !selected) return;
+      operationEpoch = ++epoch;
+      const onlyIncomplete = selected.onlyIncomplete === true;
+      const plan = await runtime.prepareQianshiRejudge({ ...selected, ...(targetIdentity ? { targetIdentity } : {}) });
       if (!active || operationEpoch !== epoch) return;
       if (plan.status !== 'ready') {
         feedback = plan.message || (onlyIncomplete ? plan.unavailableFloors?.length ? '剩余未完成楼暂时无法重判，请检查对应存档。' : '已存千事记录暂无待续楼，当前没有需要复核的自动待办。'
@@ -864,18 +883,21 @@ export function createQianshiTimelineView({ runtime, dialog = null, calendarCont
         render(); return;
       }
       // 大范围确认只概括首尾与数量；逐楼结果仍在任务列表中显示，不能让弹窗随楼数增长。
+      const followupOnly = onlyIncomplete && !plan.totalFloors;
       const firstFloor = plan.floors?.[0], lastFloor = plan.floors?.at(-1);
       const rangeCopy = Number.isSafeInteger(firstFloor?.messageIndex) && Number.isSafeInteger(lastFloor?.messageIndex)
         ? firstFloor.messageIndex === lastFloor.messageIndex ? `第 ${firstFloor.messageIndex} 楼`
           : `第 ${firstFloor.messageIndex}–${lastFloor.messageIndex} 楼` : '已选范围';
       const recordCount = (plan.floors ?? []).reduce((sum, item) => sum + (Number(item.recordCount) || 0), 0);
-      const followupCopy = !plan.followup ? `预计 API ${plan.apiCalls} 次`
+      const followupCopy = !plan.followup || plan.followup.status === 'notRequested' ? `预计 API ${plan.apiCalls} 次`
         : plan.followup.combinedEligible ? `预计 API ${plan.apiCalls} 次，历史与跟进合并处理；整理改变跟进事项时，另作一次复核`
         : plan.followup.status === 'deferred' ? `本轮历史 ${plan.historyApiCalls} 次，末尾复核不执行。${plan.followup.message}`
+          : followupOnly ? `跟进预计 API ${plan.followup.apiCalls} 次（${plan.followup.totalMatters} 项）`
           : `历史 ${plan.historyApiCalls} 次＋${plan.followup.status === 'conditional' ? '全部历史完成后，' : ''}跟进预计 ${plan.followup.apiCalls} 次（当前 ${plan.followup.totalMatters} 项），合计预计 API ${plan.apiCalls} 次`;
       const confirmed = await dialog.confirm({ title: '确认整理千事',
-        body: `${onlyIncomplete ? '仅继续未完成楼；' : ''}${rangeCopy}，${plan.totalFloors} 个 AI 楼、${recordCount} 条旧记录，分 ${plan.batchCount ?? plan.apiCalls} 批。${followupCopy}${Number.isFinite(plan.estimatedInputTokens) ? `，输入约 ${plan.estimatedInputTokens} token` : ''}。${plan.followup?.status === 'unavailable' ? `跟进复核暂不可用，${plan.followup.message}` : ''}`,
-        note: '全部历史楼完成后才做末尾复核，结合全部有效摘要与对应 USER 材料。跟进按重判后事项量计算实际次数。仍有缺口时先保存历史；无旧记录的楼用“补齐旧楼”，已有记录的楼在“整理”中留空继续。保留原事实和人工修订。统一保存，末尾失败仍保存有效历史。取消时本轮不提交；个别楼原档变化时保留该楼，其他有效结果仍可保存。',
+        body: `${followupOnly ? '仅复核跟进。' : `${onlyIncomplete ? '仅继续未完成楼。' : ''}${rangeCopy}，${plan.totalFloors} 个 AI 楼、${recordCount} 条旧记录，分 ${plan.batchCount ?? plan.apiCalls} 批。`}${followupCopy}${Number.isFinite(plan.estimatedInputTokens) ? `，输入约 ${plan.estimatedInputTokens} token` : ''}。${plan.followup?.status === 'unavailable' ? `跟进复核暂不可用，${plan.followup.message}` : ''}`,
+        note: followupOnly ? '复核使用有效摘要与对应 USER 材料，保留原事实和人工修订。确认后才调用 API。'
+          : `${selected.includeFollowup === false ? '只整理所选楼，不做全档跟进复核。' : '全部历史楼完成后才做末尾复核，结合有效摘要与对应 USER 材料。仍有缺口时先保存历史。无旧记录的楼用“补齐旧楼”，已有记录的楼在“整理”中选择继续未完成楼。末尾复核失败时，已取得的有效历史结果仍会保存。'}保留原事实和人工修订。确认后才调用 API，取消时本轮不提交。个别楼原档变化时保留该楼，其他有效结果仍可保存。`,
         confirmText: '开始整理', cancelText: '取消' });
       if (!active || operationEpoch !== epoch) return;
       if (!confirmed) { feedback = '已取消；没有调用模型或写入。'; render(); return; }
@@ -931,7 +953,7 @@ export function createQianshiTimelineView({ runtime, dialog = null, calendarCont
     snapshot = runtime.getQianshiSnapshot(); runtimeState = runtime.getState();
     const content = element('section', 'qqj-qianshi-anomalies'); anomalyContent = content;
     renderAnomalies();
-    await dialog.custom({ title: '处理异常', content, confirmText: '关闭', cancelText: '', submit: () => true,
+    await dialog.custom({ title: '关联诊断', content, confirmText: '关闭', cancelText: '', submit: () => true,
       onClose: () => { if (anomalyContent === content) anomalyContent = null; } });
   }
 
@@ -952,70 +974,45 @@ export function createQianshiTimelineView({ runtime, dialog = null, calendarCont
   }
 
   function renderHealth() {
-    const coverage = coverageProjection(snapshot, runtimeState);
-    const history = snapshot?.history ?? {};
-    const health = element('p', `qqj-page-health ${coverage.tone}`, coverage.copy);
-    health.setAttribute('role', 'status');
+    const { tone, copy } = availabilityProjection(snapshot, runtimeState);
+    const history = snapshot?.history ?? {}, followup = history.followup;
+    let healthTone = tone, healthText = copy;
     if (history.status === 'running') {
-      health.textContent = history.followup?.status === 'running' && !history.committing
-        ? `正在全局复核当前跟进，${history.followup.totalMatters} 项，第 ${history.followup.calls}/${history.followup.actualApiCalls} 次请求；历史结果尚未提交。`
+      healthText = followup?.status === 'running' && !history.committing
+        ? `正在全局复核当前跟进，${followup.totalMatters} 项，第 ${followup.calls}/${followup.actualApiCalls} 次请求；历史结果尚未提交。`
         : `${history.mode === 'rejudge' ? '正在整理已存事项' : '正在补齐历史'}：${history.committing
-        ? '整组正在提交，提交中不能停止' : `已处理 ${history.processedFloors ?? 0}/${history.totalFloors ?? 0} 楼`}`;
-      health.className = 'qqj-page-health checking';
+          ? '整组正在提交，提交中不能停止' : `已处理 ${history.processedFloors ?? 0}/${history.totalFloors ?? 0} 楼`}`;
+      healthTone = 'checking';
+    } else if (history.mode === 'rejudge' && ['saved', 'notNeeded'].includes(history.commitStatus)
+      && ['failed', 'partial'].includes(followup?.status)) {
+      const safeReason = sanitizeSensitiveText(publicErrorMessage({ code: followup.reasonCode, message: followup.message })
+        || publicErrorMessage(history.request?.error) || '部分事项未返回完整有效判断，原判断保留。');
+      const reason = safeReason === REDACTED ? '跟进复核发生异常，具体原因请查看状态诊断。' : safeReason;
+      const saved = history.savedFloors > 0 ? `历史已保存 ${history.savedFloors} 楼。` : '';
+      healthText = `${saved}末尾跟进${followup.status === 'failed' ? '复核未成' : `已判断 ${followup.evaluated ?? 0} 项`}。${reason}可在“整理”中重新预览跟进。`;
+      if (history.failure?.detail && /(?:程序异常|未成)/u.test(reason)) healthText += '请到设置→记忆管理→详细诊断，复制状态诊断。';
+      healthTone = followup.status === 'failed' ? 'error' : 'checking';
+    } else if (history.mode === 'rejudge' && (history.failure || history.status === 'failed' || history.status === 'partial' && !['saved', 'notNeeded'].includes(history.commitStatus))) {
+      healthText = rejudgeFailureCopy(history);
+      healthTone = 'error';
+    } else if (history.mode === 'rejudge' && ['completed', 'partial'].includes(history.status)) {
+      const saved = history.savedFloors > 0 ? `已保存 ${history.savedFloors} 楼。` : '';
+      const failed = history.failedFloors > 0
+        ? `${saved ? '' : '原记录保留。'}${history.failedFloors} 楼本次未完成，可在“整理”中选择继续未完成楼。` : '';
+      const reviewed = followup?.status === 'completed' && followup.evaluated > 0
+        ? `跟进复核 ${followup.evaluated} 项，继续 ${followup.continued ?? 0}、停止 ${followup.stopped ?? 0}、完成或取消 ${followup.completed ?? 0}。` : '';
+      healthText = saved + failed + reviewed || copy;
+      healthTone = failed ? 'checking' : tone;
     } else if (['failed', 'partial'].includes(history.status)) {
-      if (history.mode === 'rejudge' && history.status === 'partial' && history.commitStatus === 'saved') {
-        health.textContent = history.savedFloors > 0 ? `已保存 ${history.savedFloors} 楼。` : '本轮未取得新判断，原记录保留。';
-        if (history.failedFloors > 0) health.textContent += `${history.failedFloors} 楼本次未完成。`;
-        if (!history.followup && (history.failedFloors > 0 || coverage.tone === 'checking')) health.textContent += incompleteQianshiGuidance(runtimeState);
-      } else if (history.mode === 'rejudge') {
-        health.textContent = rejudgeFailureCopy(history);
-      } else health.textContent = historyResultCopy(history);
-      health.className = history.mode === 'rejudge' && history.commitStatus === 'saved'
-        ? `qqj-page-health ${history.failedFloors > 0 ? 'checking' : coverage.tone}` : 'qqj-page-health error';
+      healthText = historyResultCopy(history);
+      healthTone = 'error';
+    } else if (history.status === 'completed' && history.savedFloors > 0) {
+      healthText = `已保存 ${history.savedFloors} 楼。`;
     }
-    if (history.mode === 'rejudge' && history.followup && history.status !== 'running'
-      && ['saved', 'notNeeded'].includes(history.commitStatus)) {
-      const followup = history.followup;
-      if (followup.status === 'deferred') {
-        health.textContent += `${followup.message}${incompleteQianshiGuidance(runtimeState)}`;
-        health.className = 'qqj-page-health checking';
-      } else if (['failed', 'partial'].includes(followup.status)) {
-        if (!history.failedFloors) health.textContent = history.savedFloors > 0 ? `历史已保存 ${history.savedFloors} 楼。` : '历史无需重判。';
-        const mappedReason = sanitizeSensitiveText(publicErrorMessage({ code: followup.reasonCode, message: followup.message })
-          || publicErrorMessage(history.request?.error) || '部分事项未返回完整有效判断，原判断保留。');
-        const reason = mappedReason === REDACTED ? '跟进复核发生异常，具体原因请查看状态诊断。' : mappedReason;
-        const nextStep = incompleteQianshiFloors(runtimeState).length > 0
-          ? `${incompleteQianshiGuidance(runtimeState)}全部完成后再复核跟进。` : '点“整理”留空仅预览末尾复核。';
-        health.textContent += `末尾跟进${followup.status === 'failed' ? '复核未成' : `已判断 ${followup.evaluated ?? 0} 项`}。${reason}${nextStep}`;
-        if (history.failure?.detail && /(?:程序异常|未成)/u.test(reason)) health.textContent += '请到设置→记忆管理→详细诊断，复制状态诊断。';
-        health.className = followup.status === 'failed' ? 'qqj-page-health error' : 'qqj-page-health checking';
-      } else {
-        if (history.status === 'completed' || !history.failedFloors && coverage.tone === 'healthy') {
-          health.textContent = coverage.copy;
-          health.className = `qqj-page-health ${coverage.tone}`;
-        } else if (!history.failedFloors) health.textContent = history.savedFloors > 0 ? `已保存 ${history.savedFloors} 楼。` : '历史无需重判。';
-        health.textContent += ` 跟进复核 ${followup.evaluated ?? 0} 项，继续 ${followup.continued ?? 0}、停止 ${followup.stopped ?? 0}、完成或取消 ${followup.completed ?? 0}、未获判断 ${followup.missing ?? 0}。`;
-      }
-    }
-    if (history.mode === 'rejudge' && history.failure && history.commitStatus === 'saved'
-      && !(history.failure.stage === 'followup' && history.followup)) {
-      health.textContent = rejudgeFailureCopy(history);
-      health.className = 'qqj-page-health error';
-    }
+    const health = element('p', `qqj-page-health ${healthTone}`, healthText);
+    health.setAttribute('role', 'status');
+    health.hidden = !healthText;
     return health;
-  }
-
-  function retainedFloorDetails() {
-    const rows = incompleteQianshiFloors(runtimeState);
-    if (!rows.length) return null;
-    const details = element('details', 'qqj-qianshi-matter');
-    details.append(element('summary', 'qqj-qianshi-matter-summary', `查看未完成楼（${rows.length}）`));
-    details.append(element('p', 'qqj-qianshi-description', '以下为已存档的未完成楼：无旧记录的楼用“补齐旧楼”，已有记录的楼在“整理”中留空继续。'));
-    for (const floor of rows) {
-      const label = validMessageIndex(floor.messageIndex) ? `第 ${floor.messageIndex} 楼` : `AI ${floor.assistantSeq ?? '未明'}`;
-      details.append(element('p', 'qqj-qianshi-description', `${label} · ${floor.memory.qianshiDelta?.reason || '千事尚未补齐。'} ${floor.memory.qianshiDelta?.events?.length ? '在“整理”中留空继续。' : '用“补齐旧楼”处理。'}`));
-    }
-    return details;
   }
 
   function renderToolbarActions() {
@@ -1046,7 +1043,7 @@ export function createQianshiTimelineView({ runtime, dialog = null, calendarCont
       todos.disabled = typeof dialog?.custom !== 'function'; todos.addEventListener('click', openTodos); actions.append(todos);
     }
     if (snapshot?.diagnostics?.anomalyFloors?.length) {
-      const anomalies = element('button', 'secondary-action', '处理异常'); anomalies.type = 'button'; anomalies.dataset.focusKey = 'qianshi-anomalies-action';
+      const anomalies = element('button', 'secondary-action', '关联诊断'); anomalies.type = 'button'; anomalies.dataset.focusKey = 'qianshi-anomalies-action';
       anomalies.disabled = typeof dialog?.custom !== 'function'; anomalies.addEventListener('click', () => { void openAnomalies(); });
       actions.append(anomalies);
     }
@@ -1059,6 +1056,7 @@ export function createQianshiTimelineView({ runtime, dialog = null, calendarCont
     const nextHealth = renderHealth();
     healthNode.className = nextHealth.className;
     healthNode.textContent = nextHealth.textContent;
+    healthNode.hidden = nextHealth.hidden;
     toolbarActionsNode.replaceChildren(...renderToolbarActions().children);
     if (focusKey) {
       const stack = [...(toolbarActionsNode.children ?? [])];
@@ -1089,7 +1087,6 @@ export function createQianshiTimelineView({ runtime, dialog = null, calendarCont
   function render() {
     if (!container) return;
     const currentChatId = snapshot?.identity?.qqjChatId ?? null;
-    const previousChatId = chatId;
     const outerScrollPositions = [];
     for (let ancestor = container.parentElement; ancestor; ancestor = ancestor.parentElement) {
       if (ancestor.scrollTop) outerScrollPositions.push([ancestor, ancestor.scrollTop]);
@@ -1107,24 +1104,34 @@ export function createQianshiTimelineView({ runtime, dialog = null, calendarCont
     const page = element('section', 'qqj-qianshi-page'); pageNode = page;
     healthNode = renderHealth();
     page.append(healthNode);
-    const retained = retainedFloorDetails(); if (retained) page.append(retained);
     const search = element('div', 'qqj-history-search');
     const input = element('input', 'settings-input qqj-history-search-input'); input.type = 'search'; input.value = query; input.placeholder = '搜索事件、说明、人物、涉及物品或时间'; input.setAttribute('aria-label', input.placeholder);
     input.addEventListener('input', event => {
-      query = event.target.value; const cursor = event.target.selectionStart; render();
-      const next = container.querySelector?.('.qqj-history-search-input'); next?.focus?.(); next?.setSelectionRange?.(cursor, cursor);
+      query = event.target.value; eventReplace.queryChanged(); clear.hidden = !query;
+      fillTimeline();
     });
     const clear = element('button', 'secondary-action qqj-history-search-clear', '清除'); clear.type = 'button'; clear.hidden = !query;
-    clear.addEventListener('click', () => { query = ''; render(); container.querySelector?.('.qqj-history-search-input')?.focus?.(); });
+    clear.addEventListener('click', () => { query = input.value = ''; clear.hidden = true; eventReplace.queryChanged(); fillTimeline(); input.focus?.(); });
     search.append(input, clear); page.append(search);
+    const owner = chatId, mine = epoch;
+    eventReplace.attach(search, { query: () => query, current: () => active && chatId === owner && epoch === mine,
+      blocked: () => historyBusy() || otherWorkBusy() || textEditors.size > 0,
+      saved: value => { query = value; snapshot = runtime.getQianshiSnapshot(); runtimeState = runtime.getState(); render(); } });
     feedbackNode = null;
     if (feedback) { feedbackNode = element('p', 'qqj-qianshi-feedback', feedback); feedbackNode.setAttribute('role', 'status'); page.append(feedbackNode); }
-    const visible = visibleEvents(), renderedTimeline = snapshot?.status === 'ready' ? timelineContent(visible) : null;
-    const toolbar = element('div', 'qqj-qianshi-toolbar');
-    toolbar.append(element('span', '', renderedTimeline && query ? `匹配 ${visible.length} 条事件` : '沿着时间，回看故事'));
-    toolbarActionsNode = renderToolbarActions(); toolbar.append(toolbarActionsNode);
+    const toolbar = element('div', 'qqj-qianshi-toolbar'), label = element('span');
+    toolbarActionsNode = renderToolbarActions(); toolbar.append(label, toolbarActionsNode);
     page.append(toolbar);
-    if (renderedTimeline) page.append(renderedTimeline.node);
+    let timeline;
+    function fillTimeline() {
+      operationMenus.reset();
+      const visible = visibleEvents();
+      timeline?.remove();
+      timeline = snapshot?.status === 'ready' ? timelineContent(visible).node : null;
+      label.textContent = timeline && query ? `匹配 ${visible.length} 条事件` : '沿着时间，回看故事';
+      if (timeline) page.append(timeline);
+    }
+    fillTimeline();
     container.replaceChildren(page);
     if (focusedControlKey) {
       const nextControl = findDescendant(container, node => node.dataset?.focusKey === focusedControlKey);

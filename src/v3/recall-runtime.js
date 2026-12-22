@@ -1,14 +1,14 @@
 import { cseQuantificationFields } from './cse-quantification.js';
-import { resolveIdentityEntityId, isIdentityDeleted } from './entity-identity.js';
-import { filterPlaceMemory } from './place-workspace.js';
 import { readManualArtifactBlocks, RECALL_KNOWLEDGE_GUIDANCE, RECALL_COMPACT_KNOWLEDGE_GUIDANCE } from './recall-text.js';
-import { sha256 } from '../identity.js';
-import { rawWitnessShape, rawWitnessValid, summaryCandidateText, summaryWitnessShape, summaryWitnessValid } from './vector-source.js';
-import { sanitizeSensitiveText, sanitizeTaskMetadata } from './safe-metadata.js';
-import { projectRecallSource, readRecallSource, isolateRecallAuxiliarySources, stateDto, cseChangesDto } from './recall-source.js';
-import { buildRecallQueryContext, buildRecallQueryFrame, formatRecallInjection, estimateRecallTokens, recallBudget, groupRecallPlaces, historySelectionContext, projectSelectedRecallPlaces, placeRecallBlocks, CSE_RECALL_KNOWLEDGE_BOUNDARY, LEGACY_CSE_RECALL_KNOWLEDGE_BOUNDARY } from './recall-selector.js';
+import { rawWitnessValid, summaryWitnessShape, summaryWitnessValid } from './vector-source.js';
+import { sanitizeTaskMetadata } from './safe-metadata.js';
+import { projectRecallSource, readRecallSource, isolateRecallAuxiliarySources, withFrozenPlaceCorrections,
+  shouldRefreshRecallPlaceCorrections } from './recall-source.js';
+import { placeWorkspaceDependency } from './place-foundation.js';
+import { buildRecallQueryContext, buildRecallQueryFrame, estimateRecallTokens, recallBudget, CSE_RECALL_KNOWLEDGE_BOUNDARY, LEGACY_CSE_RECALL_KNOWLEDGE_BOUNDARY } from './recall-selector.js';
 import { selectRecallWithLlm } from './recall-llm-selector.js';
-import { selectAssistantMessage } from './foundation-domain.js';
+import { isConfirmedGenerationPlaceholder, selectAssistantMessage } from './foundation-domain.js';
+import { memoryCoverageHostBindings } from './memory-coverage.js';
 import { inspectMessageFloorAnchor } from './message-floor-anchor.js';
 import { sanitizeMemoryContent } from '../memory-content-sanitizer.js';
 import { PREQUEL_METADATA_KEY, PREQUEL_PROMPT_SLOT, selectPrequel } from './recall-prequel.js';
@@ -18,63 +18,26 @@ import { createRecallRequestDiagnostic } from './recall-request-diagnostic.js';
 import { MIGRATION_ALIAS_KEY, migrationPartition } from './migration-prefix.js';
 import { readLocationReference } from './location-reference.js';
 import { isMemoryExcludedMessage } from './memory-exclusion.js';
+import { capturePrecedingUserInputFromSnapshot } from './user-input-source.js';
+import { clockContentWitness, currentBodyClock } from './time-body.js';
 import { hasLegacyStudioRewriteRuntime, hasStudioFeedbackTail, isStudioFeedbackMessage, isStudioRewriteEvent, studioUsesPreparedRecall, withoutStudioTemporaryMessages } from './studio-message.js';
 import { qianshiRecallPendingHeader, QIANSHI_RECALL_PENDING_HEADER, QIANSHI_RECALL_PROJECTION_VERSION } from './qianshi-domain.js';
+import { isPlayableUser, selectorDiagnosticSnapshot, receiptTimingSnapshot, clean, clone, hashText, recallReceiptSelectionLimits, RECALL_RECEIPT_KEY, receiptMaterial, persistedReceiptValid, qianshiDeletionWitness, timeDependenciesValid, SUPPORTED_TYPES, stateFromReceipt, RECALL_RECEIPT_SCHEMA_VERSION, RECALL_STRATEGY_VERSION, historicalSignedReceiptValid, legacyStateFromReceipt } from './recall-receipt.js';
+import { unchangedQianshiRows, removeQianshiProgress, filterFrozenQianshiText, qianshiProgressScopeLine, reservedQianshiTokenBudget, qianshiBlock, appendQianshiProgress, stagesWithQianshiBudget, stagesWithoutQianshi, qianshiProgressCurrent } from './recall-qianshi-material.js';
+import { withoutStaleTime, refreshAuxiliaryReceipt, refreshFrozenManualCse, refreshFrozenManualSummaries, selectedManualTimeScope, refreshFrozenManualTime, timeDependenciesCurrent, receiptFloorRef } from './recall-material-refresh.js';
+export { RECALL_RECEIPT_KEY, RECALL_RECEIPT_SCHEMA_VERSION, RECALL_STRATEGY_VERSION, projectHistoricalRecallReceipt, recallReceiptSelectionLimits } from './recall-receipt.js';
+export { renderedQianshiProgressText } from './recall-qianshi-material.js';
 
 export const RECALL_PROMPT_SLOT = 'qqj_v3_recalled_context';
-export const RECALL_RECEIPT_KEY = 'qqj_v3_recall_receipt';
-export const RECALL_RECEIPT_SCHEMA_VERSION = 18;
-export const RECALL_STRATEGY_VERSION = 'continuity-v34';
 const RECALL_PROMPT_DEPTH = 2;
-const IDENTIFIED_RECALL_STRATEGIES = [RECALL_STRATEGY_VERSION, 'continuity-v33', 'continuity-v32', 'continuity-v31', 'continuity-v30', 'continuity-v29', 'continuity-v28', 'continuity-v27', 'continuity-v26', 'continuity-v25', 'continuity-v24', 'continuity-v23', 'continuity-v22', 'continuity-v21', 'continuity-v20', 'continuity-v19', 'continuity-v18', 'continuity-v17', 'continuity-v16', 'continuity-v15', 'continuity-v14', 'continuity-v13', 'continuity-v12', 'continuity-v11'];
-
-const SUPPORTED_TYPES = new Set(['normal', 'regenerate', 'swipe', 'continue']);
 const MAX_STOPPED_GENERATION_CHAINS = 16;
-const MAX_RECEIPT_FLOORS = 256;
-const MAX_RECEIPT_STATES = 256;
-const MAX_RECEIPT_CSE_CHANGES = 256;
-const MAX_RECEIPT_STORYLINES = 256;
-const LEGACY_MAX_RECEIPT_FLOORS = 48;
-const LEGACY_MAX_RECEIPT_STATES = 24;
-const LEGACY_MAX_RECEIPT_CSE_CHANGES = 24;
-const LEGACY_MAX_RECEIPT_STORYLINES = 4;
-const MAX_RECEIPT_STATE_PROGRESSIONS = 8;
-const MAX_RECEIPT_SKIP_REASONS = 32;
-const EXPANDED_RECALL_SELECTION_STRATEGIES = new Set([
-  RECALL_STRATEGY_VERSION, 'continuity-v33', 'continuity-v32', 'continuity-v31', 'continuity-v30', 'continuity-v29', 'continuity-v28', 'continuity-v27', 'continuity-v26', 'continuity-v25', 'continuity-v24', 'continuity-v23', 'continuity-v22', 'continuity-v21', 'continuity-v20', 'continuity-v19', 'continuity-v18',
-  'continuity-v17', 'continuity-v16', 'continuity-v15',
-]);
-const EXPANDED_RECALL_RECEIPT_LIMITS = Object.freeze({ expanded: true, floors: MAX_RECEIPT_FLOORS,
-  states: MAX_RECEIPT_STATES, cseChanges: MAX_RECEIPT_CSE_CHANGES, combinedStatesAndChanges: MAX_RECEIPT_CSE_CHANGES,
-  storylines: MAX_RECEIPT_STORYLINES });
-const LEGACY_RECALL_RECEIPT_LIMITS = Object.freeze({ expanded: false, floors: LEGACY_MAX_RECEIPT_FLOORS,
-  states: LEGACY_MAX_RECEIPT_STATES, cseChanges: LEGACY_MAX_RECEIPT_CSE_CHANGES,
-  combinedStatesAndChanges: LEGACY_MAX_RECEIPT_CSE_CHANGES, storylines: LEGACY_MAX_RECEIPT_STORYLINES });
-const CONFIGURABLE_RECALL_RECEIPT_LIMITS = Object.freeze({ ...EXPANDED_RECALL_RECEIPT_LIMITS, maxCharacters: 128000, maxTokens: 32000 });
-export function recallReceiptSelectionLimits(strategyVersion) {
-  if (strategyVersion === 'continuity-v34') return CONFIGURABLE_RECALL_RECEIPT_LIMITS;
-  return EXPANDED_RECALL_SELECTION_STRATEGIES.has(strategyVersion) ? EXPANDED_RECALL_RECEIPT_LIMITS : LEGACY_RECALL_RECEIPT_LIMITS;
-}
 // 单次来源准备共用一个期限覆盖身份、root、读取与投影；期限内结束仍须完成后续来源版本核验。
 const DEFAULT_PREPARATION_TIMEOUT_MS = 120000;
 const AUXILIARY_PREPARATION_TIMEOUT_MS = 8000;
-const RECALL_PRIORITY_STATUSES = new Set(['missing', 'empty', 'invalid', 'applied', 'timeGuard']);
-const safePriorityKeys = values => Array.isArray(values) && values.length <= 8
-  && values.every(key => typeof key === 'string' && /^[RC]\d{1,4}$/u.test(key))
-  && new Set(values).size === values.length;
-const priorityDiagnosticValid = value => value === undefined || (value && typeof value === 'object' && !Array.isArray(value)
-  && RECALL_PRIORITY_STATUSES.has(value.status) && safePriorityKeys(value.keys) && safePriorityKeys(value.selectedKeys)
-  && value.selectedKeys.every(key => value.keys.includes(key))
-  && Number.isSafeInteger(value.ignoredCount) && value.ignoredCount >= 0 && value.ignoredCount <= 10000
-  && (['missing', 'empty', 'invalid'].includes(value.status) ? value.keys.length === 0 : value.keys.length > 0));
 const nowIso = now => { const value = now()?.toISOString?.() ?? String(now()); if (!Number.isFinite(Date.parse(value))) throw new TypeError('V3_RECALL_TIME_INVALID'); return value; };
-const clean = (value, maximum = 500) => sanitizeSensitiveText(String(value ?? '')).replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, maximum);
-const clone = value => structuredClone(value);
-const hashText = async value => `sha256:${await sha256(String(value ?? ''))}`;
 const currentChatId = snapshot => String(snapshot?.context?.chatMetadata?.qianqianjie?.chatId ?? '').trim();
 const currentHostChatId = snapshot => String(snapshot?.chatId ?? snapshot?.context?.chatId ?? snapshot?.context?.getCurrentChatId?.() ?? '').trim();
 const currentPrequelText = snapshot => typeof snapshot?.context?.chatMetadata?.[PREQUEL_METADATA_KEY] === 'string' ? snapshot.context.chatMetadata[PREQUEL_METADATA_KEY] : '';
-const isPlayableUser = message => message && message.is_user === true && message.is_system !== true && typeof message.mes === 'string' && message.mes.trim();
 const FINAL_REASONS = new Set(['chatChanged', 'userChanged', 'narrativeChanged', 'selectedRefsChanged', 'sourceStale', 'sourceUnavailable', 'stopped', 'superseded', 'disabled']);
 
 function latestUser(snapshot) {
@@ -125,7 +88,7 @@ function captureLatestLocationReference(snapshot, sanitizerOptions, maximumFloor
   for (let index = Math.min(chat.length - 1, beforeIndex - 1); index >= 0 && visible < normalizeAutoHideKeepAiCount(maximumFloors); index -= 1) {
     const message = chat[index];
     if (!message || message.is_system === true || message.is_hidden === true || message.hidden === true) continue;
-    if (message.is_user === false && hasStudioFeedbackTail(chat, index - 1)) continue;
+    if (message.is_user === false && (hasStudioFeedbackTail(chat, index - 1) || isConfirmedGenerationPlaceholder(chat, index))) continue;
     if (message.is_user === false && isMemoryExcludedMessage(message)) continue;
     const selected = selectAssistantMessage(message);
     if (!selected?.rawContent?.trim() || !sanitizeMemoryContent(selected.rawContent, sanitizerOptions)) continue;
@@ -259,6 +222,8 @@ function selectedSourceFloorIds({ selectedFloors = [], selectedStates = [], sele
 async function captureSelectedSourceGuards(receipt, source, snapshot) {
   if (source?.readiness?.hostConfirmed !== true) return Object.freeze([]);
   const expectedFloorIds = selectedSourceFloorIds(receipt, source);
+  const vectorFloors = new Set(receipt.selectedFloors.flatMap(item => (item.rawWitnesses ?? []).map(witness => witness.floorId)));
+  const candidates = memoryCoverageHostBindings(source.readiness)?.candidateByFloorId;
   if (!expectedFloorIds.size) return Object.freeze([]);
   if (!Array.isArray(snapshot?.chat)) return null;
   const sourceRefs = new Map((source.bodyMatchRefs ?? []).map(ref => [ref.floorId, ref]));
@@ -279,10 +244,13 @@ async function captureSelectedSourceGuards(receipt, source, snapshot) {
     if (!ref || !selected || selected.swipeId !== ref.hostLocator.swipeId
       || selected.selectedSwipeIndex !== ref.hostLocator.selectedSwipeIndex) return null;
     const anchor = inspectMessageFloorAnchor(message, source.chatId);
+    // 选中的原文向量额外核对正文；单纯的摘要召回继续沿用永久楼标。
+    const vectorBody = vectorFloors.has(floorId) ? candidates?.get(floorId)?.rawContent : undefined;
+    if (vectorBody !== undefined && selected.rawContent !== vectorBody) return null;
     if (anchor.status === 'valid' && anchor.anchor.floorId === floorId) {
-      guards.push(Object.freeze({ mode: 'marker', floorId, message }));
+      guards.push(Object.freeze({ mode: 'marker', floorId, message, vectorBody }));
     } else if (anchor.status === 'none') {
-      guards.push(Object.freeze({ mode: 'locator', floorId, message, hostLocator: ref.hostLocator }));
+      guards.push(Object.freeze({ mode: 'locator', floorId, message, hostLocator: ref.hostLocator, vectorBody }));
     } else return null;
   }
   const markedFloorIds = new Set(guards.filter(guard => guard.mode === 'marker').map(guard => guard.floorId));
@@ -310,6 +278,7 @@ function selectedSourceGuardsCurrent(guards, chatId, snapshot) {
     }
   }
   return guards.every(guard => {
+    if (guard.vectorBody !== undefined && selectAssistantMessage(guard.message)?.rawContent !== guard.vectorBody) return false;
     if (guard.mode === 'alias') {
       const matches = snapshot.chat.filter(message => message?.extra?.[MIGRATION_ALIAS_KEY] === guard.aliasId);
       return matches.length === 1 && matches[0] === guard.message
@@ -327,249 +296,6 @@ function selectedSourceGuardsCurrent(guards, chatId, snapshot) {
   });
 }
 
-const receiptFloorRef = ({ floorId, floorMemoryId, assistantSeq, reasons, items = [] }) => {
-  const rawWitnesses = items.map(item => item.rawWitness).filter(Boolean);
-  const backgroundRefs = items.filter(item=>item.qianshiRef && item.backgroundLineId).map(item=>({lineId:item.backgroundLineId,...item.qianshiRef}));
-  return { floorId, floorMemoryId, assistantSeq, reasons: [...reasons], ...(rawWitnesses.length ? { rawWitnesses: clone(rawWitnesses) } : {}),
-    ...(backgroundRefs.length ? {backgroundRefs:clone(backgroundRefs)} : {}) };
-};
-
-const legacyReceiptMaterial = receipt => [
-  receipt.schemaVersion, receipt.pluginVersion, receipt.chatId, receipt.narrativeGeneration, receipt.headCheckpointId, receipt.rootRevision,
-  receipt.userMessageIndex, receipt.userContentFingerprint, receipt.queryFingerprint, receipt.generationType,
-  receipt.selectedFloors, receipt.selectedStates, receipt.coverage, receipt.injectionText, receipt.stages, receipt.skipReasons, receipt.completionStatus, receipt.createdAt,
-];
-const legacyBaseReceiptMaterial = receipt => receipt.schemaVersion >= 15 && receipt.qianshiProgress
-  ? [...legacyReceiptMaterial(receipt), receipt.bodyMatchFingerprint, receipt.strategyVersion, receipt.selectedCseChanges, receipt.selectorDiagnostic, receipt.timings, receipt.storylines, receipt.timeDependencies, receipt.qianshiProgress]
-  : receipt.schemaVersion >= 15
-  ? [...legacyReceiptMaterial(receipt), receipt.bodyMatchFingerprint, receipt.strategyVersion, receipt.selectedCseChanges, receipt.selectorDiagnostic, receipt.timings, receipt.storylines, receipt.timeDependencies]
-  : receipt.schemaVersion >= 14
-  ? [...legacyReceiptMaterial(receipt), receipt.bodyMatchFingerprint, receipt.strategyVersion, receipt.selectedCseChanges, receipt.selectorDiagnostic, receipt.timings, receipt.storylines, receipt.stateProgressions, receipt.timeDependencies]
-  : receipt.schemaVersion >= 13
-  ? [...legacyReceiptMaterial(receipt), receipt.bodyMatchFingerprint, receipt.strategyVersion, receipt.selectedCseChanges, receipt.selectorDiagnostic, receipt.timings, receipt.storylines, receipt.stateProgressions]
-  : receipt.schemaVersion >= 12
-  ? [...legacyReceiptMaterial(receipt), receipt.bodyMatchFingerprint, receipt.strategyVersion, receipt.selectedCseChanges, receipt.selectorDiagnostic, receipt.timings, receipt.storylines]
-  : receipt.schemaVersion >= 10
-  ? [...legacyReceiptMaterial(receipt), receipt.bodyMatchFingerprint, receipt.strategyVersion, receipt.selectedCseChanges, receipt.selectorDiagnostic, receipt.timings]
-  : receipt.schemaVersion >= 9 ? [...legacyReceiptMaterial(receipt), receipt.bodyMatchFingerprint, receipt.strategyVersion]
-  : receipt.schemaVersion >= 8 ? [...legacyReceiptMaterial(receipt), receipt.bodyMatchFingerprint] : legacyReceiptMaterial(receipt);
-const baseReceiptMaterial = receipt => receipt.schemaVersion >= 18
-  ? [...legacyBaseReceiptMaterial(receipt), receipt.selectedLocationReferences, receipt.locationReferenceDependency]
-  : legacyBaseReceiptMaterial(receipt);
-// 删除见证是可选的签名扩展，旧回执维持原签名；只记录选中事项的删除指纹，不复制全档删除清单。
-const receiptMaterial = receipt => {
-  const material = receipt.qianshiDeletionWitness === undefined ? baseReceiptMaterial(receipt) : [...baseReceiptMaterial(receipt), receipt.qianshiDeletionWitness];
-  return receipt.placeWorkspaceDependency === undefined ? material : [...material, receipt.placeWorkspaceDependency, receipt.selectedPlaces ?? []];
-};
-async function qianshiDeletionWitness(receipt, deletedEvents, fingerprint) {
-  const matterIds = [...new Set([...(receipt.qianshiProgress?.matterIds ?? []),
-    ...(receipt.timeDependencies?.reminders ?? []).map(item => item.qianshiRef?.matterId).filter(Boolean),
-    ...(receipt.selectedFloors ?? []).flatMap(floor=>floor.backgroundRefs ?? []).map(ref=>ref.matterId).filter(Boolean)])];
-  const byMatter = new Map();
-  for (const event of deletedEvents) byMatter.set(event.matterId, [...(byMatter.get(event.matterId) ?? []), event.eventId]);
-  return Promise.all(matterIds.map(async matterId => ({ matterId,
-    fingerprint: await fingerprint(JSON.stringify([...(byMatter.get(matterId) ?? [])].sort())) })));
-}
-
-const boundedString = (value, maximum, { empty = false } = {}) => typeof value === 'string' && value.length <= maximum && (empty || value.length > 0);
-const optionalBoundedString = (value, maximum) => value === null || boundedString(value, maximum);
-const optionalSwipeId = value => value === null || nonNegativeInteger(value) || boundedString(value, 500, { empty: true });
-const nonNegativeInteger = value => Number.isSafeInteger(value) && value >= 0;
-const optionalPositiveInteger = value => value === null || (Number.isSafeInteger(value) && value > 0);
-const finiteDuration = value => Number.isFinite(value) && value >= 0;
-function timeDependenciesValid(value, { correctionLimit = MAX_RECEIPT_STATES } = {}) {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
-  if (value.mode === 'projection') return optionalBoundedString(value.fingerprint, 200);
-  const itemValid = item => item && typeof item === 'object' && !Array.isArray(item)
-    && boundedString(item.itemId, 500) && boundedString(item.text, 20000)
-    && optionalBoundedString(item.sourceSignature, 20000)
-    && (item.qianshiRef === undefined || item.qianshiRef && typeof item.qianshiRef === 'object' && !Array.isArray(item.qianshiRef)
-      && boundedString(item.qianshiRef.matterId, 500) && boundedString(item.qianshiRef.originEventId, 500));
-  return value.mode === 'selected' && Array.isArray(value.corrections) && value.corrections.length <= correctionLimit
-    && value.corrections.every(item => itemValid(item) && boundedString(item.key, 1600))
-    && Array.isArray(value.reminders)
-    && value.reminders.every(itemValid);
-}
-
-function timeDependenciesCurrent(value, projection) {
-  if (!timeDependenciesValid(value)) return false;
-  if (value.mode === 'projection') return value.fingerprint === (projection?.fingerprint ?? null);
-  const sameItem = (saved, current) => current && saved.itemId === current.itemId && saved.text === current.text
-    && saved.sourceSignature === (current.sourceSignature ?? null);
-  return value.corrections.every(item => sameItem(item, projection?.corrections?.[item.key]))
-    && value.reminders.every(item => (projection?.reminders ?? []).some(current => sameItem(item, current)));
-}
-
-const qianshiProgressScopeLine = value => value?.text?.match(/(?:^|\n\n)(本轮千事资料来源截至：AI #\d+。)(?=\n\n|$)/u)?.[1] ?? '';
-const qianshiHasMaterialSection = sections => sections.some(section => section.startsWith('[相关时间线]')
-  || qianshiRecallPendingHeader(section, null) !== null);
-export function renderedQianshiProgressText(value, timeDependencies = null) {
-  const source = typeof value?.text === 'string' ? value.text : '';
-  const suppressed = new Set((timeDependencies?.reminders ?? []).map(item => item.qianshiRef?.matterId).filter(Boolean));
-  if (!source || !suppressed.size || !Array.isArray(value?.matterIds) || !value.matterIds.length) return source;
-  let matterIndex = 0;
-  const sections = source.split(/\n\n/u).map(section => {
-    const lines = section.split('\n');
-    if (qianshiRecallPendingHeader(lines[0], null) === null) return section;
-    const kept = lines.slice(1).filter(line => {
-      if (!line.startsWith('- ')) return true;
-      const matterId = value.matterIds[matterIndex++];
-      return !suppressed.has(matterId);
-    });
-    return kept.some(line => line.startsWith('- ')) ? [lines[0], ...kept].join('\n') : '';
-  }).filter(Boolean);
-  return (qianshiHasMaterialSection(sections) ? sections : sections.filter(section => section !== RECALL_KNOWLEDGE_GUIDANCE && !/^本轮千事资料来源截至：AI #\d+。$/u.test(section))).join('\n\n');
-}
-const qianshiBlock = (value, timeDependencies = null) => {
-  const content = renderedQianshiProgressText(value, timeDependencies);
-  return content ? `<qqj_qianshi_progress>\n${content}\n</qqj_qianshi_progress>` : '';
-};
-const appendQianshiProgress = (text, value, timeDependencies = null) => [String(text ?? '').trim(), qianshiBlock(value, timeDependencies)].filter(Boolean).join('\n\n');
-const qianshiTokenBudget = value => estimateRecallTokens(qianshiBlock(value));
-const reservedQianshiTokenBudget = value => value?.text ? estimateRecallTokens(`\n\n${qianshiBlock(value)}`) : 0;
-const stagesWithQianshiBudget = (stages, value) => {
-  if (!stages || !value?.text) return stages;
-  const tokens = qianshiTokenBudget(value);
-  if (Number.isSafeInteger(stages.qianshiTokenBudget)) return stages;
-  return { ...stages, estimatedTokenBudget: (Number.isSafeInteger(stages.estimatedTokenBudget) ? stages.estimatedTokenBudget : 0) + tokens, qianshiTokenBudget: tokens };
-};
-const stagesWithoutQianshi = (stages, value, injectionText) => {
-  if (!stages) return stages;
-  const reserved = Number.isSafeInteger(stages.qianshiTokenBudget) ? stages.qianshiTokenBudget : 0;
-  const next = { ...stages, estimatedTokenCount: estimateRecallTokens(injectionText), estimatedTokenBudget: Math.max(0, (Number.isSafeInteger(stages.estimatedTokenBudget) ? stages.estimatedTokenBudget : 0) - reserved) };
-  delete next.qianshiTokenBudget;
-  return next;
-};
-const removeQianshiProgress = (text, value, timeDependencies = null) => {
-  const block = qianshiBlock(value, timeDependencies);
-  const source = String(text ?? '');
-  return block && source.endsWith(block) ? source.slice(0, -block.length).trimEnd() : source;
-};
-const qianshiProgressCurrent = (saved, current) => !saved || Boolean(current && saved.fingerprint === current.fingerprint);
-
-// Re-render only the saved selection. A lost time estimate restores the saved CSE.
-function withoutStaleTime(receipt, source, projection, changeReason = 'optionalTimeChanged', { trimPlacesFirst = false } = {}) {
-  const saved = receipt.timeDependencies;
-  if (saved.mode !== 'selected' || !saved.renderPlan) return null;
-  const same = (item, live) => live && item.itemId === live.itemId && item.text === live.text && item.sourceSignature === (live.sourceSignature ?? null);
-  const corrections = Object.fromEntries(saved.corrections.filter(item => same(item, projection?.corrections?.[item.key])).map(item => [item.key, item]));
-  const reminders = saved.reminders.filter(item => (projection?.reminders ?? []).some(live => same(item, live)));
-  const floors = clone(saved.renderPlan.floors), states = clone(receipt.selectedStates), changes = clone(receipt.selectedCseChanges);
-  const places = clone(receipt.selectedPlaces ?? []), groupedPlaces = ['continuity-v29', 'continuity-v30', 'continuity-v31', 'continuity-v32', 'continuity-v33', RECALL_STRATEGY_VERSION].includes(receipt.strategyVersion);
-  const placeCount = () => groupedPlaces ? groupRecallPlaces(places).length : places.length;
-  const originalPlaceCount = placeCount();
-  const dropLastPlace = () => {
-    const removed = groupedPlaces ? new Set(groupRecallPlaces(places).at(-1)) : new Set([places.at(-1)]);
-    for (let index = places.length - 1; index >= 0; index--) if (removed.has(places[index])) places.splice(index, 1);
-  };
-  const locationReferences = clone(receipt.selectedLocationReferences ?? []);
-  const limits = saved.renderPlan.limits;
-  const selectionLimits = recallReceiptSelectionLimits(receipt.strategyVersion);
-  states.splice(selectionLimits.states);
-  changes.splice(Math.min(selectionLimits.cseChanges, Math.max(0, selectionLimits.combinedStatesAndChanges - states.length)));
-  const entityById = new Map((source.entities ?? []).map(entity => [entity.entityId, entity]));
-  const frozenNames = new Map(saved.renderPlan.entityNames ?? []);
-  for (const item of floors.flatMap(floor => floor.items).filter(item => item.kind === 'manualArtifact')) {
-    for (const entityId of item.knownEntityIds ?? []) if (frozenNames.has(entityId)) {
-      entityById.set(entityId, { entityId, displayName: frozenNames.get(entityId), entityType: 'person' });
-    }
-  }
-  let text, ordinaryText, dependencies, storylines;
-  const render = () => {
-    const active = new Set([...floors.flatMap(floor => floor.items), ...states, ...changes].map(value => value.storylineId));
-    storylines = receipt.storylines.filter(line => active.has(line.storylineId));
-    dependencies = { mode: 'selected', corrections: [], reminders: [] };
-    ordinaryText = formatRecallInjection({ coverage: receipt.coverage, floors, manualPlaces: places, groupPlaces: groupedPlaces, deduplicatePlaces: [RECALL_STRATEGY_VERSION, 'continuity-v33', 'continuity-v32'].includes(receipt.strategyVersion), states, cseChanges: changes, storylines, locationReferences, entityById,
-      timeProjection: { corrections }, timeReminders: reminders, timeDependencies: dependencies });
-    text = appendQianshiProgress(ordinaryText, receipt.qianshiProgress, dependencies);
-  };
-  render();
-  let budgetDropped = 0;
-  const trimmedHistoryFloors = new Set();
-  while (ordinaryText.length > limits.maxCharacters || estimateRecallTokens(ordinaryText) > limits.estimatedTokenBudget) {
-    if (trimPlacesFirst && places.length) dropLastPlace();
-    else if (reminders.length) reminders.pop();
-    else if (floors.length) { const floor = floors.at(-1); trimmedHistoryFloors.add(floor.floorId); floor.items.pop(); if (!floor.items.length) floors.pop(); }
-    else if (changes.length) changes.pop();
-    else if (states.length) states.pop();
-    else if (locationReferences.length) locationReferences.pop();
-    else if (places.length) dropLastPlace();
-    else break;
-    budgetDropped += 1;
-    render();
-  }
-  render();
-  dependencies.renderPlan = { ...saved.renderPlan, floors, limits };
-  const history = floors.flatMap(floor => floor.items);
-  const originalHistory = saved.renderPlan.floors.flatMap(floor => floor.items);
-  const recentDropped = originalHistory.filter(item => item.recallSection === 'recent').length - history.filter(item => item.recallSection === 'recent').length;
-  const distantDropped = originalHistory.length - history.length - recentDropped + originalPlaceCount - placeCount();
-  const stages = receipt.stages ? { ...stagesWithQianshiBudget(receipt.stages, receipt.qianshiProgress), selected: floors.length, recentSummaryCount: history.filter(item => item.recallSection === 'recent').length,
-    distantHistoryItemCount: history.filter(item => item.recallSection !== 'recent').length + placeCount(),
-    linkedHistoryItemCount: history.filter(item => item.recallSection !== 'recent' && ['source', 'topic'].includes(item.relationEvidence)).length,
-    linkedCseChangeCount: changes.filter(item => item.relationEvidence === 'source').length, stateCount: states.length, currentStateCount: states.length, cseChangeCount: changes.length,
-    storylineCount: storylines.length,
-    ...(receipt.stages.backgroundLineCount!==undefined ? {backgroundLineCount:new Set(history.map(item=>item.backgroundLineId).filter(Boolean)).size,backgroundItemCount:history.filter(item=>item.backgroundLineId).length} : {}),
-    timeReminderCount: dependencies.reminders.length, timeCorrectionCount: dependencies.corrections.length,
-    locationReferenceCount: locationReferences.length,
-    finalInjectionItemCount: history.length + placeCount() + states.length + changes.length + locationReferences.length + dependencies.reminders.length,
-    estimatedTokenCount: estimateRecallTokens(text), optionalTimeDropped: (receipt.stages.optionalTimeDropped ?? 0) + saved.corrections.length + saved.reminders.length - dependencies.corrections.length - dependencies.reminders.length,
-    recentSummaryDroppedByBudget: (receipt.stages.recentSummaryDroppedByBudget ?? 0) + recentDropped,
-    distantHistoryDroppedByBudget: (receipt.stages.distantHistoryDroppedByBudget ?? 0) + distantDropped,
-    budgetDroppedCount: (receipt.stages.budgetDroppedCount ?? 0) + budgetDropped } : null;
-  return { ...receipt, selectedPlaces: places, selectedFloors: floors.map(receiptFloorRef), selectedStates: states, selectedLocationReferences: locationReferences,
-    selectedCseChanges: changes, storylines, timeDependencies: dependencies, injectionText: text, completionStatus: text ? 'ready' : 'empty', stages,
-    selectorDiagnostic: receipt.selectorDiagnostic ? { ...receipt.selectorDiagnostic, historyRetainedCount: history.length + placeCount(), stateRetainedCount: states.length + changes.length } : null,
-    skipReasons: [...new Set([...receipt.skipReasons, ...(changeReason ? [changeReason] : [])])] };
-}
-
-function selectedManualTimeScope(dependencies, projection) {
-  if (dependencies.renderPlan?.manualTimeItems) return clone(dependencies.renderPlan.manualTimeItems).filter(item => !item.itemId.startsWith('annual:'));
-  const selected = new Map();
-  for (const item of [...dependencies.corrections, ...dependencies.reminders]) {
-    if (item.itemId.startsWith('annual:')) continue;
-    const entry = selected.get(item.itemId) ?? { itemId: item.itemId, revision: null, correctionKeys: [], reminder: false };
-    const manual = projection?.manualTimeItems?.[item.itemId];
-    let observationKey = null;
-    try { observationKey = JSON.parse(item.sourceSignature)?.[1]; } catch { /* Older external projections may use opaque signatures. */ }
-    entry.revision = manual?.revisionsByObservation?.[observationKey] ?? null;
-    if (item.key) entry.correctionKeys.push(item.key); else entry.reminder = true;
-    selected.set(item.itemId, entry);
-  }
-  return [...selected.values()];
-}
-
-function refreshFrozenManualTime(receipt, source, projection) {
-  const saved = receipt.timeDependencies;
-  if (saved?.mode !== 'selected' || !saved.renderPlan) return receipt;
-  const scope = selectedManualTimeScope(saved, projection);
-  if (!scope.length) return receipt;
-  if (!projection) return withoutStaleTime(receipt, source, null) ?? receipt;
-  let changed = !saved.renderPlan.manualTimeItems;
-  const corrections = new Map(saved.corrections.map(item => [item.key, item]));
-  const reminders = new Map(saved.reminders.map(item => [item.itemId, item]));
-  for (const item of scope) {
-    const manual = projection.manualTimeItems?.[item.itemId];
-    const removed = Array.isArray(projection.presentItemIds) && !projection.presentItemIds.includes(item.itemId);
-    if (!removed && (!manual || manual.revision === item.revision)) continue;
-    changed = true;
-    item.revision = manual?.revision ?? item.revision;
-    for (const key of item.correctionKeys) {
-      const live = removed ? null : projection.corrections?.[key];
-      if (live?.itemId === item.itemId) corrections.set(key, { ...live, key }); else corrections.delete(key);
-    }
-    if (item.reminder) {
-      const live = removed ? null : projection.reminders?.find(value => value.itemId === item.itemId);
-      if (live) reminders.set(item.itemId, live); else reminders.delete(item.itemId);
-    }
-  }
-  if (!changed) return receipt;
-  const dependencies = { ...saved, corrections: [...corrections.values()], reminders: [...reminders.values()],
-    renderPlan: { ...saved.renderPlan, manualTimeItems: scope } };
-  return withoutStaleTime({ ...receipt, timeDependencies: dependencies }, source,
-    { corrections: Object.fromEntries(corrections), reminders: [...reminders.values()] }, null) ?? receipt;
-}
-
 function waitForRecallOperation(value, operation) {
   const pending = Promise.resolve(value), signal = operation?.controller.signal;
   if (!signal) return pending;
@@ -579,654 +305,6 @@ function waitForRecallOperation(value, operation) {
     if (signal.aborted) abort(); else signal.addEventListener('abort', abort, { once: true });
   });
 }
-
-function refreshFrozenManualCse(receipt, snapshot) {
-  if (snapshot?.root?.chatId !== receipt.chatId || snapshot.root.narrativeGeneration !== receipt.narrativeGeneration) return receipt;
-  const selected = [...receipt.selectedStates, ...receipt.selectedCseChanges];
-  const bindings = new Map(selected.map(value => [value.subjectEntityId, value]));
-  if (!bindings.size) return receipt;
-  const floorSeq = new Map((snapshot.floors ?? []).map(floor => [floor.id, floor.assistantSeq]));
-  const entities = (snapshot.entities ?? []).filter(entity => entity.recordStatus === 'active')
-    .map(entity => ({ entityId: entity.id, displayName: entity.displayName }));
-  const names = new Map(entities.map(entity => [entity.entityId, entity.displayName]));
-  const deltas = (snapshot.stateDeltas ?? []).filter(delta => delta.recordStatus === 'active' && delta.source?.manualSubjectEntityIds?.length);
-  const manualSubjects = new Map(deltas.map(delta => [delta.id, new Set(delta.source.manualSubjectEntityIds)]));
-  const timeline = deltas.map(delta => ({ deltaId: delta.id, floorId: delta.floorId,
-    changes: (delta.fixedChanges ?? []).filter(subject => manualSubjects.get(delta.id).has(subject.subjectEntityId)) }));
-  const operations = cseChangesDto(timeline, entities, floorSeq, null, new Set(), manualSubjects)
-    .filter(change => change.origin === 'manual' && bindings.has(change.subjectEntityId))
-    .sort((left, right) => left.assistantSeq - right.assistantSeq);
-  const current = stateDto(snapshot.currentStates?.at(-1), entities, floorSeq, new Set());
-  let states = clone(receipt.selectedStates), changes = clone(receipt.selectedCseChanges);
-  const groups = new Map();
-  for (const operation of operations) {
-    const key = `${operation.deltaId}:${operation.subjectEntityId}:${operation.layer}`;
-    const group = groups.get(key) ?? [];
-    group.push(operation); groups.set(key, group);
-  }
-  for (const group of groups.values()) {
-    const operation = group[0];
-    // An already selected manual operation stays frozen when later automatic plot advances.
-    const adopted = group.every(value => changes.some(saved => saved.origin === 'manual' && saved.deltaId === value.deltaId
-      && saved.subjectEntityId === value.subjectEntityId && saved.layer === value.layer && saved.action === value.action
-      && (saved.before?.stateId ?? null) === (value.before?.stateId ?? null)
-      && (saved.after?.stateId ?? null) === (value.after?.stateId ?? null))
-      || value.after && states.some(saved => saved.stateId === value.after.stateId));
-    if (adopted) continue;
-    const binding = bindings.get(operation.subjectEntityId);
-    const sameLayer = value => value.subjectEntityId === operation.subjectEntityId && value.layer === operation.layer;
-    const delta = deltas.find(value => value.id === operation.deltaId);
-    const subject = delta.subjectSnapshots.find(value => value.subjectEntityId === operation.subjectEntityId);
-    const clearing = group.some(value => value.action === 'remove') && !subject?.[operation.layer]?.length;
-    states = states.filter(value => !(sameLayer(value) && (clearing || group.some(change => value.stateId === change.before?.stateId)
-      || value.origin === 'manual' && value.sourceFloorId === operation.floorId)
-      && (value.sourceAssistantSeq ?? 0) <= operation.assistantSeq));
-    changes = changes.filter(value => !(sameLayer(value) && value.floorId === operation.floorId));
-    for (const change of group) {
-      const after = change.after;
-      const stillCurrent = after && current.find(value => value.subjectEntityId === change.subjectEntityId)?.[change.layer]
-        .some(value => value.stateId === after.stateId);
-      if (stillCurrent && !states.some(value => value.stateId === after.stateId)) states.push({ ...after,
-        subjectEntityId: change.subjectEntityId, subject: binding.subject, toward: names.get(after.towardEntityId) ?? null,
-        layer: change.layer, storylineId: binding.storylineId });
-      changes.push({ ...change, subject: binding.subject, storylineId: binding.storylineId,
-        before: change.before ? { ...change.before, toward: names.get(change.before.towardEntityId) ?? null } : null,
-        after: after ? { ...after, toward: names.get(after.towardEntityId) ?? null } : null });
-    }
-  }
-  if (JSON.stringify([states, changes]) === JSON.stringify([receipt.selectedStates, receipt.selectedCseChanges])) return receipt;
-  const limits = recallReceiptSelectionLimits(receipt.strategyVersion);
-  states.splice(limits.states);
-  changes.splice(Math.min(limits.cseChanges, Math.max(0, limits.combinedStatesAndChanges - states.length)));
-  const updated = { ...receipt, selectedStates: states, selectedCseChanges: changes };
-  const corrections = Object.fromEntries((receipt.timeDependencies?.corrections ?? []).map(item => [item.key, item]));
-  if (receipt.timeDependencies?.renderPlan) return withoutStaleTime(updated, { entities },
-    { corrections, reminders: receipt.timeDependencies.reminders ?? [] }, null) ?? receipt;
-  return replaceLegacyCseSelection(receipt, updated);
-}
-
-function replaceLegacyCseSelection(receipt, updated) {
-  const states = updated.selectedStates, changes = updated.selectedCseChanges;
-  const limits = recallReceiptSelectionLimits(receipt.strategyVersion);
-  const corrections = Object.fromEntries((receipt.timeDependencies?.corrections ?? []).map(item => [item.key, item]));
-  const protectedText = readManualArtifactBlocks(receipt.injectionText, { preserveHeaders: true });
-  if (!protectedText.valid) return receipt;
-  const format = value => formatRecallInjection({ coverage: receipt.coverage, floors: [], states: value.selectedStates,
-    cseChanges: value.selectedCseChanges, storylines: receipt.storylines, entityById: new Map(), timeProjection: { corrections } });
-  const oldLines = new Set(format(receipt).split('\n').filter(line => line.startsWith('- ')));
-  const originalText = protectedText.text.split('\n').filter(line => !oldLines.has(line)).join('\n');
-  const render = () => {
-    const newLines = format(updated).split('\n').filter(line => line.startsWith('- ')).join('\n');
-    let text = originalText.replace('</qqj_recalled_context>', () => `${newLines}\n</qqj_recalled_context>`);
-    for (const [token, literal] of protectedText.blocks) text = text.replace(token, () => literal);
-    return text;
-  };
-  let text = render();
-  const maxCharacters = limits.maxCharacters ?? (limits.expanded ? 32000 : 16000);
-  const tokenBudget = receipt.stages?.estimatedTokenBudget ?? maxCharacters;
-  while (text.length > maxCharacters || estimateRecallTokens(text) > tokenBudget) {
-    if (changes.length) changes.pop();
-    else if (states.length) states.pop();
-    else break;
-    text = render();
-  }
-  return { ...updated, injectionText: text, stages: receipt.stages ? { ...receipt.stages, stateCount: states.length,
-    currentStateCount: states.length, cseChangeCount: changes.length,
-    linkedCseChangeCount: changes.filter(value => value.relationEvidence === 'source').length,
-    finalInjectionItemCount: Math.max(0, receipt.stages.finalInjectionItemCount - receipt.selectedStates.length - receipt.selectedCseChanges.length + states.length + changes.length),
-    estimatedTokenCount: estimateRecallTokens(text) } : null,
-    selectorDiagnostic: receipt.selectorDiagnostic ? { ...receipt.selectorDiagnostic, stateRetainedCount: states.length + changes.length } : null };
-}
-
-function refreshFrozenManualSummaries(receipt, snapshot) {
-  const plan = receipt.timeDependencies?.renderPlan;
-  if (snapshot?.root?.chatId !== receipt.chatId || snapshot.root.narrativeGeneration !== receipt.narrativeGeneration) return receipt;
-  const memories = new Map();
-  for (const memory of snapshot.floorMemories ?? []) {
-    if (memory.recordStatus !== 'active' || memory.summary?.effectiveSource !== 'user') continue;
-    memories.set(memory.floorId, memories.has(memory.floorId) ? null : memory);
-  }
-  if (!plan) {
-    // Older signed receipts have no render plan. Update only their explicit
-    // narrative summary lines, retaining the rest of the frozen text verbatim.
-    const targets = new Map(receipt.selectedFloors.filter(floor => memories.get(floor.floorId)
-      && memories.get(floor.floorId).id !== floor.floorMemoryId).map(floor => [floor.assistantSeq, memories.get(floor.floorId)]));
-    const rawSequences = new Set(receipt.selectedFloors.filter(floor => floor.rawWitnesses?.length).map(floor => floor.assistantSeq));
-    if (!targets.size) return receipt;
-    const pattern = /^\[来源 AI #(\d+)(?:（[^\n]*）)?\]$|^- (?:AI #[^\n]+：|\[旧事\] )\[人工原文｜(\d+)字符\]$|^\[(?:剧情线[^\n]*|已保存人物状态依据)\]$|^- \[旧事\] \[叙事回顾\] (?:邻近背景：|同人物与主题：|来源关联：)?[^\n]*$/gmu;
-    let currentSeq = null, literalEnd = 0, end = 0, injectionText = '';
-    const changed = new Set();
-    for (const match of receipt.injectionText.matchAll(pattern)) {
-      if (match.index < literalEnd) continue;
-      if (match[2]) { literalEnd = match.index + match[0].length + 1 + Number(match[2]); continue; }
-      if (match[1]) { currentSeq = Number(match[1]); continue; }
-      if (!match[0].startsWith('- ')) { currentSeq = null; continue; }
-      const memory = targets.get(currentSeq);
-      if (!memory) continue;
-      if (rawSequences.has(currentSeq) && /^- \[旧事\] \[叙事回顾\] (?:邻近背景：|同人物与主题：|来源关联：)?\[历史原文；时间未标注\] /u.test(match[0])) continue;
-      const text = summaryCandidateText(memory.summary.userText ?? '');
-      injectionText += receipt.injectionText.slice(end, match.index) + (text ? `- [旧事] [叙事回顾] ${text}` : '');
-      end = match.index + match[0].length;
-      changed.add(memory.floorId);
-    }
-    if (!changed.size) return receipt;
-    injectionText += receipt.injectionText.slice(end);
-    return { ...receipt, injectionText, selectedFloors: receipt.selectedFloors.map(floor => changed.has(floor.floorId)
-      ? { ...floor, floorMemoryId: memories.get(floor.floorId).id, summaryWitnesses: [],
-        ...(floor.rawWitnesses?.length ? { rawWitnesses: floor.rawWitnesses.map(witness => ({ ...witness, floorMemoryId: memories.get(floor.floorId).id })) } : {}) } : floor),
-      stages: receipt.stages ? { ...receipt.stages, estimatedTokenCount: estimateRecallTokens(injectionText) } : null };
-  }
-  let changed = false;
-  const floors = plan.floors.flatMap(floor => {
-    const memory = memories.get(floor.floorId);
-    const summary = floor.items.find(item => item.kind === 'summary');
-    const text = memory ? summaryCandidateText(memory.summary.userText ?? '') : null;
-    if (!summary || !memory || summary.text === text) return [floor];
-    changed = true;
-    const items = floor.items.flatMap(item => item.kind === 'summary' ? text ? [{ ...item, text, floorMemoryId: memory.id }] : []
-      : [{ ...item, ...(item.rawWitness ? { rawWitness: { ...item.rawWitness, floorMemoryId: memory.id } } : {}) }]);
-    return items.length ? [{ ...floor, floorMemoryId: memory.id, items }] : [];
-  });
-  if (!changed) return receipt;
-  const updated = { ...receipt, timeDependencies: { ...receipt.timeDependencies, renderPlan: { ...plan, floors } } };
-  const source = { entities: (plan.entityNames ?? []).map(([entityId, displayName]) => ({ entityId, displayName })) };
-  const corrections = Object.fromEntries((receipt.timeDependencies.corrections ?? []).map(item => [item.key, item]));
-  return withoutStaleTime(updated, source, { corrections, reminders: receipt.timeDependencies.reminders ?? [] }, null) ?? receipt;
-}
-function refreshLegacyAuxiliaryText(receipt, places, peopleUnavailable, placesUnavailable) {
-  const protectedText = readManualArtifactBlocks(receipt.injectionText, { preserveHeaders: true });
-  if (!protectedText.valid) return receipt.injectionText;
-  const blocks = protectedText.blocks;
-  // The existing raw fragment formatter writes one narrative line. Keep its whole line literal.
-  let text = protectedText.text.replace(/^- (?:AI #[^\n]+：|\[旧事\] )[^\n]*\[历史原文；时间未标注\][^\n]*$/gmu, value => {
-    const token = `\u0000qqj-raw-${blocks.size}\u0000`; blocks.set(token, value); return token;
-  });
-  const grouped = ['continuity-v29', 'continuity-v30', 'continuity-v31', 'continuity-v32', 'continuity-v33', RECALL_STRATEGY_VERSION].includes(receipt.strategyVersion);
-  const oldBlocks = placeRecallBlocks(receipt.selectedPlaces ?? [], false, grouped, [RECALL_STRATEGY_VERSION, 'continuity-v33', 'continuity-v32'].includes(receipt.strategyVersion));
-  const replacementText = placeRecallBlocks(places, false, grouped, [RECALL_STRATEGY_VERSION, 'continuity-v33', 'continuity-v32'].includes(receipt.strategyVersion)).join('\n');
-  const replacement = replacementText ? `\u0000qqj-place-${blocks.size}\u0000` : '';
-  if (replacement) blocks.set(replacement, replacementText);
-  let replaced = false;
-  for (const block of oldBlocks) {
-    const index = text.lastIndexOf(block);
-    if (index < 0) continue;
-    text = text.slice(0, index) + (replaced ? '' : replacement) + text.slice(index + block.length);
-    replaced = true;
-  }
-  if (peopleUnavailable) {
-    text = text.split('\n').filter(line => {
-      const history = /^- \[旧事\] (.*)$/u.exec(line);
-      if (!history) return true;
-      const body = history[1].replace(/^(?:邻近背景：|同人物与主题：|来源关联：)/u, '');
-      return body.startsWith('[叙事回顾] ') || body.startsWith('[人工原文｜') || /^(?:当前地点设施：|历史地点设施（场地未核对）：|历史地点描述（持续性未标）：)/u.test(body)
-        || body.includes('\u0000qqj-manual-') || body.includes('\u0000qqj-raw-');
-    }).join('\n');
-    const formatted = formatRecallInjection({ coverage: receipt.coverage, floors: [], states: receipt.selectedStates,
-      cseChanges: receipt.selectedCseChanges, storylines: receipt.storylines, entityById: new Map(),
-      timeProjection: { corrections: Object.fromEntries((receipt.timeDependencies?.corrections ?? []).map(item => [item.key, item])) } });
-    const stateLines = new Set(formatted.split('\n').filter(line => line.startsWith('- ')));
-    text = text.split('\n').filter(line => !stateLines.has(line)).join('\n');
-  }
-  if (placesUnavailable) text = text.split('\n').filter(line => !/^- \[旧事\] (?:邻近背景：|同人物与主题：|来源关联：)?(?:当前地点设施：|历史地点设施（场地未核对）：|历史地点描述（持续性未标）：)/u.test(line)).join('\n');
-  let group = '';
-  text = text.split('\n').filter(line => {
-    if (line === '[叙事回顾]' || line.startsWith('[叙事回顾（')) group = 'narrative';
-    else if (line === '[客观相关旧事]') group = 'objective';
-    else if (line === '[已表达/已共享信息]' || line === '[已表达信息及接收范围]' || line.startsWith('[私有资料；知情：')) group = 'people';
-    else if (line.startsWith('[') && !line.startsWith('[人工原文｜')) group = '';
-    const row = /^- AI #[^\n]+?：(.*)$/u.exec(line);
-    if (!row || group === 'narrative' || row[1].startsWith('[人工原文｜')) return true;
-    const place = /(?:当前地点设施：|历史地点设施（场地未核对）：|历史地点描述（持续性未标）：)/u.test(row[1]);
-    return place ? !placesUnavailable : !peopleUnavailable || !['objective', 'people'].includes(group);
-  }).join('\n');
-  for (const [token, literal] of blocks) text = text.replace(token, () => literal);
-  return text;
-}
-function refreshAuxiliaryReceipt(receipt, source, queryContext) {
-  const oldPlaces = receipt.selectedPlaces ?? [], plan = receipt.timeDependencies?.renderPlan;
-  const peopleUnavailable = source.unavailableSources?.includes('people');
-  let placesUnavailable = source.unavailableSources?.includes('places');
-  const projection = source.identityProjection ?? {};
-  const names = new Map(source.entities.map(entity => [entity.entityId, entity.displayName]));
-  const resolveToward = value => {
-    if (!value?.towardEntityId) return value;
-    const id = resolveIdentityEntityId(value.towardEntityId, projection);
-    const towardEntityId = isIdentityDeleted(id, projection) ? null : id;
-    return towardEntityId === value.towardEntityId ? value : { ...value, towardEntityId,
-      toward: towardEntityId ? projection.currentNamesByEntityId?.[id] ?? names.get(id) ?? value.toward : null };
-  };
-  const resolveSubject = value => {
-    const id = resolveIdentityEntityId(value.subjectEntityId, projection);
-    if (isIdentityDeleted(id, projection)) return [];
-    const subject = id === value.subjectEntityId ? value.subject : projection.currentNamesByEntityId?.[id] ?? names.get(id) ?? value.subject;
-    const mapped = { ...resolveToward(value), subjectEntityId: id, subject };
-    if (Object.hasOwn(value, 'before')) Object.assign(mapped, { before: resolveToward(value.before), after: resolveToward(value.after) });
-    return [mapped];
-  };
-  const states = peopleUnavailable ? [] : receipt.selectedStates.flatMap(resolveSubject);
-  const changes = peopleUnavailable ? [] : receipt.selectedCseChanges.flatMap(resolveSubject);
-  const identitiesChanged = JSON.stringify([states, changes]) !== JSON.stringify([receipt.selectedStates, receipt.selectedCseChanges]);
-  const placeItemCurrent = (item, floorId) => {
-    if (!item.placeEntityId || !source.placeWorkspace) return true;
-    const field = item.kind === 'placeFeature' || item.kind === 'placeDescription' ? 'features'
-      : item.kind === 'spatialRelation' ? 'relations' : item.kind === 'placeScene' ? 'positions' : null;
-    if (!field) return true;
-    const projected = filterPlaceMemory({ floorId, spatialFacts: { [field]: [{ ...item,
-      sourceRefs: item.sourceRefs ?? [{ floorId: item.sourceFloorId ?? floorId }] }] } }, source.placeWorkspace);
-    return Boolean(projected.spatialFacts?.[field]?.length);
-  };
-  const scopedPlaceItems = plan?.floors.flatMap(floor => floor.items.filter(item => !placeItemCurrent(item, floor.floorId))) ?? [];
-  const scopedPlaceChanged = scopedPlaceItems.length > 0;
-  const placeIds = new Set([...oldPlaces, ...scopedPlaceItems].map(place => place.placeEntityId));
-  const facts = queryContext?.latestUserText
-    ? historySelectionContext(source, queryContext).facts.flatMap(item => item._placeMembers ?? [item])
-    : projectSelectedRecallPlaces(source, placeIds);
-  if (facts === null) placesUnavailable = true;
-  const places = placesUnavailable ? [] : facts.filter(item => placeIds.has(item.placeEntityId) && ['manualPlace', 'placeFoundation'].includes(item.kind)).map(item => {
-    const value = Object.fromEntries(Object.entries(item).filter(([key]) => !key.startsWith('_') && !['floorId', 'floorMemoryId', 'assistantSeq', 'branchScores', 'entityBranchScores', 'summaryScores', 'score'].includes(key)));
-    return value;
-  });
-  const meaning = rows => rows.map(({ kind, placeEntityId, itemId, itemIds, text, source, referencePlaceEntityIds }) => ({ kind, placeEntityId, itemId, itemIds, text, source, referencePlaceEntityIds }));
-  const placesChanged = JSON.stringify(meaning(oldPlaces)) !== JSON.stringify(meaning(places));
-  const selectedFloorIds = new Set(receipt.selectedFloors.map(floor => floor.floorId));
-  const legacyPlaceScopeUnconfirmed = !plan && (Object.values(source.placeWorkspace?.deletionsByEntityId ?? {}).some(scope =>
-    scope.coveredFloorIds?.some(id => selectedFloorIds.has(id)))
-    || Object.values(source.placeWorkspace?.placesByEntityId ?? {}).some(row =>
-      ['description', 'parentEntityId', 'relations', 'name'].some(field => Object.hasOwn(row, field)
-        && (!row.scopes?.[field] || row.scopes[field].coveredFloorIds?.some(id => selectedFloorIds.has(id))))));
-  if (!placesChanged && !peopleUnavailable && !placesUnavailable && !scopedPlaceChanged && !legacyPlaceScopeUnconfirmed && !identitiesChanged) return receipt;
-  const updated = { ...receipt, selectedPlaces: places,
-    ...(places.length && receipt.placeWorkspaceDependency === undefined ? { placeWorkspaceDependency: `${receipt.chatId}:0` } : {}),
-    selectedStates: states, selectedCseChanges: changes };
-  if (plan) {
-    const floors = plan.floors.flatMap(floor => {
-      const items = floor.items.filter(item => item.kind === 'manualArtifact' || item.rawWitness
-        || (!peopleUnavailable || item.kind === 'summary') && (!placesUnavailable || !item.placeEntityId)
-          && placeItemCurrent(item, floor.floorId));
-      return items.length ? [{ ...floor, items }] : [];
-    });
-    updated.timeDependencies = { ...receipt.timeDependencies, renderPlan: { ...plan, floors } };
-    const corrections = Object.fromEntries(receipt.timeDependencies.corrections.map(item => [item.key, item]));
-    return withoutStaleTime(updated, source, { corrections, reminders: receipt.timeDependencies.reminders }, null, { trimPlacesFirst: true }) ?? receipt;
-  }
-  updated.injectionText = refreshLegacyAuxiliaryText(receipt, places, peopleUnavailable, placesUnavailable || legacyPlaceScopeUnconfirmed);
-  updated.stages = receipt.stages ? { ...receipt.stages, estimatedTokenCount: estimateRecallTokens(updated.injectionText) } : null;
-  return identitiesChanged ? replaceLegacyCseSelection({ ...receipt, injectionText: updated.injectionText }, updated) : updated;
-}
-const selectorDiagnosticSnapshot = value => {
-  const api = sanitizeTaskMetadata(value);
-  const request = value?.semantic?.request;
-  // 向量诊断进入原回执与封签，只复制白名单计数，旧回执无需新增字段。
-  const projectVectorRequest = item => item && (['request', 'response', 'validation', 'complete'].includes(item.phase) || ['request_prepared', 'fetch_call_start', 'fetch_called', 'response_headers', 'response_body', 'aborted'].includes(item.pendingStage)) ? {
-    phase: ['request', 'response', 'validation', 'complete'].includes(item.phase) ? item.phase : null,
-    pendingStage: ['request_prepared', 'fetch_call_start', 'fetch_called', 'response_headers', 'response_body', 'complete', 'aborted'].includes(item.pendingStage) ? item.pendingStage : null,
-    requestId: typeof item.requestId === 'string' && /^[a-z0-9-]{1,80}$/iu.test(item.requestId) ? item.requestId : null,
-    startedAt: typeof item.startedAt === 'string' && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/u.test(item.startedAt) ? item.startedAt : null,
-    inputCharacters: nonNegativeInteger(item.inputCharacters) ? item.inputCharacters : null,
-    inputSha256: typeof item.inputSha256 === 'string' && /^(?:sha256:)?[a-f0-9]{64}$/u.test(item.inputSha256) ? item.inputSha256 : null,
-    httpStatus: Number.isSafeInteger(item.httpStatus) && item.httpStatus >= 100 && item.httpStatus <= 599 ? item.httpStatus : null,
-    deadlineMs: finiteDuration(item.deadlineMs ?? item.timeoutMs) ? item.deadlineMs ?? item.timeoutMs : null,
-    timeoutMs: finiteDuration(item.timeoutMs ?? item.deadlineMs) ? item.timeoutMs ?? item.deadlineMs : null,
-    elapsedMs: finiteDuration(item.elapsedMs ?? item.durationMs) ? item.elapsedMs ?? item.durationMs : null,
-    durationMs: finiteDuration(item.durationMs ?? item.elapsedMs) ? item.durationMs ?? item.elapsedMs : null,
-    deadlineOverrunMs: finiteDuration(item.deadlineOverrunMs) ? item.deadlineOverrunMs : null,
-    lastSuccessfulStage: ['request_prepared', 'fetch_called', 'response_headers', 'response_body', 'validated'].includes(item.lastSuccessfulStage) ? item.lastSuccessfulStage : null,
-    timeoutOrigin: item.timeoutOrigin === 'vector_api_deadline' ? item.timeoutOrigin : null,
-    abortOrigin: ['caller_signal', 'client_abort_all', 'vector_api_deadline'].includes(item.abortOrigin) ? item.abortOrigin : null,
-    abortReason: ['stopped', 'superseded', 'chatChanged', 'userChanged', 'narrativeChanged', 'disabled', 'invalidated', 'timeout', 'indexReset', 'external'].includes(item.abortReason) ? item.abortReason : null,
-    result: ['running', 'succeeded', 'timeout', 'failed', 'cancelled'].includes(item.result) ? item.result : null,
-    errorCode: typeof item.errorCode === 'string' && /^VECTOR_[A-Z0-9_]{1,80}$/u.test(item.errorCode) ? item.errorCode : null,
-    networkCode: typeof item.networkCode === 'string' && /^(?:UND_ERR_[A-Z0-9_]{1,56}|ERR_[A-Z0-9_]{2,56}|ECONN[A-Z0-9_]{2,56}|E(?:AI_AGAIN|ADDRNOTAVAIL|AFNOSUPPORT|HOSTUNREACH|NETUNREACH|PIPE|TIMEDOUT)|ENOTFOUND|ETIMEDOUT)$/u.test(item.networkCode) ? item.networkCode : null,
-    providerRequestId: typeof item.providerRequestId === 'string' && (/^[a-f0-9]{8}-[a-f0-9]{4}-[1-5][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/iu.test(item.providerRequestId) || /^[a-f0-9]{16,64}$/iu.test(item.providerRequestId)) ? item.providerRequestId : null,
-    ...Object.fromEntries(['fetchCallMs', 'responseHeadersMs', 'responseBodyMs'].map(key => [key, finiteDuration(item[key]) ? item[key] : null])),
-  } : null;
-  const vectorRequest = projectVectorRequest(request);
-  const vectorRequestAttempts = Array.isArray(value?.semantic?.requestAttempts)
-    ? value.semantic.requestAttempts.slice(0, 2).map(projectVectorRequest).filter(Boolean) : null;
-  const vectorRequestCount = nonNegativeInteger(value?.semantic?.requestCount) ? Math.min(2, value.semantic.requestCount) : null;
-  return Object.freeze({
-    mode: ['llm', 'fallback', 'local'].includes(value?.mode) ? value.mode : 'local',
-    ...(value?.stageTimings && typeof value.stageTimings === 'object' ? { stageTimings: Object.freeze(Object.fromEntries(['semanticQuery', 'candidateBuild', 'utilityTask', 'responseParse', 'localSelection'].map(key => [key, finiteDuration(value.stageTimings[key]) ? value.stageTimings[key] : null]))) } : {}),
-    ...(typeof value?.pendingStep === 'string' && ['semanticQuery', 'candidateBuild', 'utilityTask', 'responseParse', 'localSelection'].includes(value.pendingStep) ? { pendingStep: value.pendingStep } : {}),
-    ...(typeof value?.lastCompletedStep === 'string' && ['semanticQuery', 'candidateBuild', 'utilityTask', 'responseParse', 'localSelection'].includes(value.lastCompletedStep) ? { lastCompletedStep: value.lastCompletedStep } : {}),
-    ...(value?.semantic ? { semantic: { status: clean(value.semantic.status, 80), candidateCount: Math.min(12, Math.max(0, Number(value.semantic.candidateCount) || 0)), durationMs: Math.max(0, Number(value.semantic.durationMs) || 0),
-      ...(vectorRequest ? { request: vectorRequest } : {}),
-      ...(vectorRequestAttempts?.length ? { requestAttempts: vectorRequestAttempts, requestCount: vectorRequestCount,
-        retryOutcome: ['not_retried', 'retrying', 'retry_succeeded', 'retry_failed', 'cancelled', 'budget_exhausted'].includes(value.semantic.retryOutcome) ? value.semantic.retryOutcome : null } : {}) } } : {}),
-    code: value?.code ? clean(value.code, 120) : null,
-    httpStatus: Number.isSafeInteger(value?.httpStatus) && value.httpStatus >= 0 ? value.httpStatus : null,
-    formatStage: value?.formatStage ? clean(value.formatStage, 80) : null,
-    finishReason: clean(value?.finishReason ?? api.finishReason, 32),
-    source: api.source,
-    sourceLabel: api.sourceLabel,
-    model: api.model,
-    transportAttempts: Number.isSafeInteger(value?.transportAttempts) && value.transportAttempts >= 0 ? value.transportAttempts : api.transportAttempts,
-    sourceStage: clean(value?.sourceStage ?? api.sourceStage, 80),
-    requestCharacters: nonNegativeInteger(value?.requestCharacters) ? value.requestCharacters : null,
-    requestEstimatedTokens: nonNegativeInteger(value?.requestEstimatedTokens) ? value.requestEstimatedTokens : null,
-    // Keep this absent on older receipts; adding a default would change their sealed digest.
-    ...(priorityDiagnosticValid(value?.priority) && value?.priority !== undefined ? { priority: Object.freeze({
-      status: value.priority.status, keys: Object.freeze([...value.priority.keys]), selectedKeys: Object.freeze([...value.priority.selectedKeys]),
-      ignoredCount: Math.min(10000, value.priority.ignoredCount),
-    }) } : {}),
-    durationMs: Math.max(0, Math.floor(Number(value?.durationMs) || 0)),
-    utilityRoundTripMs: finiteDuration(value?.utilityRoundTripMs) ? Math.floor(value.utilityRoundTripMs) : null,
-    localSelectionMs: finiteDuration(value?.localSelectionMs) ? Math.floor(value.localSelectionMs) : null,
-    historyCandidateCount: nonNegativeInteger(value?.historyCandidateCount) ? value.historyCandidateCount : null,
-    stateCandidateCount: nonNegativeInteger(value?.stateCandidateCount) ? value.stateCandidateCount : null,
-    historyModelSelectedCount: nonNegativeInteger(value?.historyModelSelectedCount) ? value.historyModelSelectedCount : null,
-    stateModelSelectedCount: nonNegativeInteger(value?.stateModelSelectedCount) ? value.stateModelSelectedCount : null,
-    historyExcludedCount: nonNegativeInteger(value?.historyExcludedCount) ? value.historyExcludedCount : null,
-    stateExcludedCount: nonNegativeInteger(value?.stateExcludedCount) ? value.stateExcludedCount : null,
-    historyRetainedCount: nonNegativeInteger(value?.historyRetainedCount) ? value.historyRetainedCount : null,
-    stateRetainedCount: nonNegativeInteger(value?.stateRetainedCount) ? value.stateRetainedCount : null,
-  });
-};
-const receiptTimingSnapshot = timings => Object.freeze({
-  inputMs: Math.max(0, Number(timings.inputMs) || 0),
-  sourceMs: Math.max(0, Number(timings.sourceMs) || 0),
-  selectorMs: Math.max(0, Number(timings.selectorMs) || 0),
-  ...(timings.sourceReadAttempts ? { sourceReadAttempts: clone(timings.sourceReadAttempts) } : {}),
-  ...(timings.preparationAttempts ? { preparationAttempts: clone(timings.preparationAttempts) } : {}),
-});
-const PREPARATION_STAGES = ['identity', 'root', 'prepare', 'read', 'projection'];
-const PREPARATION_DURATIONS = ['totalMs', 'budgetMs', ...PREPARATION_STAGES.map(stage => `${stage}Ms`)];
-const preparationTimingsValid = value => value === undefined || (Array.isArray(value) && value.length <= 2 && value.every(item => item
-  && ['source', 'commit'].includes(item.phase) && ['cached', 'fresh'].includes(item.mode)
-  && PREPARATION_STAGES.includes(item.stage) && ['ready', 'inProgress', 'timeout', 'stale', 'unavailable', 'disabled'].includes(item.status)
-  && PREPARATION_DURATIONS.filter(key => !(item.status === 'inProgress' && key === 'totalMs')).every(key => finiteDuration(item[key]))));
-const stateChangeSideValid = (value, { identifiersRequired = false } = {}) => value === null || (value && typeof value === 'object' && !Array.isArray(value)
-  && (!identifiersRequired || boundedString(value.stateId, 500))
-  && (value.stateId === undefined || optionalBoundedString(value.stateId, 500))
-  && (value.sourceFloorId === undefined || optionalBoundedString(value.sourceFloorId, 500))
-  && (value.sourceDeltaId === undefined || optionalBoundedString(value.sourceDeltaId, 500))
-  && (value.toward === undefined || optionalBoundedString(value.toward, 500))
-  && boundedString(value.text, 4000) && ['private', 'observable', 'expressed', 'shared', 'authorial'].includes(value.visibility)
-  && boundedString(value.reason, 4000, { empty: true }) && ['baseline', 'floor', 'reasonableProgression', 'manual'].includes(value.origin)
-  && optionalBoundedString(value.towardEntityId, 500) && optionalPositiveInteger(value.sourceAssistantSeq));
-function receiptShapeValid(receipt, { historical = false } = {}) {
-  if (receipt?.placeWorkspaceDependency !== undefined && (!boundedString(receipt.placeWorkspaceDependency, 200) || !Array.isArray(receipt.selectedPlaces) || !receipt.selectedPlaces.every(value => ['manualPlace','placeFoundation'].includes(value?.kind) && boundedString(value.text, 20000) && boundedString(value.placeEntityId, 500)))) return false;
-  const selectionLimits = recallReceiptSelectionLimits(receipt?.strategyVersion);
-  const expandedSelection = selectionLimits.expanded;
-  const maxCharacters = selectionLimits.maxCharacters ?? (expandedSelection ? 32000 : 20000);
-  const maxTokens = selectionLimits.maxTokens ?? (expandedSelection ? 8000 : receipt.schemaVersion >= 15 ? 4000 : 5000);
-  const receiptFloorLimit = selectionLimits.floors;
-  const receiptStateLimit = selectionLimits.states;
-  const receiptChangeLimit = selectionLimits.cseChanges;
-  const receiptStorylineLimit = selectionLimits.storylines;
-  if (receipt?.qianshiDeletionWitness !== undefined && (!Array.isArray(receipt.qianshiDeletionWitness)
-    || receipt.qianshiDeletionWitness.length > 160 + receiptStateLimit
-    || !receipt.qianshiDeletionWitness.every(value => value && boundedString(value.matterId, 500) && boundedString(value.fingerprint, 200)))) return false;
-  if (receipt?.schemaVersion >= 14 && !timeDependenciesValid(receipt.timeDependencies, { correctionLimit: receiptStateLimit })) return false;
-  const plan = receipt?.timeDependencies?.renderPlan;
-  if (plan && (!Array.isArray(plan.floors) || plan.floors.length > receiptFloorLimit
-    || (plan.entityNames !== undefined && (!Array.isArray(plan.entityNames) || plan.entityNames.length > 10000
-      || !plan.entityNames.every(value => Array.isArray(value) && value.length === 2 && value.every(text => boundedString(text, 500)))))
-    || !plan.floors.every(floor => Array.isArray(floor.items) && floor.items.every(item => item && (item.kind === 'manualArtifact'
-      ? boundedString(item.exactText, 32000) && boundedString(item.carrier, 500) && Array.isArray(item.knownEntityIds) && item.knownEntityIds.every(id => boundedString(id, 500))
-        && (item.knownEntityNames === undefined || Array.isArray(item.knownEntityNames) && item.knownEntityNames.length <= item.knownEntityIds.length
-          && item.knownEntityNames.every(pair => Array.isArray(pair) && pair.length === 2 && item.knownEntityIds.includes(pair[0]) && boundedString(pair[1], 500)))
-      : boundedString(item.text, 4000))))
-    || !nonNegativeInteger(plan.limits?.maxCharacters) || plan.limits.maxCharacters > maxCharacters
-    || !nonNegativeInteger(plan.limits?.estimatedTokenBudget) || plan.limits.estimatedTokenBudget > maxTokens
-    || (receipt.schemaVersion === 14 && (!nonNegativeInteger(plan.limits?.ordinaryMaxCharacters) || plan.limits.ordinaryMaxCharacters > 16000
-      || !nonNegativeInteger(plan.limits?.ordinaryEstimatedTokenBudget) || plan.limits.ordinaryEstimatedTokenBudget > 4000))
-    || JSON.stringify(plan).length > (selectionLimits.maxCharacters ? 600000 : 200000))) return false;
-  if (!receipt || typeof receipt !== 'object' || Array.isArray(receipt)
-    || !['ready', 'empty'].includes(receipt.completionStatus)
-    || !boundedString(receipt.pluginVersion, 120)
-    || !boundedString(receipt.chatId, 500)
-    || !boundedString(receipt.narrativeGeneration, 500)
-    || !boundedString(receipt.headCheckpointId, 500)
-    || !Number.isSafeInteger(receipt.rootRevision) || receipt.rootRevision < 1
-    || !nonNegativeInteger(receipt.userMessageIndex)
-    || !boundedString(receipt.userContentFingerprint, 200)
-    || !boundedString(receipt.queryFingerprint, 200)
-    || (receipt.schemaVersion >= 18 && !boundedString(receipt.locationReferenceDependency, 4000, { empty: true }))
-    || (receipt.schemaVersion >= 8 && !boundedString(receipt.bodyMatchFingerprint, 200))
-    || (receipt.schemaVersion >= 9 && (historical
-      ? ![RECALL_STRATEGY_VERSION, 'continuity-v33', 'continuity-v32', 'continuity-v31', 'continuity-v30', 'continuity-v29', 'continuity-v28', 'continuity-v27', 'continuity-v26', 'continuity-v25', 'continuity-v24', 'continuity-v23', 'continuity-v22', 'continuity-v21', 'continuity-v20', 'continuity-v19', 'continuity-v18', 'continuity-v17', 'continuity-v16', 'continuity-v15', 'continuity-v14', 'continuity-v13', 'continuity-v12', 'continuity-v11', 'continuity-v10', 'continuity-v9', 'continuity-v8', 'continuity-v7', 'continuity-v6', 'continuity-v5', 'continuity-v4', 'continuity-v3', 'continuity-v2', 'continuity-v1'].includes(receipt.strategyVersion)
-      : ![RECALL_STRATEGY_VERSION, 'continuity-v33', 'continuity-v32'].includes(receipt.strategyVersion)))
-    || !SUPPORTED_TYPES.has(receipt.generationType)
-    || !Array.isArray(receipt.selectedFloors) || receipt.selectedFloors.length > receiptFloorLimit
-    || !Array.isArray(receipt.selectedStates) || receipt.selectedStates.length > receiptStateLimit
-    || !Array.isArray(receipt.skipReasons) || receipt.skipReasons.length > MAX_RECEIPT_SKIP_REASONS
-    || !boundedString(receipt.injectionText, expandedSelection ? maxCharacters : ['continuity-v13', 'continuity-v12', 'continuity-v11', 'continuity-v10'].includes(receipt.strategyVersion) ? 20000 : 16000, { empty: true })
-    || !boundedString(receipt.receiptFingerprint, 200)
-    || !boundedString(receipt.createdAt, 100) || !Number.isFinite(Date.parse(receipt.createdAt))
-    || (receipt.completionStatus === 'ready') !== Boolean(receipt.injectionText)) return false;
-  if (receipt.schemaVersion >= 18 && (!Array.isArray(receipt.selectedLocationReferences) || receipt.selectedLocationReferences.length > 8
-    || !receipt.selectedLocationReferences.every(value => value && typeof value === 'object' && !Array.isArray(value)
-      && boundedString(value.text, 500)
-      && (value.sourceFloorId === null || boundedString(value.sourceFloorId, 500))
-      && (value.assistantSeq === null || optionalPositiveInteger(value.assistantSeq))
-      && (value.hostLocator === null || value.hostLocator && Number.isSafeInteger(value.hostLocator.messageIndex) && value.hostLocator.messageIndex >= 0
-        && optionalSwipeId(value.hostLocator.swipeId) && (value.hostLocator.selectedSwipeIndex === null || nonNegativeInteger(value.hostLocator.selectedSwipeIndex)))))) return false;
-  if (receipt.schemaVersion >= 15 && receipt.qianshiProgress !== undefined && receipt.qianshiProgress !== null) {
-    const value = receipt.qianshiProgress;
-    if (!value || typeof value !== 'object' || Array.isArray(value) || !boundedString(value.fingerprint, 200)
-      || (value.projectionVersion !== undefined && !nonNegativeInteger(value.projectionVersion))
-      || !boundedString(value.text, 4000) || !Array.isArray(value.eventIds) || value.eventIds.length > 160
-      || !Array.isArray(value.matterIds) || value.matterIds.length > 160
-      || !value.eventIds.every(id => boundedString(id, 500)) || !value.matterIds.every(id => boundedString(id, 500))) return false;
-  }
-  if (!receipt.selectedFloors.every(value => value && typeof value === 'object' && !Array.isArray(value)
-    && boundedString(value.floorId, 500) && boundedString(value.floorMemoryId, 500)
-    && Number.isSafeInteger(value.assistantSeq) && value.assistantSeq > 0
-    && (value.rawWitnesses === undefined || receipt.schemaVersion >= 17 && Array.isArray(value.rawWitnesses) && value.rawWitnesses.length > 0 && value.rawWitnesses.length <= 12
-      && value.rawWitnesses.every(witness => rawWitnessShape(witness) && witness.floorId === value.floorId && witness.floorMemoryId === value.floorMemoryId && witness.assistantSeq === value.assistantSeq))
-    // schema17旧回执继续按原形状读取；新 receiptFloorRef 不再写入该历史字段。
-    && (value.summaryWitnesses === undefined || receipt.schemaVersion >= 17 && Array.isArray(value.summaryWitnesses) && value.summaryWitnesses.length <= 12
-      && value.summaryWitnesses.every(witness => summaryWitnessShape(witness) && witness.floorId === value.floorId && witness.floorMemoryId === value.floorMemoryId && witness.assistantSeq === value.assistantSeq))
-    && Array.isArray(value.reasons) && value.reasons.length <= 32
-    && value.reasons.every(reason => boundedString(reason, 500)))) return false;
-  if (!receipt.selectedStates.every(value => value && typeof value === 'object' && !Array.isArray(value)
-    && (!IDENTIFIED_RECALL_STRATEGIES.includes(receipt.strategyVersion) || (boundedString(value.stateId, 500) && boundedString(value.storylineId, 80)))
-    && (value.stateId === undefined || optionalBoundedString(value.stateId, 500))
-    && (value.sourceFloorId === undefined || optionalBoundedString(value.sourceFloorId, 500))
-    && (value.sourceDeltaId === undefined || optionalBoundedString(value.sourceDeltaId, 500))
-    && boundedString(value.subjectEntityId, 500) && boundedString(value.subject, 500)
-    && ['core', 'adaptive', 'situational'].includes(value.layer)
-    && optionalBoundedString(value.towardEntityId, 500) && optionalBoundedString(value.toward, 500)
-    && boundedString(value.text, 4000) && boundedString(value.reason, 4000, { empty: true })
-    && ['private', 'observable', 'expressed', 'shared', 'authorial'].includes(value.visibility)
-    && (value.origin === undefined || ['baseline', 'floor', 'reasonableProgression', 'manual'].includes(value.origin))
-    && optionalPositiveInteger(value.sourceAssistantSeq))) return false;
-  if (receipt.schemaVersion >= 10) {
-    if (!Array.isArray(receipt.selectedCseChanges) || receipt.selectedCseChanges.length > receiptChangeLimit
-      || receipt.selectedStates.length + receipt.selectedCseChanges.length > selectionLimits.combinedStatesAndChanges
-      || !receipt.selectedCseChanges.every(value => value && typeof value === 'object' && !Array.isArray(value)
-        && boundedString(value.deltaId, 500) && boundedString(value.floorId, 500) && Number.isSafeInteger(value.assistantSeq) && value.assistantSeq > 0
-        && boundedString(value.subjectEntityId, 500) && boundedString(value.subject, 500)
-        && ['core', 'adaptive', 'situational'].includes(value.layer) && ['add', 'remove', 'update', 'refine'].includes(value.action)
-        && (value.origin === undefined || value.origin === 'manual')
-        && stateChangeSideValid(value.before, { identifiersRequired: IDENTIFIED_RECALL_STRATEGIES.includes(receipt.strategyVersion) })
-        && stateChangeSideValid(value.after, { identifiersRequired: IDENTIFIED_RECALL_STRATEGIES.includes(receipt.strategyVersion) })
-        && (!IDENTIFIED_RECALL_STRATEGIES.includes(receipt.strategyVersion) || boundedString(value.storylineId, 80)))) return false;
-    const diagnostic = receipt.selectorDiagnostic;
-    if (!diagnostic || typeof diagnostic !== 'object' || Array.isArray(diagnostic)
-      || !['llm', 'fallback', 'local'].includes(diagnostic.mode)
-      || !optionalBoundedString(diagnostic.code, 120) || !(diagnostic.httpStatus === null || nonNegativeInteger(diagnostic.httpStatus))
-      || !optionalBoundedString(diagnostic.formatStage, 80) || !boundedString(diagnostic.finishReason, 32, { empty: true })
-      || !boundedString(diagnostic.source, 80) || !boundedString(diagnostic.sourceLabel, 160) || !boundedString(diagnostic.model, 160)
-      || !(diagnostic.transportAttempts === null || nonNegativeInteger(diagnostic.transportAttempts)) || !finiteDuration(diagnostic.durationMs)
-      || !(diagnostic.utilityRoundTripMs === null || diagnostic.utilityRoundTripMs === undefined || finiteDuration(diagnostic.utilityRoundTripMs))
-      || !(diagnostic.localSelectionMs === null || diagnostic.localSelectionMs === undefined || finiteDuration(diagnostic.localSelectionMs))
-      || (IDENTIFIED_RECALL_STRATEGIES.includes(receipt.strategyVersion) && !['historyCandidateCount', 'stateCandidateCount', 'historyExcludedCount', 'stateExcludedCount', 'historyRetainedCount', 'stateRetainedCount'].every(key => diagnostic[key] === null || nonNegativeInteger(diagnostic[key])))
-      || !(diagnostic.requestCharacters === null || diagnostic.requestCharacters === undefined || nonNegativeInteger(diagnostic.requestCharacters))
-      || !(diagnostic.requestEstimatedTokens === null || diagnostic.requestEstimatedTokens === undefined || nonNegativeInteger(diagnostic.requestEstimatedTokens))
-      || !priorityDiagnosticValid(diagnostic.priority)
-      || !(diagnostic.sourceStage === undefined || boundedString(diagnostic.sourceStage, 80, { empty: true }))) return false;
-    const timings = receipt.timings;
-    if (!timings || typeof timings !== 'object' || Array.isArray(timings)
-      || !['inputMs', 'sourceMs', 'selectorMs'].every(key => finiteDuration(timings[key]))
-      || !preparationTimingsValid(timings.preparationAttempts)
-      || (timings.sourceReadAttempts !== null && timings.sourceReadAttempts !== undefined
-        && (typeof timings.sourceReadAttempts !== 'object' || Array.isArray(timings.sourceReadAttempts)
-          || !nonNegativeInteger(timings.sourceReadAttempts.reachableReads) || !boundedString(timings.sourceReadAttempts.exitPoint, 120)))) return false;
-  }
-  if (receipt.schemaVersion >= 12 && (!Array.isArray(receipt.storylines) || receipt.storylines.length > receiptStorylineLimit
-    || !receipt.storylines.every(value => value && typeof value === 'object' && !Array.isArray(value)
-      && boundedString(value.storylineId, 80) && boundedString(value.title, 160) && boundedString(value.basis, 500))
-    || new Set(receipt.storylines.map(value => value.storylineId)).size !== receipt.storylines.length
-    || !receipt.selectedStates.every(value => receipt.storylines.some(line => line.storylineId === value.storylineId))
-    || !receipt.selectedCseChanges.every(value => receipt.storylines.some(line => line.storylineId === value.storylineId)))) return false;
-  if (receipt.schemaVersion >= 13 && receipt.schemaVersion <= 14) {
-    const selectedStateKeys = new Set(receipt.selectedStates.map(value => `${value.stateId}|${value.subjectEntityId}|${value.sourceFloorId ?? ''}`));
-    const selectedEvidence = new Set([
-      ...receipt.selectedFloors.map(value => `history|${value.floorId}|${value.assistantSeq}`),
-      ...receipt.selectedStates.map(value => `state|${value.sourceFloorId ?? ''}|${value.sourceAssistantSeq ?? ''}`),
-      ...receipt.selectedCseChanges.map(value => `change|${value.floorId}|${value.assistantSeq}`),
-    ]);
-    if (!Array.isArray(receipt.stateProgressions) || receipt.stateProgressions.length > MAX_RECEIPT_STATE_PROGRESSIONS
-      || !receipt.stateProgressions.every(value => value && typeof value === 'object' && !Array.isArray(value)
-        && boundedString(value.subjectEntityId, 500) && boundedString(value.subject, 500)
-        && optionalBoundedString(value.towardEntityId, 500) && optionalBoundedString(value.toward, 500)
-        && boundedString(value.savedText, 4000) && ['private', 'observable', 'expressed', 'shared', 'authorial'].includes(value.visibility)
-        && boundedString(value.sourceStateId, 500) && optionalBoundedString(value.sourceFloorId, 500) && optionalPositiveInteger(value.sourceAssistantSeq)
-        && boundedString(value.timeBasis, 300) && boundedString(value.suggestion, 600)
-        && selectedStateKeys.has(`${value.sourceStateId}|${value.subjectEntityId}|${value.sourceFloorId ?? ''}`)
-        && Array.isArray(value.evidence) && value.evidence.length <= 6
-        && value.evidence.every(item => item && typeof item === 'object' && !Array.isArray(item)
-          && ['history', 'state', 'change'].includes(item.kind) && optionalBoundedString(item.floorId, 500)
-          && optionalPositiveInteger(item.assistantSeq)
-          && selectedEvidence.has(`${item.kind}|${item.floorId ?? ''}|${item.assistantSeq ?? ''}`)))) return false;
-  }
-  if (receipt.coverage !== null && (typeof receipt.coverage !== 'object' || Array.isArray(receipt.coverage)
-    || !['stableAiFloors', 'stableThroughAssistantSeq', 'rememberedAiFloors', 'cseThroughAssistantSeq'].every(key => nonNegativeInteger(receipt.coverage[key]))
-    || typeof receipt.coverage.memoryComplete !== 'boolean' || typeof receipt.coverage.cseCurrent !== 'boolean'
-    || !Array.isArray(receipt.coverage.missingAssistantSeq) || receipt.coverage.missingAssistantSeq.length > 10000
-    || !receipt.coverage.missingAssistantSeq.every(value => Number.isSafeInteger(value) && value > 0))) return false;
-  if (receipt.stages !== null && (typeof receipt.stages !== 'object' || Array.isArray(receipt.stages)
-    || !['input', 'candidates', 'dropRecent', 'dropPersistent', 'dropVisibility', 'selected'].every(key => nonNegativeInteger(receipt.stages[key]))
-    || (receipt.schemaVersion >= 9 && !['recentSummaryCount', 'distantHistoryItemCount', 'stateCount'].every(key => nonNegativeInteger(receipt.stages[key])))
-    || (receipt.schemaVersion >= 10 && !['currentStateCount', 'cseChangeCount'].every(key => nonNegativeInteger(receipt.stages[key])))
-    || (receipt.schemaVersion >= 11 && !['linkedHistoryItemCount', 'linkedCseChangeCount', 'budgetDroppedCount', 'finalInjectionItemCount'].every(key => nonNegativeInteger(receipt.stages[key])))
-    || (receipt.schemaVersion >= 12 && !['storylineCount', 'estimatedTokenCount', 'estimatedTokenBudget'].every(key => nonNegativeInteger(receipt.stages[key])))
-    || (receipt.stages.qianshiTokenBudget !== undefined && (!receipt.qianshiProgress || !nonNegativeInteger(receipt.stages.qianshiTokenBudget)
-      || receipt.stages.qianshiTokenBudget !== reservedQianshiTokenBudget(receipt.qianshiProgress)))
-    || (receipt.schemaVersion >= 13 && receipt.schemaVersion <= 14 && !nonNegativeInteger(receipt.stages.stateProgressionCount)))) return false;
-  return receipt.skipReasons.every(reason => boundedString(reason, 120));
-}
-
-async function persistedReceiptValid(receipt, { chatId, userIndex, userFingerprint }, fingerprint = hashText) {
-  try {
-    const snapshot = clone(receipt);
-    // 发布号保留在原签名中；复用由实际回执格式与召回策略契约决定。
-    if (!receiptShapeValid(snapshot)
-      || snapshot.schemaVersion !== RECALL_RECEIPT_SCHEMA_VERSION
-      || snapshot.chatId !== chatId
-      || snapshot.userMessageIndex !== userIndex
-      || snapshot.userContentFingerprint !== userFingerprint
-      || snapshot.receiptFingerprint !== await fingerprint(JSON.stringify(receiptMaterial(snapshot)))) return null;
-    return snapshot;
-  } catch {
-    return null;
-  }
-}
-
-async function historicalSignedReceiptValid(receipt, { chatId, userIndex, userFingerprint }, fingerprint = hashText) {
-  try {
-    const snapshot = clone(receipt);
-    if (!receiptShapeValid(snapshot, { historical: true })
-      || ![6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, RECALL_RECEIPT_SCHEMA_VERSION].includes(snapshot.schemaVersion)
-      || snapshot.chatId !== chatId
-      || snapshot.userMessageIndex !== userIndex
-      || snapshot.userContentFingerprint !== userFingerprint
-      || snapshot.receiptFingerprint !== await fingerprint(JSON.stringify(receiptMaterial(snapshot)))) return null;
-    return snapshot;
-  } catch {
-    return null;
-  }
-}
-
-function receiptStateItem(value, category) {
-  const { quantification, ...item } = value;
-  return { ...item, ...cseQuantificationFields(value, category) };
-}
-
-function stateFromReceipt(receipt, { generationType = receipt.generationType, restoredReceipt = false, reusedReceipt = !restoredReceipt, timings = null } = {}) {
-  return Object.freeze({
-    schemaVersion: receipt.schemaVersion,
-    strategyVersion: receipt.strategyVersion,
-    status: receipt.completionStatus,
-    userMessageIndex: receipt.userMessageIndex,
-    generationType,
-    coverage: receipt.coverage,
-    selectedFloors: Object.freeze(clone(receipt.selectedFloors ?? [])),
-    selectedLocationReferences: Object.freeze(clone(receipt.selectedLocationReferences ?? [])),
-    selectedPlaces: Object.freeze(clone(receipt.selectedPlaces ?? [])),
-    selectedStates: Object.freeze(clone(receipt.selectedStates ?? []).map(value => receiptStateItem(value, value.layer))),
-    selectedCseChanges: Object.freeze(clone(receipt.selectedCseChanges ?? []).map(value => ({ ...value,
-      before: value.before ? receiptStateItem(value.before, value.layer) : null,
-      after: value.after ? receiptStateItem(value.after, value.layer) : null }))),
-    qianshiProgress: receipt.qianshiProgress ? Object.freeze(clone(receipt.qianshiProgress)) : null,
-    // 实时楼内展示需沿用同一时间去重依据，否则千事尾块对不上会连带隐藏已召回旧事。
-    timeDependencies: receipt.timeDependencies ? Object.freeze(clone(receipt.timeDependencies)) : null,
-    storylines: Object.freeze(clone(receipt.storylines ?? [])),
-    selectorDiagnostic: receipt.selectorDiagnostic ? Object.freeze(clone(receipt.selectorDiagnostic)) : null,
-    injectionText: receipt.injectionText,
-    reusedReceipt,
-    restoredReceipt,
-    receiptPersistence: restoredReceipt ? 'chatRecord' : receipt.receiptPersistence ?? 'chatRecord',
-    stages: stagesWithQianshiBudget(receipt.stages, receipt.qianshiProgress) ?? null,
-    timings: timings ? Object.freeze({ ...timings }) : receipt.timings ? Object.freeze(clone(receipt.timings)) : null,
-    skipReasons: Object.freeze([...(receipt.skipReasons ?? [])]),
-    error: null,
-    createdAt: receipt.createdAt,
-  });
-}
-
-function legacyStateFromReceipt(receipt, { chatId, userIndex }) {
-  if (!receipt || typeof receipt !== 'object' || Array.isArray(receipt)
-    || receipt.schemaVersion !== 4
-    || receipt.chatId !== chatId
-    || (receipt.userMessageIndex !== undefined && receipt.userMessageIndex !== null && receipt.userMessageIndex !== userIndex)
-    || typeof receipt.injectionText !== 'string') return null;
-  const selectedFloors = Array.isArray(receipt.selectedFloors) ? receipt.selectedFloors.filter(value => value && typeof value === 'object' && !Array.isArray(value)) : [];
-  const selectedStates = Array.isArray(receipt.selectedStates) ? receipt.selectedStates.filter(value => value && typeof value === 'object' && !Array.isArray(value)) : [];
-  return Object.freeze({
-    schemaVersion: receipt.schemaVersion,
-    status: receipt.injectionText ? 'ready' : 'empty',
-    userMessageIndex: Number.isSafeInteger(receipt.userMessageIndex) ? receipt.userMessageIndex : null,
-    generationType: SUPPORTED_TYPES.has(receipt.generationType) ? receipt.generationType : null,
-    coverage: receipt.coverage && typeof receipt.coverage === 'object' && !Array.isArray(receipt.coverage) ? clone(receipt.coverage) : null,
-    selectedFloors: Object.freeze(clone(selectedFloors)),
-    selectedStates: Object.freeze(clone(selectedStates)),
-    selectedCseChanges: Object.freeze([]),
-    storylines: Object.freeze([]),
-    selectorDiagnostic: null,
-    injectionText: receipt.injectionText,
-    reusedReceipt: false,
-    restoredReceipt: true,
-    legacyReadOnly: true,
-    receiptPersistence: 'legacyReadOnly',
-    stages: receipt.stages && typeof receipt.stages === 'object' && !Array.isArray(receipt.stages) ? clone(receipt.stages) : null,
-    timings: null,
-    skipReasons: Object.freeze(Array.isArray(receipt.skipReasons) ? receipt.skipReasons.filter(value => typeof value === 'string') : []),
-    error: null,
-    createdAt: typeof receipt.createdAt === 'string' && Number.isFinite(Date.parse(receipt.createdAt)) ? receipt.createdAt : null,
-  });
-}
-
-export async function projectHistoricalRecallReceipt(message, { chatId, userMessageIndex, fingerprint = hashText } = {}) {
-  if (!message || typeof message !== 'object' || typeof message.mes !== 'string'
-    || typeof chatId !== 'string' || !chatId.trim()
-    || !Number.isSafeInteger(userMessageIndex) || userMessageIndex < 0
-    || typeof fingerprint !== 'function') return null;
-  const receipt = message.extra?.[RECALL_RECEIPT_KEY];
-  if (!receipt || typeof receipt !== 'object' || Array.isArray(receipt)) return null;
-  if ([6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, RECALL_RECEIPT_SCHEMA_VERSION].includes(receipt.schemaVersion)) {
-    const snapshot = await historicalSignedReceiptValid(receipt, {
-      chatId: chatId.trim(),
-      userIndex: userMessageIndex,
-      userFingerprint: await fingerprint(message.mes),
-    }, fingerprint);
-    return snapshot ? stateFromReceipt(snapshot, { restoredReceipt: true }) : null;
-  }
-  return legacyStateFromReceipt(receipt, { chatId: chatId.trim(), userIndex: userMessageIndex });
-}
-
 // A short host list alone is not proof that the chat has no older stored history.
 function earlyBodyScope(snapshot, coreChat, type, userIndex, keepCount, sanitizerOptions) {
   const limit = normalizeAutoHideKeepAiCount(keepCount), replacing = ['swipe', 'regenerate'].includes(type);
@@ -1238,7 +316,7 @@ function earlyBodyScope(snapshot, coreChat, type, userIndex, keepCount, sanitize
   for (let index = snapshot.chat.length - 1; index >= 0; index -= 1) {
     const message = snapshot.chat[index];
     if (targetIndexes.has(index) || !message || message.is_system === true || isMemoryExcludedMessage(message)) continue;
-    if (message.is_user === false && hasStudioFeedbackTail(snapshot.chat, index - 1)) continue;
+    if (message.is_user === false && (hasStudioFeedbackTail(snapshot.chat, index - 1) || isConfirmedGenerationPlaceholder(snapshot.chat, index))) continue;
     const selected = selectAssistantMessage(message);
     if (!selected?.rawContent?.trim()) continue;
     // Early skipping proves the actual host body, not the stored selected-swipe version.
@@ -1290,7 +368,7 @@ export async function captureCoreBodyWitness(coreChat, sanitizerOptions, fingerp
     const message = chat[index];
     if (!message || message.is_system === true || message.is_hidden === true || message.hidden === true) continue;
     if (message.is_user === false && isMemoryExcludedMessage(message)) continue;
-    if (message.is_user !== false || typeof message.mes !== 'string') continue;
+    if (message.is_user !== false || isConfirmedGenerationPlaceholder(chat, index) || typeof message.mes !== 'string') continue;
     const rawContent = message.mes.replace(/\r\n?/g, '\n');
     if (!rawContent.trim()) continue;
     const canonical = canonicalByRaw?.has(rawContent) ? canonicalByRaw.get(rawContent) : sanitizeMemoryContent(rawContent, sanitizerOptions);
@@ -1313,7 +391,7 @@ async function attachCoreBodyMatch(source, witness, snapshot, sanitizerOptions, 
   for (let index = (snapshot?.chat?.length ?? 0) - 1; index >= 0 && recentVisibleCount < normalizeAutoHideKeepAiCount(maximumFloors); index -= 1) {
     const message = snapshot.chat[index];
     if (!message || message.is_system === true || message.is_hidden === true || message.hidden === true) continue;
-    if (message.is_user === false && hasStudioFeedbackTail(snapshot.chat, index - 1)) continue;
+    if (message.is_user === false && (hasStudioFeedbackTail(snapshot.chat, index - 1) || isConfirmedGenerationPlaceholder(snapshot.chat, index))) continue;
     if (message.is_user === false && isMemoryExcludedMessage(message)) continue;
     const selected = selectAssistantMessage(message);
     if (!selected?.rawContent?.trim() || !sanitizeMemoryContent(selected.rawContent, sanitizerOptions)) continue;
@@ -1507,7 +585,7 @@ function coveredBodyGuardsCurrent(guards, snapshot, sanitizerOptions) {
   });
 }
 
-export function createV3RecallRuntime({ store, hostAdapter, generateUtilityTask = null, processingPrompt = () => '', isEnabled = true, memoryStatus = () => null, manualMemorySnapshot = null, prepareMemory = null, preparationTimeoutMs = DEFAULT_PREPARATION_TIMEOUT_MS, realtimeOrigin = () => false, recentBodyFloorLimit = () => 3, recallTokenLimit = () => 8000, notifyUser = null, sourceReader = readRecallSource, selector = null, semanticProvider = null, queryBuilder = buildRecallQueryContext, fingerprint = hashText, sanitizerOptions = () => ({}), identityProjectionProvider = null, placeWorkspaceDependencyProvider = null, timeProjectionProvider = null, qianshiProgressProvider = null, qianshiDeletionProvider = null, now = () => new Date(), pluginVersion, logger = console } = {}) {
+export function createV3RecallRuntime({ store, hostAdapter, generateUtilityTask = null, processingPrompt = () => '', isEnabled = true, memoryStatus = () => null, manualMemorySnapshot = null, prepareMemory = null, preparationTimeoutMs = DEFAULT_PREPARATION_TIMEOUT_MS, realtimeOrigin = () => false, recentBodyFloorLimit = () => 3, recallTokenLimit = () => 8000, notifyUser = null, sourceReader = readRecallSource, selector = null, semanticProvider = null, queryBuilder = buildRecallQueryContext, fingerprint = hashText, sanitizerOptions = () => ({}), identityProjectionProvider = null, timeProjectionProvider = null, qianshiProgressProvider = null, qianshiDeletionProvider = null, now = () => new Date(), pluginVersion, logger = console } = {}) {
   if (!store || typeof store.readReachable !== 'function') throw new TypeError('V3 recall store 无效');
   if (!hostAdapter || typeof hostAdapter.snapshot !== 'function') throw new TypeError('V3 recall host adapter 无效');
   if (typeof fingerprint !== 'function') throw new TypeError('V3 recall fingerprint 无效');
@@ -1553,8 +631,12 @@ export function createV3RecallRuntime({ store, hostAdapter, generateUtilityTask 
   }
   function applyAuxiliaryProjection(source, projection) {
     if (!source || !projection) return source;
+    const hasWorkspace = Object.hasOwn(projection, 'placeWorkspace');
+    const placeDependency = hasWorkspace
+      ? placeWorkspaceDependency(source.chatId, projection.placeWorkspaceRevision, projection.placeWorkspace) : source.placeWorkspaceDependency;
     const projected = { ...source, identityProjection: projection,
-      ...(Object.hasOwn(projection, 'placeWorkspace') ? { placeWorkspace: projection.placeWorkspace } : {}) };
+      ...(hasWorkspace ? { placeWorkspace: projection.placeWorkspace, placeWorkspaceDependency: placeDependency,
+        ...(source.placeWorkspaceDependency !== placeDependency ? { placeCorrectionLinks: undefined } : {}) } : {}) };
     return isolateRecallAuxiliarySources(projected, projection);
   }
   const matchesSourceRoot = (value, root) => root?.status === 'ready'
@@ -1744,7 +826,7 @@ export function createV3RecallRuntime({ store, hostAdapter, generateUtilityTask 
       const qianshiCandidates = anchorMatches && !selection && Array.isArray(value?.candidates) ? Object.freeze(clone(value.candidates)) : Object.freeze([]);
       const qianshiCurrentStoryTime = anchorMatches && typeof value?.currentStoryTime === 'string' ? value.currentStoryTime : null;
       return Object.freeze({ ...source, qianshiProgress, qianshiCandidates, qianshiCurrentStoryTime, qianshiBackgroundLines: anchorMatches && !selection ? Object.freeze(clone(value.backgroundLines ?? [])) : Object.freeze([]),
-        qianshiDeletedEvents: anchorMatches ? value.deletedEvents ?? [] : [] });
+        qianshiVerificationRows: anchorMatches ? value.verificationRows : null, qianshiDeletedEvents: anchorMatches ? value.deletedEvents ?? [] : [] });
     } catch (error) { logger?.warn?.('[qianqianjie] optional qianshi projection failed', { code: error?.code ?? error?.name ?? 'QQJ_QIANSHI_READ_FAILED' }); }
     return Object.freeze({ ...source, qianshiProgress, qianshiCandidates: Object.freeze([]) });
   }
@@ -1954,11 +1036,12 @@ export function createV3RecallRuntime({ store, hostAdapter, generateUtilityTask 
   }
 
   let chatWrites = 0;
-  async function savePrequel(value) {
+  async function savePrequel(value, { expectedHostChatId = null, expectedText = null } = {}) {
     const text = String(value ?? '');
     const snapshot = hostAdapter.snapshot();
     const hostChatId = currentHostChatId(snapshot);
     const context = snapshot.context;
+    if (expectedHostChatId !== null && hostChatId !== expectedHostChatId || expectedText !== null && currentPrequelText(snapshot) !== expectedText) throw new Error('当前聊天前情已变化，请重新预览后确认。');
     if (!hostChatId) throw Object.assign(new Error('请先打开一个可保存的聊天。'), { code: 'V3_PREQUEL_CHAT_UNAVAILABLE' });
     if (typeof context?.saveChatMetadata !== 'function' && typeof context?.saveMetadata !== 'function') throw Object.assign(new Error('宿主不支持聊天元数据保存。'), { code: 'V3_PREQUEL_SAVE_UNAVAILABLE' });
     const metadata = context.chatMetadata;
@@ -2068,7 +1151,9 @@ export function createV3RecallRuntime({ store, hostAdapter, generateUtilityTask 
 
   async function projectFrozenReceipt(candidate, before, operation, queryContext, timings = null) {
     const original = candidate;
-    let manualSnapshot = null;
+    let qianshiWitness = null;
+    const manualSnapshot = typeof manualMemorySnapshot === 'function' ? manualMemorySnapshot() : null;
+    if (manualSnapshot) candidate = refreshFrozenManualSummaries(candidate, manualSnapshot);
     if (typeof identityProjectionProvider === 'function') {
       const entityNames = new Map(candidate.timeDependencies?.renderPlan?.entityNames ?? []);
       for (const place of candidate.selectedPlaces ?? []) if (!entityNames.has(place.placeEntityId)) {
@@ -2083,13 +1168,11 @@ export function createV3RecallRuntime({ store, hostAdapter, generateUtilityTask 
         placeWorkspace: null };
       const fresh = await basePreparedSource(before, operation.sanitizerOptions, { operation, auxiliarySource });
       if (fresh?.status === 'ready') {
-        candidate = refreshAuxiliaryReceipt(candidate, fresh, queryContext);
+        const source = withFrozenPlaceCorrections(fresh, manualSnapshot, candidate, before);
+        candidate = refreshAuxiliaryReceipt(candidate, source, queryContext);
       }
     }
-    if (typeof manualMemorySnapshot === 'function') {
-      manualSnapshot = manualMemorySnapshot();
-      candidate = refreshFrozenManualCse(refreshFrozenManualSummaries(candidate, manualSnapshot), manualSnapshot);
-    }
+    if (manualSnapshot) candidate = refreshFrozenManualCse(candidate, manualSnapshot);
     if (candidate.timeDependencies?.renderPlan && typeof timeProjectionProvider === 'function'
       && selectedManualTimeScope(candidate.timeDependencies, null).length > 0) {
       let source;
@@ -2112,9 +1195,31 @@ export function createV3RecallRuntime({ store, hostAdapter, generateUtilityTask 
         projection = await waitForRecallOperation(timeProjectionProvider(source, { readOnly: operation.readOnly === true }), operation);
       }
       catch (error) { if (operation.controller.signal.aborted) throw error; logger?.warn?.('[qianqianjie] frozen time projection unavailable', { code: error?.code ?? error?.name ?? 'QQJ_TIME_READ_FAILED' }); }
-      candidate = refreshFrozenManualTime(candidate, source, projection);
+      const paused = new Set(projection?.pausedQianshiReminderIds ?? []);
+      const selectedPaused = paused.size && typeof qianshiDeletionProvider === 'function'
+        ? (candidate.timeDependencies.reminders ?? []).filter(item => item.qianshiRef && paused.has(item.itemId)) : [];
+      const deferReminders = new Set();
+      if (selectedPaused.length) {
+        qianshiWitness = await readFrozenQianshiWitness(candidate, operation);
+        const { manual } = qianshiWitness;
+        const explicitStops = new Set([...(manual?.closedMatterIds ?? []), ...(manual?.stoppedMatterIds ?? [])]);
+        for (const item of selectedPaused) if (explicitStops.has(item.qianshiRef.matterId)
+          && !qianshiWitness.affectedMatters.has(item.qianshiRef.matterId)) deferReminders.add(item.itemId);
+      }
+      candidate = refreshFrozenManualTime(candidate, source, projection, deferReminders);
     }
-    if (!await verifyFrozenReceiptSources(candidate, before, operation, timings)) return null;
+    const verified = await verifyFrozenReceiptSources(candidate, before, operation, timings);
+    if (!verified) return null;
+    if (verified.effectiveMemory?.manualByFloor.size) {
+      const summaries = new Map([...verified.effectiveMemory.manualByFloor].map(([floorId, memory]) => [floorId, memory]));
+      const grouped = new Map();
+      for (const [floorId, memory] of summaries) {
+        const record = grouped.get(memory.id) ?? { ...memory, recordStatus: 'active', sourceFloorIds: [] };
+        record.sourceFloorIds.push(floorId);
+        grouped.set(memory.id, record);
+      }
+      candidate = refreshFrozenManualSummaries(candidate, { root: candidate, floorMemories: [...grouped.values()] });
+    }
     candidate = await refreshFrozenKnowledgeScope(candidate, manualSnapshot, before, queryContext, operation);
     const manualReceiptChanged = candidate !== original;
     if (manualReceiptChanged && !operation.readOnly) {
@@ -2122,8 +1227,15 @@ export function createV3RecallRuntime({ store, hostAdapter, generateUtilityTask 
     }
     const commitStarted = Date.now();
     if (typeof qianshiDeletionProvider === 'function' && (candidate.qianshiProgress || (candidate.timeDependencies?.reminders ?? []).some(item => item.qianshiRef) || candidate.selectedFloors.some(floor=>floor.backgroundRefs?.length))) advanceOperation(operation, 'deletionWitness');
-    const deletion = await withoutDeletedQianshi(candidate, operation);
-    return { ...deletion, manualReceiptChanged, commitStarted };
+    qianshiWitness ??= await readFrozenQianshiWitness(candidate, operation);
+    const filtered = await filterFrozenQianshi(candidate, qianshiWitness);
+    let manualReceipt = null;
+    if (manualReceiptChanged && !filtered.unavailable) {
+      // 已确认的删除仍随正常人工修订保存。可撤回的跟进状态只影响本次注入。
+      manualReceipt = !filtered.temporary ? filtered.receipt : filtered.deleted
+        ? (await filterFrozenQianshi(candidate, qianshiWitness, { applyManual: false })).receipt : candidate;
+    }
+    return { ...filtered, manualReceipt, commitStarted };
   }
 
   async function readStudioRewriteRecall({ chat, messageId, message } = {}) {
@@ -2212,13 +1324,17 @@ export function createV3RecallRuntime({ store, hostAdapter, generateUtilityTask 
       reminders:receipt.timeDependencies.reminders},unavailable?'optionalBackgroundDeletionUnavailable':'backgroundManuallyDeleted') ?? receipt;
   }
 
-  async function withoutDeletedQianshi(receipt, operation) {
+  async function readFrozenQianshiWitness(receipt, operation) {
     if (typeof qianshiDeletionProvider !== 'function' || !receipt.qianshiProgress
       && !(receipt.timeDependencies?.reminders ?? []).some(item => item.qianshiRef)
-      && !(receipt.selectedFloors ?? []).some(floor=>floor.backgroundRefs?.length)) return { receipt, unavailable: false };
+      && !(receipt.selectedFloors ?? []).some(floor=>floor.backgroundRefs?.length)) return null;
     let deletion, unavailable = false;
     try {
-      deletion = await waitForRecallOperation(qianshiDeletionProvider(), operation);
+      const eventIds = receipt.qianshiProgress?.eventIds ?? [];
+      const matterIds = [...new Set([...(receipt.qianshiProgress?.matterIds ?? []),
+        ...(receipt.timeDependencies?.reminders ?? []).map(item => item.qianshiRef?.matterId).filter(Boolean)])];
+      deletion = await waitForRecallOperation(qianshiDeletionProvider({ eventIds, matterIds,
+        narrativeGeneration: receipt.narrativeGeneration, throughAssistantSeq: receipt.coverage?.stableThroughAssistantSeq }), operation);
       if (!deletion || !Array.isArray(deletion.events)) throw new TypeError('千事删除状态不可用');
     } catch (error) {
       if (operation.controller.signal.aborted) throw error;
@@ -2234,31 +1350,42 @@ export function createV3RecallRuntime({ store, hostAdapter, generateUtilityTask 
       if (prior.has(value.matterId) ? prior.get(value.matterId) !== value.fingerprint
         : deletion.events.some(event => event.matterId === value.matterId)) affectedMatters.add(value.matterId);
     }
-    const prunedBackground=withoutDeletedBackground(receipt,deletedIds,affectedMatters,unavailable);
-    if (prunedBackground!==receipt) receipt={...prunedBackground,receiptFingerprint:await fingerprint(JSON.stringify(receiptMaterial(prunedBackground)))};
+    return { deletedIds, affectedMatters, unavailable, manual: unavailable ? null : deletion.manual };
+  }
+
+  async function filterFrozenQianshi(receipt, witness, { applyManual = true } = {}) {
+    if (!witness) return { receipt, unavailable: false };
+    const { deletedIds, affectedMatters, unavailable } = witness;
+    const prunedBackground = withoutDeletedBackground(receipt, deletedIds, affectedMatters, unavailable);
+    const deletedBackground = prunedBackground !== receipt;
+    if (deletedBackground) receipt = { ...prunedBackground, receiptFingerprint: await fingerprint(JSON.stringify(receiptMaterial(prunedBackground))) };
     const oldQianshi = receipt.qianshiProgress;
     const eventIds = (oldQianshi?.eventIds ?? []).filter(id => !deletedIds.has(id));
-    const matterIds = (oldQianshi?.matterIds ?? []).filter(id => !affectedMatters.has(id));
+    const manual = applyManual ? witness.manual : null;
+    const closedMatterIds = new Set([...(manual?.closedMatterIds ?? []), ...(manual?.stoppedMatterIds ?? [])]);
+    const keepMatter = id => !affectedMatters.has(id) && !closedMatterIds.has(id);
+    const matterIds = (oldQianshi?.matterIds ?? []).filter(keepMatter);
     const savedTime = receipt.timeDependencies;
-    const reminders = (savedTime?.reminders ?? []).filter(item => !affectedMatters.has(item.qianshiRef?.matterId));
-    if (!unavailable && eventIds.length === (oldQianshi?.eventIds?.length ?? 0) && matterIds.length === (oldQianshi?.matterIds?.length ?? 0)
-      && reminders.length === (savedTime?.reminders?.length ?? 0)) return { receipt, unavailable: false };
-    // 已知删除仅撤对应行；读取未知仅撤本次千事及关联提醒，保其余冻结材料。
-    let qianshi = null;
+    const reminders = (savedTime?.reminders ?? []).filter(item => keepMatter(item.qianshiRef?.matterId));
+    const deletedMaterial = eventIds.length !== (oldQianshi?.eventIds?.length ?? 0)
+      || (oldQianshi?.matterIds ?? []).some(id => affectedMatters.has(id))
+      || (savedTime?.reminders ?? []).some(item => affectedMatters.has(item.qianshiRef?.matterId));
+    const removedManual = (oldQianshi?.matterIds ?? []).some(id => closedMatterIds.has(id) && !affectedMatters.has(id))
+      || (savedTime?.reminders ?? []).some(item => closedMatterIds.has(item.qianshiRef?.matterId) && !affectedMatters.has(item.qianshiRef?.matterId));
+    const closedTimeline = manual?.closedTimeline ?? [];
+    const schedules = { ...manual?.schedules };
+    for (const item of savedTime?.renderPlan?.manualTimeItems ?? []) {
+      const matterId = item.schedule?.matterId;
+      if (matterId && !Object.hasOwn(schedules, matterId)) schedules[matterId] = item.schedule.time;
+    }
+    if (!unavailable && !deletedMaterial && !removedManual && !closedTimeline.length && !Object.keys(schedules).length) return { receipt, unavailable: false };
+    // 冻结正文只过滤已选行。较新的自动进展不得重新写入旧轮提醒或时间线。
+    let qianshi = null, changedSuffix = false;
     if (oldQianshi && !unavailable) {
-      const scopeLine = qianshiProgressScopeLine(oldQianshi);
-      const scopedPrefix = scopeLine ? `${scopeLine}\n\n` : '';
-      const bodyText = scopedPrefix && oldQianshi.text.startsWith(scopedPrefix) ? oldQianshi.text.slice(scopedPrefix.length) : oldQianshi.text;
-      const qianshiBody = bodyText.split(/\n\n/u).map(section => {
-        const lines = section.split('\n'), ids = lines[0] === '[相关时间线]' ? oldQianshi.eventIds
-          : qianshiRecallPendingHeader(lines[0], null) !== null ? oldQianshi.matterIds : null;
-        if (!ids) return '';
-        const kept = new Set(lines[0] === '[相关时间线]' ? eventIds : matterIds);
-        const rows = lines.slice(1).filter((line, index) => kept.has(ids[index]));
-        return rows.length ? [lines[0], ...rows].join('\n') : '';
-      }).filter(Boolean).join('\n\n');
-      const retainedText = qianshiBody ? [scopeLine, qianshiBody].filter(Boolean).join('\n\n') : '';
-      qianshi = await sealQianshiProgress({ ...oldQianshi, text: retainedText, eventIds, matterIds });
+      const text = filterFrozenQianshiText(oldQianshi, { eventIds, matterIds, closedTimeline, schedules });
+      changedSuffix = closedTimeline.length > 0 && text !== oldQianshi.text;
+      if (!deletedMaterial && !removedManual && text === oldQianshi.text) return { receipt, unavailable: false };
+      qianshi = await sealQianshiProgress({ ...oldQianshi, text, eventIds, matterIds });
     }
     let ordinaryText = removeQianshiProgress(receipt.injectionText, oldQianshi, savedTime);
     const timeDependencies = savedTime?.mode === 'selected' ? { ...savedTime, reminders } : savedTime;
@@ -2277,8 +1404,11 @@ export function createV3RecallRuntime({ store, hostAdapter, generateUtilityTask 
     const stages = receipt.stages ? { ...stagesWithQianshiBudget(stagesWithoutQianshi(receipt.stages, oldQianshi, injectionText), qianshi), estimatedTokenCount: estimateRecallTokens(injectionText),
       timeReminderCount: reminders.length, finalInjectionItemCount: Math.max(0, (receipt.stages.finalInjectionItemCount ?? 0) - removedReminders) } : null;
     const next = { ...receipt, qianshiProgress: qianshi, timeDependencies, injectionText, stages,
-      completionStatus: injectionText ? 'ready' : 'empty', skipReasons: [...new Set([...receipt.skipReasons, unavailable ? 'optionalQianshiDeletionUnavailable' : 'qianshiManuallyDeleted'])] };
-    return { receipt: { ...next, receiptFingerprint: await fingerprint(JSON.stringify(receiptMaterial(next))) }, unavailable };
+      completionStatus: injectionText ? 'ready' : 'empty', skipReasons: [...new Set([...receipt.skipReasons,
+        ...(unavailable ? ['optionalQianshiDeletionUnavailable'] : deletedMaterial ? ['qianshiManuallyDeleted'] : []),
+        ...(removedManual || changedSuffix ? ['qianshiManuallyStopped'] : [])])] };
+    return { receipt: { ...next, receiptFingerprint: await fingerprint(JSON.stringify(receiptMaterial(next))) }, unavailable,
+      deleted: deletedBackground || deletedMaterial, temporary: removedManual || changedSuffix };
   }
 
   function fitReusedPrequel(operation, receipt, contextSize) {
@@ -2356,7 +1486,10 @@ export function createV3RecallRuntime({ store, hostAdapter, generateUtilityTask 
       if (currentSource.narrativeGeneration !== source.narrativeGeneration) return { ok: false, reason: 'narrativeChanged' };
       currentSource = Object.freeze({ ...currentSource, bodyMatch: await attachCoreBodyMatch(currentSource, operation.coreBodyWitness, before, operation.sanitizerOptions, fingerprint, recentBodyFloorLimit(), operation.locationReferenceSnapshot) });
     }
-    const auxiliaryReceipt = refreshAuxiliaryReceipt(finalReceipt, currentSource, operation.queryContext);
+    const placeSource = currentSource.placeCorrectionLinks === undefined && typeof manualMemorySnapshot === 'function'
+      && shouldRefreshRecallPlaceCorrections(currentSource, finalReceipt)
+      ? withFrozenPlaceCorrections(currentSource, manualMemorySnapshot(), finalReceipt, before) : currentSource;
+    const auxiliaryReceipt = refreshAuxiliaryReceipt(finalReceipt, placeSource, operation.queryContext);
     if (auxiliaryReceipt !== finalReceipt) {
       finalReceipt = auxiliaryReceipt;
       injectionText = finalReceipt.injectionText;
@@ -2380,14 +1513,17 @@ export function createV3RecallRuntime({ store, hostAdapter, generateUtilityTask 
       }
     }
     advanceOperation(operation, 'qianshiProgress');
-    currentSource = await attachQianshiProgress(Object.freeze({ ...currentSource, timeProjection: liveTime ?? currentSource.timeProjection }), operation.queryContext, before,
+    currentSource = await attachQianshiProgress(Object.freeze({ ...currentSource, timeProjection: liveTime ?? currentSource.timeProjection ?? source.timeProjection }), operation.queryContext, before,
       { eventIds: finalReceipt.qianshiProgress?.eventIds ?? [], matterIds: finalReceipt.qianshiProgress?.matterIds ?? [],
         pendingHeader: qianshiRecallPendingHeader(finalReceipt.qianshiProgress?.text),
         scopeLine: qianshiProgressScopeLine(finalReceipt.qianshiProgress) });
     if (!qianshiProgressCurrent(finalReceipt.qianshiProgress, currentSource.qianshiProgress)) {
-      injectionText = removeQianshiProgress(injectionText, finalReceipt.qianshiProgress, finalReceipt.timeDependencies);
-      finalReceipt = { ...finalReceipt, qianshiProgress: null, injectionText,
-        stages: stagesWithoutQianshi(finalReceipt.stages, finalReceipt.qianshiProgress, injectionText),
+      const original = finalReceipt.qianshiProgress;
+      const qianshiProgress = await sealQianshiProgress(unchangedQianshiRows(original, currentSource.qianshiProgress, currentSource.qianshiVerificationRows));
+      const ordinary = removeQianshiProgress(injectionText, original, finalReceipt.timeDependencies);
+      injectionText = appendQianshiProgress(ordinary, qianshiProgress, finalReceipt.timeDependencies);
+      finalReceipt = { ...finalReceipt, qianshiProgress, injectionText,
+        stages: stagesWithQianshiBudget(stagesWithoutQianshi(finalReceipt.stages, original, injectionText), qianshiProgress),
         completionStatus: injectionText ? 'ready' : 'empty',
         skipReasons: [...new Set([...(finalReceipt.skipReasons ?? []), 'optionalQianshiChanged'])] };
     }
@@ -2429,8 +1565,15 @@ export function createV3RecallRuntime({ store, hostAdapter, generateUtilityTask 
     if (liveTime?.currentBodyWitness) {
       const witness = liveTime.currentBodyWitness;
       const message = after.chat?.[witness.hostLocator.messageIndex];
-      if (!message || message.is_system === true || message.is_hidden === true || message.hidden === true
-        || !coveredBodyGuardsCurrent([witness], after, bodyGuardSanitizer)) {
+      const selected = selectAssistantMessage(message);
+      const clockChanged = witness.clockWitness && selected?.rawContent !== witness.rawContent
+        && (JSON.stringify(clockContentWitness(selected?.rawContent, witness.referenceTags)) !== JSON.stringify(witness.clockWitness)
+          || (currentBodyClock(selected?.rawContent, witness.canonicalContent, witness.referenceTags, witness.calendar)?.signature ?? null) !== witness.clockSignature);
+      const userInputChanged = Object.hasOwn(witness, 'livePrecedingUserInput')
+        && JSON.stringify(capturePrecedingUserInputFromSnapshot(after, { chatId: source.chatId, hostLocator: witness.hostLocator }, bodyGuardSanitizer))
+          !== JSON.stringify(witness.livePrecedingUserInput);
+      if (!message || message.is_system === true || message.is_hidden === true || message.hidden === true || isMemoryExcludedMessage(message)
+        || clockChanged || userInputChanged || !coveredBodyGuardsCurrent([witness], after, bodyGuardSanitizer)) {
         finalReceipt = withoutStaleTime(finalReceipt, currentSource, null);
         if (!finalReceipt) { markVerificationFailure('timeBodyWitness', 'changed'); return { ok: false, reason: 'selectedRefsChanged' }; }
         injectionText = finalReceipt.injectionText;
@@ -2442,7 +1585,7 @@ export function createV3RecallRuntime({ store, hostAdapter, generateUtilityTask 
       promptPrequel(operation.prequelSelection.injectionText, operation.token, after.context, binding);
       operation.prequelCommitted = true;
     }
-    return { ok: true, snapshot: after, user: afterUser, receipt: finalReceipt };
+    return { ok: true, snapshot: after, user: afterUser, receipt: finalReceipt, deletedEvents: currentSource.qianshiDeletedEvents };
   }
 
   function runtimeDiagnostic(operation, timings, retainCompleted = false) {
@@ -2508,7 +1651,7 @@ export function createV3RecallRuntime({ store, hostAdapter, generateUtilityTask 
       for (const witness of value.rawWitnesses ?? []) if (!await rawWitnessValid(witness, fresh)) return false;
       for (const witness of value.summaryWitnesses ?? []) if (!await summaryWitnessValid(witness, fresh)) return false;
     }
-    return true;
+    return fresh ?? true;
   }
 
   async function intercept(coreChat, contextSize, abort, rawType) {
@@ -2636,7 +1779,7 @@ export function createV3RecallRuntime({ store, hostAdapter, generateUtilityTask 
       if (candidate) {
         const projected = await projectFrozenReceipt(candidate, before, operation, queryContext, timings);
         if (!projected) return stopForFinalSafety('selectedRefsChanged');
-        const { manualReceiptChanged, commitStarted } = projected;
+        const { manualReceipt, commitStarted } = projected;
         candidate = projected.receipt;
         if (projected.unavailable) {
           // This injection is temporary; retain the original signed selection for the next normal entry.
@@ -2647,15 +1790,17 @@ export function createV3RecallRuntime({ store, hostAdapter, generateUtilityTask 
         operation.phase = diagnostic.phase = 'commit'; advanceOperation(operation, 'commitVerification');
         const committed = commitFrozenReceiptIfCurrent({ operation, receipt: candidate, userIndex: user.index, hostGuard });
         if (!committed.ok) return stopForFinalSafety(committed.reason);
-        if (manualReceiptChanged && !projected.unavailable) {
+        if (manualReceipt && !projected.unavailable) {
           const owner = Object.freeze({ chatId: operation.chatId, hostChatId: operation.hostChatId, userMessage: committed.user.message, userText: operation.userText });
           const receiptPersistence = typeof committed.snapshot.context?.saveChat === 'function' ? 'saving' : 'sessionOnly';
           candidate = Object.freeze({ ...candidate, receiptPersistence });
-          sessionReceipt = Object.freeze({ userMessage: committed.user.message, owner, receipt: candidate });
+          // 保留人工摘要和刻度的原有修订，当前千事抑制只用于本次注入。
+          const saved = Object.freeze({ ...manualReceipt, receiptPersistence });
+          sessionReceipt = Object.freeze({ userMessage: committed.user.message, owner, receipt: saved });
           candidateOwner = owner;
           if (receiptPersistence === 'saving') {
             const receiptStarted = Date.now();
-            void persistReceipt(committed.snapshot, committed.user, candidate, (step, errorCode) => updateReceiptSave(owner, receiptStarted, step, errorCode))
+            void persistReceipt(committed.snapshot, committed.user, saved, (step, errorCode) => updateReceiptSave(owner, receiptStarted, step, errorCode))
               .then(persistence => finishReceiptPersistence(owner, persistence, Date.now() - receiptStarted, sessionReceipt?.owner === owner ? sessionReceipt.receiptSaveDiagnostic : null))
               .catch(error => logger?.warn?.('[qianqianjie] manual recall receipt save failed', { code: error?.code ?? error?.name }));
           }
@@ -2829,10 +1974,14 @@ export function createV3RecallRuntime({ store, hostAdapter, generateUtilityTask 
         createdAt: nowIso(now),
       };
       if (receiptBase.timeDependencies.mode === 'selected' && selection.limits && (typeof manualMemorySnapshot === 'function'
-        || selection.manualPlaces?.length || selection.floors.some(floor => floor.items.some(item => item.placeEntityId || item.kind === 'manualArtifact' || item.backgroundLineId))
+        || selection.knowledgeLimits || selection.manualPlaces?.length || selection.floors.some(floor => floor.items.some(item => item.placeEntityId || item.kind === 'manualArtifact' || item.backgroundLineId))
         || receiptBase.timeDependencies.corrections.length || receiptBase.timeDependencies.reminders.length)) {
         receiptBase.timeDependencies.renderPlan = { entityNames: source.entities.map(entity => [entity.entityId, entity.displayName]), floors: selection.floors.map(({ floorId, floorMemoryId, assistantSeq, reasons, chronology, items }) => ({ floorId, floorMemoryId, assistantSeq, reasons: [...reasons], chronology: clone(chronology),
           items: items.map(({ rankScore, rankBranches, rankEntityBranches, ...item }) => clone(item)) })), limits: { maxCharacters: selection.limits.maxCharacters, estimatedTokenBudget: selection.limits.estimatedTokenBudget } };
+        if (selection.knowledgeLimits) receiptBase.timeDependencies.renderPlan.knowledgeLimits = clone(selection.knowledgeLimits);
+        if (typeof source.placeWorkspaceDependency === 'string' && source.effectiveMemory) {
+          receiptBase.timeDependencies.renderPlan.effectivePlaceDependency = source.placeWorkspaceDependency;
+        }
         const timeScope = selectedManualTimeScope(receiptBase.timeDependencies, source.timeProjection);
         if (timeScope.length) receiptBase.timeDependencies.renderPlan.manualTimeItems = timeScope;
       }
@@ -2847,7 +1996,7 @@ export function createV3RecallRuntime({ store, hostAdapter, generateUtilityTask 
           committed = await commitPromptIfCurrent({ operation, source, receipt: receiptBase, selectedFloors: receiptBase.selectedFloors, selectedFloorsForValidation: selection.floors, selectedStates: receiptBase.selectedStates, selectedCseChanges: receiptBase.selectedCseChanges, timeDependencies: receiptBase.timeDependencies, userIndex: user.index, userFingerprint, hostGuard, injectionText: receiptBase.injectionText });
           if (!committed.ok) return stopForFinalSafety(committed.reason);
           receiptBase = { ...committed.receipt, timings: receiptTimingSnapshot(timings) };
-          if (typeof qianshiDeletionProvider === 'function') { advanceOperation(operation, 'deletionWitness'); receiptBase.qianshiDeletionWitness = await qianshiDeletionWitness(receiptBase, source.qianshiDeletedEvents ?? [], fingerprint); }
+          if (typeof qianshiDeletionProvider === 'function') { advanceOperation(operation, 'deletionWitness'); receiptBase.qianshiDeletionWitness = await qianshiDeletionWitness(receiptBase, committed.deletedEvents ?? source.qianshiDeletedEvents ?? [], fingerprint); }
           diagnostic.stages = clone(receiptBase.stages);
           diagnostic.selectorDiagnostic = clone(receiptBase.selectorDiagnostic);
           if (token !== epoch || operation.controller.signal.aborted) return finishStale(operation, timings);
@@ -2863,10 +2012,8 @@ export function createV3RecallRuntime({ store, hostAdapter, generateUtilityTask 
           if (commitAttempt === 1) throw error;
         } finally { timings.commitMs = Date.now() - commitStarted; }
       }
-      if (partialReasons.length) {
-        try { notifyUser?.({ kind: 'warning', text: receiptBase.injectionText
-          ? '当前聊天仍有摘要或人物状态缺口；本轮已使用能确认归属的已保存记忆，正文继续生成。'
-          : '当前聊天仍有摘要或人物状态缺口；本轮没有找到可注入的已保存记忆，正文继续生成。' }); } catch { /* notification must not affect recall */ }
+      if (partialReasons.length && !receiptBase.injectionText && !operation.prequelCommitted) {
+        try { notifyUser?.({ kind: 'warning', text: '当前聊天仍有摘要或人物状态缺口；本轮没有找到可注入的已保存记忆，正文继续生成。' }); } catch { /* notification must not affect recall */ }
       }
       if (token !== epoch || operation.controller.signal.aborted) return finishStale(operation, timings);
       // 核验包括来源复核、删除见证和封签。准备完成立即放行，宿主原 saveChat 在后台完成。
@@ -2921,7 +2068,6 @@ export function createV3RecallRuntime({ store, hostAdapter, generateUtilityTask 
         || ['QQJ_CONFIG', 'QQJ_PRESET_INVALID', 'QQJ_DISABLED', 'QQJ_AUTH', 'QQJ_NOT_FOUND', 'QQJ_REQUEST_FORMAT'].includes(error?.code)
         || Number.isInteger(status) && status >= 400 && status < 500 && status !== 429;
       if (!nonRetryable && diagnostic.selectionStatus !== 'completed' && attempt + 1 < (operation.transportBudget.totalAttempts ?? 2) && operation.transportBudget.remaining > 0) {
-        try { notifyUser?.({ kind: 'warning', text: '记忆召回未完成，正在重试。' }); } catch { /* notification must not affect recall */ }
         // 失败阶段留在本 attempt 的快照中；下一次重试从新步骤开始，不把失败误记为成功完成。
         operation.step = null; operation.stepStarted = null;
         continue;

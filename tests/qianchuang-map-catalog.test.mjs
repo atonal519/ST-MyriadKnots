@@ -77,7 +77,7 @@ test('目录与响应正文超时均有界，只发一次且不自动重试', as
     fetchImpl: async () => { count++; return { ok: true, json: () => new Promise(() => {}) }; } });
   await client.prepare(); await client.prepare(); assert.equal(count, 2);
   const h = harness({ rows: [generic()], timeoutMs: 5, fetchSvg: async () => ({ ok: true, text: () => new Promise(() => {}) }) });
-  await h.client.prepare(); assert.equal(await h.client.load('generic', h.assets['modern-inland'], async () => 'local-timeout'), 'local-timeout'); assert.equal(h.calls.length, 3);
+  await h.client.prepare(); assert.equal(await h.client.load('generic', h.assets['modern-inland'], async () => 'local-timeout'), 'local-timeout'); assert.equal(h.calls.length, 2);
 });
 
 test('已保存远程ID目录离线仍保留，原题材改变仍可选新图', () => {
@@ -121,19 +121,19 @@ test('packed银行解包支持全部当前新ID，坏轮廓项不挡其余新图
   for (const asset of Object.values(QIANCHUANG_MAP_ASSETS)) assert.deepEqual(h.assets[asset.id + '-packed'].regions, asset.regions);
 });
 
-test('全部当前原SVG按目录远端读取通过，不触本地降级并保原始图文', async () => {
+test('全部当前原SVG本地不可用时按目录远端读取并保原始图文', async () => {
   const calls = [], client = catalogModule.createQianchuangMapCatalog({ genericAssets: { ...QIANCHUANG_MAP_ASSETS }, cityAssets: { ...CITY_MAPS }, sanitizeSvg: value => value,
     fetchImpl: async url => { const path = new URL(url).pathname; calls.push(path); const value = readFileSync(new URL('../assets' + path, import.meta.url), 'utf8'); return path.endsWith('.json') ? response(JSON.parse(value)) : response(value); },
   });
   await client.prepare(); let local = 0;
   for (const [kind, registry, folder] of [['generic', QIANCHUANG_MAP_ASSETS, 'maps-library'], ['city', CITY_MAPS, 'maps-real']]) for (const asset of Object.values(registry)) {
-    const text = await client.load(kind, asset, async () => { local++; return 'local'; });
+    const text = await client.load(kind, asset, async () => { local++; throw Error('local resource unavailable'); });
     assert.equal(text, readFileSync(new URL('../assets/' + folder + '/' + asset.file, import.meta.url), 'utf8'), asset.id);
   }
-  assert.equal(local, 0); assert.equal(calls.length, 36);
+  assert.equal(local, 34); assert.equal(calls.length, 36);
 });
 
-test('正式两loader外链成功时不预读本地文件，保完整原图与单次下载', async () => {
+test('正式两loader本地失效后外链保完整原图与单次下载', async () => {
   const source = generic(), text = readFileSync(new URL('../assets/maps-library/' + source.file, import.meta.url), 'utf8');
   const city = CITY_MAPS.seoul, cityText = readFileSync(new URL('../assets/maps-real/' + city.file, import.meta.url), 'utf8');
   const calls = [];
@@ -143,7 +143,7 @@ test('正式两loader外链成功时不预读本地文件，保完整原图与�
   const options = { moduleUrl: 'https://local.invalid/plugin/dist/qqj-app.js', fetchImpl: async () => { local++; throw Error('unexpected local read'); } };
   assert.equal(await createGenericMapLoader(options)(source.id), text);
   assert.equal(await createCityMapLoader(options)(city.id), cityText);
-  assert.equal(local, 0); assert.equal(calls.length, 4);
+  assert.equal(local, 2); assert.equal(calls.length, 4);
 });
 
 test('旧远端目录缺新五图时保内置并读取各自本地SVG',async()=>{
@@ -211,4 +211,18 @@ test('同ID旧目录不遮真实片区，更新图各自一次本地读取',asyn
  await client.prepare();let local=0;
  for(const asset of Object.values(assets)){const svg=await client.load('generic',asset,async()=>{local++;return readFileSync(new URL('../assets/maps-library/'+asset.file,import.meta.url),'utf8');});assert.equal(digest(svg),asset.sha256);assert.notEqual(asset.sha256,old[asset.id]);assert.match(svg,/vector-effect:non-scaling-stroke/u);}
  assert.equal(local,updatedIds.length);assert.equal(calls.length,2);
+});
+
+test('内置地图在未完成外链目录时立即读取本地SVG', async () => {
+  const asset = generic();
+  let settle;
+  const pending = new Promise(resolve => { settle = resolve; });
+  const client = catalogModule.createQianchuangMapCatalog({
+    genericAssets: { [asset.id]: asset }, cityAssets: {}, sanitizeSvg: text => text,
+    fetchImpl: () => pending,
+  });
+  const preparing = client.prepare();
+  assert.equal(await client.load('generic', asset, async () => 'local-ready'), 'local-ready');
+  settle(response([]));
+  await preparing;
 });

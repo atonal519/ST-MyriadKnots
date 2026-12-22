@@ -2070,15 +2070,41 @@ test('A-old与无锚A-new交错CAS保赢方存档，身份待核不猜楼自动�
   let signalNew;
   let releaseOld;
   let releaseNew;
+  let signalFirstRebase;
+  let signalBothRebases;
+  let releaseRebases;
+  let signalOldRebaseCas;
+  let releaseOldRebaseCas;
+  let releaseSecondSealing;
+  let rebaseArrival = 0;
   const oldAtCas = new Promise(resolve => { signalOld = resolve; });
   const newAtCas = new Promise(resolve => { signalNew = resolve; });
   const holdOld = new Promise(resolve => { releaseOld = resolve; });
   const holdNew = new Promise(resolve => { releaseNew = resolve; });
-  h.backend.setBeforePut(async ({ key }) => {
-    if (key !== 'v3-root') return;
-    rootArrival += 1;
-    if (rootArrival === 1) { signalOld(); await holdOld; }
-    else if (rootArrival === 2) { signalNew(); await holdNew; }
+  const firstRebase = new Promise(resolve => { signalFirstRebase = resolve; });
+  const bothRebases = new Promise(resolve => { signalBothRebases = resolve; });
+  const holdRebases = new Promise(resolve => { releaseRebases = resolve; });
+  const holdSecondSealing = new Promise(resolve => { releaseSecondSealing = resolve; });
+  const oldRebaseCas = new Promise(resolve => { signalOldRebaseCas = resolve; });
+  const holdOldRebaseCas = new Promise(resolve => { releaseOldRebaseCas = resolve; });
+  h.backend.setBeforePut(async ({ key, data }) => {
+    if (key === 'v3-root') {
+      rootArrival += 1;
+      if (rootArrival === 1) { signalOld(); await holdOld; }
+      else if (rootArrival === 2) { signalNew(); await holdNew; }
+      else if (rootArrival === 3) { signalOldRebaseCas(); await holdOldRebaseCas; }
+    }
+    // 两边都已读过不存在的重基 run，才让先到的一边开始写。
+    if (data.parentCheckpointId && data.recordType === 'run' && data.phase === 'capturing') {
+      rebaseArrival += 1;
+      if (rebaseArrival === 1) signalFirstRebase();
+      if (rebaseArrival === 2) signalBothRebases();
+      await holdRebases;
+    }
+    // 后到的一边先读到赢方已写的快照及最新 run 版本，再记录自身的冲突。
+    if (data.parentCheckpointId && data.recordType === 'run' && data.phase === 'sealing' && data.updatedAt === '2026-09-02T00:00:01.000Z') {
+      await holdSecondSealing;
+    }
   });
   const oldPromise = h.runtime.start();
   await oldAtCas;
@@ -2086,9 +2112,15 @@ test('A-old与无锚A-new交错CAS保赢方存档，身份待核不猜楼自动�
   const newPromise = second.start();
   await newAtCas;
   releaseOld();
-  await new Promise(resolve => setImmediate(resolve));
+  await firstRebase;
   releaseNew();
-  await Promise.all([oldPromise, newPromise]);
+  await bothRebases;
+  releaseRebases();
+  await oldRebaseCas;
+  releaseSecondSealing();
+  await newPromise;
+  releaseOldRebaseCas();
+  await oldPromise;
   h.backend.setBeforePut(null);
   const reachable = await secondStore.readReachable();
   assert.equal(reachable.status, 'ready');

@@ -1378,7 +1378,7 @@ export function createFoundationRuntime({
     const floorIds = floors.map(floor => floor.id);
     const priorRealtimeOrigin = realtimeOriginFromReachable(cache);
     const carriesRealtimeOrigin = operation.reason==='initializePlaces'&&floors.length===0 || ['MESSAGE_SENT', 'MESSAGE_RECEIVED', 'earlyAssistantStarted', 'memoryExclusionChanged'].includes(operation.reason)
-      && (emptyRealtimeObservation?.chatId === operation.chatId || priorRealtimeOrigin !== null);
+      && ((emptyRealtimeObservation?.chatId === operation.chatId && (!emptyRealtimeObservation.preparationObserved || !cache.root)) || priorRealtimeOrigin !== null);
     const realtimeOrigin = carriesRealtimeOrigin ? {
       chatId: operation.chatId,
       narrativeGeneration,
@@ -1756,11 +1756,12 @@ export function createFoundationRuntime({
       return true;
     };
   }
-  function authorizeRealtimeOrigin() {
-    if (cache?.root || inspectedStableCount !== 1) return false;
+  function authorizeRealtimeOrigin({ observedChatId = null } = {}) {
+    if (cache?.root || (!observedChatId && inspectedStableCount !== 1)) return false;
     try {
       const captured = capture();
-      emptyRealtimeObservation = Object.freeze({ chatId: captured.identity.chatId });
+      if (observedChatId && observedChatId !== captured.identity.chatId) return false;
+      emptyRealtimeObservation = Object.freeze({ chatId: captured.identity.chatId, ...(observedChatId ? { preparationObserved: true } : {}) });
       return true;
     } catch { return false; }
   }

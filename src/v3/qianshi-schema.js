@@ -88,7 +88,7 @@ export function validateQianshiDelta(input, { floorId = null, floorIds = null } 
   const eventIds = new Set();
   for (const [index, event] of value.events.entries()) {
     const path = `qianshiDelta.events[${index}]`;
-    exactKeysWithOptional(event, ['id', 'matterId', 'updatesMatter', 'title', 'description', 'status', 'storyTime', 'scheduledTime', 'people', 'object', 'sourceFloorId', 'continuesFromEventIds'], ['important', 'actionStatus', 'following', 'narrativeEventId'], path);
+    exactKeysWithOptional(event, ['id', 'matterId', 'updatesMatter', 'title', 'description', 'status', 'storyTime', 'scheduledTime', 'people', 'object', 'sourceFloorId', 'continuesFromEventIds'], ['important', 'actionStatus', 'following', 'narrativeEventId', 'scheduleChange'], path);
     if (!uuid(event.id) || eventIds.has(event.id) || event.matterId !== null && !uuid(event.matterId) || typeof event.updatesMatter !== 'boolean') fail(`${path}.id`);
     if (Object.hasOwn(event, 'narrativeEventId') && (!uuid(event.narrativeEventId) || event.narrativeEventId === event.id)) fail(`${path}.narrativeEventId`);
     if (Object.hasOwn(event, 'important') && typeof event.important !== 'boolean') fail(`${path}.important`);
@@ -99,6 +99,7 @@ export function validateQianshiDelta(input, { floorId = null, floorIds = null } 
     if (!clean(event.title, 500) || !clean(event.description, 4000) || !STATUSES.has(event.status)) fail(path);
     if (event.storyTime !== null && (!clean(event.storyTime, 500) || event.storyTime.length > 500)) fail(`${path}.storyTime`);
     if (event.scheduledTime !== null && (!clean(event.scheduledTime, 500) || event.scheduledTime.length > 500)) fail(`${path}.scheduledTime`);
+    if (Object.hasOwn(event, 'scheduleChange') && !['cleared', 'replaced'].includes(event.scheduleChange)) fail(`${path}.scheduleChange`);
     if (event.object !== null && (!clean(event.object, 1000) || event.object.length > 1000)) fail(`${path}.object`);
     if (!uuid(event.sourceFloorId) || (floorIds ? !floorIds.includes(event.sourceFloorId) : floorId && event.sourceFloorId !== floorId) || !Array.isArray(event.people) || event.people.length > 40 || !Array.isArray(event.continuesFromEventIds) || event.continuesFromEventIds.length > 40) fail(path);
     for (const [personIndex, person] of event.people.entries()) {

@@ -560,6 +560,23 @@ export async function persistBranchedMessageMetadata({
   return Object.freeze({ status: 'persisted', persisted: changed.length, header: persisted.header, chat: persisted.chat });
 }
 
+// Independent imports keep the host's visibility and user exclusions, but no
+// references to the original card's floors, migration aliases or receipts.
+function detachCopiedMessages(chat, sourceId, chatId) {
+  for (const message of chat) {
+    for (const item of [message, ...(message.swipe_info ?? [])]) {
+      const extra = item?.extra;
+      if (!extra) continue;
+      delete extra[MESSAGE_FLOOR_ANCHOR_KEY];
+      delete extra.qianqianjie_migration_alias;
+      delete extra[RECALL_RECEIPT_KEY];
+      if (extra[AUTO_HIDE_MARKER_KEY]?.schemaVersion === 1 && extra[AUTO_HIDE_MARKER_KEY].chatId === sourceId
+        && message.is_system && !message.extra?.type) extra[AUTO_HIDE_MARKER_KEY] = { schemaVersion: 1, chatId };
+      else delete extra[AUTO_HIDE_MARKER_KEY];
+    }
+  }
+}
+
 export async function persistTargetChatIdentity({ coordinates, raw, snapshot, chatId, initialTargetFile = snapshot?.initialTargetFile, listHostChats = null, signal, fetchImpl = globalThis.fetch } = {}) {
   if (!coordinates?.hostChatId || !coordinates?.characterName || !coordinates?.avatarUrl || !isUuid(chatId)
     || !Array.isArray(snapshot?.chat) || !snapshot.chatMetadata || typeof snapshot.chatMetadata !== 'object') {
@@ -586,6 +603,11 @@ export async function persistTargetChatIdentity({ coordinates, raw, snapshot, ch
   }
   const header = structuredClone(before.header);
   header.chat_metadata ??= {};
+  const independent = snapshot.independentFrom;
+  if (independent) {
+    if (header.chat_metadata.qianqianjie?.chatId !== independent) throw fail('V3_TARGET_CHAT_CHANGED', '导入的聊天身份已变化，请重新打开。');
+    detachCopiedMessages(before.chat, independent, chatId);
+  }
   if (header.chat_metadata.qianqianjie?.chatId === chatId && header.chat_metadata.qianqianjie?.schemaVersion === 2) {
     return Object.freeze({ persistedIdentity: chatId, header: before.header, chat: before.chat, status: 'unchanged' });
   }
@@ -600,11 +622,13 @@ export async function persistTargetChatIdentity({ coordinates, raw, snapshot, ch
   });
   if (!response?.ok) throw fail([400, 409].includes(response?.status) ? 'V3_TARGET_CHAT_CHANGED' : 'V3_TARGET_CHAT_SAVE_FAILED', '千千结身份未能保存到聊天。请确认当前聊天仍可正常保存，再重新打开当前聊天。');
   const persisted = await readTargetChat(target, { signal, fetchImpl, readPhase: 'identityVerify' });
-  if (stableJson(header.chat_metadata.qianqianjie) !== stableJson(persisted.header.chat_metadata?.qianqianjie)) {
+  if ((independent && !sameChatQqjData(before.chat, persisted.chat))
+    || stableJson(header.chat_metadata.qianqianjie) !== stableJson(persisted.header.chat_metadata?.qianqianjie)) {
     throw fail('V3_TARGET_CHAT_VERIFY_FAILED', '保存后无法确认聊天身份已写入。请到“记忆管理”页点击“复制状态诊断”反馈。');
   }
   if (raw?.chatId === coordinates.hostChatId && raw?.chatMetadata
     && sameQqjChatMetadata(raw.chatMetadata, snapshot.chatMetadata)) {
+    if (independent) detachCopiedMessages(raw.chat, independent, chatId);
     raw.chatMetadata.qianqianjie = { ...persisted.header.chat_metadata.qianqianjie };
     if (Object.hasOwn(persisted.header.chat_metadata, 'integrity')) raw.chatMetadata.integrity = persisted.header.chat_metadata.integrity;
     else delete raw.chatMetadata.integrity;

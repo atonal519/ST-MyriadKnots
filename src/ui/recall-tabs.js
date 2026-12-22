@@ -48,6 +48,12 @@ export function patchRecallTabs(card, projection, doc, sourceIndex, uiStates) {
     .recall-design button{font:inherit;color:inherit;cursor:pointer;box-shadow:none;text-shadow:none}
     .recall-design button:focus-visible{outline:2px solid var(--qqj-inline-knot);outline-offset:2px}
     .recall-tabs{display:flex;gap:var(--qqj-space-group);border-bottom:1px solid var(--qqj-inline-line);margin-bottom:var(--qqj-space-small)}
+    .recall-design > [role=tabpanel]{
+      max-height:min(51em,78vh);
+      max-height:min(51em,78dvh);
+      overflow-y:auto;
+    }
+    .recall-design > [role=tabpanel]:focus-visible{outline:2px solid var(--qqj-inline-knot);outline-offset:-2px}
     .recall-design .recall-tab{position:relative;width:auto;min-width:0;border:0;border-radius:0;background:none;padding:var(--qqj-compact-pad-y) var(--qqj-compact-pad-x);font-size:var(--qqj-font-subheading);line-height:var(--qqj-compact-line);color:var(--qqj-control-fg,var(--qqj-action-color))}
     .recall-tab[aria-selected=true]{font-weight:650;color:var(--qqj-inline-knot)}
     .recall-tab[aria-selected=true]::after{content:'';position:absolute;bottom:-1px;left:var(--qqj-compact-pad-x);right:var(--qqj-compact-pad-x);height:2px;background:var(--qqj-inline-knot)}
@@ -97,6 +103,7 @@ export function patchRecallTabs(card, projection, doc, sourceIndex, uiStates) {
     tab.setAttribute("aria-controls", panel.id);
     panel.setAttribute("role", "tabpanel");
     panel.setAttribute("aria-labelledby", tab.id);
+    panel.tabIndex = 0;
   }
   const selectTab = (selected) => {
     state.tab = selected === eventTab ? "events" : selected === peopleTab ? "people" : "objects";

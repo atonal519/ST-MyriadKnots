@@ -1,3 +1,7 @@
+import { manualFactLookup } from './fact-provenance.js';
+import { deliveryRecipients } from './delivery-evidence.js';
+import { normalizeModelFields, readModelTaskPacket } from './model-output.js';
+import { effectiveSummary } from './memory-snapshot.js';
 import { capturePrecedingUserInputFromSnapshot, memoriesBySourceFloor, storedSourceUserInput } from './user-input-source.js';
 import { identityBriefFields } from './identity-brief.js';
 import { collectPeopleHistory, compactPeopleHistory, createPeopleEvidenceProjection, peopleMaterialSignature as materialSignature, splitProfileSource, yieldProfileWork } from './people-profile-material.js';
@@ -40,7 +44,7 @@ export const PROFILE_FIXED_CONTRACT = `【固定人物资料合同】
 5. sourceFragments 是长资料按顺序切出的连续来源片段；part/total 表示同一来源的连续位置。长材料分批时，共享角色卡也按来源连续切片并在当前请求中只提供一次。单人主动重整的一次请求包含本轮全部已选片段，应综合完整输入整理；分批整理时当前批可能只包含该来源的一部分，以 existingProfile 作为前批累计结果继续整理。不要把当前请求未出现的来源或字段当成不存在，也不要把局部片段当成完整人物档。
 6. manualProfile 和 manualFields 由保存层保护，不需要模型复制；不输出解释、剧情续写、数据库 ID 或 JSON 之外的内容。
 7. 自动粗扫每约十个新增稳定AI楼运行一次，输入为楼层标记的清洗原文；仅提取明确新增或重大变化的长期基础资料，例如稳定外貌、职业和身份。短期处境、换装和剧情状态不固化；无变化时该人物只返回 personKey。原文按最新楼优先提供，人工资料和旧档案仅作边界参考。
-8. allowedWorldInfo 中的 EJS、MVU 或其他脚本包裹符号均为未执行的条件原文；不要执行，也不要把分支条件当成已成立。可整理明确归属的长期信息并保留其条件限定，不得仅因条目含控制符而忽略整条。
+8. allowedWorldInfo 中的 EJS、MVU 或其他脚本包裹符号均为未执行的条件原文；不要执行，也不要把分支条件当成已成立。按正文中的姓名字段和小标题区分归属。亲友、家庭成员和宠物的属性只归对应主体，明确涉及目标的关系可以整理为目标的资料。保留长期信息的条件限定，不得仅因条目含控制符而忽略整条。
 9. 所有字段只写人物事实与必要的时间、阶段或条件，不把来源说明、材料比较、整理过程或核验评语写进字段。不要用“人物卡记载”“世界书条目称”“口径存在差异”“待核实”等话替代人物资料。既有 AI 档案中的这些评语也在同一次整理中改成事实表述，保留独立已知信息及有效限定；整段只有整理评语且没有人物事实时才可返回空字符串。不要按词删内容，人物回避冲突、技能涉及武器口径等真实资料应正常保留。manualProfile 中的人工字段及空值保持原样。
 10. 明确的作者更正优先于旧值；人物卡和许可世界书中明确归属的设定是稳定资料依据，CSE 分析、转述和旧 AI 档案不能自行覆盖它。对年龄、发型、衣着、职业和居所等按可定位的故事时点或阶段表达；过去与现在、不同条件下可并存的事实直接写出事实和限定，不把它们误写成冲突。年龄不能仅用年份相减，还需考虑生日是否已到及原资料对应时点，不为整理补算材料未明示的年龄。确有同一时点、同一属性的矛盾且没有可靠依据决定时，省略无法确定的新值，不臆选一方，也不将争议评语塞入其他字段；保留可独立确定的其它事实和未覆盖的旧细节。
 11. 在同一次整理中，将旧 existingProfile、manualProfile 及本次明确材料里的血型、星座、MBTI 等信息拆入对应独立字段。只处理明示值，不根据生日推星座、根据性格推MBTI或九型、根据国籍推语言，也不从一次行为夸大技能。非人工 notes、personality 等字段移除已拆出的重复标签，同时保留其独有事实、具体性格和条件；人工原文不改。没有新资料不强行填满字段，不因本次材料未覆盖而清空旧资料。
@@ -108,7 +112,10 @@ function generatedAliases(value) {
   if (!Array.isArray(value) || value.some(item => typeof item !== 'string')) return Object.freeze({ valid: false, value: '' });
   return Object.freeze({ valid: true, value: clean(aliasesText(value)) });
 }
+const PROFILE_MODEL_RESULT_FIELDS = PEOPLE_PROFILE_FIELDS.map(field => [field]);
+
 function generatedProfilePatch(value, macros) {
+  value = normalizeModelFields(value, PROFILE_MODEL_RESULT_FIELDS, ['fields']);
   const result = {};
   let invalidFields = 0;
   if (!value || typeof value !== 'object' || Array.isArray(value)) return Object.freeze({ fields: Object.freeze(result), invalidFields: 1 });
@@ -399,7 +406,6 @@ function emptyWorkspace(chatId, timestamp) {
     createdAt: timestamp, updatedAt: timestamp });
 }
 function sameFields(left, right) { return PEOPLE_PROFILE_FIELDS.every(field => String(left?.[field] ?? '') === String(right?.[field] ?? '')); }
-function effectiveSummary(memory) { return memory?.summary?.effectiveSource === 'user' ? memory.summary.userText : memory?.summary?.aiText; }
 
 function targetRole(primary, related, entityId, primaryRole = 'owner', relatedRole = 'target', projection = {}) {
   const owns = resolveIdentityEntityId(primary, projection) === entityId;
@@ -407,7 +413,10 @@ function targetRole(primary, related, entityId, primaryRole = 'owner', relatedRo
   return owns && receives ? `${primaryRole}-and-${relatedRole}` : owns ? primaryRole : receives ? relatedRole : null;
 }
 function* targetHistoryEntries(reachable, entityId, macros, projection = {}, onEntityReference = () => {}) {
-  const floorSequence = new Map((reachable?.floors ?? []).map(floor => [floor.id, floor.assistantSeq]));
+  const floors = reachable?.floors ?? [];
+  const floorSequence = new Map(floors.map(floor => [floor.id, floor.assistantSeq]));
+  const floorById = new Map(floors.map(floor => [floor.id, floor]));
+  const resolve = id => resolveIdentityEntityId(id, projection),manualFacts=manualFactLookup(reachable);
   for (const [index, memory] of (reachable?.floorMemories ?? []).entries()) {
     if (memory?.recordStatus !== 'active') { yield null; continue; }
     const references = createPeopleEvidenceProjection({ floorSequence, fallbackFloorId: memory.floorId,
@@ -431,13 +440,16 @@ function* targetHistoryEntries(reachable, entityId, macros, projection = {}, onE
       .map(item => fact(item, { kind: item.kind, content: macroText(clean(item.content, 2000), macros) }));
     if (privateCognition.length) facts.privateCognition = privateCognition;
     const commitments = (memory.commitments ?? []).flatMap(item => {
-      const role = targetRole(item.speakerEntityId, item.targetEntityIds, entityId, 'speaker', 'recipient', projection);
+      const confirmed = item.status === 'accepted' || item.status === 'refused';
+      const speaker = item.coSpeakerEntityIds?.find(id => resolve(id) === entityId) ?? item.speakerEntityId;
+      const role = targetRole(speaker, item.targetEntityIds, entityId, 'speaker', confirmed ? 'recipient' : 'target', projection);
       if (!role) return [];
       return [fact(item, { role, kind: item.kind, content: macroText(clean(item.content, 2000), macros), status: item.status })];
     });
     if (commitments.length) facts.commitments = commitments;
     const informationTransfers = (memory.informationTransfers ?? []).flatMap(item => {
-      const role = targetRole(item.fromEntityId, item.toEntityIds, entityId, 'source', 'recipient', projection);
+      if (resolve(item.fromEntityId) !== entityId && !(item.toEntityIds ?? []).some(id => resolve(id) === entityId)) return [];
+      const role = targetRole(item.fromEntityId, deliveryRecipients(memory, item, { floorById, resolve, manualFacts }), entityId, 'source', 'recipient', projection);
       if (!role) return [];
       return [fact(item, { role, claim: macroText(clean(item.claimText, 2000), macros), channel: item.channel })];
     });
@@ -603,13 +615,31 @@ function keywordMatchesTerm(keyword, terms) {
   });
 }
 
+function worldInfoContentNamesPerson(content, terms, macros) {
+  const normalized = String(content ?? '').normalize('NFKC');
+  const label = value => macroText(value, macros).normalize('NFKC').trim().toLocaleLowerCase('zh-Hans-CN');
+  const names = normalized.matchAll(/^[\t ]*(?:[-{][\t ]*)?["']?(?:(?:char(?:acter)?|chinese)[_ ])?name["']?[\t ]*:[\t ]*(.*?)[\t ]*[,}]?[\t ]*$|^[\t ]*["']?(?:姓名|中文名|角色(?:姓名|名))["']?[\t ]*:[\t ]*(.*?)[\t ]*[,}]?[\t ]*$/gimu);
+  for (const [, english, chinese] of names) {
+    const value = (english ?? chinese).trim().replace(/^(?:"(.*)"|'(.*)'|“(.*)”|‘(.*)’)$/u, '$1$2$3$4');
+    if (terms.includes(label(value))) return true;
+  }
+  for (const [, raw, markdown] of normalized.matchAll(/^[\t ]*(?:<([^\s%!/?<>][^\n<>]*)>|#{1,6}[\t ]+([^\n\r]+))/gmu)) {
+    const character = raw?.match(/(?:^|\s)character\s*=\s*(?:"([^"]+)"|'([^']+)')/iu);
+    if (character && terms.includes(label(character[1] ?? character[2]))) return true;
+    const title = label(raw ?? markdown);
+    if (terms.some(term => title.startsWith(term) && keywordMatchesTerm(title, [term]))) return true;
+  }
+  return false;
+}
+
 export function selectRelevantWorldInfoCandidates(candidates, people, macros = {}) {
-  // The manual rebuild uses entry identity metadata only; short name fragments and sibling entries are not safe attribution evidence.
   const terms = personTerms(people);
   if (!terms.length) return [];
-  return candidates.filter(candidate => [candidate.entryLabel ?? candidate.label, candidate.comment, candidate.title, ...(candidate.primaryKeys ?? []), ...(candidate.secondaryKeys ?? [])]
-    .map(value => macroText(value, macros))
-    .some(value => keywordMatchesTerm(value, terms)));
+  return candidates.filter(candidate => {
+    const metadata = [candidate.entryLabel ?? candidate.label, candidate.comment, candidate.title, ...(candidate.primaryKeys ?? []), ...(candidate.secondaryKeys ?? [])];
+    return metadata.some(value => keywordMatchesTerm(macroText(value, macros), terms))
+      || worldInfoContentNamesPerson(candidate.content, terms, macros);
+  });
 }
 
 function isProfileInputLimitError(error) {
@@ -983,18 +1013,33 @@ export function createPeopleWorkspaceRuntime({
     operation.revision = result.revision;
     operation.people = displayPeopleProjection(candidateProjection(operation.currentReachable ?? operation.reachable,
       operation.currentMemoryState ?? operation.memoryState, operation.workspace), operation.workspace);
-    if (!isCurrent(operation) || chatId === operation.identity.chatId && revision > result.revision) return;
-    workspace = operation.workspace; revision = result.revision; chatId = operation.identity.chatId; viewIdentity = operation.identity;
+    if(isCurrent(operation))adoptView(operation.identity,operation.workspace,result.revision);
+  }
+  function adoptView(identity,data,nextRevision){
+    if(chatId===identity.chatId&&revision>nextRevision)return false;
+    workspace=data;revision=nextRevision;chatId=identity.chatId;viewIdentity=identity;
     syncIdentityProjection();
-    try {
-      const memoryState = memoryRuntime.getState(), reachable = foundationRuntime.getReachable?.();
-      if (!sameProjectionInputs(projectedInputs, projectionInputs(reachable, memoryState))) project(memoryState, reachable);
-    } catch { projectedInputs = null; /* A completed save is independent of its visible projection. */ }
+    try{
+      const memoryState=memoryRuntime.getState(),reachable=foundationRuntime.getReachable?.();
+      if(!sameProjectionInputs(projectedInputs,projectionInputs(reachable,memoryState)))project(memoryState,reachable);
+    }catch{projectedInputs=null;/* A completed save is independent of its visible projection. */}
+    return true;
+  }
+  // The adapter may already hold a newer, validated workspace read (e.g. an
+  // interrupted write receipt). Adopt that view without another store read
+  // or the unrelated selection-pruning work of a full runtime refresh.
+  function syncReadWorkspace(identity,result){
+    if(!enabled()||!sameIdentity(capture(),identity)||!Number.isInteger(result?.revision)
+      ||result.revision<0||result.data&&result.data.chatId!==identity.chatId)return false;
+    const adopted=adoptView(identity,result.data??emptyWorkspace(identity.chatId,nowIso(now)),result.revision);
+    if(adopted)notify();
+    return adopted;
   }
   async function latest(operation) { const result = await store.read(operation.identity); assertActive(operation); return result; }
-  async function mutate(operation, updater) {
+  async function mutate(operation, updater, { expectedRevision = null } = {}) {
     for (let attempt = 0; attempt < 4; attempt += 1) {
       const current = await latest(operation);
+      if (expectedRevision !== null && current.revision !== expectedRevision) throw errorWith('QQJ_PEOPLE_CAS_CONFLICT', '人物资料已变化，请重新预览后确认。');
       const base = current.data ?? emptyWorkspace(operation.identity.chatId, nowIso(now));
       const next = await updater(base);
       assertActive(operation);
@@ -1039,7 +1084,21 @@ export function createPeopleWorkspaceRuntime({
       lastError = null; notify();
     });
   }
-  async function setSelectedEntityIds(entityIds) {
+  function reconcileSelectedProfiles(operation, previouslySelected, selectedWorkspace) {
+    const selectedNow = new Set(selectedWorkspace.selectedEntityIds);
+    // Only a newly added, actually empty profile starts first-time work; opening an old chat never backfills legacy profiles.
+    if (isCurrent(operation)) {
+      for (const id of selectedWorkspace.selectedEntityIds) {
+        if (!previouslySelected.has(id) && !selectedWorkspace.profileMaterialProgressByEntityId?.[id]
+          && !hasProfileMaterial(selectedWorkspace.profilesByEntityId?.[id])) pendingInitialProfiles.add(id);
+      }
+      for (const id of [...pendingInitialProfiles]) if (!selectedNow.has(id)) pendingInitialProfiles.delete(id);
+    }
+    for (const pending of operations()) if (sameIdentity(pending.identity, operation.identity)
+      && pending.firstInitializationEntityIds?.length && !pending.firstInitializationEntityIds.some(id => selectedNow.has(id))) pending.controller.abort();
+    scheduleAutomaticMaintenance();
+  }
+  async function setSelectedEntityIds(entityIds, { expectedRevision = null } = {}) {
     const operation = begin('savingSelection');
     return settle(operation, async () => {
       const startingSelection = JSON.stringify(operation.workspace?.selectedEntityIds ?? []);
@@ -1055,24 +1114,13 @@ export function createPeopleWorkspaceRuntime({
         }
         if (JSON.stringify(current.selectedEntityIds) === JSON.stringify(requested)) return null;
         return { ...clone(current), selectedEntityIds: requested, updatedAt: nowIso(now) };
-      });
+      }, { expectedRevision });
       if (isCurrent(operation)) lastError = null;
-      const selectedNow = new Set(result.state.selectedEntityIds);
-      // Only a newly added, actually empty profile starts first-time work; opening an old chat never backfills legacy profiles.
-      if (isCurrent(operation)) {
-        for (const id of result.state.selectedEntityIds) {
-          if (!previouslySelected.has(id) && !result.state.profileMaterialProgressByEntityId?.[id]
-            && !hasProfileMaterial(result.state.profilesByEntityId?.[id])) pendingInitialProfiles.add(id);
-        }
-        for (const id of [...pendingInitialProfiles]) if (!selectedNow.has(id)) pendingInitialProfiles.delete(id);
-      }
-      for (const pending of operations()) if (sameIdentity(pending.identity, operation.identity)
-        && pending.firstInitializationEntityIds?.length && !pending.firstInitializationEntityIds.some(id => selectedNow.has(id))) pending.controller.abort();
-      scheduleAutomaticMaintenance();
+      reconcileSelectedProfiles(operation, previouslySelected, result.state);
       return result.state;
     });
   }
-  async function setPersonOrderEntityIds(entityIds) {
+  async function setPersonOrderEntityIds(entityIds, { expectedRevision = null } = {}) {
     const operation = begin('savingOrder');
     return settle(operation, async () => {
       const startingOrder = JSON.stringify(operation.workspace?.personOrderEntityIds ?? []);
@@ -1083,11 +1131,186 @@ export function createPeopleWorkspaceRuntime({
         if (JSON.stringify(current.personOrderEntityIds) === JSON.stringify(requested)) return null;
         if (JSON.stringify(current.personOrderEntityIds) !== startingOrder) throw errorWith('QQJ_PEOPLE_ORDER_CONFLICT', '人物顺序已在其他页面更新，本次没有覆盖新顺序，请重试。');
         return { ...clone(current), personOrderEntityIds: requested, updatedAt: nowIso(now) };
-      });
+      }, { expectedRevision });
       if (isCurrent(operation)) lastError = null; return result.state;
     });
   }
-  async function saveProfile(entityId, fields, { manualFields: requestedManualFields = null, original = null } = {}) {
+  function mergePeopleWorkspace(current, sourceEntityId, targetEntityId, profileSource, targetDisplayName) {
+    const projection = identityProjection(current);
+    if (resolveIdentityEntityId(sourceEntityId, projection) !== sourceEntityId
+      || resolveIdentityEntityId(targetEntityId, projection) !== targetEntityId
+      || isIdentityDeleted(sourceEntityId, projection) || isIdentityDeleted(targetEntityId, projection)) {
+      throw errorWith('QQJ_PEOPLE_MERGE_CONFLICT', '人物归属已经变化，本次没有覆盖新结果，请重试。');
+    }
+    const chosenId = profileSource === 'source' ? sourceEntityId : targetEntityId;
+    const chosenProfile = current.profilesByEntityId[chosenId] ?? null;
+    const chosenAvatar = current.avatarsByEntityId[chosenId] ?? null;
+    const chosenSource = current.avatarSourcesByEntityId?.[chosenId] ?? null;
+    const targetProfile = current.profilesByEntityId[targetEntityId] ?? null;
+    const timestamp = nowIso(now);
+    const redirects = { ...current.identityRedirectsByEntityId, [sourceEntityId]: targetEntityId };
+    const provisional = normalizeIdentityProjection({ identityRedirectsByEntityId: redirects });
+    for (const id of Object.keys(redirects)) {
+      const resolved = resolveIdentityEntityId(id, provisional);
+      if (resolved === id) delete redirects[id]; else redirects[id] = resolved;
+    }
+    const profiles = { ...current.profilesByEntityId };
+    const avatars = { ...current.avatarsByEntityId };
+    const avatarSources = { ...(current.avatarSourcesByEntityId ?? {}) };
+    const progress = { ...(current.profileMaterialProgressByEntityId ?? {}) };
+    delete profiles[sourceEntityId]; delete avatars[sourceEntityId]; delete avatarSources[sourceEntityId];
+    delete progress[sourceEntityId]; delete progress[targetEntityId];
+    if (chosenProfile) {
+      const name = targetDisplayName || chosenProfile.name;
+      const manual = new Set(chosenProfile.manualFields ?? []);
+      if (profileSource === 'source') {
+        manual.delete('name');
+        if (targetProfile?.manualFields?.includes('name')) manual.add('name');
+      }
+      profiles[targetEntityId] = { ...clone(chosenProfile), entityId: targetEntityId, name,
+        manualFields: [...manual], source: chosenProfile.source, updatedAt: timestamp };
+    } else delete profiles[targetEntityId];
+    if (chosenAvatar) avatars[targetEntityId] = chosenAvatar; else delete avatars[targetEntityId];
+    if (chosenSource) avatarSources[targetEntityId] = clone(chosenSource); else delete avatarSources[targetEntityId];
+    const selected = [...new Set(current.selectedEntityIds.map(id => resolveIdentityEntityId(id, provisional)).filter(id => id !== sourceEntityId))];
+    if ((current.selectedEntityIds.includes(sourceEntityId) || current.selectedEntityIds.includes(targetEntityId)) && !selected.includes(targetEntityId)) selected.push(targetEntityId);
+    const personOrder = [...new Set((current.personOrderEntityIds ?? []).map(id => resolveIdentityEntityId(id, provisional)).filter(id => id !== sourceEntityId))];
+    const deleted = current.deletedEntityIds.filter(id => id !== sourceEntityId && id !== targetEntityId);
+    return { ...current, selectedEntityIds: selected, personOrderEntityIds: personOrder, profilesByEntityId: profiles, avatarsByEntityId: avatars, avatarSourcesByEntityId: avatarSources,
+      profileMaterialProgressByEntityId: progress,
+      identityRedirectsByEntityId: redirects, deletedEntityIds: deleted, updatedAt: timestamp };
+  }
+  function deletePersonWorkspace(current, entityId) {
+    const projection = identityProjection(current);
+    const canonical = resolveIdentityEntityId(entityId, projection);
+    if (canonical !== entityId || isIdentityDeleted(canonical, projection)) throw errorWith('QQJ_PEOPLE_DELETE_CONFLICT', '人物归属已经变化，请刷新后重试。');
+    const members = new Set(identityProjectionMembers(canonical, projection));
+    const profiles = { ...current.profilesByEntityId }, avatars = { ...current.avatarsByEntityId };
+    const avatarSources = { ...(current.avatarSourcesByEntityId ?? {}) };
+    const progress = { ...(current.profileMaterialProgressByEntityId ?? {}) };
+    for (const id of members) { delete profiles[id]; delete avatars[id]; delete avatarSources[id]; delete progress[id]; }
+    const timestamp = nowIso(now);
+    return { ...current, selectedEntityIds: current.selectedEntityIds.filter(id => !members.has(resolveIdentityEntityId(id, projection))),
+      personOrderEntityIds: (current.personOrderEntityIds ?? []).filter(id => !members.has(resolveIdentityEntityId(id, projection))),
+      profilesByEntityId: profiles, avatarsByEntityId: avatars, avatarSourcesByEntityId: avatarSources,
+      profileMaterialProgressByEntityId: progress,
+      deletedEntityIds: [...new Set([...current.deletedEntityIds, canonical])], updatedAt: timestamp };
+  }
+  function saveProfileWorkspace(current, entityId, requested, requestedManualFields, baseline) {
+    const existing = current.profilesByEntityId[entityId];
+    const declaredInput = requestedManualFields === null ? null : [...new Set(requestedManualFields)].filter(field => PEOPLE_PROFILE_FIELD_SET.has(field));
+    const editedFields = declaredInput ?? PEOPLE_PROFILE_FIELDS;
+    if (editedFields.some(field => existing?.manualFields?.includes(field)
+      && String(existing?.[field] ?? '') !== String(baseline?.[field] ?? '')
+      && String(existing?.[field] ?? '') !== requested[field])) {
+      throw errorWith('QQJ_PEOPLE_PROFILE_CONFLICT', '本次修改的人工字段已在其他页面更新，请保留草稿并确认当前值。');
+    }
+    const desired = existing && declaredInput ? { ...profileFields(existing), ...Object.fromEntries(declaredInput.map(field => [field, requested[field]])) } : requested;
+    const confirmingFields = declaredInput?.some(field => !existing?.manualFields?.includes(field));
+    if (existing && sameFields(existing, desired) && !confirmingFields) return null;
+    const changedFields = PEOPLE_PROFILE_FIELDS.filter(field => String(existing?.[field] ?? '') !== String(desired[field] ?? ''));
+    const declared = requestedManualFields === null ? changedFields : [...new Set(requestedManualFields)].filter(field => PEOPLE_PROFILE_FIELD_SET.has(field));
+    const manual = [...new Set([...(existing?.manualFields ?? []), ...declared])];
+    const timestamp = nowIso(now);
+    return { ...current, profilesByEntityId: { ...current.profilesByEntityId, [entityId]: {
+      entityId, ...desired, ...(existing?.aliasesComplete !== undefined ? { aliasesComplete: existing.aliasesComplete } : {}), manualFields: manual, source: manual.length ? 'manual' : existing?.source ?? 'manual', createdAt: existing?.createdAt ?? timestamp, updatedAt: timestamp,
+    } }, updatedAt: timestamp };
+  }
+  function saveAvatarWorkspace(current, entityId, requested, source, startingAvatar, startingSource) {
+    const existing = current.avatarsByEntityId[entityId] ?? null;
+    const existingSource = current.avatarSourcesByEntityId?.[entityId] ?? null;
+    if (existing === requested && JSON.stringify(existingSource) === JSON.stringify(source)) return null;
+    if (existing !== startingAvatar || JSON.stringify(existingSource) !== JSON.stringify(startingSource)) throw errorWith('QQJ_PEOPLE_PROFILE_CONFLICT', '这个人物头像已在其他页面更新，本次没有覆盖新头像，请重试。');
+    const timestamp = nowIso(now), avatars = { ...current.avatarsByEntityId };
+    const sources = { ...(current.avatarSourcesByEntityId ?? {}) };
+    if (requested) avatars[entityId] = requested; else delete avatars[entityId];
+    if (source) sources[entityId] = source; else delete sources[entityId];
+    return { ...current, avatarsByEntityId: avatars, avatarSourcesByEntityId: sources, updatedAt: timestamp };
+  }
+  // A confirmed manual batch is one workspace transaction. Each change uses
+  // the same transformations as its single-edit counterpart and is evaluated
+  // against the working copy left by the preceding accepted changes.
+  async function applyManualChanges(changes, { expectedRevision, expectedRootRevision = null } = {}) {
+    if(!Number.isInteger(expectedRevision)||expectedRevision<0||!Array.isArray(changes)||!changes.length
+      ||new Set(changes.map(change=>change.id)).size!==changes.length) {
+      throw errorWith('QQJ_PEOPLE_BATCH_INVALID','人物批量修改的依据无效，请重新核对。');
+    }
+    const kind=changes.some(change=>change.kind==='people_merge')?'merging'
+      :changes.some(change=>change.kind==='people_delete')?'deleting'
+        :changes.some(change=>change.kind==='people_order')?'savingOrder'
+          :changes.every(change=>change.kind==='people_selection')?'savingSelection'
+            :changes.every(change=>change.kind==='people_avatar_remove')?'savingAvatar':'savingProfile';
+    const operation=begin(kind);
+    let applied=[],failed=[],cleanupIds=[],priorSelected=null;
+    const state=await settle(operation,async()=>{
+      const result=await mutate(operation,async current=>{
+        const {reachable,memoryState}=await targetInputs(operation,current);
+        if(expectedRootRevision!==null&&reachable?.rootRevision!==expectedRootRevision){
+          throw errorWith('QQJ_PEOPLE_SOURCE_CHANGED','人物来源记忆已变化，请重新核对。');
+        }
+        const candidates=new Map(candidateProjection(reachable,memoryState,current).map(person=>[person.entityId,person]));
+        let working=current;
+        applied=[];failed=[];cleanupIds=[];priorSelected=null;
+        for(const change of changes){
+          assertActive(operation);
+          const {id,kind,entityId}=change;
+          try {
+            const projection=identityProjection(working);
+            if(!['people_selection','people_order'].includes(kind)&&(!isUuid(entityId)||!candidates.has(entityId)||resolveIdentityEntityId(entityId,projection)!==entityId||isIdentityDeleted(entityId,projection))){
+              throw errorWith('QQJ_PEOPLE_PROFILE_ENTITY_INVALID','这个人物已删除或归属变化。');
+            }
+            let next;
+            if(kind==='people_selection'||kind==='people_order'){
+              const selection=kind==='people_selection',field=selection?'selectedEntityIds':'personOrderEntityIds';
+              const existing=new Set(working[field]),requested=[...new Set(change.ids)];
+              if(requested.some(id=>!isUuid(id)||(!candidates.has(id)&&!(selection&&existing.has(id)))
+                ||resolveIdentityEntityId(id,projection)!==id||isIdentityDeleted(id,projection))){
+                throw errorWith(selection?'QQJ_PEOPLE_SELECTION_INVALID':'QQJ_PEOPLE_ORDER_INVALID','所选人物已经变化。');
+              }
+              if(selection)priorSelected=existing;
+              if(JSON.stringify(working[field])!==JSON.stringify(requested))next={...working,[field]:requested,updatedAt:nowIso(now)};
+            }else if(kind==='people_delete'){
+              const members=identityProjectionMembers(entityId,projection);
+              next=deletePersonWorkspace(working,entityId);
+              cleanupIds.push(entityId,...members);
+            }else if(kind==='people_merge'){
+              const {targetId,profileSource}=change;
+              if(!isUuid(targetId)||targetId===entityId||!candidates.has(targetId)||!['source','target'].includes(profileSource)){
+                throw errorWith('QQJ_PEOPLE_MERGE_INVALID','请选择两个不同人物及要采用的整份资料。');
+              }
+              const target=activePersonDirectory(reachable,working).find(person=>person.entityId===targetId);
+              if(!target)throw errorWith('QQJ_PEOPLE_MERGE_TARGET_INVALID','保留人物已不在当前聊天的可用人物中。');
+              const macros=macrosFor(reachable);
+              const targetName=macroText(target.displayName,macros)||macroText(target.originalDisplayName??target.entity.displayName,macros);
+              next=mergePeopleWorkspace(working,entityId,targetId,profileSource,targetName);
+              cleanupIds.push(entityId,targetId);
+            }else if(kind==='profile_update'||kind==='profile_name'){
+              const requested=profileFields(change.fields),manual=Object.keys(change.fields??{});
+              if(manual.includes('name')&&activePersonDirectory(reachable,working).some(person=>person.entityId!==entityId&&[person.displayName,...person.aliases].includes(requested.name))){
+                throw errorWith('QQJ_PEOPLE_PROFILE_CONFLICT','目标姓名已属于其他人物。');
+              }
+              next=saveProfileWorkspace(working,entityId,requested,manual,current.profilesByEntityId[entityId]??null);
+            }else if(kind==='people_avatar_remove'){
+              next=saveAvatarWorkspace(working,entityId,null,null,current.avatarsByEntityId[entityId]??null,current.avatarSourcesByEntityId?.[entityId]??null);
+            }else throw errorWith('QQJ_PEOPLE_BATCH_INVALID','未知人物批量修改类型。');
+            if(next)working=next;
+            applied.push(id);
+          }catch(error){
+            if(!String(error?.code??'').startsWith('QQJ_PEOPLE_'))throw error;
+            failed.push({id,code:error?.code,message:clean(error.message,500)});
+          }
+        }
+        return working===current?null:working;
+      },{expectedRevision});
+      if(isCurrent(operation)){
+        for(const id of cleanupIds)pendingInitialProfiles.delete(id);
+        lastError=null;
+      }
+      if(priorSelected)reconcileSelectedProfiles(operation,priorSelected,result.state);
+    });
+    return {applied,failed,revision:state.revision};
+  }
+  async function saveProfile(entityId, fields, { manualFields: requestedManualFields = null, original = null, expectedRevision = null } = {}) {
     const operation = begin('savingProfile');
     return settle(operation, async () => {
       const startingProfile = operation.workspace?.profilesByEntityId?.[entityId] ?? null;
@@ -1101,26 +1324,8 @@ export function createPeopleWorkspaceRuntime({
           || !candidateProjection(reachable, memoryState, current).some(person => person.entityId === entityId)) {
           throw errorWith('QQJ_PEOPLE_PROFILE_ENTITY_INVALID', '这个人物已删除或归属变化，本次资料没有写入。');
         }
-        const existing = current.profilesByEntityId[entityId];
-        const declaredInput = requestedManualFields === null ? null : [...new Set(requestedManualFields)].filter(field => PEOPLE_PROFILE_FIELD_SET.has(field));
-        const baseline = original ?? startingProfile;
-        const editedFields = declaredInput ?? PEOPLE_PROFILE_FIELDS;
-        if (editedFields.some(field => existing?.manualFields?.includes(field)
-          && String(existing?.[field] ?? '') !== String(baseline?.[field] ?? '')
-          && String(existing?.[field] ?? '') !== requested[field])) {
-          throw errorWith('QQJ_PEOPLE_PROFILE_CONFLICT', '本次修改的人工字段已在其他页面更新，请保留草稿并确认当前值。');
-        }
-        const desired = existing && declaredInput ? { ...profileFields(existing), ...Object.fromEntries(declaredInput.map(field => [field, requested[field]])) } : requested;
-        const confirmingFields = declaredInput?.some(field => !existing?.manualFields?.includes(field));
-        if (existing && sameFields(existing, desired) && !confirmingFields) return null;
-        const changedFields = PEOPLE_PROFILE_FIELDS.filter(field => String(existing?.[field] ?? '') !== String(desired[field] ?? ''));
-        const declared = requestedManualFields === null ? changedFields : [...new Set(requestedManualFields)].filter(field => PEOPLE_PROFILE_FIELD_SET.has(field));
-        const manual = [...new Set([...(existing?.manualFields ?? []), ...declared])];
-        const timestamp = nowIso(now);
-        return { ...clone(current), profilesByEntityId: { ...clone(current.profilesByEntityId), [entityId]: {
-          entityId, ...desired, ...(existing?.aliasesComplete !== undefined ? { aliasesComplete: existing.aliasesComplete } : {}), manualFields: manual, source: manual.length ? 'manual' : existing?.source ?? 'manual', createdAt: existing?.createdAt ?? timestamp, updatedAt: timestamp,
-        } }, updatedAt: timestamp };
-      });
+        return saveProfileWorkspace(current,entityId,requested,requestedManualFields,original??startingProfile);
+      }, { expectedRevision });
       if (isCurrent(operation)) lastError = null; return result.state;
     });
   }
@@ -1143,7 +1348,7 @@ export function createPeopleWorkspaceRuntime({
     });
     return { ...result, galleryCharacterName };
   }
-  async function saveAvatar(entityId, avatarDataUrl, { originalFile = null, originalRef = null, crop = null, generated = false, galleryCharacterName = '', onOriginalUploaded } = {}) {
+  async function saveAvatar(entityId, avatarDataUrl, { originalFile = null, originalRef = null, crop = null, generated = false, galleryCharacterName = '', onOriginalUploaded, expectedRevision = null } = {}) {
     const operation = begin('savingAvatar');
     return settle(operation, async () => {
       const startingAvatar = operation.workspace?.avatarsByEntityId?.[entityId] ?? null;
@@ -1166,20 +1371,12 @@ export function createPeopleWorkspaceRuntime({
           || !candidateProjection(reachable, memoryState, current).some(person => person.entityId === entityId)) {
           throw errorWith('QQJ_PEOPLE_PROFILE_ENTITY_INVALID', '这个人物已删除或归属变化，本次头像没有写入。');
         }
-        const existing = current.avatarsByEntityId[entityId] ?? null;
-        const existingSource = current.avatarSourcesByEntityId?.[entityId] ?? null;
-        if (existing === requested && JSON.stringify(existingSource) === JSON.stringify(source)) return null;
-        if (existing !== startingAvatar || JSON.stringify(existingSource) !== JSON.stringify(startingSource)) throw errorWith('QQJ_PEOPLE_PROFILE_CONFLICT', '这个人物头像已在其他页面更新，本次没有覆盖新头像，请重试。');
-        const timestamp = nowIso(now), avatars = { ...clone(current.avatarsByEntityId) };
-        const sources = { ...clone(current.avatarSourcesByEntityId ?? {}) };
-        if (requested) avatars[entityId] = requested; else delete avatars[entityId];
-        if (source) sources[entityId] = source; else delete sources[entityId];
-        return { ...clone(current), avatarsByEntityId: avatars, avatarSourcesByEntityId: sources, updatedAt: timestamp };
-      });
+        return saveAvatarWorkspace(current,entityId,requested,source,startingAvatar,startingSource);
+      }, { expectedRevision });
       if (isCurrent(operation)) lastError = null; return result.state;
     });
   }
-  async function mergePeople(sourceEntityId, targetEntityId, profileSource = 'target') {
+  async function mergePeople(sourceEntityId, targetEntityId, profileSource = 'target', { expectedRevision = null } = {}) {
     const operation = begin('merging');
     return settle(operation, async () => {
       if (!isUuid(sourceEntityId) || !isUuid(targetEntityId) || sourceEntityId === targetEntityId || !['source', 'target'].includes(profileSource)) {
@@ -1190,77 +1387,18 @@ export function createPeopleWorkspaceRuntime({
       const targetCandidate = candidates.find(person => person.entityId === targetEntityId);
       if (!sourceCandidate || !targetCandidate) throw errorWith('QQJ_PEOPLE_MERGE_TARGET_INVALID', '合并人物已不在当前聊天的可用人物中。');
       const targetDisplayName = targetCandidate.displayName || targetCandidate.entityDisplayName;
-      const result = await mutate(operation, current => {
-        const projection = identityProjection(current);
-        if (resolveIdentityEntityId(sourceEntityId, projection) !== sourceEntityId
-          || resolveIdentityEntityId(targetEntityId, projection) !== targetEntityId
-          || isIdentityDeleted(sourceEntityId, projection) || isIdentityDeleted(targetEntityId, projection)) {
-          throw errorWith('QQJ_PEOPLE_MERGE_CONFLICT', '人物归属已经变化，本次没有覆盖新结果，请重试。');
-        }
-        const chosenId = profileSource === 'source' ? sourceEntityId : targetEntityId;
-        const chosenProfile = current.profilesByEntityId[chosenId] ?? null;
-        const chosenAvatar = current.avatarsByEntityId[chosenId] ?? null;
-        const chosenSource = current.avatarSourcesByEntityId?.[chosenId] ?? null;
-        const targetProfile = current.profilesByEntityId[targetEntityId] ?? null;
-        const timestamp = nowIso(now);
-        const redirects = { ...clone(current.identityRedirectsByEntityId), [sourceEntityId]: targetEntityId };
-        const provisional = normalizeIdentityProjection({ identityRedirectsByEntityId: redirects });
-        for (const id of Object.keys(redirects)) {
-          const resolved = resolveIdentityEntityId(id, provisional);
-          if (resolved === id) delete redirects[id]; else redirects[id] = resolved;
-        }
-        const profiles = { ...clone(current.profilesByEntityId) };
-        const avatars = { ...clone(current.avatarsByEntityId) };
-        const avatarSources = { ...clone(current.avatarSourcesByEntityId ?? {}) };
-        const progress = { ...clone(current.profileMaterialProgressByEntityId ?? {}) };
-        delete profiles[sourceEntityId]; delete avatars[sourceEntityId]; delete avatarSources[sourceEntityId];
-        delete progress[sourceEntityId]; delete progress[targetEntityId];
-        if (chosenProfile) {
-          const name = targetDisplayName || chosenProfile.name;
-          const manual = new Set(chosenProfile.manualFields ?? []);
-          if (profileSource === 'source') {
-            manual.delete('name');
-            if (targetProfile?.manualFields?.includes('name')) manual.add('name');
-          }
-          profiles[targetEntityId] = { ...clone(chosenProfile), entityId: targetEntityId, name,
-            manualFields: [...manual], source: chosenProfile.source, updatedAt: timestamp };
-        } else delete profiles[targetEntityId];
-        if (chosenAvatar) avatars[targetEntityId] = chosenAvatar; else delete avatars[targetEntityId];
-        if (chosenSource) avatarSources[targetEntityId] = clone(chosenSource); else delete avatarSources[targetEntityId];
-        const selected = [...new Set(current.selectedEntityIds.map(id => resolveIdentityEntityId(id, provisional)).filter(id => id !== sourceEntityId))];
-        if ((current.selectedEntityIds.includes(sourceEntityId) || current.selectedEntityIds.includes(targetEntityId)) && !selected.includes(targetEntityId)) selected.push(targetEntityId);
-        const personOrder = [...new Set((current.personOrderEntityIds ?? []).map(id => resolveIdentityEntityId(id, provisional)).filter(id => id !== sourceEntityId))];
-        const deleted = current.deletedEntityIds.filter(id => id !== sourceEntityId && id !== targetEntityId);
-        return { ...clone(current), selectedEntityIds: selected, personOrderEntityIds: personOrder, profilesByEntityId: profiles, avatarsByEntityId: avatars, avatarSourcesByEntityId: avatarSources,
-          profileMaterialProgressByEntityId: progress,
-          identityRedirectsByEntityId: redirects, deletedEntityIds: deleted, updatedAt: timestamp };
-      });
+      const result = await mutate(operation, current => mergePeopleWorkspace(current, sourceEntityId, targetEntityId, profileSource, targetDisplayName), { expectedRevision });
       if (isCurrent(operation)) { pendingInitialProfiles.delete(sourceEntityId); pendingInitialProfiles.delete(targetEntityId); }
       if (isCurrent(operation)) lastError = null; return result.state;
     });
   }
-  async function deletePerson(entityId) {
+  async function deletePerson(entityId, { expectedRevision = null } = {}) {
     const operation = begin('deleting');
     return settle(operation, async () => {
       if (!isUuid(entityId)) throw errorWith('QQJ_PEOPLE_DELETE_INVALID', '要删除的人物标识无效。');
       const candidate = candidateProjection(operation.reachable, operation.memoryState, operation.workspace).find(person => person.entityId === entityId);
       if (!candidate) throw errorWith('QQJ_PEOPLE_DELETE_TARGET_INVALID', '这个人物已不在当前聊天的人物管理列表中。');
-      const result = await mutate(operation, current => {
-        const projection = identityProjection(current);
-        const canonical = resolveIdentityEntityId(entityId, projection);
-        if (canonical !== entityId || isIdentityDeleted(canonical, projection)) throw errorWith('QQJ_PEOPLE_DELETE_CONFLICT', '人物归属已经变化，请刷新后重试。');
-        const members = new Set(identityProjectionMembers(canonical, projection));
-        const profiles = { ...clone(current.profilesByEntityId) }, avatars = { ...clone(current.avatarsByEntityId) };
-        const avatarSources = { ...clone(current.avatarSourcesByEntityId ?? {}) };
-        const progress = { ...clone(current.profileMaterialProgressByEntityId ?? {}) };
-        for (const id of members) { delete profiles[id]; delete avatars[id]; delete avatarSources[id]; delete progress[id]; }
-        const timestamp = nowIso(now);
-        return { ...clone(current), selectedEntityIds: current.selectedEntityIds.filter(id => !members.has(resolveIdentityEntityId(id, projection))),
-          personOrderEntityIds: (current.personOrderEntityIds ?? []).filter(id => !members.has(resolveIdentityEntityId(id, projection))),
-          profilesByEntityId: profiles, avatarsByEntityId: avatars, avatarSourcesByEntityId: avatarSources,
-          profileMaterialProgressByEntityId: progress,
-          deletedEntityIds: [...new Set([...current.deletedEntityIds, canonical])], updatedAt: timestamp };
-      });
+      const result = await mutate(operation, current => deletePersonWorkspace(current, entityId), { expectedRevision });
       if (isCurrent(operation)) {
         for (const id of identityProjectionMembers(entityId, identityProjection(operation.workspace))) pendingInitialProfiles.delete(id);
         pendingInitialProfiles.delete(entityId);
@@ -1391,11 +1529,12 @@ export function createPeopleWorkspaceRuntime({
     };
   }
   function parseGenerated(result, keys, macros, { omitEmptyValues = false, trackIncomplete = false } = {}) {
-    const raw = result?.jsonData ?? result?.textData ?? result;
-    if (!raw || typeof raw !== 'object' || Array.isArray(raw) || !Array.isArray(raw.profiles)) throw errorWith('QQJ_PEOPLE_GENERATION_INVALID', '人物资料回复格式无效，可重新整理。');
+    const raw = readModelTaskPacket(result, [['profiles']]);
+    if (!Array.isArray(raw.profiles)) throw errorWith('QQJ_PEOPLE_GENERATION_INVALID', '人物资料回复格式无效，可重新整理。');
     const grouped = new Map([...keys.keys()].map(key => [key, []]));
     let unknown = 0;
-    for (const item of raw.profiles) {
+    for (const value of raw.profiles) {
+      const item = normalizeModelFields(value, [['personKey', 'person_key']]);
       const key = typeof item?.personKey === 'string' ? item.personKey.trim() : '';
       if (!keys.has(key)) { unknown += 1; continue; }
       grouped.get(key).push(item);
@@ -1632,7 +1771,7 @@ export function createPeopleWorkspaceRuntime({
     scheduleAutomaticMaintenance();
   }) : null;
   const unsubscribeFoundation = typeof foundationRuntime.subscribe === 'function' ? foundationRuntime.subscribe(() => observeStableFloors()) : null;
-  return Object.freeze({ refresh, start: () => enabled() ? refresh() : Promise.resolve(getState()), setSelectedEntityIds, setPersonOrderEntityIds, saveProfile, saveAvatar, prepareAvatarGeneration, generateAvatar, mergePeople, deletePerson, generateMissingProfiles, regenerateProfile, readArchivedProfileHistory, invalidate, abortAll: invalidate, setEnabled,
+  return Object.freeze({ refresh, start: () => enabled() ? refresh() : Promise.resolve(getState()), setSelectedEntityIds, setPersonOrderEntityIds, saveProfile, saveAvatar, prepareAvatarGeneration, generateAvatar, mergePeople, deletePerson, applyManualChanges, syncReadWorkspace, generateMissingProfiles, regenerateProfile, readArchivedProfileHistory, invalidate, abortAll: invalidate, setEnabled,
     getIdentityProjection: () => identityProjection(viewIsCurrent() ? workspace : null),
     getActivityState: () => { const phase = active?.kind ?? concurrentWrites.values().next().value?.kind ?? null; return { busy: Boolean(active || concurrentWrites.size), phase: phase === 'deleting' ? 'deletingPerson' : phase }; },
     getState, getPeopleAvatars, subscribe(listener) { if (typeof listener !== 'function') throw new TypeError('人物工作区 listener 无效'); subscribers.add(listener); return () => subscribers.delete(listener); },

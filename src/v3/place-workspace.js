@@ -1,3 +1,4 @@
+import { cnNumber } from './calendar-rules.js';
 import { stableJson } from '../memory-transfer-json.js';
 import { validateEntityRecord } from './memory-schema.js';
 import { isUuid } from '../identity.js';
@@ -203,7 +204,7 @@ export function createPlaceWorkspaceStore({ client } = {}) {
 }
 
 // The boundary records which knowledge the user edited; null belongs to the library before story floors.
-export function placeWorkspaceForPrefix(workspace, floorIds = null) {
+export function placeWorkspaceForPrefix(workspace, floorIds = null, { requireKnownFloor = false } = {}) {
   if (!workspace || !floorIds) return workspace;
   const deletionsByEntityId = Object.fromEntries(Object.entries(workspace.deletionsByEntityId ?? {})
     .filter(([, scope]) => scope.knownThroughFloorId === null || (scope.knownThroughFloorId ? floorIds.has(scope.knownThroughFloorId) : scope.coveredFloorIds.some(id => floorIds.has(id))))
@@ -218,7 +219,7 @@ export function placeWorkspaceForPrefix(workspace, floorIds = null) {
       return [id, scoped];
     })),
   };
-  return filterPlaceFoundationSources(scoped,{floorIds});
+  return filterPlaceFoundationSources(scoped,{floorIds,requireKnownFloor});
 }
 
 export function filterPlaceMemory(memory, workspace, resolve = id => id) {
@@ -244,6 +245,257 @@ export function filterPlaceMemory(memory, workspace, resolve = id => id) {
 
 export function manualPlaceFacts(workspace) {
   return Object.entries(workspace?.placesByEntityId ?? {}).filter(([id]) => !workspace?.identityRedirectsByEntityId?.[id]).map(([entityId, row]) => ({ entityId, ...row }));
+}
+
+export function projectPlaceCorrectionLinks(memories, workspace, { eligibleFloorIds, resolve = id => id, deletedIds = new Set() } = {}) {
+  const fields = [['features', 'description'], ['relations', 'relations']];
+  const rows = workspace?.placesByEntityId ?? {};
+  const relevant = new Map(fields.map(([kind, field]) => [kind, new Set(manualPlaceFacts(workspace)
+    .filter(row => own(row, field) && row.scopes?.[field] && !deletedIds.has(row.entityId)).map(row => row.entityId))]));
+  if (![...relevant.values()].some(ids => ids.size)) return new Map();
+  const beforeRows = { ...rows };
+  for (const [kind, field] of fields) for (const id of relevant.get(kind)) {
+    beforeRows[id] = { ...beforeRows[id] };
+    delete beforeRows[id][field];
+  }
+  // Remove only the manual field. Other overwrites and deleted evidence must
+  // remain invisible in both projections.
+  const before = { ...workspace, placesByEntityId: beforeRows };
+  const answer = new Map();
+  const sourceIds = item => [...new Set((item.evidenceRefs ?? item.sourceRefs ?? []).map(ref => ref.floorId)
+    .filter(id => id && (!eligibleFloorIds || eligibleFloorIds.has(id))))];
+  for (const memory of memories) {
+    const spatialFacts = Object.fromEntries(fields.map(([kind]) => [kind, (memory.spatialFacts?.[kind] ?? [])
+      .filter(item => item.kind !== 'temporary' && relevant.get(kind).has(resolve(item.placeEntityId))
+        && !(item.referencePlaceEntityIds ?? []).some(id => deletedIds.has(resolve(id))))]));
+    if (!fields.some(([kind]) => spatialFacts[kind].length)) continue;
+    const input = { floorId: memory.floorId, spatialFacts };
+    const prior = filterPlaceMemory(input, before, resolve).spatialFacts;
+    const current = filterPlaceMemory(input, workspace, resolve).spatialFacts;
+    const links = fields.flatMap(([kind, field]) => prior[kind].flatMap(item => {
+      const stillPresent = new Set(current[kind].filter(value => value.itemId === item.itemId).flatMap(sourceIds));
+      return sourceIds(item).filter(sourceFloorId => !stillPresent.has(sourceFloorId))
+        .map(sourceFloorId => ({ sourceFloorId, itemId: item.itemId, placeEntityId: resolve(item.placeEntityId), field }));
+    }));
+    if (links.length) answer.set(memory.floorMemoryId ?? memory.id, links);
+  }
+  return answer;
+}
+
+function floorTerms(text) {
+  return [...String(text ?? '').matchAll(/(?:第)?[零〇一二两三四五六七八九十百千\d]+(?:楼|层)(?![梯道板])/gu)]
+    .map(term => {
+      const number = term[0].replace(/^第/u, '').slice(0, -1);
+      return { value: (cnNumber(number) ?? number) + '层', start: term.index, end: term.index + term[0].length };
+    });
+}
+
+function occurrenceRange(text, quote, occurrence = 1) {
+  if (!quote) return null;
+  let start = -1;
+  for (let index = 0; index < occurrence; index++) {
+    start = text.indexOf(quote, start < 0 ? 0 : start + quote.length);
+    if (start < 0) return null;
+  }
+  return { start, end: start + quote.length };
+}
+
+// A qualified destination may introduce the next action. Remove the location
+// claim while leaving the action after the connector in the same source.
+function floorPhrase(text, term) {
+  const before = text.slice(0, term.start), after = text.slice(term.end);
+  const boundary = before.search(/[^，。；！？,;!?\n]*$/u);
+  const leading = before.slice(boundary);
+  const next = /^(?:之后|以后|后)/u.exec(after);
+  const arrival = /(?:(?:又|再)?(?:乘坐|搭乘|乘|坐|搭)?(?:电梯|扶梯|楼梯))?(?:来到|到达|抵达|到了|驶入|走到|走上|到)$/u.exec(leading);
+  if (next && arrival && (arrival.index === 0 || /电梯|扶梯|楼梯/u.test(arrival[0]))) {
+    return { start: boundary + arrival.index, end: term.end + next[0].length };
+  }
+  if (after.startsWith('的')) return { start: term.start, end: term.end + 1 };
+  const assertion = /(?:位于|所在楼层[为是：:]?|(?:坐落)?在|开在|到|至)$/u.exec(leading);
+  return { start: assertion ? boundary + assertion.index : term.start, end: term.end };
+}
+
+function exactFact(text, fact) {
+  const value = String(fact ?? '').trim().replace(/[。.!！?？]+$/u, '');
+  if (!value) return null;
+  const at = occurrenceRange(text, value);
+  return at && text.indexOf(value, at.end) < 0 ? at : null;
+}
+
+const precedingClause = (text, term) => text.slice(0, term.start).match(/[^，。；！？,;!?\n]*$/u)?.[0] ?? '';
+const locationSubject = (text, term) => precedingClause(text, term)
+  .replace(/(?:位于|所在楼层[为是：:]?|坐落在|开在|打开在|开到|抵达|到达|到|在|至)$/u, '').trim();
+
+function linkedFloorClaim(text, term, link) {
+  const subject = locationSubject(text, term);
+  if (subject.length < 2) return false;
+  return [link.oldText, link.reference?.quotedText].some(known => floorTerms(known).some(prior => {
+    const anchor = locationSubject(known, prior);
+    return prior.value === term.value && anchor.length >= 2
+      && (subject === anchor || anchor.startsWith(subject));
+  }));
+}
+
+function summaryRanges(text, links) {
+  const terms = floorTerms(text);
+  return links.flatMap(link => {
+    if (!link.floorValue) {
+      const exact = link.kind === 'onFloor' ? null : exactFact(text, link.oldText);
+      if (!exact) return [];
+      const after = text.slice(exact.end);
+      const tail = after.match(/^[^，。；！？,;!?\n]*[，；,;]?/u)?.[0] ?? '';
+      return [{ start: exact.start - precedingClause(text, exact).length, end: exact.end + tail.length }];
+    }
+    const withinName = term => link.namedPhrases?.some(name => text.slice(0, term.start).endsWith(name));
+    const matches = terms.filter(term => term.value === link.floorValue
+      && (withinName(term) || link.allowSummaryFloor && linkedFloorClaim(text, term, link)));
+    if (matches.length !== 1) return [];
+    const term = matches[0], after = text.slice(term.end);
+    const phrase = floorPhrase(text, term);
+    if (withinName(term)) return [{ start: term.start, end: term.end + Number(after.startsWith('的')) }];
+    if (phrase.end > term.end) return [phrase];
+    // Keep neighbouring clauses. An unresolved continuation within the same
+    // clause must not be joined to the subject of the superseded assertion.
+    const tail = after.match(/^[^，。；！？,;!?\n]*[，；,;]?/u)?.[0] ?? '';
+    return [{ start: term.start - precedingClause(text, term).length, end: term.end + tail.length }];
+  });
+}
+
+function sameNarrativeAroundFloor(before, after, previous, replacement) {
+  const oldSubject = locationSubject(before, previous), newSubject = locationSubject(after, replacement);
+  if (oldSubject && oldSubject === newSubject) return true;
+  // Preserve a genuine continuation on both sides when the edit uses a
+  // different introductory wording for the same arrival.
+  const following = (text, term) => text.slice(term.end).replace(/^(?:之后|以后|后)?[，；,;\s]*/u, '').split(/[，。；！？,;!?\n]/u)[0];
+  const oldContinuation = following(before, previous), newContinuation = following(after, replacement);
+  return oldContinuation.length >= 4 && oldContinuation === newContinuation
+    && oldSubject.length >= 2 && newSubject.endsWith(oldSubject);
+}
+
+function keptRanges(start, end, removed) {
+  const kept = [];
+  for (const range of [...removed].sort((left, right) => left.start - right.start || left.end - right.end)) {
+    if (range.end <= start) continue;
+    if (range.start >= end) break;
+    if (range.start > start) kept.push({ start, end: range.start });
+    start = Math.max(start, range.end);
+  }
+  if (start < end) kept.push({ start, end });
+  return kept;
+}
+
+function cleanedText(text) {
+  return text.replace(/^[\s，。；：、,.!?；]+|[，；：、,;]+(?=[。！？.!?]|$)/gu, '').trim();
+}
+
+export function createPlaceMaterialProjection(memories, workspace, options = {}) {
+  const byMemory = new Map(), byFloor = new Map(), invalidItemsByMemory = new Map();
+  const overwrittenFloors = new Map();
+  const linksByMemory = projectPlaceCorrectionLinks(memories, workspace, options);
+  const resolve = options.resolve ?? (id => id);
+  const add = (map, key, item) => {
+    const items = map.get(key) ?? [];
+    items.push(item);
+    map.set(key, items);
+  };
+  const oldAssertions = new Map();
+  const repeatKey = item => JSON.stringify([resolve(item.placeEntityId), (item.referencePlaceEntityIds ?? []).map(resolve),
+    item.text?.normalize('NFKC').trim().replace(/[。.!！?？]+$/u, '')]);
+  function recordLink(id, raw, item, fieldText, floorValue, allowSummaryFloor) {
+    const refs = (item.evidenceRefs ?? []).filter(ref => ref.floorId === raw.sourceFloorId);
+    for (const reference of refs.length ? refs : [null]) {
+      const namedPhrases = (options.labelsForPlace?.(raw.placeEntityId) ?? []).flatMap(label => floorTerms(label)
+        .filter(term => term.value === floorValue && term.start > 0 && reference?.quotedText?.includes(label.slice(0, term.end)))
+        .map(term => label.slice(0, term.start)));
+      const link = { ...raw, oldText: item.text, kind: item.kind, currentText: fieldText, floorValue, allowSummaryFloor, namedPhrases, reference };
+      add(byMemory, id, link);
+      if (reference?.quotedText) add(byFloor, raw.sourceFloorId, link);
+    }
+    if (floorValue) add(overwrittenFloors, raw.placeEntityId, floorValue);
+  }
+  for (const memory of memories) {
+    const id = memory.id ?? memory.floorMemoryId;
+    const relations = memory.spatialFacts?.relations ?? [];
+    const oldFloorValues = new Map(relations.filter(item => item.kind === 'onFloor').map(item => [item, floorTerms(item.text)]));
+    for (const raw of linksByMemory.get(id) ?? []) {
+      const item = (memory.spatialFacts?.[raw.field === 'description' ? 'features' : 'relations'] ?? []).find(item => item.itemId === raw.itemId);
+      if (!item) continue;
+      const fieldText = workspace?.placesByEntityId?.[raw.placeEntityId]?.[raw.field] ?? '';
+      const floorValue = oldFloorValues.get(item)?.[0]?.value;
+      if (floorValue ? floorTerms(fieldText).some(term => term.value === floorValue) : exactFact(fieldText, item.text)) continue;
+      const allowSummaryFloor = floorValue && ![...oldFloorValues].some(([other, terms]) => other !== item
+        && resolve(other.placeEntityId) !== raw.placeEntityId && terms.some(term => term.value === floorValue));
+      recordLink(id, raw, item, fieldText, floorValue, allowSummaryFloor);
+      if (floorValue && item.kind === 'onFloor') {
+        const key = repeatKey(item);
+        if (!oldAssertions.has(key)) oldAssertions.set(key, { placeEntityId: raw.placeEntityId, floorValue, currentText: fieldText });
+      }
+    }
+    if (memory.summary?.effectiveSource === 'user' && oldFloorValues.size) {
+      const newTerms = new Set(floorTerms(memory.summary.userText).map(term => term.value));
+      const oldTerms = [...oldFloorValues.values()].flat();
+      const oldPlaces = new Set([...oldFloorValues.keys()].map(item => resolve(item.placeEntityId)));
+      const before = memory.summary.aiText ?? '', after = memory.summary.userText ?? '';
+      const comparable = floorTerms(before).some(old => old.value === oldTerms[0]?.value && floorTerms(after).some(next =>
+        old.value !== next.value && sameNarrativeAroundFloor(before, after, old, next)));
+      if (oldPlaces.size === 1 && new Set(oldTerms.map(term => term.value)).size === 1 && newTerms.size === 1
+        && !newTerms.has(oldTerms[0]?.value) && comparable) {
+        invalidItemsByMemory.set(id, new Set([...oldFloorValues.keys()].map(item => item.itemId)));
+      }
+    }
+  }
+  // A later source can still record a different setting or a movement. The
+  // same proven fixed-floor assertion may not restore a superseded value.
+  if (oldAssertions.size) for (const memory of memories) {
+    const id = memory.id ?? memory.floorMemoryId;
+    for (const item of memory.spatialFacts?.relations ?? []) {
+      if (item.kind !== 'onFloor') continue;
+      const key = repeatKey(item), known = oldAssertions.get(key);
+      if (!known || byMemory.get(id)?.some(link => link.itemId === item.itemId)
+        || options.deletedIds?.has(known.placeEntityId) || (item.referencePlaceEntityIds ?? []).some(placeId => options.deletedIds?.has(resolve(placeId)))) continue;
+      const refs = (item.evidenceRefs ?? []).filter(ref => ref.quotedText && (!options.eligibleFloorIds || options.eligibleFloorIds.has(ref.floorId)));
+      if (!refs.length) continue;
+      for (const ref of refs) recordLink(id, { itemId: item.itemId, field: 'relations', sourceFloorId: ref.floorId, placeEntityId: known.placeEntityId },
+        item, known.currentText, known.floorValue, true);
+      const invalid = invalidItemsByMemory.get(id) ?? new Set();
+      invalid.add(item.itemId);
+      invalidItemsByMemory.set(id, invalid);
+    }
+  }
+  return { byMemory, byFloor, projectPlaceLabel(entityId, text, respectManualName = true) {
+    if (!text || respectManualName && Object.hasOwn(workspace?.placesByEntityId?.[entityId] ?? {}, 'name')) return text;
+    const values = overwrittenFloors.get(entityId);
+    if (!values?.length) return text;
+    const ranges = floorTerms(text).filter(term => values.includes(term.value)).map(term => floorPhrase(text, term));
+    return keptRanges(0, text.length, ranges).map(range => text.slice(range.start, range.end)).join('').trim() || '该地点';
+  }, projectRecord(memory) {
+    const invalid = invalidItemsByMemory.get(memory.id ?? memory.floorMemoryId);
+    return invalid ? { ...memory, spatialFacts: { ...memory.spatialFacts, relations: memory.spatialFacts.relations.filter(item => !invalid.has(item.itemId)) } } : memory;
+  } };
+}
+
+export function projectPlaceSummaryText(text, links) {
+  if (!text || !links?.length) return text;
+  return cleanedText(keptRanges(0, text.length, summaryRanges(text, links)).map(range => text.slice(range.start, range.end)).join(''));
+}
+
+export function projectPlaceMaterialText(linksByFloor, source, modelText, start = 0) {
+  const links = linksByFloor?.get(source.floorId) ?? [];
+  const type = source.sourceType ?? 'assistant';
+  const removed = links.flatMap(({ reference, floorValue }) => {
+    if ((reference.sourceType ?? 'assistant') !== type || (reference.sourceSnapshotIndex ?? null) !== (source.sourceSnapshotIndex ?? null)) return [];
+    const range = occurrenceRange(modelText, reference.quotedText, reference.occurrence);
+    if (!range) return [];
+    if (floorValue) {
+      const term = floorTerms(modelText.slice(range.start, range.end)).find(term => term.value === floorValue);
+      if (term) return [floorPhrase(modelText, { start: range.start + term.start, end: range.start + term.end })];
+    }
+    return [range];
+  });
+  const length = source.length ?? (modelText.length - start);
+  const ranges = keptRanges(start, start + length, removed);
+  return { text: ranges.map(range => modelText.slice(range.start, range.end)).join('…'), ranges, changed: ranges.length !== 1 || ranges[0].start !== start || ranges[0].end !== start + length };
 }
 
 export function applyPlaceSnapshot(snapshot, workspace, {floorOrder=new Map(),memories=[],resolve=id=>id}={}) {
@@ -289,7 +541,13 @@ export function applyPlaceSnapshot(snapshot, workspace, {floorOrder=new Map(),me
   }
   for(const id of cyclic)byId.get(id).parentEntityId=null;
   for (const place of places) if (place.parentEntityId) byId.get(place.parentEntityId).childEntityIds.push(place.entityId);
-  for (const place of places) { let root = place; while (root.parentEntityId) root = byId.get(root.parentEntityId); place.mapRootEntityId = root.childEntityIds.length || own(rows[root.entityId], 'parentEntityId') && rows[root.entityId].parentEntityId === null ? root.entityId : null; }
+  for (const place of places) {
+    let root = place;
+    while (root.parentEntityId) root = byId.get(root.parentEntityId);
+    const independent = ['city', 'country', 'scope'].includes(root.mapLevel);
+    const manualRoot = own(rows[root.entityId], 'parentEntityId') && rows[root.entityId].parentEntityId === null;
+    place.mapRootEntityId = root.childEntityIds.length || independent || manualRoot ? root.entityId : null;
+  }
   const user = byId.get(snapshot.userPosition?.placeEntityId);
   return Object.freeze({ ...snapshot, ...(validQianchuangMapStyle(workspace?.mapStyle)?{mapStyle:workspace.mapStyle}:{}), places, mapRootIds: places.filter(place => !place.parentEntityId && place.mapRootEntityId === place.entityId).map(place => place.entityId),
     unassignedPlaceIds: places.filter(place => !place.mapRootEntityId).map(place => place.entityId),

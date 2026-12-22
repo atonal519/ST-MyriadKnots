@@ -283,6 +283,8 @@ export function createChatMemoryManagement({
       }
     }));
     if (firstError) throw firstError;
+    try { await vectorRuntime?.invalidateLocalCache?.(identity); } catch { /* 本地派生缓存不阻断聊天清理。 */ }
+    assertCurrent();
 
     operation.phase = 'deletingBinding'; notify();
     let binding;

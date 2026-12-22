@@ -1,6 +1,7 @@
+import { timeRecallProjection } from '../src/v3/time-recall-projection.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { projectTime, projectTimeSource, storyTimeBounds, timeHoursRange, storyTimeFields, formatStoryTimeFields, effectiveTime, timeDistance, timeHours, shiftTime, validTimeProjection, prepareTimeBatch, compileTimeResponse, timeFingerprint, timeBodyReads, timeRecallProjection } from '../src/v3/time-engine.js';
+import { projectTime, projectTimeSource, storyTimeBounds, timeHoursRange, storyTimeFields, formatStoryTimeFields, effectiveTime, timeDistance, timeHours, shiftTime, validTimeProjection, prepareTimeBatch, compileTimeResponse, timeFingerprint, timeBodyReads } from '../src/v3/time-engine.js';
 import { readTimeBody, planTimeBody } from '../src/v3/time-body.js';
 import { scanAssistantCandidates, createFloorRecord } from '../src/v3/foundation-domain.js';
 

@@ -40,7 +40,12 @@ export async function buildPlugin({ outDir = 'dist', plugins = [] } = {}) {
   const directory = resolveOutputDirectory(outDir);
   const result = await build({ root: projectRoot, configFile: resolve(projectRoot, 'vite.config.js'), plugins,
     build: { outDir: directory, write: false, emptyOutDir: false } });
-  const output = (Array.isArray(result) ? result : [result]).flatMap(bundle => bundle.output);
+  const output = (Array.isArray(result) ? result : [result]).flatMap(bundle => bundle.output).map(entry => {
+    if (entry.type !== 'chunk' || !entry.isEntry || entry.fileName !== 'qqj-app.js') return entry;
+    // Rolldown 的依赖区域注释会包含工作树路径，保留稳定的包内位置。
+    const code = entry.code.replace(/^\/\/#region [^\r\n]*node_modules\/(graphology\/dist\/graphology\.mjs|graphology-utils\/is-graph\.js)$/gmu, '//#region node_modules/$1');
+    return { type: entry.type, isEntry: entry.isEntry, fileName: entry.fileName, code };
+  });
   return writeBuildOutputs(output, directory);
 }
 

@@ -1,4 +1,4 @@
-import { createQianchuangView } from './ui/qianchuang-view.js';
+import { createQianyuView } from './ui/qianyu-view.js';
 import { createPanel } from './ui/panel.js';
 import { createFab } from './ui/fab.js';
 import { installWandEntry } from './ui/wand-entry.js';
@@ -10,6 +10,25 @@ import { createStorageManagementView } from './ui/storage-management-view.js';
 import { createMemoryTransferView } from './ui/memory-transfer-view.js';
 import { createDialogManager } from './ui/dialog.js';
 
+// Map geometry and icon shapes are only needed while the 千窗 view is open.
+function createDeferredQianchuangView(options) {
+  let view=null, loading=null, target=null, epoch=0;
+  return {
+    mount(node){target=node;view?.mount(node);},
+    async activate(){
+      const current=++epoch;
+      if(!view){
+        loading??=import('./ui/qianchuang-view.js').then(module=>module.createQianchuangView(options)).catch(error=>{loading=null;throw error;});
+        const loaded=await loading;
+        if(current!==epoch||!target)return {status:'stale'};
+        if(!view){view=loaded;view.mount(target);}
+      }
+      return view.activate();
+    },
+    deactivate(){epoch++;view?.deactivate();},
+  };
+}
+
 export function bootstrap({
   settings,
   activity,
@@ -18,6 +37,8 @@ export function bootstrap({
   vectorIndex,
   pluginUpdates,
   renderUpdateMarkdown,
+  renderAssistantMarkdown,
+  sanitizeMapSvg,
   onPluginEnabledChange,
   onStoryClockChange,
   subscribeSettingsChange,
@@ -27,13 +48,13 @@ export function bootstrap({
   onCalendarChange,
   timeRuntime,
   subscribeDialogContextChange,
-  isSevenDaysAvailable,
   isSevenDaysLedgerInjectionEnabled,
   sourcePermissions,
   v3FoundationRuntime,
   v3RecallRuntime,
   peopleWorkspaceRuntime,
   qianchuangWorldInfoProvider,
+  qianyuRuntime,
   userAvatarProvider,
   chatMemoryManagement,
   storageManagement,
@@ -51,7 +72,8 @@ export function bootstrap({
   v3FoundationViewFactory = createV3FoundationView,
   peopleProfilesViewFactory = createPeopleProfilesView,
   qianshiTimelineViewFactory = createQianshiTimelineView,
-  qianchuangViewFactory = createQianchuangView,
+  qianchuangViewFactory = createDeferredQianchuangView,
+  qianyuViewFactory = createQianyuView,
   storageManagementViewFactory = createStorageManagementView,
   memoryTransferViewFactory = createMemoryTransferView,
   documentRef = globalThis.document,
@@ -73,12 +95,13 @@ export function bootstrap({
   const foundationView = v3FoundationViewFactory({ runtime: v3FoundationRuntime, recallRuntime: v3RecallRuntime, vectorRuntime: vectorIndex, onOpenVectorSettings: () => panel?.openVectorSettings?.(), peopleRuntime: peopleWorkspaceRuntime, timeRuntime, memoryManagement: chatMemoryManagement, sessionStateProvider, prepareSession, backendDiagnosticProvider, pluginDiagnosticProvider, pluginVersion, documentRef, confirmImpl: options => dialog.confirm(options), chooseImpl: options => dialog.choose?.(options) ?? null, infoImpl: options => dialog.info(options), customImpl: options => dialog.custom(options), cancelDialogImpl: () => dialog.cancelTop?.() });
   const peopleProfilesView = peopleProfilesViewFactory({ runtime: peopleWorkspaceRuntime, sessionStateProvider, prepareSession, documentRef, dialog });
   const qianshiTimelineView = qianshiTimelineViewFactory({ runtime: v3FoundationRuntime, documentRef, dialog, calendarContextProvider });
-  const qianchuangView = qianchuangViewFactory({ runtime: v3FoundationRuntime, settings, sessionStateProvider, prepareSession, dialog, moduleUrl, userAvatarProvider, documentRef });
+  const qianchuangView = qianchuangViewFactory({ runtime: v3FoundationRuntime, settings, sessionStateProvider, prepareSession, dialog, moduleUrl, userAvatarProvider, sanitizeMapSvg, documentRef });
+  const qianyuView = qianyuRuntime ? qianyuViewFactory({ runtime: qianyuRuntime, renderAssistantMarkdown, documentRef, confirmImpl: options=>dialog.confirm(options) }) : null;
   const storageManagementView = storageManagementViewFactory({ manager: storageManagement, documentRef, confirmImpl: options => dialog.confirm(options) });
   const syncAppearance = value => {
     fab?.setAppearance?.(value); inlineRenderer?.setAppearance?.(value);
     const current = settings?.get?.();
-    inlineRenderer?.setVisibility?.({ recall: current?.inlineRecallVisible, memory: current?.inlineMemoryVisible });
+    inlineRenderer?.setVisibility?.({ recall: current?.inlineRecallVisible, memory: current?.inlineMemoryVisible, echo: current?.threadEchoEnabled });
   };
   let pluginEnabled = settings?.isEnabled?.() !== false;
   const enabled = () => pluginEnabled;
@@ -105,6 +128,7 @@ export function bootstrap({
     peopleProfilesView,
     qianshiTimelineView,
     qianchuangView,
+    qianyuView,
     storageManagementView,
     memoryTransferViewFactory: memoryTransfer ? options => memoryTransferViewFactory({ ...options, runtime: memoryTransfer, documentRef, hostDownload, confirmImpl: options => dialog.confirm(options) }) : null,
     sourcePermissionView,
@@ -116,7 +140,6 @@ export function bootstrap({
     onTimeEvolutionChange,
     calendarContextProvider,
     onCalendarChange,
-    isSevenDaysAvailable,
     isSevenDaysLedgerInjectionEnabled,
     dialog,
     onFabShowChange: () => syncFabVisibility(),

@@ -3,6 +3,62 @@ import { projectPlaceParentLinks } from './place-foundation.js';
 import { identityLabelKey } from './entity-identity.js';
 const GENERIC_PLACE_ALIAS_KEYS = new Set(['房间', '卧室', '客厅', '厨房', '浴室', '卫生间', '起居室', '走廊', '宿舍', '我的房间']);
 export const isGenericPlaceAlias = label => GENERIC_PLACE_ALIAS_KEYS.has(identityLabelKey(label));
+export function resolveNamedPlaceIdentity(names, owners, bindings) {
+  const labels = new Set(names.filter(name => !isGenericPlaceAlias(name)).map(identityLabelKey).filter(Boolean));
+  const matches = new Set([...labels].flatMap(label => [...(owners.get(label) ?? [])]));
+  return { count: matches.size, binding: matches.size === 1 ? bindings.find(row => row.entityId === matches.values().next().value) : null };
+}
+// 已校验的原文引文可以独立支持稳定地点。人物位置另受人工摘要和在场修订约束。
+export function reviseMemoryPlaceEvidence(before, after, { summaryChanged, locationsChanged, participantsChanged = false,
+  resolveParticipant = id => id } = {}) {
+  if (summaryChanged || locationsChanged) {
+    if (Array.isArray(before.sourceFloorSnapshots)) {
+      after.sourceFloorSnapshots = before.sourceFloorSnapshots.map(snapshot => ({ ...snapshot, locationReference: null }));
+    } else after.sourceLocationReference = null;
+  }
+  const facts = before.spatialFacts;
+  if (!facts) return;
+  if (locationsChanged) { delete after.spatialFacts; return; }
+  if (!summaryChanged && !participantsChanged) return;
+
+  const presences = people => {
+    const values = new Map();
+    for (const person of people) {
+      const id = resolveParticipant(person.entityId);
+      const entries = values.get(id) ?? new Set();
+      entries.add(person.presence);
+      values.set(id, entries);
+    }
+    return values;
+  };
+  const prior = participantsChanged ? presences(before.participants) : new Map();
+  const current = participantsChanged ? presences(after.participants) : new Map();
+  const affected = new Set([...prior.keys(), ...current.keys()].filter(id => {
+    const left = prior.get(id), right = current.get(id);
+    return !left || !right || left.size !== right.size || [...left].some(value => !right.has(value));
+  }));
+  if (!summaryChanged && !affected.size) return;
+
+  const directlySupported = item => {
+    const refs = item.evidenceRefs ?? [];
+    const sources = item.source ? [item.source, ...(item.source.references ?? [])] : [];
+    return refs.length > 0 && refs.every(ref => ['explicit', 'witnessed'].includes(ref.evidenceMode)
+      && !affected.has(resolveParticipant(ref.sourceEntityId)))
+      && sources.every(source => source.kind === 'body' && refs.some(ref => ref.floorId === source.floorId
+        && (ref.sourceType ?? 'assistant') === (source.sourceType ?? 'assistant')
+        && (ref.sourceSnapshotIndex ?? null) === (source.sourceSnapshotIndex ?? null) && ref.quotedText === source.quote));
+  };
+  const kept = { ...facts, containments: facts.containments.filter(directlySupported),
+    positions: summaryChanged ? [] : facts.positions.filter(item => {
+      const id = resolveParticipant(item.subjectEntityId);
+      return prior.has(id) && current.has(id) && !affected.has(id) && directlySupported(item);
+    }) };
+  if (facts.features) kept.features = facts.features.filter(item => item.kind === 'stable' && directlySupported(item));
+  if (facts.relations) kept.relations = facts.relations.filter(directlySupported);
+  if (kept.containments.length || kept.positions.length || kept.features?.length || kept.relations?.length) after.spatialFacts = kept;
+  else delete after.spatialFacts;
+}
+
 // Current facilities are a projection of source-owned facts, never a second place store.
 const refsFor = item => item.evidenceRefs ?? item.sourceRefs ?? [];
 const memoryId = memory => memory.id ?? memory.floorMemoryId;

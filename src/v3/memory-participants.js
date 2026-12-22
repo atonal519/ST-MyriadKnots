@@ -6,9 +6,11 @@ export function buildMemoryParticipantDirectory({ entities = [], identityProject
     .filter(entry => ['person', 'group'].includes(entry.entityType) && entry.entity.recordStatus === 'active'));
 }
 
-export function memoryParticipantsForDisplay(state, memory, floor = null) {
+export function memoryParticipantDisplayIndex(state) {
   const entries = [...(state?.memoryEntities ?? []), ...(state?.memoryGroupEntities ?? [])];
-  const byId = new Map(entries.flatMap(entry => [entry.entityId, ...(entry.memberEntityIds ?? [])].map(id => [id, entry])));
+  return new Map(entries.flatMap(entry => [entry.entityId, ...(entry.memberEntityIds ?? [])].map(id => [id, entry])));
+}
+export function memoryParticipantsForDisplay(state, memory, floor = null, byId = memoryParticipantDisplayIndex(state)) {
   const seen = new Set();
   return (memory?.participants ?? []).flatMap(item => {
     const entry = byId.get(item.entityId) ?? (floor?.frozen && floor.memoryEntityNames?.[item.entityId]

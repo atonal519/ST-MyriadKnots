@@ -1,5 +1,5 @@
 import { capturePrecedingUserInputFromSnapshot, memoriesBySourceFloor, storedSourceUserInput } from './user-input-source.js';
-import { scanAssistantCandidates, selectAssistantMessage } from './foundation-domain.js';
+import { isConfirmedGenerationPlaceholder, scanAssistantCandidates, selectAssistantMessage } from './foundation-domain.js';
 import { matchFloorCandidates } from './floor-binding.js';
 import { floorProvenanceForReachable, migrationPartition, partitionScannedCandidates } from './migration-prefix.js';
 import { resolveStoryClock } from '../story-clock.js';
@@ -9,7 +9,7 @@ import { normalizeStoryClockReferenceTags } from '../story-clock.js';
 import { stripMemoryTagBlocks } from '../memory-content-sanitizer.js';
 import { isMemoryExcludedMessage } from './memory-exclusion.js';
 
-export async function clockContentFingerprint(rawContent, referenceTags = '') {
+export function clockContentWitness(rawContent, referenceTags = '') {
   const raw = String(rawContent ?? '');
   const clocks = [...raw.matchAll(/<!--\s*(?:QQJ|SDC|myknots)-(?:start|end)\b[\s\S]*?-->/giu)].map(match => match[0]);
   const configured = new Set([...normalizeStoryClockReferenceTags(referenceTags), 'bbs_start', 'bbs_end'].map(name => name.toLocaleLowerCase('en-US')));
@@ -27,10 +27,14 @@ export async function clockContentFingerprint(rawContent, referenceTags = '') {
       if (start !== undefined) references.push([key, raw.slice(start, token.index).replace(/<!--[\s\S]*?-->/gu, '').replace(/<\s*br\s*\/?>/giu, '\n').replace(/<[^>]*>/gu, '').trim()]);
     }
   }
-  return timeFingerprint([clocks, references]);
+  return [clocks, references];
 }
 
-function currentBodyClock(rawContent, canonicalContent, referenceTags, calendar = null) {
+export function clockContentFingerprint(rawContent, referenceTags = '') {
+  return timeFingerprint(clockContentWitness(rawContent, referenceTags));
+}
+
+export function currentBodyClock(rawContent, canonicalContent, referenceTags, calendar = null) {
   const timestamp = resolveStoryClock(rawContent, referenceTags, calendar);
   if (timestamp && (timestamp.text || timestamp.status !== 'incomplete')) return timestamp;
   const statusSource = stripMemoryTagBlocks(rawContent, 'content');
@@ -51,7 +55,7 @@ export async function readRecentBodyStoryTimes(host, { reachable = null, sanitiz
   for (let index = chat.length - 1; index >= 0 && visibleCount < limit; index -= 1) {
     const message = chat[index];
     if (message?.is_system === true || message?.is_hidden === true || message?.hidden === true) continue;
-    if (selectAssistantMessage(message)?.rawContent) { startIndex = index; visibleCount += 1; }
+    if (selectAssistantMessage(message)?.rawContent && !isConfirmedGenerationPlaceholder(chat, index)) { startIndex = index; visibleCount += 1; }
   }
   const candidates = (await scanAssistantCandidates(chat.slice(startIndex), { sanitizerOptions, chatId: reachable?.root?.chatId ?? '', captureRawContent: true }))
     .map(candidate => ({ ...candidate, hostLocator: { ...candidate.hostLocator, messageIndex: candidate.hostLocator.messageIndex + startIndex } }));
@@ -79,7 +83,7 @@ export async function readRecentBodyStoryTimes(host, { reachable = null, sanitiz
     }
     const clock = currentBodyClock(candidate.rawContent, candidate.canonicalContent, storyClockReferenceTags, calendar);
     const summaryTime = !clock && floorId ? mainlineTimeText(memoryByFloor.get(floorId)) : '';
-    if (!clock && !summaryTime) continue;
+    if (!clock && !summaryTime) { previous = null; continue; }
     if (clock?.status === 'ambiguous' && !clock.text) {
       previous = null;
       reliable.push({ messageIndex, floorId: floorId ?? null, observationTime: projectTime(''), ambiguous: true });
@@ -90,6 +94,9 @@ export async function readRecentBodyStoryTimes(host, { reachable = null, sanitiz
     previous = observationTime;
     reliable.push({ messageIndex, floorId: floorId ?? null, observationTime });
   }
+  if (reliable.length && reliable.at(-1).messageIndex !== selected.at(-1).candidate.hostLocator.messageIndex) {
+    reliable.push({ messageIndex: selected.at(-1).candidate.hostLocator.messageIndex, observationTime: projectTime(''), timeSourceKind: 'unknown' });
+  }
   return reliable;
 }
 
@@ -98,12 +105,16 @@ export async function readTimeBody(reachable, host, { sanitizerOptions = {}, sto
   host = { ...host, chat: (host.chat ?? []).map(message => {
     if (!message || typeof message !== 'object') return message;
     const selectedIndex = Number.isSafeInteger(message.swipe_id) ? message.swipe_id : 0;
-    const swipes = Array.isArray(message.swipes) ? [] : null;
+    const swipes = Array.isArray(message.swipes) ? new Array(message.swipes.length) : null;
     if (swipes) swipes[selectedIndex] = message.swipes[selectedIndex];
-    const extra = Object.fromEntries(['type', 'qianqianjie_floor', 'qianqianjie_memory_excluded', 'qianqianjieAutoHide', 'qianqianjie_migration_alias']
+    const extra = Object.fromEntries(['type', 'qianqianjie_floor', 'qianqianjie_memory_excluded', 'qianqianjieAutoHide', 'qianqianjie_migration_alias', 'model', 'api', 'token_count', 'finish_reason']
       .filter(key => Object.hasOwn(message.extra ?? {}, key)).map(key => [key, structuredClone(message.extra[key])]));
+    const swipeInfo = message.mes === '...' && Array.isArray(message.swipe_info) ? message.swipe_info.map(swipe => ({
+      extra: { qianqianjie_floor: structuredClone(swipe?.extra?.qianqianjie_floor) },
+    })) : null;
     return { is_user: message.is_user, is_system: message.is_system, is_hidden: message.is_hidden, hidden: message.hidden,
-      mes: message.mes, swipe_id: message.swipe_id, send_date: message.send_date, name: message.name, ...(swipes ? { swipes } : {}), extra };
+      mes: message.mes, swipe_id: message.swipe_id, send_date: message.send_date, name: message.name,
+      gen_started: message.gen_started, gen_finished: message.gen_finished, ...(swipes ? { swipes } : {}), ...(swipeInfo ? { swipe_info: swipeInfo } : {}), extra };
   }), context: { chatMetadata: { qianqianjie: { chatId: host.context?.chatMetadata?.qianqianjie?.chatId } } } };
   const partition = migrationPartition(reachable);
   const frozenFloors = partition.frozenFloors;
@@ -164,9 +175,11 @@ export async function readTimeBody(reachable, host, { sanitizerOptions = {}, sto
         { sourceType: 'precedingUserInput', sourceSnapshotIndex, messageIndex: message.messageIndex }));
       append(candidate.canonicalContent, { sourceType: 'canonicalContent' });
     }
-    const clockFingerprint = await clockContentFingerprint(candidate.rawContent, storyClockReferenceTags);
+    const clockWitness = clockContentWitness(candidate.rawContent, storyClockReferenceTags);
+    const clockFingerprint = await timeFingerprint(clockWitness);
     const body = { stable: Boolean(candidate.stabilityProof), timeSourceKind: manual ? 'manual' : summaryRaw ? 'summary' : raw || ambiguous ? 'body' : 'unknown', timeSourceFingerprint, floorId: match?.floor.id ?? null, assistantSeq: candidate.assistantSeq, canonicalFingerprint: candidate.canonicalFingerprint,
-      rawFingerprint: candidate.rawFingerprint, clockContentFingerprint: clockFingerprint, rawContent: candidate.rawContent, hostLocator: candidate.hostLocator, content, observationTime: time, ...(userInputFingerprint ? { userInputFingerprint, sourceParts } : {}) };
+      rawFingerprint: candidate.rawFingerprint, clockContentFingerprint: clockFingerprint, rawContent: candidate.rawContent, canonicalContent: candidate.canonicalContent, clockWitness, clockSignature: clock?.signature ?? null, hostLocator: candidate.hostLocator, content, observationTime: time,
+      ...(!memory ? { livePrecedingUserInput: precedingUserInput } : {}), ...(userInputFingerprint ? { userInputFingerprint, sourceParts } : {}) };
     bodies.push(body);
     if (match) floors.push({ ...match.floor, assistantSeq: candidate.assistantSeq, canonicalFingerprint: candidate.canonicalFingerprint, timeSourceFingerprint, content: candidate.canonicalContent });
   }

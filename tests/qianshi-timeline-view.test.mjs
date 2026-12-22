@@ -5,6 +5,32 @@ import { createQianshiTimelineView } from '../src/ui/qianshi-timeline-view.js';
 import { createQianshiSnapshotMemo, createQianshiEventLookup } from '../src/v3/memory-runtime.js';
 import { compileQianshiDelta, projectQianshiGraph, projectQianshiTimeline, publicQianshiSnapshot } from '../src/v3/qianshi-domain.js';
 
+test('千事全部替换跟随搜索重绘保留输入，只修改千事，重复点击只提交一次', async () => {
+  const h = harness({ confirm: true, rejudgeChoices: [null] });
+  const calls = [], commits = [];
+  h.runtime.previewTextReplacement = async options => { calls.push(options); return { status: 'ready', events: 9, occurrences: 17, skippedBoundNames: 2 }; };
+  h.runtime.applyTextReplacement = async plan => { commits.push(plan); return { status: 'saved' }; };
+  h.view.mount(h.container);
+  const get = selector => h.container.querySelector(selector);
+  assert.ok(get('.qqj-replace-row').hidden);
+  get('.qqj-replace-toggle').fire('click');
+  const input = get('.qqj-replace-input');
+  input.value = '九月月考'; input.fire('input');
+  const search = get('.qqj-history-search-input'); search.value = '十月月考'; search.fire('input', { target: search });
+  assert.equal(get('.qqj-history-search-input'), search);
+  assert.equal(get('.qqj-replace-input').value, '九月月考');
+  byText(h.container, '整理').fire('click'); await tick();
+  assert.equal(h.rejudgeCalls().prepareCalls, 0);
+  const apply = get('.qqj-replace-apply');
+  await Promise.all([apply.fire('click'), apply.fire('click')]);
+  assert.deepEqual(calls, [{ scope: 'qianshi', find: '十月月考', replace: '九月月考' }]);
+  assert.match(h.confirms.at(-1).body, /9 条事件，共 17 处/);
+  assert.match(h.confirms.at(-1).note, /已保留 2 处人物称呼/);
+  assert.equal(commits.length, 1);
+  assert.equal(get('.qqj-history-search-input').value, '九月月考');
+  assert.match(get('.qqj-replace-note').textContent, /已替换.*已保留 2 处人物称呼/);
+});
+
 let activeCustomDialog = null;
 class Node {
   constructor(tag = 'div') { this.tag = tag; this.children = []; this.listeners = {}; this.attributes = {}; this.dataset = {}; this.className = ''; this.textContent = ''; this.hidden = false; this.open = false; this.disabled = false; this.value = ''; this.scrollTop = 0; this.style = {}; }
@@ -67,8 +93,8 @@ function fixture() {
     history: { status: 'idle', processedFloors: 0, totalFloors: 0, calls: 0, message: '' } };
 }
 
-function harness({ confirm = false, choose = null, custom = null, initialSnapshot = fixture(), calendarContextProvider, cloneSnapshots = true, plan = null, startResult = { status: 'completed', message: '' }, rejudgeStartResult = { status: 'running' }, canEdit = true, editText = null, editPeople = [], manualActions = false, promptValues = ['12~18'], nodeFactory = tag => new Node(tag) } = {}) {
-  let snapshot = cloneSnapshots ? structuredClone(initialSnapshot) : initialSnapshot, state = { status: 'ready', memoryWorkBusy: false, qianshiHistoryActive: false }, prepareCalls = 0, prepareOptions = null, startCalls = 0, rejudgePrepareCalls = 0, rejudgeStartCalls = 0, rejudgeRange = null, promptIndex = 0;
+function harness({ confirm = false, choose = null, custom = null, initialSnapshot = fixture(), calendarContextProvider, cloneSnapshots = true, plan = null, startResult = { status: 'completed', message: '' }, rejudgeStartResult = { status: 'running' }, canEdit = true, editText = null, editPeople = [], manualActions = false, rejudgeChoices = [{ scope: 'range', input: '12~18' }], nodeFactory = tag => new Node(tag) } = {}) {
+  let snapshot = cloneSnapshots ? structuredClone(initialSnapshot) : initialSnapshot, state = { status: 'ready', memoryWorkBusy: false, qianshiHistoryActive: false }, prepareCalls = 0, prepareOptions = null, startCalls = 0, rejudgePrepareCalls = 0, rejudgeStartCalls = 0, rejudgeRange = null, rejudgeIndex = 0;
   let snapshotReads = 0, editPeopleReads = 0;
   const listeners = new Set(), confirms = [];
   const runtime = { getState: () => state, getQianshiSnapshot: () => { snapshotReads += 1; return cloneSnapshots ? structuredClone(snapshot) : snapshot; },
@@ -99,12 +125,20 @@ function harness({ confirm = false, choose = null, custom = null, initialSnapsho
     let done = false;
     const finish = value => { if (done) return; done = true; if (activeCustomDialog?.options === options) activeCustomDialog = null; options.onClose?.(); resolve(value); };
     activeCustomDialog = { options, cancel: () => finish(null), submit: async () => { try { const result = await options.submit(); finish(result); return result; } catch { return false; } } };
+    if (options.title === '重新整理已存千事' && rejudgeChoices) {
+      const choice = rejudgeChoices[rejudgeIndex++];
+      if (!choice) activeCustomDialog.cancel();
+      else {
+        if (choice.scope) flatten(options.content).find(node => node.type === 'radio' && node.value === choice.scope).fire('change');
+        if (choice.input !== undefined) options.content.querySelector('.qqj-qianshi-rejudge-range').value = choice.input;
+        void activeCustomDialog.submit();
+      }
+    }
     return promise;
   };
   const view = createQianshiTimelineView({ runtime, documentRef, calendarContextProvider, dialog: { cancelTop() { return activeCustomDialog?.cancel() ?? false; }, async confirm(options) { confirms.push(options); return typeof confirm === 'function' ? confirm(options) : confirm; },
     async choose(options) { confirms.push(options); return typeof choose === 'function' ? choose(options) : choose; },
-    async custom(options) { confirms.push(options); return dialogCustom(options); },
-    async prompt(options) { confirms.push(options); return promptValues[promptIndex++] ?? null; } } });
+    async custom(options) { confirms.push(options); return dialogCustom(options); } } });
   const container = new Node('main'); let pageReplacements = 0;
   const replacePage = container.replaceChildren.bind(container);
   container.replaceChildren = (...nodes) => { pageReplacements += 1; return replacePage(...nodes); };
@@ -247,7 +281,7 @@ test('事件菜单仅有编辑、删除和状态入口，插件弹窗四种状�
     assert.equal(options.title, '修改状态');
     assert.deepEqual(flatten(options.content).filter(node => node.tag === 'input').map(node => node.value),
       ['planned', 'inProgress', 'completed', 'occurred', 'automatic']);
-    assert.match(copy(options.content), /已经安排，尚未开始.*已经开始，后面还有进展.*一次性的事情已经发生/u);
+    assert.match(copy(options.content), /已经安排，尚未开始.*已经开始，后面还有进展.*整件事结束，停止跟进和关联期限提醒/u);
     assert.equal(flatten(options.content).some(node => node.tag === 'select'), false);
     const radio = flatten(options.content).find(node => node.tag === 'input' && node.value === next);
     radio.checked = true; radio.fire('change');
@@ -696,6 +730,32 @@ test('旧日期超出现行月长时，只改钟点保留发生与约定日期�
   }
 });
 
+test('只改发生和约定钟点保留原日期形式、纪年、时段外的括注与星期', async t => {
+  for (const [storyTime, scheduledTime, clock, expectedStory, expectedScheduled, calendar] of [
+    ['2025年5月第二个星期三 08:00', '开元5年2月18日 10:00（出发前 09:00）', '11:31',
+      '2025年5月第二个星期三 11:31', '开元5年2月18日 11:31（出发前 09:00）', null],
+    ['启航5年夏月30日 10:00', '2026.03.05 08:30', '11:00',
+      '启航5年夏月30日 11:00', '2026.03.05 11:00', { months: 4, prefix: '启航' }],
+    ['2026年5月13日 08:00至09:00（旧约定 10:00）', '2026年5月13日 星期三（参考 08:30）', '11:10-11:30',
+      '2026年5月13日 11:10~11:30（旧约定 10:00）', '2026年5月13日 星期三 11:10~11:30（参考 08:30）', null],
+  ]) await t.test(storyTime, async () => {
+    const initialSnapshot = fixture(), submitted = [];
+    Object.assign(initialSnapshot.events[0], { storyTime, scheduledTime });
+    const h = harness({ initialSnapshot, calendarContextProvider: () => ({ chatId: 'chat-a', calendar }),
+      editText: async input => { submitted.push(input); return { status: 'saved' }; } });
+    byText(h.eventMenu('event-1'), '编辑详情').fire('click');
+    for (const label of ['发生时间时间', '约定 / 预计时间时间']) {
+      const field = flatten(h.editor()).find(node => node.attributes['aria-label'] === label);
+      field.value = clock; field.fire('input');
+    }
+    assert.ok(copy(h.editor()).includes(`保存后：${expectedStory}`));
+    assert.ok(copy(h.editor()).includes(`保存后：${expectedScheduled}`));
+    await h.saveEditor();
+    assert.equal(submitted[0].storyTime, expectedStory);
+    assert.equal(submitted[0].scheduledTime, expectedScheduled);
+  });
+});
+
 test('时间五格草稿保留，取消零写，保存带时间及原值校验', async () => {
   const submitted = [];
   const h = harness({ editText: async input => { submitted.push(input); return { status: 'saved' }; } });
@@ -1082,11 +1142,11 @@ test('每日期仅有一个轴点；独立事件卡按需构建，搜索只显�
   assert.equal(day('earliest').className.includes('qqj-qianshi-day-has-card-axis'), false, '过滤后的单卡不延长线');
 });
 
-test('千事页以健康条和共享搜索开头，说明与事项全链按需展开且不虚构地点', () => {
+test('千事就绪时优先显示共享搜索，说明与事项全链按需展开且不虚构地点', () => {
   const h = harness();
   const page = h.container.children[0];
   assert.equal(page.children[0].tag, 'p');
-  assert.match(page.children[0].className, /^qqj-page-health checking$/u);
+  assert.equal(page.children[0].hidden, true);
   assert.equal(page.children[1].className, 'qqj-history-search');
   assert.deepEqual(page.children[1].children[0].className.split(/\s+/u), ['settings-input', 'qqj-history-search-input']);
   assert.equal(page.children[1].children[0].placeholder, '搜索事件、说明、人物、涉及物品或时间');
@@ -1106,46 +1166,31 @@ test('千事页以健康条和共享搜索开头，说明与事项全链按需�
   assert.equal(flatten(first).filter(node => node.className.includes('qqj-qianshi-matter-event')).length, 7, '事项超过5节点仍完整可查，含背景节点');
 });
 
-test('覆盖状态复用共享健康条，只显示短状态且不在千事页展开诊断', () => {
+test('已就绪的千事页隐藏覆盖状态并不生成历史诊断列表', () => {
   const snapshot = fixture();
   snapshot.coverage = { eligibleFloors: 8, completeFloors: 3, pendingFloors: 1, partialFloors: 2, degradedFloors: 2, unavailableFloors: 1 };
   const h = harness({ initialSnapshot: snapshot });
   const status = flatten(h.container).find(node => node.className.startsWith('qqj-page-health'));
   assert.equal(status.tag, 'p');
-  assert.equal(status.className, 'qqj-page-health checking');
-  assert.equal(status.textContent, '有 6 楼未确认完成');
+  assert.ok(status.hidden);
+  assert.equal(status.textContent, '');
   assert.equal(flatten(h.container).some(node => node.tag === 'details' && node.className.includes('diagnostic')), false);
   assert.doesNotMatch(copy(h.container), /已完成 3 楼；待补|分母是|楼的既有事件和摘要/u);
 });
-test('全局覆盖说明区分已结案楼和仍待补楼，complete 加 pending 不再称部分整理', () => {
-  const mixedPartial = fixture();
-  mixedPartial.coverage = { eligibleFloors: 9, completeFloors: 5, pendingFloors: 1, partialFloors: 2, degradedFloors: 0, unavailableFloors: 0 };
-  const mixed = harness({ initialSnapshot: mixedPartial });
-  const mixedNodes = flatten(mixed.container);
-  assert.equal(mixedNodes.find(node => node.className.startsWith('qqj-page-health'))?.textContent, '有 4 楼未确认完成');
-  assert.equal(flatten(mixed.container).some(node => node.tag === 'details' && node.className.includes('diagnostic')), false);
-
-  const pending = fixture();
-  pending.coverage = { eligibleFloors: 9, completeFloors: 7, pendingFloors: 2, partialFloors: 0, degradedFloors: 0, unavailableFloors: 0 };
-  const withPending = harness({ initialSnapshot: pending });
-  const pendingNodes = flatten(withPending.container);
-  assert.equal(pendingNodes.find(node => node.className.startsWith('qqj-page-health'))?.textContent, '待覆盖 2 楼');
-  assert.equal(flatten(withPending.container).find(node => node.className.startsWith('qqj-page-health')).textContent, '待覆盖 2 楼');
-
-  const unconfirmed = fixture();
-  unconfirmed.coverage = { eligibleFloors: 9, completeFloors: 5, pendingFloors: 0, partialFloors: 0, degradedFloors: 0, unavailableFloors: 0 };
-  const withUnconfirmed = harness({ initialSnapshot: unconfirmed });
-  assert.equal(flatten(withUnconfirmed.container).find(node => node.className.startsWith('qqj-page-health'))?.textContent, '有 4 楼未确认完成', '计数不依赖其他旗标必须非零');
-
-  const unavailable = fixture();
-  unavailable.coverage = { eligibleFloors: 9, completeFloors: 7, pendingFloors: 2, partialFloors: 0, degradedFloors: 0, unavailableFloors: 2 };
-  const withUnavailable = harness({ initialSnapshot: unavailable });
-  assert.equal(flatten(withUnavailable.container).find(node => node.className.startsWith('qqj-page-health'))?.textContent, '有 4 楼未确认完成', '唯一计数包含未能形成有效摘要的楼');
-
-  const degraded = fixture();
-  degraded.coverage = { eligibleFloors: 9, completeFloors: 9, pendingFloors: 0, partialFloors: 0, degradedFloors: 2, unavailableFloors: 0 };
-  const withDegraded = harness({ initialSnapshot: degraded });
-  assert.equal(flatten(withDegraded.container).find(node => node.className.startsWith('qqj-page-health'))?.textContent, '覆盖完整', '已有可用结果的质量诊断保留在详细诊断中');
+test('未确认、待补、不可用和可用保旧的覆盖统计不主导千事首页', () => {
+  const snapshot = fixture();
+  const h = harness({ initialSnapshot: snapshot });
+  for (const coverage of [
+    { eligibleFloors: 9, completeFloors: 5, pendingFloors: 1, partialFloors: 2 },
+    { eligibleFloors: 9, completeFloors: 7, pendingFloors: 2 },
+    { eligibleFloors: 9, completeFloors: 5 },
+    { eligibleFloors: 9, completeFloors: 7, pendingFloors: 2, unavailableFloors: 2 },
+    { eligibleFloors: 9, completeFloors: 9, degradedFloors: 2 },
+  ]) {
+    h.emit({ ...snapshot, coverage });
+    assert.ok(flatten(h.container).find(node => node.className.startsWith('qqj-page-health')).hidden);
+    assert.equal(Boolean(byText(h.container, '补齐旧楼')), Boolean(coverage.pendingFloors || coverage.partialFloors));
+  }
 });
 
 test('只读导入历史不显示为当前待补或已检查为空，既存事件仍可查看', () => {
@@ -1155,8 +1200,7 @@ test('只读导入历史不显示为当前待补或已检查为空，既存事�
       emptyFloors: 0, pendingFloors: 0, partialFloors: 0, degradedFloors: 0, unavailableFloors: 0, frozenFloors: 3602 } };
   snapshot.events = []; snapshot.matters = []; snapshot.timeline = { segments: [], undatedEventIds: [] };
   const h = harness({ initialSnapshot: snapshot, canEdit: false });
-  assert.match(copy(h.container), /当前没有可处理楼/u);
-  assert.equal(flatten(h.container).find(node => node.className.startsWith('qqj-page-health')).textContent, '当前没有可处理楼');
+  assert.ok(flatten(h.container).find(node => node.className.startsWith('qqj-page-health')).hidden);
   assert.doesNotMatch(copy(h.container), /待补 3602 楼|已检查为空/u);
   assert.equal(byText(h.container, '补齐旧楼'), undefined, '冻结历史不会显示补齐入口');
 
@@ -1513,7 +1557,7 @@ test('异常楼与异常楼内事件都按来源新旧倒序查看', async () =>
     { floorId: 'floor-new', assistantSeq: 9, messageIndex: 18, eventIds: ['older-sibling', 'new-event'], reasons: ['新关联缺失'] },
   ] };
   const h = harness({ initialSnapshot: snapshot });
-  byText(h.container, '处理异常').fire('click'); await tick();
+  byText(h.container, '关联诊断').fire('click'); await tick();
   const sections = flatten(h.dialogContent()).filter(node => node.className === 'qqj-qianshi-anomaly-floor');
   assert.deepEqual(sections.map(section => section.dataset.floorId), ['floor-new', 'floor-old'], '异常楼使用 assistantSeq 倒序，不以聊天楼号冒充剧情时间');
   for (const section of sections) { section.open = true; section.fire('toggle'); }
@@ -1607,7 +1651,7 @@ test('搜索临时展开命中旧日，异步 toggle 不污染手动状态，清
   assert.equal(disclosure(day('day-1')).open, true, '搜索命中的旧日期临时展开');
   await new Promise(resolve => setImmediate(() => { disclosure(day('day-1')).fire('toggle'); resolve(); }));
   assert.equal(day('day-7'), undefined, '无命中的日期从当前搜索结果中隐藏');
-  assert.match(copy(h.container), /待覆盖 2 楼/u, '顶部待补状态不受折叠影响');
+  assert.ok(byText(h.container, '补齐旧楼'), '搜索不影响主动补齐入口');
   input.value = ''; input.fire('input', { target: input });
   assert.equal(disclosure(day('day-1')).open, false, '清空搜索恢复用户原先的收起状态');
   assert.equal(disclosure(day('day-7')).open, true, '默认展开状态仍在');
@@ -1871,7 +1915,8 @@ test('短日主标签适配窄日期栏，完整日期仍作为详情提示', ()
 
 test('搜索与后台通知保留展开状态，打开和浏览不会规划或启动历史模型任务', () => {
   const h = harness();
-  const input = flatten(h.container).find(node => node.tag === 'input'); input.value = '沈棠'; input.fire('input', { target: { value: '沈棠', selectionStart: 2 } });
+  const input = flatten(h.container).find(node => node.tag === 'input'); input.focus(); input.value = '沈棠'; input.fire('input', { target: input, isComposing: true });
+  assert.equal(flatten(h.container).find(node => node.tag === 'input'), input);
   assert.equal(flatten(h.container).find(node => node.tag === 'input').focused, true, '搜索重绘结果后保持输入焦点');
   assert.match(copy(h.container), /匹配 1 条事件.*取得旧信/u);
   assert.equal(flatten(h.container).filter(node => node.dataset.eventId).length, 1, '搜索只保留命中的顶层事件，事项经过仍可完整查看');
@@ -1901,23 +1946,23 @@ test('历史补齐先展示真实计划，取消零调用模型，确认后才�
 });
 
 test('已存千事有独立重判入口，按用户楼号预览，取消不启动请求', async () => {
-  const cancelled = harness({ confirm: false, promptValues: ['12~18'] });
+  const cancelled = harness({ confirm: false, rejudgeChoices: [{ scope: 'range', input: '12~18' }] });
   byText(cancelled.container, '整理').fire('click');
   await tick(); await tick(); await tick(); await tick();
-  assert.deepEqual(cancelled.rejudgeCalls(), { prepareCalls: 1, startCalls: 0, range: { fromMessageIndex: 12, toMessageIndex: 18 } });
+  assert.deepEqual(cancelled.rejudgeCalls(), { prepareCalls: 1, startCalls: 0, range: { fromMessageIndex: 12, toMessageIndex: 18, includeFollowup: false } });
   const preview = cancelled.confirms.find(value => value.title === '确认整理千事');
   assert.match(preview.body, /第 12–18 楼/u);
   assert.match(preview.body, /2 个 AI 楼、3 条旧记录/u);
-  assert.match(preview.note, /全部历史楼完成后才做末尾复核.*无旧记录的楼用“补齐旧楼”.*已有记录的楼在“整理”中留空继续/u);
+  assert.match(preview.note, /只整理所选楼.*保留原事实和人工修订/u);
   assert.match(copy(cancelled.container), /已取消；没有调用模型或写入/u);
   assert.equal(cancelled.confirms.filter(value => value.title === '重新整理已存千事').length, 1, '只询问一次范围');
   assert.equal(cancelled.confirms.length, 2, '一次输入直接进入预览确认');
 
-  const confirmed = harness({ confirm: true, promptValues: [' 12 ～ 18 '] });
+  const confirmed = harness({ confirm: true, rejudgeChoices: [{ scope: 'range', input: ' 12 ～ 18 ' }] });
   byText(confirmed.container, '整理').fire('click');
   await tick(); await tick(); await tick(); await tick();
   assert.equal(confirmed.rejudgeCalls().startCalls, 1, '仅确认后启动重判请求');
-  assert.deepEqual(confirmed.rejudgeCalls().range, { fromMessageIndex: 12, toMessageIndex: 18 });
+  assert.deepEqual(confirmed.rejudgeCalls().range, { fromMessageIndex: 12, toMessageIndex: 18, includeFollowup: false });
   assert.equal(confirmed.calls().startCalls, 0, '新入口不调用旧补齐计划');
 });
 
@@ -1933,7 +1978,7 @@ test('重判进度和保存结果接管启动提示，不同时显示未来暂�
   assert.doesNotMatch(copy(h.container), /正在启动|结果将先暂存/u);
   snapshot.history = { ...snapshot.history, status: 'partial', committing: false, message: '千事重判完成；整组已一次提交。', commitStatus: 'saved', savedFloors: 1, savedCompleteFloors: 0, savedPartialFloors: 1, totalFloors: 1, processedFloors: 1, outcomes: [{ status: 'saved-partial', reasonCode: 'QIANSHI_REJUDGE_PARTIAL', messageIndex: 0, assistantSeq: 9, message: '本楼部分记录已保存。' }] };
   h.emit(snapshot);
-  assert.match(flatten(h.container).find(node => node.className.startsWith('qqj-page-health')).textContent, /已保存 1 楼。点“整理”留空继续历史缺口。/u);
+  assert.equal(flatten(h.container).find(node => node.className.startsWith('qqj-page-health')).textContent, '已保存 1 楼。');
   assert.doesNotMatch(copy(h.container), /整组正在提交|正在启动|结果将先暂存|第 0 楼/u);
 });
 
@@ -1955,35 +2000,43 @@ test('数百楼重判预览只显示首尾和计数，提示长度不随楼数�
   const preview = h.confirms.find(value => value.title === '确认整理千事');
   assert.match(preview.body, /第 0–598 楼.*300 个 AI 楼、600 条旧记录.*分 12 批.*API 12 次.*输入约 500000 token/u);
   assert.ok(preview.body.length < 120, '范围再长也不逐楼列举');
-  assert.match(preview.note, /人工修订.*末尾失败仍保存有效历史.*取消时本轮不提交.*个别楼原档变化.*其他有效结果仍可保存/u);
+  assert.match(preview.note, /人工修订.*取消时本轮不提交.*个别楼原档变化.*其他有效结果仍可保存/u);
   assert.equal(h.rejudgeCalls().startCalls, 0);
 });
 
-test('千事重判单次输入支持继续、全部、范围和取消，错误格式不启动', async () => {
-  for (const input of ['0', '  ', '0~']) {
-    const h = harness({ promptValues: [input] });
-    byText(h.container, '整理').fire('click');
-    await tick(); await tick(); await tick(); await tick();
-    assert.deepEqual(h.rejudgeCalls(), { prepareCalls: 1, startCalls: 0, range: input.trim() ? { fromMessageIndex: 0, toMessageIndex: null } : { onlyIncomplete: true } });
-    assert.match(h.confirms.find(value => value.title === '重新整理已存千事').body, /已收录千事的最新来源为第 30 楼/u);
+test('整理默认仅复核，0 和单一楼号是闭合范围，全档须主动选择', async () => {
+  for (const [choice, expected] of [[{}, { onlyIncomplete: true }],
+    [{ scope: 'all' }, { fromMessageIndex: 0, toMessageIndex: null }],
+    [{ scope: 'range', input: '0' }, { fromMessageIndex: 0, toMessageIndex: 0, includeFollowup: false }],
+    [{ scope: 'range', input: '74' }, { fromMessageIndex: 74, toMessageIndex: 74, includeFollowup: false }],
+    [{ scope: 'range', input: '74~81' }, { fromMessageIndex: 74, toMessageIndex: 81, includeFollowup: false }]]) {
+    const h = harness({ rejudgeChoices: [choice] });
+    byText(h.container, '整理').fire('click'); await tick();
+    assert.deepEqual(h.rejudgeCalls(), { prepareCalls: 1, startCalls: 0, range: expected });
+    assert.match(copy(h.confirms[0].content), /最新来源为第 30 楼.*仅复核跟进.*指定楼号.*整理全部已存千事/u);
   }
-  const zero = harness({ promptValues: ['0~0'] });
-  byText(zero.container, '整理').fire('click');
-  await tick(); await tick(); await tick(); await tick();
-  assert.deepEqual(zero.rejudgeCalls().range, { fromMessageIndex: 0, toMessageIndex: 0 });
-  const cancelled = harness({ promptValues: [null] });
-  byText(cancelled.container, '整理').fire('click');
-  await tick(); await tick(); await tick(); await tick();
-  assert.equal(cancelled.rejudgeCalls().prepareCalls, 0);
-  assert.equal(cancelled.rejudgeCalls().startCalls, 0);
-  for (const input of ['abc', '12~~18']) {
-    const invalid = harness({ promptValues: [input] });
-    byText(invalid.container, '整理').fire('click');
-    await tick(); await tick();
-    assert.equal(invalid.rejudgeCalls().prepareCalls, 0);
-    assert.equal(invalid.rejudgeCalls().startCalls, 0);
-    assert.match(copy(invalid.container), /请输入楼号范围/u);
+});
+
+test('指定楼号只展开同一弹窗的输入，无效或取消不准备计划', async () => {
+  const h = harness({ rejudgeChoices: null });
+  byText(h.container, '整理').fire('click'); await tick();
+  const form = h.dialogContent();
+  assert.ok(form);
+  assert.equal(flatten(form).find(node => node.type === 'radio' && node.checked).value, 'remaining');
+  const input = form.querySelector('.qqj-qianshi-rejudge-range');
+  assert.ok(input.hidden);
+  flatten(form).find(node => node.type === 'radio' && node.value === 'range').fire('change');
+  assert.equal(input.hidden, false);
+  assert.ok(input.focused);
+  for (const value of ['', '12~', '18~12', '12~~18', 'abc', '9007199254740992']) {
+    input.value = value;
+    assert.equal(await h.saveEditor(), false);
+    assert.equal(h.dialogContent(), form);
+    assert.equal(h.rejudgeCalls().prepareCalls, 0);
   }
+  h.cancelEditor(); await tick();
+  assert.deepEqual(h.rejudgeCalls(), { prepareCalls: 0, startCalls: 0, range: null });
+  assert.equal(h.confirms.length, 1);
 });
 
 test('千事页使用共享健康状态条，操作留在工具行且忙态更新保留焦点', () => {
@@ -1995,7 +2048,7 @@ test('千事页使用共享健康状态条，操作留在工具行且忙态更�
   const health = flatten(h.container).find(node => node.className.startsWith('qqj-page-health'));
   const actions = flatten(h.container).find(node => node.className === 'qqj-qianshi-toolbar-actions');
   assert.equal(health.className, 'qqj-page-health healthy');
-  assert.equal(health.textContent, '覆盖完整');
+  assert.ok(health.hidden);
   assert.equal(health.parent, h.container.children[0]);
   assert.equal(actions.parent.className, 'qqj-qianshi-toolbar');
   assert.deepEqual(actions.children.map(node => node.textContent), ['整理', '待办事项（0）']);
@@ -2085,13 +2138,24 @@ test('恢复的历史错误不会把逐楼正文带入页面状态', () => {
   assert.match(flatten(h.container).find(node => node.className.startsWith('qqj-page-health')).textContent, /1 楼未完成，可继续补齐/u);
   assert.doesNotMatch(copy(h.container), /PRIVATE NARRATIVE|private-floor|QIANSHI_/u);
 });
-test('千事快照 memo 在历史通知时复用全图，reachable 或身份投影变化才失效', () => {
-  let builds = 0; const memo = createQianshiSnapshotMemo((reachable, _history, identity) => ({ status: 'ready', marker: `${reachable.id}:${identity.id}:${++builds}` }));
-  const reachableA = { id: 'a' }, reachableB = { id: 'b' }, identityA = { id: 'ia' }, identityB = { id: 'ib' };
-  const first = memo(reachableA, identityA, { status: 'idle' });
-  const historyOnly = memo(reachableA, identityA, { status: 'running' });
-  assert.equal(first.marker, historyOnly.marker); assert.equal(historyOnly.history.status, 'running'); assert.equal(builds, 1);
-  memo(reachableB, identityA, { status: 'idle' }); memo(reachableB, identityB, { status: 'idle' }); assert.equal(builds, 3);
+test('千事快照复用历史通知和地图样式更新，人物身份、删除或存档变化仍失效', () => {
+  let builds = 0;
+  const memo = createQianshiSnapshotMemo((reachable, _history, identity) => ({ status: 'ready', marker: `${reachable.id}:${identity.currentNamesByEntityId.person}:${++builds}` }));
+  const reachableA = { id: 'a' }, reachableB = { id: 'b' };
+  const identity = { currentNamesByEntityId: { person: '原名' },
+    placeWorkspace: { placesByEntityId: { hall: { name: '大厅', mapStyle: 'city' } } } };
+  const first = memo(reachableA, identity, { status: 'idle' });
+  const historyOnly = memo(reachableA, identity, { status: 'running' });
+  const styleOnly = { ...identity, placeWorkspaceRevision: 2,
+    placeWorkspace: { placesByEntityId: { hall: { name: '大厅', mapStyle: 'terrain', facilities: '长椅' } } } };
+  assert.equal(memo(reachableA, styleOnly, { status: 'running' }).projectionRevision, first.projectionRevision);
+  assert.equal(first.marker, historyOnly.marker);
+  assert.equal(historyOnly.history.status, 'running');
+  assert.equal(builds, 1);
+  memo(reachableB, styleOnly, { status: 'idle' });
+  memo(reachableB, { ...styleOnly, currentNamesByEntityId: { person: '新名' } }, { status: 'idle' });
+  memo(reachableB, { ...styleOnly, placeWorkspace: { ...styleOnly.placeWorkspace, deletionsByEntityId: { hall: { knownThroughFloorId: null, coveredFloorIds: [] } } } }, { status: 'idle' });
+  assert.equal(builds, 4);
 });
 
 test('事件编辑索引复用快照，换档、删除和来源冲突后重新判断权限', () => {
@@ -2169,6 +2233,36 @@ test('正式事件删除确认取消零写，保存后卡片消失', async () =>
   }
 });
 
+test('删除确认按场景列出实际关联进展，取消不写，单删进展保留场景', async () => {
+  for (const count of [0, 1, 2]) {
+    const snapshot = fixture(), scene = snapshot.events[0];
+    Object.assign(scene, { matterId:null, updatesMatter:false });
+    for (const [i, title] of ['家宴', '搬家'].slice(0, count).entries()) {
+      snapshot.events.push({ ...scene, id:`effect-${i}`, narrativeEventId:scene.id, matterId:`line-${i}`, title, description:`${title}筹备中` });
+    }
+    const writes = [], h = harness({ initialSnapshot:snapshot, confirm:options => options.body.includes('这条进展？') });
+    h.runtime.deleteQianshiEvent = async input => { writes.push(input.eventId); return {status:'saved'}; };
+    h.emit();
+    byText(h.eventMenu(scene.id), '删除').fire('click'); await tick();
+    const {body, note} = h.confirms[0];
+    assert.deepEqual(writes, []);
+    if (!count) { assert.match(note,/只移除这条事件/u); assert.doesNotMatch(body + note,/进展|事项线/u); continue; }
+    assert.ok(body.includes(`以下 ${count} 条进展`));
+    assert.match(body,/家宴（家宴筹备中）/u);
+    assert.equal(body.includes('搬家筹备中'),count === 2);
+    assert.match(note,/退回此前进度.*无剩余记录/u);
+    assert.doesNotMatch(note,/只移除/u);
+    if (count === 2) {
+      const card = h.eventCard(scene.id); card.open = true; card.fire('toggle');
+      const menu = flatten(card).find(node => node.dataset.qianshiEventId === 'effect-1');
+      byText(menu, '删除').fire('click'); await tick();
+      assert.deepEqual(writes,['effect-1']);
+      assert.match(h.confirms[1].note,/原场景和其他进展保留/u);
+      assert.doesNotMatch(h.confirms[1].body,/家宴/u);
+    }
+  }
+});
+
 test('过往日期预览可点击展开原事件菜单，后台结束后删除重新可用且先弹确认', async () => {
   const h = harness(), original = h.runtime.getQianshiSnapshot(); original.projectionRevision = 1;
   let deletes = 0;
@@ -2191,18 +2285,18 @@ test('过往日期预览可点击展开原事件菜单，后台结束后删除�
   assert.equal(h.confirms.at(-1).title, '删除这条千事'); assert.equal(deletes, 0, '确认取消不删除');
 });
 
-test('整理与处理异常短按钮并排，异常弹窗按楼展开并复用原事件编辑表单', async () => {
+test('整理与关联诊断短按钮并排，异常弹窗按楼展开并复用原事件编辑表单', async () => {
   const snapshot = fixture(); snapshot.projectionRevision = 1; snapshot.coverage.degradedFloors = 1;
   snapshot.diagnostics = { anomalyFloors: [{ floorId: 'floor-1', messageIndex: 12, eventIds: ['event-1'], reasons: ['找不到前序事件'] }] };
   let content;
   const h = harness({ initialSnapshot: snapshot, custom: options => {
-    if (options.title === '处理异常') { content = options.content; return new Promise(() => {}); }
+    if (options.title === '关联诊断') { content = options.content; return new Promise(() => {}); }
     return undefined;
   } });
   h.runtime.deleteQianshiEvent = async () => ({ status: 'saved' });
   const actions = flatten(h.container).find(node => node.className === 'qqj-qianshi-toolbar-actions');
-  assert.deepEqual(actions.children.map(node => node.textContent), ['补齐旧楼', '整理', '待办事项（0）', '处理异常']);
-  byText(actions, '处理异常').fire('click'); await tick();
+  assert.deepEqual(actions.children.map(node => node.textContent), ['补齐旧楼', '整理', '待办事项（0）', '关联诊断']);
+  byText(actions, '关联诊断').fire('click'); await tick();
   assert.match(copy(content), /事件仍已收录.*部分关联失效/u);
   assert.match(copy(content), /第 12 楼.*找不到前序事件/u);
   assert.equal(flatten(content).some(node => node.dataset.eventId === 'event-1'), false, '折叠时不复制大量事件详情');
@@ -2223,7 +2317,7 @@ test('整理与处理异常短按钮并排，异常弹窗按楼展开并复用�
   assert.equal(h.runtime.getQianshiSnapshot().events[0].title, '人工校正标题');
   assert.match(copy(content), /人工校正标题/u);
   const clean = fixture(); h.emit(clean);
-  assert.equal(byText(h.container, '处理异常'), undefined); assert.match(copy(content), /当前没有异常楼/u);
+  assert.equal(byText(h.container, '关联诊断'), undefined); assert.match(copy(content), /当前没有异常楼/u);
 });
 
 
@@ -2331,14 +2425,14 @@ test('201千事新增待办切聊离页不迟到保存，同一草稿不重复�
   byText(h.container,'新增待办').fire('click');const submit=activeCustomDialog.options.submit,first=submit();assert.equal(await submit(),false);assert.equal(calls,1);release();assert.equal(await first,true);h.cancelEditor();h.view.deactivate();
 });
 
-test('已提交的重判显示保存楼数，真实覆盖缺口仍可继续', () => {
+test('已提交的重判只显示保存楼数，保留主动整理入口', () => {
   const snapshot = fixture();
   snapshot.history = { mode: 'rejudge', status: 'partial', commitStatus: 'saved', savedFloors: 101,
     savedCompleteFloors: 38, savedPartialFloors: 63, processedFloors: 101, totalFloors: 101 };
   const h = harness({ initialSnapshot: snapshot });
   const health = flatten(h.container).find(node => node.className.startsWith('qqj-page-health'));
-  assert.equal(health.textContent, '已保存 101 楼。点“整理”留空继续历史缺口。');
-  assert.equal(health.className, 'qqj-page-health checking');
+  assert.equal(health.textContent, '已保存 101 楼。');
+  assert.ok(byText(h.container, '整理'));
   assert.doesNotMatch(health.textContent, /可重试|未保存|未提交/u);
   assert.equal(h.rejudgeCalls().startCalls, 0);
 });
@@ -2355,14 +2449,13 @@ test('重判未提交失败和提交状态未知分别提示，不从partial计�
   }
 });
 
-test('刷新后按真实覆盖缺口显示状态，保旧质量计数不触发继续提示', () => {
+test('刷新后历史覆盖和保旧原因留在记录，补齐能力按可处理范围显示', () => {
   const snapshot = fixture();
   snapshot.history = { status: 'idle' };
   snapshot.coverage = { eligibleFloors: 101, completeFloors: 38, partialFloors: 63, pendingFloors: 0,
     degradedFloors: 0, unavailableFloors: 0 };
   const h = harness({ initialSnapshot: snapshot });
-  assert.equal(flatten(h.container).find(node => node.className.startsWith('qqj-page-health')).textContent,
-    '有 63 楼未确认完成');
+  assert.ok(flatten(h.container).find(node => node.className.startsWith('qqj-page-health')).hidden);
   snapshot.coverage = { eligibleFloors: 101, completeFloors: 101, readyFloors: 38, emptyFloors: 0, partialFloors: 0,
     pendingFloors: 0, degradedFloors: 0, unavailableFloors: 0 };
   const floors = Array.from({ length: 101 }, (_, index) => ({ floorId: `floor-${index}`, memory: {
@@ -2370,44 +2463,44 @@ test('刷新后按真实覆盖缺口显示状态，保旧质量计数不触发�
   floors.push({ frozen: true, memory: { recordStatus: 'active', qianshiDelta: { status: 'partial' } } },
     { memory: { recordStatus: 'invalidated', qianshiDelta: { status: 'partial' } } });
   h.emit(snapshot, { status: 'ready', floors });
-  assert.equal(flatten(h.container).find(node => node.className.startsWith('qqj-page-health')).textContent,
-    '覆盖完整', '有事件的partial已计入complete时按完成展示');
+  assert.ok(flatten(h.container).find(node => node.className.startsWith('qqj-page-health')).hidden);
+  assert.equal(byText(h.container, '补齐旧楼'), undefined);
   snapshot.coverage.pendingFloors = 2;
   snapshot.coverage.completeFloors = 99;
   h.emit(snapshot);
-  assert.equal(flatten(h.container).find(node => node.className.startsWith('qqj-page-health')).textContent, '待覆盖 2 楼');
+  assert.ok(byText(h.container, '补齐旧楼'));
   snapshot.coverage.degradedFloors = 1;
   h.emit(snapshot);
-  assert.equal(flatten(h.container).find(node => node.className.startsWith('qqj-page-health')).textContent, '待覆盖 2 楼');
+  assert.ok(byText(h.container, '补齐旧楼'));
 });
 
-test('有63个pending旧事件楼时整理留空只继续未完成，确认按实际计划楼数和API显示', async () => {
+test('有63个pending旧事件楼时默认继续未完成，确认按实际计划楼数和API显示', async () => {
   const snapshot = fixture(); snapshot.history = { status: 'idle' };
   const plan = { totalFloors: 63, apiCalls: 7, batchCount: 7, estimatedInputTokens: 200000,
     floors: Array.from({ length: 63 }, (_, index) => ({ assistantSeq: index + 1, messageIndex: index * 2, recordCount: 2 })) };
-  const h = harness({ initialSnapshot: snapshot, promptValues: ['  '], plan });
+  const h = harness({ initialSnapshot: snapshot, rejudgeChoices: [{}], plan });
   h.emit(snapshot, { status: 'ready', floors: Array.from({ length: 101 }, (_, index) => ({ memory: { recordStatus: 'active',
     qianshiDelta: { schemaVersion: 1, status: index < 63 ? 'pending' : 'ready', events: [snapshot.events[0]], relations: [] } } })) });
   byText(h.container, '整理').fire('click'); await tick(); await tick();
   const input = h.confirms.find(value => value.title === '重新整理已存千事');
-  assert.match(input.body, /留空.*63.*未完成.*0.*全部.*12~30/u);
-  assert.match(input.placeholder, /63.*未完成/u);
+  assert.match(copy(input.content), /继续未完成楼（63 楼）.*整理全部已存千事/u);
+  assert.equal(flatten(input.content).find(node => node.type === 'radio' && node.checked).value, 'remaining');
   assert.deepEqual(h.rejudgeCalls().range, { onlyIncomplete: true });
   const preview = h.confirms.find(value => value.title === '确认整理千事');
   assert.match(preview.body, /仅继续未完成楼.*63 个 AI 楼.*7 批.*API 7 次/u);
   assert.equal(h.rejudgeCalls().startCalls, 0, '取消确认不调用模型');
 });
 
-test('partial继续入口显式0或范围仍走原范围，无剩余楼不升级全档或发模型', async () => {
-  for (const input of ['0', '12~30', '']) {
+test('partial继续入口保持显式全档或范围，无剩余楼不升级全档或发模型', async () => {
+  for (const choice of [{ scope: 'all' }, { scope: 'range', input: '12~30' }, {}]) {
     const snapshot = fixture(); snapshot.history = { status: 'idle' };
-    const h = harness({ initialSnapshot: snapshot, promptValues: [input], plan: input ? null
+    const h = harness({ initialSnapshot: snapshot, rejudgeChoices: [choice], plan: choice.scope ? null
       : { status: 'empty', totalFloors: 0, apiCalls: 0, batchCount: 0, floors: [], unavailableFloors: [] } });
     h.emit(snapshot, { status: 'ready', floors: [{ memory: { recordStatus: 'active', qianshiDelta: { status: 'partial' } } }] });
     byText(h.container, '整理').fire('click'); await tick(); await tick();
-    assert.deepEqual(h.rejudgeCalls().range, input === '0' ? { fromMessageIndex: 0, toMessageIndex: null }
-      : input ? { fromMessageIndex: 12, toMessageIndex: 30 } : { onlyIncomplete: true });
-    if (!input) {
+    assert.deepEqual(h.rejudgeCalls().range, choice.scope === 'all' ? { fromMessageIndex: 0, toMessageIndex: null }
+      : choice.scope === 'range' ? { fromMessageIndex: 12, toMessageIndex: 30, includeFollowup: false } : { onlyIncomplete: true });
+    if (!choice.scope) {
       assert.match(copy(h.container), /已存千事记录暂无待续楼/u);
       assert.equal(h.confirms.length, 1, '空计划没有调用全档确认');
     }
@@ -2415,9 +2508,9 @@ test('partial继续入口显式0或范围仍走原范围，无剩余楼不升级
   }
 });
 
-test('补完后再次留空仍只检查未完成楼，0个未完成不默默切回全档', async () => {
+test('补完后默认仅复核，0个未完成不自动切回全档', async () => {
   const snapshot = fixture(); snapshot.coverage = { eligibleFloors: 101, completeFloors: 101, pendingFloors: 0, partialFloors: 0 };
-  const h = harness({ initialSnapshot: snapshot, promptValues: ['', ''], plan: { status: 'empty', onlyIncomplete: true,
+  const h = harness({ initialSnapshot: snapshot, rejudgeChoices: [{}, {}], plan: { status: 'empty', onlyIncomplete: true,
     totalFloors: 0, apiCalls: 0, batchCount: 0, floors: [], unavailableFloors: [] } });
   for (let count = 1; count <= 2; count += 1) {
     byText(h.container, '整理').fire('click'); await tick(); await tick();
@@ -2426,20 +2519,18 @@ test('补完后再次留空仍只检查未完成楼，0个未完成不默默切�
     assert.equal(h.rejudgeCalls().startCalls, 0);
     assert.match(copy(h.container), /已存千事记录暂无待续楼/u);
   }
-  assert.match(h.confirms[0].body, /当前已存千事记录无待续楼，留空仅复核跟进/u);
-  assert.match(h.confirms[0].body, /填 0 整理全部/u);
+  assert.match(copy(h.confirms[0].content), /仅复核跟进.*整理全部已存千事/u);
   assert.equal(h.confirms.some(value => value.title === '确认整理千事'), false);
 });
 
 test('整理确认同框显示历史n加跟进k，零未完成楼仍可只复核当前待办', async () => {
-  const h = harness({ promptValues: [''], confirm: true, plan: { status: 'ready', totalFloors: 0, floors: [], historyApiCalls: 0,
+  const h = harness({ rejudgeChoices: [{}], confirm: true, plan: { status: 'ready', totalFloors: 0, floors: [], historyApiCalls: 0,
     batchCount: 0, apiCalls: 1, estimatedInputTokens: 58000,
     followup: { status: 'ready', totalMatters: 41, apiCalls: 1, estimatedInputTokens: 58000 } } });
   byText(h.container, '整理').fire('click'); await tick(); await tick(); await tick();
   const preview = h.confirms.find(value => value.title === '确认整理千事');
-  assert.match(preview.body, /历史 0 次.*跟进预计 1 次.*41 项/u);
-  assert.match(preview.note, /跟进按重判后事项量计算/u);
-  assert.match(preview.note, /统一保存/u);
+  assert.match(preview.body, /仅复核跟进.*跟进预计 API 1 次.*41 项/u);
+  assert.match(preview.note, /复核使用有效摘要与对应 USER 材料/u);
   assert.equal(h.rejudgeCalls().startCalls, 1);
   assert.equal(h.rejudgeCalls().range.onlyIncomplete, true);
 });
@@ -2468,14 +2559,13 @@ test('274复核仍在跟进的待办定位到真实剧情卡，复核说明仅�
   assert.equal(flatten(h.container).some(node => node.dataset?.eventId === 'review'), false);
 });
 
-test('274刷新后局部保留有继续方式，折叠查看实际楼号和原存档原因', () => {
+test('刷新后保旧且已接收跟进判断的楼不在首页发提醒', () => {
   const snapshot = fixture(); snapshot.coverage = { ...snapshot.coverage, completeFloors: 9, pendingFloors: 0 };
   const h = harness({ initialSnapshot: snapshot });
   h.emit(snapshot, { status: 'ready', floors: [{ floorId: 'f', messageIndex: 95, memory: { recordStatus: 'active', qianshiDelta: {
     status: 'partial', reason: '1条归线仍被范围外引用，沿用原值；有效状态和跟进判断已接收。' } } }] });
-  assert.match(copy(h.container), /本次待继续/u);
-  assert.ok(byText(h.container, '查看未完成楼（1）'));
-  assert.match(copy(h.container), /第 95 楼.*有效状态和跟进判断已接收/u);
+  assert.doesNotMatch(copy(h.container), /本次待继续|查看未完成楼|第 95 楼.*有效状态和跟进判断已接收/u);
+  assert.ok(byText(h.container, '整理'));
 });
 
 test('初正末刻日期按各自年号分段，纯时辰仍留未定时', () => {
@@ -2513,7 +2603,7 @@ test('完整年表只取开头明确年月日，未知时刻不拖坏日期且�
 });
 
 
-test('整理即时启动失败保留具体原因和原保存状态，旧未完成楼独立说明', async () => {
+test('整理即时启动失败保留具体原因，历史原因不在首页附带展示', async () => {
   const h = harness({ confirm: true, rejudgeStartResult: { status: 'failed', commitStatus: 'notAttempted', committing: false,
     processedFloors: 0, totalFloors: 8, calls: 0, attemptedFloors: 0, savedFloors: 0, request: null, outcomes: [],
     failure: { stage: 'preparing', code: 'BACKEND_TIMEOUT', message: '记忆存储请求超时，请稍后重试。' },
@@ -2527,8 +2617,7 @@ test('整理即时启动失败保留具体原因和原保存状态，旧未完�
   assert.match(health.textContent, /整理未开始.*记忆存储请求超时/u);
   assert.match(health.textContent, /原记录保留.*整理.*重新预览/u);
   assert.doesNotMatch(copy(h.container), /正在启动/u);
-  assert.match(copy(h.container), /已存档的未完成楼/u);
-  assert.ok(byText(h.container, '查看未完成楼（8）'));
+  assert.doesNotMatch(copy(h.container), /查看未完成楼|旧记录缺少判断/u);
   assert.equal(h.rejudgeCalls().startCalls, 1);
 });
 
@@ -2616,7 +2705,7 @@ test('整理程序异常主提示指向现有详细诊断，技术详情留在�
   assert.doesNotMatch(health.textContent, /Cannot read|未记录到具体原因/u);
 });
 
-test('历史保存后清楚区分末尾未执行与缺判断原因，留空沿当轮缺口继续', () => {
+test('历史保存后只提示真实复核失败，已有缺口导致的推迟只在主动预览说明', () => {
   for (const followup of [
     { status: 'deferred', calls: 0, remainingFloors: 11, message: '历史仍有 11 楼待完成，本轮未执行末尾跟进复核。' },
     { status: 'partial', evaluated: 0, missing: 2, reasonCode: 'QIANSHI_FOLLOWUP_PARTIAL', message: '2 项未获完整有效判断（模型未返回对应事项的判断），原判断保留。' },
@@ -2627,14 +2716,14 @@ test('历史保存后清楚区分末尾未执行与缺判断原因，留空沿�
     const h = harness({ initialSnapshot: snapshot });
     const health = flatten(h.container).find(node => node.className.includes('qqj-page-health')).textContent;
     assert.match(health, /已保存 20 楼/u);
-    assert.match(health, followup.status === 'deferred' ? /本轮未执行.*留空.*历史/u : /模型未返回对应事项的判断.*留空/u);
-    if (followup.status === 'deferred') assert.doesNotMatch(health, /跟进复核 0 项/u);
+    if (followup.status === 'deferred') assert.equal(health, '已保存 20 楼。');
+    else assert.match(health, /模型未返回对应事项的判断.*重新预览/u);
     h.view.deactivate();
   }
 });
 
 test('整理预览明确历史完成条件与未完成时跳过末尾的原因', async () => {
-  const h = harness({ confirm: false, promptValues: [''], plan: { historyApiCalls: 1, apiCalls: 4, batchCount: 1,
+  const h = harness({ confirm: false, rejudgeChoices: [{}], plan: { historyApiCalls: 1, apiCalls: 4, batchCount: 1,
     followup: { status: 'conditional', apiCalls: 3, totalMatters: 2, message: '全部历史楼完成后才执行末尾跟进复核；仍有缺口时先保存历史。' } } });
   byText(h.container, '整理').fire('click');
   await tick(); await tick();
@@ -2647,21 +2736,21 @@ test('整理预览明确历史完成条件与未完成时跳过末尾的原因',
 });
 
 
-test('第一批千事提示：已保存保旧质量不再引导补历史，真实pending仍有继续指引', () => {
+test('千事提示保留本次操作失败和继续入口，日常不显示既有缺口', () => {
   const snapshot = fixture();
   snapshot.history = { mode: 'rejudge', status: 'partial', commitStatus: 'saved', savedFloors: 2, savedPartialFloors: 1,
     followup: { status: 'failed', reasonCode: 'QIANSHI_FOLLOWUP_FAILED', message: '复核请求失败', missing: 1 } };
   const h = harness({ initialSnapshot: snapshot });
   const health = flatten(h.container).find(node => node.className.startsWith('qqj-page-health'));
-  assert.match(health.textContent, /留空仅预览末尾复核/);
+  assert.match(health.textContent, /复核请求失败.*重新预览/);
   assert.doesNotMatch(health.textContent, /先补历史|沿用原值|部分旧判断/);
   snapshot.coverage = { eligibleFloors: 2, completeFloors: 1, pendingFloors: 1, degradedFloors: 1 };
   snapshot.history = { mode: 'rejudge', status: 'partial', commitStatus: 'saved', savedFloors: 0, failedFloors: 1,
     followup: { status: 'deferred', remainingFloors: 1, message: '历史仍有1楼待完成。' } };
   h.emit(snapshot, { status: 'ready', floors: [] });
-  assert.match(flatten(h.container).find(node => node.className.startsWith('qqj-page-health')).textContent, /原记录保留.*1 楼本次未完成.*留空.*历史/);
+  assert.match(flatten(h.container).find(node => node.className.startsWith('qqj-page-health')).textContent, /原记录保留.*1 楼本次未完成.*继续未完成楼/);
   snapshot.history = { status: 'idle' }; h.emit(snapshot, { status: 'ready', floors: [] });
-  assert.match(flatten(h.container).find(node => node.className.startsWith('qqj-page-health')).textContent, /待覆盖 1 楼/);
+  assert.ok(flatten(h.container).find(node => node.className.startsWith('qqj-page-health')).hidden);
   h.view.deactivate();
 });
 
@@ -2675,13 +2764,13 @@ test('第一批千事提示：通道失败保已存数量并指向修正API后�
     const h = harness({ initialSnapshot: snapshot });
     const text = flatten(h.container).find(node => node.className.startsWith('qqj-page-health')).textContent;
     assert.match(text, savedFloors ? /已保存 1 楼/ : /本轮无新判断/);
-    assert.match(text, /API.*(?:Key|认证).*处理.*API.*留空.*未完成楼/);
+    assert.match(text, /API.*(?:Key|认证).*处理.*API.*继续未完成楼/);
     assert.doesNotMatch(text, /刷新酒馆页面核对展示/);
     h.view.deactivate();
   }
 });
 
-test('运行保存解耦：错引保旧质量楼冷读及保存后主区收尾，真实pending继续显示', () => {
+test('保旧与实际待补都不添首页提醒，主动整理结果不写成故障', () => {
   const snapshot = fixture();
   snapshot.coverage = { eligibleFloors: 2, completeFloors: 2, partialFloors: 2, pendingFloors: 0, degradedFloors: 0, unavailableFloors: 0 };
   const runtime = { status: 'ready', floors: [150, 230].map(index => ({ floorId: `floor-${index}`, memory: { recordStatus: 'active', qianshiDelta: {
@@ -2690,7 +2779,7 @@ test('运行保存解耦：错引保旧质量楼冷读及保存后主区收尾�
   const h = harness({ initialSnapshot: snapshot });
   h.emit(snapshot, runtime);
   let health = flatten(h.container).find(node => node.className.startsWith('qqj-page-health'));
-  assert.equal(health.textContent, '覆盖完整');
+  assert.ok(health.hidden);
   assert.equal(health.className, 'qqj-page-health healthy');
   assert.equal(flatten(h.container).some(node => node.tag === 'summary' && /未完成楼/u.test(node.textContent)), false);
   snapshot.history = { mode: 'rejudge', status: 'partial', commitStatus: 'saved', savedFloors: 2, savedPartialFloors: 2, failedFloors: 0,
@@ -2702,15 +2791,16 @@ test('运行保存解耦：错引保旧质量楼冷读及保存后主区收尾�
   runtime.floors[1].memory.qianshiDelta.status = 'pending';
   snapshot.coverage = { ...snapshot.coverage, completeFloors: 1, pendingFloors: 1 };
   snapshot.history = { status: 'idle' }; h.emit(snapshot, runtime);
-  assert.match(flatten(h.container).find(node => node.className.startsWith('qqj-page-health')).textContent, /待覆盖 1 楼/u);
-  assert.ok(flatten(h.container).some(node => node.tag === 'summary' && node.textContent === '查看未完成楼（1）'));
+  assert.ok(flatten(h.container).find(node => node.className.startsWith('qqj-page-health')).hidden);
+  assert.ok(byText(h.container, '补齐旧楼'));
+  assert.doesNotMatch(copy(h.container), /查看未完成楼/u);
 });
 
-test('328未完成楼按有无旧事件指向补齐旧楼或整理，质量保旧不重列欠账',async()=>{
+test('有无旧事件均保留各自手动入口，保旧质量不列欠账',async()=>{
  const snapshot=fixture(),h=harness({initialSnapshot:snapshot});
  const runtime={status:'ready',floors:[{assistantSeq:1,messageIndex:1,memory:{recordStatus:'active',qianshiDelta:{status:'pending',events:[],relations:[]}}},{assistantSeq:2,messageIndex:3,memory:{recordStatus:'active',qianshiDelta:{status:'pending',events:[{id:'old'}],relations:[]}}},{assistantSeq:3,messageIndex:5,memory:{recordStatus:'active',qianshiDelta:{status:'partial',events:[{id:'retained'}],relations:[],reason:'已保留原判断'}}}]};h.emit(snapshot,runtime);
- const details=flatten(h.container).find(x=>x.tag==='details'&&copy(x).includes('查看未完成楼'));assert.ok(details);assert.match(copy(details),/无旧记录.*补齐旧楼/);assert.match(copy(details),/已有记录.*整理/);assert.ok(byText(h.container,'补齐旧楼'));assert.ok(byText(h.container,'整理'));assert.ok(byText(h.container,'查看未完成楼（2）'));
- snapshot.history={mode:'rejudge',status:'partial',commitStatus:'saved',savedFloors:1,followup:{status:'deferred',message:'本轮未复核。'}};h.emit(snapshot,runtime);const health=flatten(h.container).find(x=>x.className.startsWith('qqj-page-health'));assert.match(health.textContent,/无旧记录.*补齐旧楼/);assert.doesNotMatch(health.textContent,/点“整理”留空先继续历史缺口/);
+ assert.doesNotMatch(copy(h.container), /查看未完成楼/u);assert.ok(byText(h.container,'补齐旧楼'));assert.ok(byText(h.container,'整理'));
+ snapshot.history={mode:'rejudge',status:'partial',commitStatus:'saved',savedFloors:1,followup:{status:'deferred',message:'本轮未复核。'}};h.emit(snapshot,runtime);const health=flatten(h.container).find(x=>x.className.startsWith('qqj-page-health'));assert.equal(health.textContent,'已保存 1 楼。');
 });
 
 
@@ -2782,7 +2872,7 @@ test('同场多个待办各自跳到影响操作，结束其中一件不改另�
   assert.equal(snapshot.matters[0].status,'inProgress');
 });
 
-test('覆盖提示区分有事件的未决关联与无事件待补楼',()=>{
+test('有事件的未决关联和无事件待补楼都不弹出覆盖提醒',()=>{
  const snapshot=fixture();snapshot.coverage={eligibleFloors:144,completeFloors:120,partialFloors:23,associationReviewFloors:23,pendingFloors:1,unavailableFloors:0};
- const h=harness({initialSnapshot:snapshot});h.view.activate();assert.match(copy(h.container),/23 楼有记录待核对关联，1 楼待补/u);
+ const h=harness({initialSnapshot:snapshot});h.view.activate();assert.doesNotMatch(copy(h.container),/待核对关联|楼待补|查看未完成楼/u);assert.ok(byText(h.container,'补齐旧楼'));
 });

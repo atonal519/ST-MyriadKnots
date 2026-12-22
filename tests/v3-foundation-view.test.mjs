@@ -3440,6 +3440,29 @@ test('正文未识别保留源楼警告，已存摘要同一行可读且诊断�
   assert.doesNotMatch(flatten(container).map(node => node.textContent).join('|'), /正文未识别/);
 });
 
+test('千结全部替换复用搜索栏，只提交本聊天的记忆范围，确认取消时保留输入', async () => {
+  const state = { status: 'ready', pluginEnabled: true, chatId: CHAT, foundationStatus: 'ready', stableCount: 0, rememberedCount: 0, floors: [] };
+  const previews = [], commits = [], dialogs = [];
+  const runtime = { getState: () => state, refreshStatus: async () => state, confirmLatest: async () => state,
+    async previewTextReplacement(options) { previews.push(options); return { status: 'ready', memories: 53, occurrences: 61, recent: 1 }; },
+    async applyTextReplacement(plan) { commits.push(plan); return { status: 'saved' }; } };
+  const container = new Node('main'), view = createV3FoundationView({ runtime, documentRef, confirmImpl: options => dialogs.push(options) > 1 });
+  view.setPage('memories'); view.mount(container);
+  const get = selector => container.querySelector(selector);
+  assert.ok(get('.qqj-replace-row').hidden);
+  await get('.qqj-replace-toggle').click();
+  assert.equal(get('.qqj-replace-apply').disabled, true);
+  const search = get('.qqj-history-search-input'), input = get('.qqj-replace-input');
+  search.value = '十月月考'; search.fire('input'); input.value = '九月月考'; input.fire('input');
+  await get('.qqj-replace-apply').click();
+  assert.equal(commits.length, 0); assert.equal(input.value, '九月月考');
+  assert.match(dialogs[0].body, /53 条记忆、1 条近期事项，共 61 处/);
+  await get('.qqj-replace-apply').click();
+  assert.deepEqual(previews[1], { scope: 'memories', find: '十月月考', replace: '九月月考' });
+  assert.equal(commits.length, 1); assert.equal(get('.qqj-history-search-input').value, '九月月考');
+  assert.match(get('.qqj-replace-note').textContent, /已替换/);
+});
+
 test('摘要搜索遍历全部已存楼，清空恢复列表且切聊天不保留查询', () => {
   const memory = { summaryEvidenceRefs: [] }, listeners = new Set();
   const floor = (floorId, messageIndex, summary) => ({ floorId, assistantSeq: messageIndex, messageIndex, memoryId: `memory-${floorId}`, status: 'ready', summary, memory, cse: { status: 'pending', deltaId: null } });
@@ -4948,8 +4971,20 @@ test('双丝网临时单楼默认收起，搜索和看全可达并可设为重�
  const rows=()=>list().children.filter(n=>n.tag!=='p'&&!n.hidden);
  assert.equal(rows().length,1);
  const all=()=>flatten(container).find(n=>n.className.includes('qqj-temporary-people-toggle'));
- all().click();assert.equal(rows().length,2);all().click();assert.equal(rows().length,1);
+ const heading=flatten(container).find(n=>n.className==='qqj-profile-picker-heading');
+ assert.deepEqual(heading.children.map(n=>n.tag), ['input','button','button']);
+ assert.equal(heading.children[1].textContent,'排序');
+ assert.equal(heading.children[2],all());
+ assert.equal(list().attributes['aria-label'],'显示 1 位人物，共 2 位');
+ assert.equal(all().textContent,'临时人物（1）');
+ assert.equal(all().attributes['aria-label'],'显示临时人物（1）');
+ all().click();assert.equal(rows().length,2);
+ assert.equal(all().textContent,'收起临时人物');
+ assert.equal(all().attributes['aria-pressed'],'true');
+ assert.equal(list().attributes['aria-label'],'显示 2 位人物，共 2 位');
+ all().click();assert.equal(rows().length,1);
  const search=flatten(container).find(n=>n.className.includes('qqj-profile-picker-search'));search.value='斗笠';search.fire('input');assert.equal(rows().length,1);
+ assert.equal(all().hidden,true);assert.equal(list().attributes['aria-label'],'显示 1 位人物，共 2 位');
  const choose=flatten(rows()[0]).find(n=>n.textContent==='设为重要');assert.ok(choose);choose.click();await new Promise(resolve=>setImmediate(resolve));
  assert.deepEqual(shared.getState().selectedEntityIds,['temp']);
  view.deactivate();

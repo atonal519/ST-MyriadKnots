@@ -45,6 +45,10 @@ const sharedTokens = Object.freeze({
   font_caption: 'calc(12px * var(--qqj-ui-scale,1))',
   font_meta: 'calc(11px * var(--qqj-ui-scale,1))',
   button_scale: '.85',
+  compact_button_line: 'calc(var(--qqj-font-caption) * 1.5)',
+  compact_button_pad_y: 'calc(5px * var(--qqj-button-scale,.85) - 1px)',
+  compact_button_pad_x: 'calc(8px * var(--qqj-button-scale,.85))',
+  compact_button_height: 'max(calc(28px * var(--qqj-button-scale,.85)),calc(var(--qqj-compact-button-line) + 10px * var(--qqj-button-scale,.85)))',
   control_height: 'calc(36px * var(--qqj-ui-scale,1))',
   control_line: 'calc(20px * var(--qqj-ui-scale,1))',
   control_pad_y: 'calc(8px * var(--qqj-ui-scale,1) - 1px)',
@@ -77,7 +81,11 @@ const selected = '.active,[aria-selected="true"],[aria-pressed="true"],[aria-exp
 // Preserve the current 85% control geometry while text continues to follow appearance.
 // Fields and surrounding layout keep their own scale; text buttons grow from content.
 const buttonGeometryCss = `
-:where(button,a.secondary-action,.qqj-memory-menu-toggle,.qqj-profile-menu-toggle){--qqj-control-height:0px;--qqj-control-line:calc(var(--qqj-font-body) * 20 / 13);--qqj-control-pad-y:calc(8px * var(--qqj-button-scale,.85) - 1px);--qqj-control-pad-x:calc(10px * var(--qqj-button-scale,.85));--qqj-compact-height:0px;--qqj-compact-line:calc(var(--qqj-font-caption) * 1.5);--qqj-compact-pad-y:calc(5px * var(--qqj-button-scale,.85) - 1px);--qqj-compact-pad-x:calc(8px * var(--qqj-button-scale,.85));--qqj-radius-control:calc(8px * var(--qqj-button-scale,.85));--qqj-radius-compact:calc(8px * 28 / 36 * var(--qqj-button-scale,.85));--qqj-radius-option:calc(6px * var(--qqj-button-scale,.85));--qqj-space-small:calc(4px * var(--qqj-button-scale,.85));--qqj-space-group:calc(8px * var(--qqj-button-scale,.85))}
+:where(button,a.secondary-action,.qqj-memory-menu-toggle,.qqj-profile-menu-toggle){--qqj-control-height:0px;--qqj-control-line:calc(var(--qqj-font-body) * 20 / 13);--qqj-control-pad-y:calc(8px * var(--qqj-button-scale,.85) - 1px);--qqj-control-pad-x:calc(10px * var(--qqj-button-scale,.85));--qqj-compact-height:0px;--qqj-compact-line:var(--qqj-compact-button-line);--qqj-compact-pad-y:var(--qqj-compact-button-pad-y);--qqj-compact-pad-x:var(--qqj-compact-button-pad-x);--qqj-radius-control:calc(8px * var(--qqj-button-scale,.85));--qqj-radius-compact:calc(8px * 28 / 36 * var(--qqj-button-scale,.85));--qqj-radius-option:calc(6px * var(--qqj-button-scale,.85));--qqj-space-small:calc(4px * var(--qqj-button-scale,.85));--qqj-space-group:calc(8px * var(--qqj-button-scale,.85))}
+`;
+const actionRowsCss = `
+:where(.settings-actions,.qqj-profile-toolbar-actions,.qqj-qianshi-toolbar-actions,.qqj-window-toolbar-actions,.qqj-recent-primary-actions,.qqj-recent-list-actions,.qqj-recent-batch-controls,.qqj-editor-inline-actions,.qqj-editor-actions,.qqj-qianshi-edit-actions,.sp-dialog-actions) > :is(.primary-action,.secondary-action,.danger-action,.sp-dialog-button),
+:where(.qqj-inline-select-search-row,.qqj-api-model-row) > :is(input.settings-input,.secondary-action){align-self:stretch}
 `;
 // Consumers use these local state values so a more specific component rule cannot
 // turn a disabled or dangerous control back into an ordinary enabled action.
@@ -101,9 +109,9 @@ const disclosureArrowCss = `
 .settings-drawer-summary::before,.settings-group-summary::before,.settings-sub-summary::before,.qqj-inline-select-chevron,.qqj-model-list-chevron,.qqj-memory-chevron,.qqj-person-summary::before,.qqj-section-summary::before,.qqj-cse-floor-summary::before,.qqj-cse-floor-state-summary::before,.qqj-memory-key-quotes-summary::before,.qqj-window-unassigned-summary::before,.qqj-window-summary::before,.qqj-editor-group-summary::before,.qqj-help-section-summary::before{display:inline-flex;align-items:center;justify-content:center;flex:0 0 var(--qqj-font-heading);width:var(--qqj-font-heading);height:var(--qqj-font-heading);margin:0;font-size:var(--qqj-font-heading);font-weight:400;line-height:1;vertical-align:middle;transform-origin:center}
 .qqj-memory-chevron,.qqj-memory-key-quotes-summary::before{background:currentColor;-webkit-mask:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m9 18 6-6-6-6'/%3E%3C/svg%3E") center/100% 100% no-repeat;mask:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m9 18 6-6-6-6'/%3E%3C/svg%3E") center/100% 100% no-repeat}
 `;
-export const sharedUiCss = `:host{${cssVars(sharedTokens)}}${buttonGeometryCss}${interactionColorCss}${popoverMotionCss}${disclosureArrowCss}`;
+export const sharedUiCss = `:host{${cssVars(sharedTokens)}}${buttonGeometryCss}${actionRowsCss}${interactionColorCss}${popoverMotionCss}${disclosureArrowCss}`;
 export const sharedDialogCss = `.sp-root{${cssVars({ ...sharedTokens,
   color_text: 'var(--sp-on-surface)', color_muted: 'var(--sp-subtle)', color_accent: 'var(--sp-primary)',
   color_danger: 'var(--sp-danger)', color_success: 'var(--sp-success)', color_surface: 'var(--sp-sheet-bg)',
   color_line: 'var(--sp-divider)', color_on_accent: 'var(--sp-on-primary)',
-})}}${buttonGeometryCss}${interactionColorCss}${popoverMotionCss}${disclosureArrowCss}`;
+})}}${buttonGeometryCss}${actionRowsCss}${interactionColorCss}${popoverMotionCss}${disclosureArrowCss}`;

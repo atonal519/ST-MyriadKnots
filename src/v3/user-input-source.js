@@ -1,4 +1,4 @@
-import { selectUserStabilityAnchor, selectAssistantMessage } from './foundation-domain.js';
+import { isConfirmedGenerationPlaceholder, precedingStoryMessageIndex, selectUserStabilityAnchor, selectAssistantMessage } from './foundation-domain.js';
 import { sanitizeMemoryContent } from '../memory-content-sanitizer.js';
 
 export function selectedUserInput(chat, messageIndex) {
@@ -19,9 +19,10 @@ export function capturePrecedingUserInputFromSnapshot(snapshot, floor, options) 
   const expectedChatId = floor?.chatId;
   if (String(snapshot.context?.chatMetadata?.qianqianjie?.chatId ?? '').trim() !== expectedChatId) return null;
   const targetIndex = floor?.hostLocator?.messageIndex;
-  if (!Number.isSafeInteger(targetIndex) || !selectAssistantMessage(snapshot.chat?.[targetIndex])) return null;
+  if (!Number.isSafeInteger(targetIndex) || !selectAssistantMessage(snapshot.chat?.[targetIndex])
+    || isConfirmedGenerationPlaceholder(snapshot.chat, targetIndex)) return null;
   const messages = [];
-  for (let messageIndex = targetIndex - 1; messageIndex >= 0; messageIndex -= 1) {
+  for (let messageIndex = precedingStoryMessageIndex(snapshot.chat, targetIndex); messageIndex >= 0; messageIndex -= 1) {
     const selected = selectedUserInput(snapshot.chat, messageIndex);
     if (!selected) break;
     const content = sanitizeMemoryContent(selected.content, options);

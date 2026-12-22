@@ -1,6 +1,14 @@
 import {sha256} from './identity.js';
 import { replaceCseSourceMacros } from './cse-source-selection.js';
 const key=value=>String(value??'').replace(/\s+/gu,' ').normalize('NFKC').trim().toLocaleLowerCase();
+export const scenePlaceLabel = value => key(value).replace(/[\s·・.:：/／-]+/gu, '');
+export function scenePlaceLabels(values) {
+  return [...new Set(values.flatMap(value => {
+    const text = String(value ?? '').trim();
+    const parts = text.split(/[·・:：/／]/u).map(part => part.trim()).filter(Boolean);
+    return [text, ...parts, ...parts.slice(1).map((_, index) => parts.slice(0, index + 2).join(''))];
+  }).filter(value => value.length >= 2))];
+}
 const PHYSICAL = new Set(['描述','布局','环境','面积','总面积','结构','外观','内饰','设施','设备','类型','地址','位置','安保','布局总览','特征','色调','家具','物品','description','layout','environment','area','structure','exterior','interior','facilities','equipment','type','address','location','security','features','furniture','items']);
 const NAMES = new Set(['name','名称','地点名','物业名称','propertyname','property name']);
 const PROPERTY = new Set(['物业名称','propertyname','property name']);
@@ -21,18 +29,18 @@ export function indexQianchuangWorldInfo({candidates=[],macros={}}={}) {
     let json;try{json=JSON.parse(candidate.content);}catch{continue;}
     if(!json||typeof json!=='object')continue;
     const replace=value=>replaceCseSourceMacros(value,macros);
-    function walk(value,nodeName='',parent=null,path=[]){
+    function walk(value,nodeName='',parent=null,path=[],rawPath=[]){
       if(!value||typeof value!=='object')return;
-      if(Array.isArray(value)){value.forEach((item,index)=>walk(item,'',parent,[...path,String(index)]));return;}
-      const fields=Object.entries(value).map(([name,item])=>[replace(name),item]);
+      if(Array.isArray(value)){value.forEach((item,index)=>walk(item,'',parent,[...path,String(index)],[...rawPath,String(index)]));return;}
+      const fields=Object.entries(value).map(([name,item])=>[replace(name),item,name]);
       if(fields.some(([name])=>PERSON.has(key(name))))return;
       const names=namesFor(replace(nodeName)),propertyNames=[];
       for(const[name,item]of fields)if(NAMES.has(key(name))&&typeof item==='string'){names.push(...namesFor(replace(item)));if(PROPERTY.has(key(name)))propertyNames.push(replace(item));}
       const texts=[];
       for(const[name,item]of fields)if(PHYSICAL.has(key(name))){for(const text of Array.isArray(item)?item:[item])if(typeof text==='string'){const value=replace(text).trim();if(value&&!unsafe(value))texts.push(value);}}
-      const record={names:[...new Set(names.filter(name=>!unsafe(name)))],propertyNames,texts,parent,path,sourceKey:candidate.id??candidate.locator??'',fingerprint:candidate.fingerprint??null};
+      const record={names:[...new Set(names.filter(name=>!unsafe(name)))],propertyNames,texts,parent,path,rawPath,sourceKey:candidate.id??candidate.locator??'',fingerprint:candidate.fingerprint??null};
       const index=records.push(record)-1;
-      for(const[name,item]of fields)if(item&&typeof item==='object'&&!PHYSICAL.has(key(name))&&!NAMES.has(key(name))&&!EXCLUDED.has(key(name)))walk(item,name,index,[...path,name]);
+      for(const[name,item,rawName]of fields)if(item&&typeof item==='object'&&!PHYSICAL.has(key(name))&&!NAMES.has(key(name))&&!EXCLUDED.has(key(name)))walk(item,name,index,[...path,name],[...rawPath,rawName]);
     }
     const rootIndex=records.length;walk(json);
     const root=Array.isArray(json)?null:records[rootIndex];

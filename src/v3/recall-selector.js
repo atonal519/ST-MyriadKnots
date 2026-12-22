@@ -1,3 +1,12 @@
+import { commitmentSpeakers } from './memory-schema.js';
+export { estimateRecallTokens } from './recall-text.js';
+export { relationTokens } from './recall-ranking.js';
+import { manualRawCopy } from './exact-anchor.js';
+import { estimateRecallTokens } from './recall-text.js';
+import { relationTokens } from './recall-ranking.js';
+import { personLabels, recallPeopleDirectory } from './recall-people.js';
+import { projectEffectiveText } from './effective-memory.js';
+import { isConfirmedGenerationPlaceholder } from './foundation-domain.js';
 import { cseQuantificationFields, formatCseQuantification, CSE_QUANTIFICATION_GUIDANCE } from './cse-quantification.js';
 import { RECALL_KNOWLEDGE_GUIDANCE, manualCseChangePrefix } from './recall-text.js';
 import { effectiveFoundationFacts } from './place-foundation.js';
@@ -24,25 +33,8 @@ const playable = message => {
   const text = message.mes;
   return typeof text === 'string' && Boolean(text.trim());
 };
-const entityLabels = entity => (entity.labels ?? [entity.displayName, ...(entity.aliases ?? [])]).map(value => clean(value, 500)).filter(Boolean);
+const entityLabels = entity => (entity.entityType === 'person' ? personLabels(entity) : entity.labels ?? [entity.displayName, ...(entity.aliases ?? [])]).map(value => clean(value, 500)).filter(Boolean);
 const genericAlias = value => /^(?:\{\{user\}\}|\{\{char\}\}|user|char|player|你|用户|主角)$/iu.test(value);
-
-// The host does not expose a local tokenizer here. This intentionally errs on
-// the high side for CJK text and is stored as an estimate in the receipt/UI.
-export function estimateRecallTokens(value) {
-  const text = String(value ?? '');
-  let total = 0, latinRun = 0;
-  const flushLatin = () => { if (latinRun) { total += Math.ceil(latinRun / 4); latinRun = 0; } };
-  for (const character of text) {
-    if (/^[A-Za-z0-9_]$/u.test(character)) { latinRun += 1; continue; }
-    flushLatin();
-    if (/\s/u.test(character)) continue;
-    if (/^[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]$/u.test(character)) total += 1;
-    else total += 0.5;
-  }
-  flushLatin();
-  return Math.ceil(total);
-}
 
 function boundedRecallBudget(contextSize, { reservedTokens = 0, reservedCharacters = 0 } = {}, { maxTokens, maxCharacters }) {
   const size = Number(contextSize) || 8192;
@@ -75,7 +67,7 @@ export function buildRecallQueryFrame({ coreChat = [], assistantTurns = 1, canon
     let precedingAssistantIndex = -1;
     for (let index = latestUser.index - 1; index >= 0; index -= 1) {
       const message = chat[index];
-      if (!playable(message) || message.is_user !== false) continue;
+      if (!playable(message) || message.is_user !== false || isConfirmedGenerationPlaceholder(chat, index)) continue;
       assistantCount += 1;
       if (assistantCount > turnLimit) { precedingAssistantIndex = index; break; }
     }
@@ -83,7 +75,7 @@ export function buildRecallQueryFrame({ coreChat = [], assistantTurns = 1, canon
       selected = [];
       for (let index = precedingAssistantIndex + 1; index <= latestUser.index; index += 1) {
         const message = chat[index];
-        if (playable(message)) selected.push({ message, index });
+        if (playable(message) && !isConfirmedGenerationPlaceholder(chat, index)) selected.push({ message, index });
       }
     }
   }
@@ -137,6 +129,10 @@ function actionDisplay(value) {
 }
 
 function commitmentDisplay(value) {
+  if (value.coSpeakerEntityIds) {
+    const status = ({ made: '已提出', accepted: '已接受', refused: '已拒绝', uncertain: '成立未定' })[value.status];
+    return `共同约定·当时${status}：${value.content}`;
+  }
   if (value.status === 'refused') return `历史承诺·当时已拒绝：${value.content}`;
   if (value.status === 'uncertain') return `历史承诺·当时成立未定：${value.content}`;
   if (value.kind === 'plan' && value.status === 'accepted') return `当时共同接受的计划：${value.content}`;
@@ -155,19 +151,20 @@ function exactAnchorDisplay(anchor, { standalonePrivate = false } = {}) {
   return `${standalonePrivate ? '仅该人物可用的' : ''}原句「${cleanLiteral(anchor.exactText, 2000)}」${reason ? `（${reason}）` : ''}`;
 }
 
-const entityNameText = (ids, entityById) => [...new Set((ids ?? []).filter(Boolean))]
-  .flatMap(id => entityLabels(entityById.get(id) ?? {}).filter(label => !genericAlias(label))).join(' ');
+const entityNameText = (ids, entityById, includePlaceAliases = true) => [...new Set((ids ?? []).filter(Boolean))]
+  .flatMap(id => {
+    const entity = entityById.get(id) ?? {};
+    return !includePlaceAliases && entity.entityType === 'place' ? [entity.displayName] : entityLabels(entity).filter(label => !genericAlias(label));
+  }).join(' ');
 
 function historyFacts(memory, entityById) {
   const result = [], anchorAssignments = new Map(), standaloneAnchors = [];
-  const manualAnchors = (memory.exactAnchors ?? []).filter(anchor => anchor.manual === true);
-  const isManualRawCopy = (text, ownerId, anchorId = null) => manualAnchors.some(manual => {
-    if (text !== manual.exactText) return false;
-    if (anchorId) return anchorId === manual.anchorId;
-    if (!ownerId || !manual.speakerEntityId || ownerId !== manual.speakerEntityId) return false;
-    if ((memory.exactAnchors ?? []).some(anchor => anchor.manual !== true && anchor.exactText === text && anchor.speakerEntityId === ownerId)) return false;
-    return true;
-  });
+  const isManualRawCopy = (text, owner, fact) => manualRawCopy(memory.exactAnchors, text, owner, fact);
+  const copyRef = (fact, text, owner) => {
+    const matches = memory.exactAnchors.filter(anchor => !anchor.manual && anchor.exactText === text &&
+      (fact.exactAnchorId ? anchor.anchorId === fact.exactAnchorId : owner && (anchor.speakerEntityId === owner || fact.coSpeakerEntityIds?.includes(anchor.speakerEntityId))));
+    return matches.length === 1 ? { anchorId: matches[0].anchorId } : {};
+  };
   const add = (value, rankText, involvedEntityIds, statusKey = '') => {
     if (!value) return;
     const visibilityKey = value.category === 'private' ? 'private' : ['shared', 'transfer'].includes(value.category) ? 'shared' : 'observable';
@@ -178,23 +175,25 @@ function historyFacts(memory, entityById) {
     if (anchor.manual === true) continue;
     const privateFact = memory.privateCognition.find(fact => sameExactText(fact.content, anchor.exactText) && (!anchor.speakerEntityId || fact.ownerEntityId === anchor.speakerEntityId));
     const transferFact = memory.informationTransfers.find(fact => sameExactText(fact.claimText, anchor.exactText) && (!anchor.speakerEntityId || !fact.fromEntityId || fact.fromEntityId === anchor.speakerEntityId));
-    const commitmentFact = memory.commitments.find(fact => (fact.exactAnchorId === anchor.anchorId && (!anchor.speakerEntityId || fact.speakerEntityId === anchor.speakerEntityId))
-      || (!fact.exactAnchorId && sameExactText(fact.content, anchor.exactText) && (!anchor.speakerEntityId || fact.speakerEntityId === anchor.speakerEntityId)));
+    const commitmentFact = memory.commitments.find(fact => (fact.exactAnchorId === anchor.anchorId && (!anchor.speakerEntityId || commitmentSpeakers(fact).includes(anchor.speakerEntityId)))
+      || (!fact.exactAnchorId && sameExactText(fact.content, anchor.exactText) && (!anchor.speakerEntityId || commitmentSpeakers(fact).includes(anchor.speakerEntityId))));
     const boundaryFact = privateFact ?? transferFact ?? commitmentFact;
     if (boundaryFact) assignAnchor(boundaryFact, anchor);
     else if (anchor.speakerEntityId) standaloneAnchors.push(anchor);
   }
   const decorate = (text, fact) => {
     const anchors = anchorAssignments.get(fact) ?? [];
-    if (!anchors.length) return text;
+    if (!anchors.length || fact.coSpeakerEntityIds && anchors.length === 1 && sameExactText(fact.content, anchors[0].exactText)) return text;
     if (anchors.length === 1 && sameExactText(text, anchors[0].exactText)) return exactAnchorDisplay(anchors[0]);
     return `${text}；${anchors.map(anchor => exactAnchorDisplay(anchor)).join('；')}`;
   };
-  for (const anchor of standaloneAnchors) add(item('private', exactAnchorDisplay(anchor, { standalonePrivate: true }), 160, { kind: 'exactAnchor', anchorKind: anchor.kind, ownerEntityId: anchor.speakerEntityId, preserveForm: true }), anchor.exactText, [anchor.speakerEntityId]);
+  for (const anchor of standaloneAnchors) add(item('private', exactAnchorDisplay(anchor, { standalonePrivate: true }), 160, { kind: 'exactAnchor', anchorId: anchor.anchorId, anchorKind: anchor.kind, ownerEntityId: anchor.speakerEntityId, preserveForm: true }), anchor.exactText, [anchor.speakerEntityId]);
   for (const value of memory.commitments) {
-    if (isManualRawCopy(value.content, value.speakerEntityId, value.exactAnchorId)) continue;
-    const isShared = value.targetEntityIds.length > 0 && value.status !== 'uncertain' && (value.kind !== 'plan' || value.status === 'accepted');
-    add(item(isShared ? 'shared' : 'private', decorate(commitmentDisplay(value), value), 120, { kind: 'commitment', commitmentKind: value.kind, speakerEntityId: value.speakerEntityId, ownerEntityId: value.speakerEntityId, targetEntityIds: value.targetEntityIds, status: value.status, preserveForm: true }), `${value.content} ${(anchorAssignments.get(value) ?? []).map(anchor => anchor.exactText).join(' ')}`, [value.speakerEntityId, ...value.targetEntityIds], value.status);
+    if (isManualRawCopy(value.content, value.speakerEntityId, value)) continue;
+    const confirmed = value.status === 'accepted' || value.status === 'refused';
+    const isShared = value.coSpeakerEntityIds?.length || value.targetEntityIds.length > 0 && (confirmed
+      || value.kind !== 'command' && value.kind !== 'plan' && value.status !== 'uncertain');
+    add(item(isShared ? 'shared' : 'private', decorate(commitmentDisplay(value), value), 120, { kind: 'commitment', ...copyRef(value, value.content, value.speakerEntityId), commitmentKind: value.kind, ...(value.coSpeakerEntityIds ? { coSpeakerEntityIds: value.coSpeakerEntityIds } : {}), speakerEntityId: value.speakerEntityId, ownerEntityId: value.speakerEntityId, targetEntityIds: value.targetEntityIds, status: value.status, preserveForm: true }), `${value.content} ${(anchorAssignments.get(value) ?? []).map(anchor => anchor.exactText).join(' ')}`, [...commitmentSpeakers(value), ...value.targetEntityIds], value.status);
   }
   for (const value of memory.openLoops) add(item('objective', `当时未结事项：${value.description}`, 110, { kind: 'openLoop' }), value.description, value.ownerEntityIds);
   const spatialPairs = new Set();
@@ -207,7 +206,7 @@ function historyFacts(memory, entityById) {
       && (value.sourceRefs ?? []).some(ref => participants.every(subjectId => spatialPairs.has(`${ref.floorId}|${subjectId}|${value.entityId}|present`)));
     if (!duplicate) add(item('objective', `地点：${value.name}（${value.change}）`, 100, { kind: 'location' }), value.name, [value.entityId, ...value.participantEntityIds], value.change);
   }
-  const placeName = id => entityLabels(entityById.get(id) ?? {}).find(label => !genericAlias(label)) ?? '地点未知';
+  const placeName = id => entityById.get(id)?.displayName ?? '地点未知';
   const sourceTag = ref => `来源楼当时${Number.isSafeInteger(ref.assistantSeq) ? `（AI #${ref.assistantSeq}）` : ''}`;
   for (const value of (memory.spatialFacts?.containments ?? []).filter(value=>value.parentEntityId)) for (const ref of value.sourceRefs ?? []) {
     const child = placeName(value.placeEntityId), parent = placeName(value.parentEntityId);
@@ -227,20 +226,20 @@ function historyFacts(memory, entityById) {
   for (const value of memory.actions) add(item('objective', actionDisplay(value), 75, { kind: 'action', actorEntityId: value.actorEntityId, targetEntityIds: value.targetEntityIds, completion: value.completion, preserveForm: true }), `${value.action} ${value.result ?? ''}`, [value.actorEntityId, ...value.targetEntityIds], value.completion);
   for (const value of memory.observations) add(item('objective', value.description, 70, { kind: 'observation', subjectEntityId: value.subjectEntityId }), value.description, [value.subjectEntityId]);
   for (const value of memory.privateCognition) {
-    if (isManualRawCopy(value.content, value.ownerEntityId)) continue;
-    add(item('private', decorate(value.content, value), 85, { kind: value.kind, ownerEntityId: value.ownerEntityId, preserveForm: anchorAssignments.has(value) }), `${value.content} ${(anchorAssignments.get(value) ?? []).map(anchor => anchor.exactText).join(' ')}`, [value.ownerEntityId]);
+    if (isManualRawCopy(value.content, value.ownerEntityId, value)) continue;
+    add(item('private', decorate(value.content, value), 85, { kind: value.kind, ...copyRef(value, value.content, value.ownerEntityId), ownerEntityId: value.ownerEntityId, preserveForm: anchorAssignments.has(value) }), `${value.content} ${(anchorAssignments.get(value) ?? []).map(anchor => anchor.exactText).join(' ')}`, [value.ownerEntityId]);
   }
   for (const value of memory.informationTransfers) {
-    if (isManualRawCopy(value.claimText, value.fromEntityId)) continue;
+    if (isManualRawCopy(value.claimText, value.fromEntityId, value)) continue;
     const effectiveFromEntityId = value.fromEntityId ?? anchorAssignments.get(value)?.[0]?.speakerEntityId ?? null;
     const rankText = `${value.claimText} ${(anchorAssignments.get(value) ?? []).map(anchor => anchor.exactText).join(' ')}`;
-    if (value.toEntityIds.length) add(item('transfer', decorate(value.claimText, value), 85, { kind: value.channel, fromEntityId: effectiveFromEntityId, toEntityIds: value.toEntityIds, preserveForm: anchorAssignments.has(value) }), rankText, [effectiveFromEntityId, ...value.toEntityIds]);
-    else if (effectiveFromEntityId) add(item('private', decorate(`表达记录未详：${value.claimText}`, value), 75, { kind: value.channel, ownerEntityId: effectiveFromEntityId, preserveForm: anchorAssignments.has(value) }), rankText, [effectiveFromEntityId]);
+    if (value.toEntityIds.length) add(item('transfer', decorate(value.claimText, value), 85, { kind: value.channel, ...copyRef(value, value.claimText, effectiveFromEntityId), fromEntityId: effectiveFromEntityId, toEntityIds: value.toEntityIds, preserveForm: anchorAssignments.has(value) }), rankText, [effectiveFromEntityId, ...value.toEntityIds]);
+    else if (effectiveFromEntityId) add(item('private', decorate(`表达记录未详：${value.claimText}`, value), 75, { kind: value.channel, ...copyRef(value, value.claimText, effectiveFromEntityId), ownerEntityId: effectiveFromEntityId, preserveForm: anchorAssignments.has(value) }), rankText, [effectiveFromEntityId]);
   }
   return result.map(value => ({ ...value, floorId: memory.floorId, floorMemoryId: memory.floorMemoryId, assistantSeq: memory.assistantSeq, sourceAssistantSeqs: memory.sourceAssistantSeqs, _chronology: memory.chronology, _poolGroup: ['commitment', 'openLoop'].includes(value.kind) ? 'continuity' : 'fact' }));
 }
 
-function historySummary(memory) {
+function historySummary(memory, rankText = null) {
   const fullText = clean(memory.summary, 12000);
   const text = summaryCandidateText(fullText);
   const truncated = fullText.length > 2000;
@@ -249,7 +248,7 @@ function historySummary(memory) {
   return {
     category: 'narrative', kind: 'summary', text, priority: 130,
     floorId: memory.floorId, floorMemoryId: memory.floorMemoryId, assistantSeq: memory.assistantSeq, sourceAssistantSeqs: memory.sourceAssistantSeqs,
-    _rankText: text, _entityText: '', _coreText: text, _summary: text,
+    _rankText: rankText ?? text, _entityText: '', _coreText: text, _summary: text,
     _subjectKey: involvedEntityIds.sort().join(','), _visibilityKey: 'narrative', _statusKey: '', _sourceOrder: -1,
     _chronology: memory.chronology, _poolGroup: 'summary', _summarySource: memory.summarySource, truncated,
   };
@@ -329,28 +328,120 @@ const entityName = (id, entityById) => entityById.get(id)?.displayName ?? '未�
 
 export const LEGACY_CSE_RECALL_KNOWLEDGE_BOUNDARY = '以下都是作者侧资料，不等于人物共享记忆：private 只属于标明主体；authorial 仅作作者塑造参考。observable、expressed、shared 不证明所有人物知情，分别以正文证实的实际观察、接收和共同知情范围为限。需要区分表达者、接收者或共同知情范围时，只保留有依据的归属；不得补出无依据受众，不确定时不扩大范围。toward 只标态度对象，不标信息接收者或知情者。';
 export const CSE_RECALL_KNOWLEDGE_BOUNDARY = `${RECALL_KNOWLEDGE_GUIDANCE}人物状态记录：主体、态度对象、可见性。`;
+export const CSE_RECALL_STATE_TIMING = '情境依来源时点，已变部分从后文，余项保留，人工修订优先。';
 const recallVisibility = value => ({ private: '私密', observable: '可观察', expressed: '已表达', shared: '已共享', authorial: '作者设定' })[value] ?? value;
+const cseLayerLabels = { core: '核心', adaptive: '长期倾向', situational: '已保存场景快照' };
+const cseOriginLabel = value => ({ baseline: '初始设定', manual: '人工修订' })[value.origin];
+const cseSource = (value, fallback = null) => Number.isSafeInteger(value.sourceAssistantSeq) ? `，来源 AI #${value.sourceAssistantSeq}`
+  : Number.isSafeInteger(fallback) ? `，来源 AI #${fallback}` : '';
+
+function formatSavedCseState(value, timeDependencies, legacyStateLabels, storyline = false) {
+  if (value._timeDependency) timeDependencies?.corrections.push(value._timeDependency);
+  const target = value.toward ? `，态度对象：${value.toward}` : '';
+  const source = cseSource(value);
+  const layer = cseLayerLabels[value.layer] ?? value.layer;
+  const origin = cseOriginLabel(value);
+  let label = origin ? `[${origin}·${layer}] ` : `[${layer}] `;
+  // 无重绘计划的旧回执需按曾发送的逐行文本替换人工修订。
+  if (legacyStateLabels) label = value.layer === 'situational' ? '[已保存场景快照] ' : storyline ? '[当前] ' : '';
+  return `- ${value._timeCorrection ? '[时间校正] ' : ''}${label}主体：${value.subject} / ${value.layer}${target} / 可见性：${recallVisibility(value.visibility)}：${value.text}${formatCseQuantification(value, value.layer)}（依据：${value.reason}${source}）`;
+}
+
+function formatCseStateSide(value, { currentEquivalent = false, priorAssistantSeq = null, layer, storyline = false, timelineAssistantSeq = null, legacyStateLabels = false }) {
+  if (!value) return '无';
+  const target = value.toward ? `，态度对象：${value.toward}` : '';
+  const source = cseSource(value, legacyStateLabels && storyline ? timelineAssistantSeq : null);
+  const origin = !legacyStateLabels && cseOriginLabel(value);
+  const basis = `依据：${value.reason || '未提供'}${source}${origin ? `，${origin}` : ''}`;
+  const prefix = `可见性：${recallVisibility(value.visibility)}${target}：`;
+  if (currentEquivalent) {
+    const reference = legacyStateLabels ? (storyline ? '本线当前快照' : '该人物当前快照') : '已保存状态';
+    return `${prefix}正文与${reference}相同（${basis}）`;
+  }
+  if (Number.isSafeInteger(priorAssistantSeq)) return `${prefix}正文相同，完整正文见 AI #${priorAssistantSeq} 上述“之后”状态（本条${basis}）`;
+  return `${prefix}${value.text}${formatCseQuantification(value, layer)}（${basis}）`;
+}
 const materialScopeLine = coverage => Number.isSafeInteger(coverage?.stableThroughAssistantSeq) && coverage.stableThroughAssistantSeq > 0
   ? `本轮资料范围：已稳定到 AI #${coverage.stableThroughAssistantSeq}。` : '';
 
 const historicalPlaceSourceSeq = value => ['placeScene', 'placeDescription', 'spatialRelation'].includes(value.kind) && Number.isSafeInteger(value.sourceAssistantSeq) ? value.sourceAssistantSeq : null;
 
-function formatStorylineInjection({ coverage, floors, states, cseChanges, entityById, storylines, timeDependencies }) {
+function historyExpressionBoundary(value, entityById, includeContent = false) {
+  const name = id => id ? entityName(id, entityById) : '来源不明';
+  const names = ids => [...new Set((ids ?? []).filter(Boolean))].map(name).join('、') || '未列明';
+  if (value.category === 'transfer') {
+    const reception = value.kind === 'overheard' ? '旁听者' : '接收者';
+    const boundary = value.kind === 'discovered' ? `亲见或发现者：${names(value.toEntityIds)}`
+      : `表达者：${name(value.fromEntityId)}；${reception}：${names(value.toEntityIds)}；渠道：${value.kind}`;
+    return includeContent ? `${boundary}；内容：${value.text}` : boundary;
+  }
+  if (value.coSpeakerEntityIds) {
+    const speakers = commitmentSpeakers(value);
+    const otherTargets = value.targetEntityIds.filter(id => !speakers.includes(id));
+    const confirmed = value.status === 'accepted' || value.status === 'refused';
+    const target = otherTargets.length ? `；${confirmed ? '接收者' : '约定对象（未确认收到）'}：${names(otherTargets)}` : '';
+    const boundary = `共同提出者：${names(speakers)}${target}`;
+    return includeContent ? `${boundary}。内容：${value.text}` : boundary;
+  }
+  const target = names(value.targetEntityIds);
+  const unconfirmed = value.kind === 'commitment' && (value.status === 'made' || value.status === 'pending');
+  const reception = unconfirmed ? `承诺对象：${target}（未确认是否收到）` : `接收者：${target}`;
+  const boundary = `表达者：${name(value.speakerEntityId)}。${reception}`;
+  return includeContent ? `${boundary}。内容：${value.text}` : boundary;
+}
+
+// 向量原文常按重叠窗口分片。同一来源的交叠部分只在正文注入呈现一次，
+// 每条选中材料仍保留完整原文及来源指纹，刷新时也从原选材重算。
+function formatOverlappingRawFragments(items, previous) {
+  const prefix = '[历史原文；时间未标注] ';
+  return items.map(item => {
+    const witness = item.rawWitness;
+    if (!witness || item.placeCorrectionEligible || typeof item.text !== 'string' || !item.text.startsWith(prefix)) return item;
+    const text = item.text.slice(prefix.length);
+    let start = 0, end = text.length;
+    for (const other of previous) {
+      const source = other.witness;
+      if (source.floorId !== witness.floorId || source.floorMemoryId !== witness.floorMemoryId || source.fingerprint !== witness.fingerprint) continue;
+      const left = Math.max(witness.offset, source.offset), right = Math.min(witness.offset + witness.length, source.offset + source.length);
+      const overlap = right - left;
+      if (overlap <= 0) continue;
+      // 清洗可能收缩空格等字符，按实际前后缀核实原窗口交叠；不比较近义文字。
+      const loss = Math.max(0, witness.length - text.length) + Math.max(0, source.length - other.text.length);
+      const minimum = overlap - loss;
+      if (minimum <= 0) continue;
+      const atStart = left === witness.offset && right === source.offset + source.length;
+      const atEnd = right === witness.offset + witness.length && left === source.offset;
+      for (let length = Math.min(overlap, text.length, other.text.length); length >= minimum; length -= 1) {
+        if (atStart && text.slice(0, length) === other.text.slice(-length)) { start = Math.max(start, length); break; }
+        if (atEnd && text.slice(-length) === other.text.slice(0, length)) { end = Math.min(end, text.length - length); break; }
+      }
+    }
+    previous.push({ witness, text });
+    if (start >= end || start === 0 && end === text.length) return item;
+    return { ...item, text: `${prefix}${start ? '…' : ''}${text.slice(start, end)}${end < text.length ? '…' : ''}` };
+  });
+}
+
+function formatStorylineInjection({ coverage, floors, states, cseChanges, entityById, storylines, timeDependencies, legacyStateLabels }) {
   const scopeLine = materialScopeLine(coverage);
+  const stateTiming = !legacyStateLabels && (states.length || cseChanges.length);
   const lines = [
     '<qqj_recalled_context>',
     '本轮选中的历史资料与人物状态：',
-    CSE_RECALL_KNOWLEDGE_BOUNDARY,
+    stateTiming ? RECALL_KNOWLEDGE_GUIDANCE : CSE_RECALL_KNOWLEDGE_BOUNDARY,
     ...(scopeLine ? [scopeLine] : []),
-    '各组按来源、邻近、主题或当前输入匹配。',
+    stateTiming ? CSE_RECALL_STATE_TIMING : '各组按来源、邻近、主题或当前输入匹配。',
   ];
   const floorsByLine = new Map();
   for (const floor of floors) for (const value of floor.items) {
     if (!value.storylineId) continue;
     const lineFloors = floorsByLine.get(value.storylineId) ?? new Map();
-    const sourceSeq = historicalPlaceSourceSeq(value), key = sourceSeq === null ? floor.floorId : `${floor.floorId}|${sourceSeq}`;
-    const lineFloor = lineFloors.get(key) ?? { ...floor, ...(sourceSeq !== null ? { assistantSeq: sourceSeq, chronology: [] } : {}), items: [] };
-    lineFloor.items.push(value); lineFloors.set(key, lineFloor); floorsByLine.set(value.storylineId, lineFloors);
+    const historicalSeq = historicalPlaceSourceSeq(value), sourceSeq = historicalSeq ?? floor.assistantSeq;
+    const group = lineFloors.get(sourceSeq) ?? { items: [], chronology: [] };
+    if (historicalSeq === null && !group.chronology.length) group.chronology = floor.chronology ?? [];
+    group.items.push(value);
+    lineFloors.set(sourceSeq, group);
+    floorsByLine.set(value.storylineId, lineFloors);
   }
   const historyText = value => {
     const relation = value.relationEvidence === 'nearby' ? '邻近背景：'
@@ -361,15 +452,8 @@ function formatStorylineInjection({ coverage, floors, states, cseChanges, entity
     }
     if (value.category === 'narrative') return `[叙事回顾] ${relation}${value.text}`;
     if (value.category === 'private') return `${relation}[私有资料；知情：${entityName(value.ownerEntityId, entityById)}] ${value.text}`;
-    if (value.category === 'transfer') {
-      const from = value.fromEntityId ? entityName(value.fromEntityId, entityById) : '来源不明';
-      const recipients = (value.toEntityIds ?? []).map(id => entityName(id, entityById)).join('、');
-      return `${relation}表达者：${from}；接收者：${recipients}；渠道：${value.kind}；内容：${value.text}`;
-    }
-    if (value.category === 'shared') {
-      const speaker = value.speakerEntityId ? entityName(value.speakerEntityId, entityById) : '来源不明';
-      const targets = (value.targetEntityIds ?? []).map(id => entityName(id, entityById)).join('、');
-      return `${relation}表达者：${speaker}。接收者：${targets || '未列明'}。内容：${value.text}`;
+    if (value.category === 'transfer' || value.category === 'shared') {
+      return `${relation}${historyExpressionBoundary(value, entityById, true)}`;
     }
     if (value.kind === 'action') {
       const actor = entityName(value.actorEntityId, entityById);
@@ -378,31 +462,23 @@ function formatStorylineInjection({ coverage, floors, states, cseChanges, entity
     }
     return `${relation}${value.text}`;
   };
-  const stateSide = (value, currentEquivalent = false, timelineAssistantSeq = null, priorAssistantSeq = null, layer) => {
-    if (!value) return '无';
-    const target = value.toward ? `，态度对象：${value.toward}` : '';
-    const source = Number.isSafeInteger(value.sourceAssistantSeq) ? `，来源 AI #${value.sourceAssistantSeq}`
-      : Number.isSafeInteger(timelineAssistantSeq) ? `，来源 AI #${timelineAssistantSeq}` : '';
-    const basis = `依据：${value.reason || '未提供'}${source}`;
-    if (currentEquivalent) return  `可见性：${recallVisibility(value.visibility)}${target}：正文与本线当前快照相同（${basis}）`;
-    if (Number.isSafeInteger(priorAssistantSeq)) return  `可见性：${recallVisibility(value.visibility)}${target}：正文相同，完整正文见 AI #${priorAssistantSeq} 上述“之后”状态（本条${basis}）`;
-    return  `可见性：${recallVisibility(value.visibility)}${target}：${value.text}${formatCseQuantification(value, layer)}（${basis}）`;
-  };
+  const stateSide = (value, currentEquivalent, timelineAssistantSeq, priorAssistantSeq, layer) => formatCseStateSide(value,
+    { currentEquivalent, priorAssistantSeq, layer, storyline: true, timelineAssistantSeq, legacyStateLabels });
+  const previousRawFragments = [];
   for (const storyline of storylines) {
     lines.push('', `[剧情线 ${storyline.storylineId}｜${storyline.title}]`);
-    const lineFloors = [...(floorsByLine.get(storyline.storylineId)?.values() ?? [])]
-      .sort((a, b) => a.assistantSeq - b.assistantSeq || String(a.floorId ?? '').localeCompare(String(b.floorId ?? '')));
+    const lineFloors = floorsByLine.get(storyline.storylineId) ?? new Map();
     const lineStates = states.filter(value => value.storylineId === storyline.storylineId);
     const lineChanges = cseChanges.filter(value => value.storylineId === storyline.storylineId)
       .sort((a, b) => a.assistantSeq - b.assistantSeq || String(a.deltaId ?? '').localeCompare(String(b.deltaId ?? '')));
     const renderedAfters = [];
     const action = { add: '新增', remove: '移除', update: '更新', refine: '调整' };
-    const timelineSeqs = [...new Set([...lineFloors.map(value => value.assistantSeq), ...lineChanges.map(value => value.assistantSeq)])].sort((a, b) => a - b);
+    const timelineSeqs = [...new Set([...lineFloors.keys(), ...lineChanges.map(value => value.assistantSeq)])].sort((a, b) => a - b);
     for (const assistantSeq of timelineSeqs) {
-      const floor = lineFloors.find(value => value.assistantSeq === assistantSeq);
+      const floor = lineFloors.get(assistantSeq);
       const time = floor?.items.some(value => value.rawWitness) ? '' : formatChronologyAnchor(floor?.chronology ?? []);
       lines.push(`[来源 AI #${assistantSeq}${time ? `（${time}）` : ''}]`);
-      floor?.items.forEach(value => lines.push(`- [旧事] ${historyText(value)}`));
+      if (floor) formatOverlappingRawFragments(floor.items, previousRawFragments).forEach(value => lines.push(`- [旧事] ${historyText(value)}`));
       for (const value of lineChanges.filter(item => item.assistantSeq === assistantSeq)) {
         const priorAfter = value.before && renderedAfters.find(item => item.subjectEntityId === value.subjectEntityId
           && item.layer === value.layer && sameStateBody(item.state, value.before));
@@ -420,12 +496,7 @@ function formatStorylineInjection({ coverage, floors, states, cseChanges, entity
       }
     }
     if (lineStates.length) lines.push('[已保存人物状态依据]');
-    for (const value of lineStates) {
-      if (value._timeDependency) timeDependencies?.corrections.push(value._timeDependency);
-      const target = value.toward ? `，态度对象：${value.toward}` : '';
-      const source = value.sourceAssistantSeq ? `，来源 AI #${value.sourceAssistantSeq}` : '';
-        lines.push(`- ${value._timeCorrection ? '[时间校正] ' : ''}[${value.layer === 'situational' ? '已保存场景快照' : '当前'}] 主体：${value.subject} / ${value.layer}${target} / 可见性：${recallVisibility(value.visibility)}：${value.text}${formatCseQuantification(value, value.layer)}（依据：${value.reason}${source}）`);
-    }
+    for (const value of lineStates) lines.push(formatSavedCseState(value, timeDependencies, legacyStateLabels, true));
   }
   if (!coverage.memoryComplete || !coverage.cseCurrent) {
     const missing = coverage.missingAssistantSeq.length ? coverage.missingAssistantSeq.join('、') : '无';
@@ -468,7 +539,7 @@ export function placeRecallText(places, deduplicate = true) {
     if (deduplicate && sourceKey && entries.some((other, otherIndex) => other !== entry && other.sourceKey === sourceKey
       && (clause(other.text).length > clause(text).length || otherIndex < index && clause(other.text) === clause(text))
       && other.text.split(/[，,；;。\n]/u).some(part => clause(part) === clause(text)))) continue;
-    const label = place.kind === 'manualPlace' ? '人工修订优先' : place.source?.kind === 'worldbook'
+    const label = place.kind === 'manualPlace' ? '当前人工资料' : place.source?.kind === 'worldbook'
       ? `世界书设定：${place.source.locator}` : place.source?.kind === 'characterCard' ? '角色卡设定' : '已存正文地点资料';
     const texts = sections.get(label) ?? [];
     texts.push(text);
@@ -480,7 +551,7 @@ export function placeRecallText(places, deduplicate = true) {
 export function placeRecallBlocks(places = [], legacy = false, grouped = !legacy, deduplicate = true) {
  if(grouped)return places.length?['[地点资料]\n'+groupRecallPlaces(places).map(group=>`- ${placeRecallText(group, deduplicate)}`).join('\n')]:[];
  const blocks=[],manual=places.filter(value=>value.kind!=='placeFoundation').map(value=>`- ${value.text}`).join('\n');
- if(manual)blocks.push(`${legacy ? '[人工校准的当前地点事实（优先于旧地点记录，未赋予人物知识）]' : '[当前地点事实·人工修订优先]'}\n${manual}`);
+ if(manual)blocks.push(`${legacy ? '[人工校准的当前地点事实（优先于旧地点记录，未赋予人物知识）]' : '[当前人工地点事实]'}\n${manual}`);
  const base=places.filter(value=>value.kind==='placeFoundation').map(value=>`- ${value.text}（${value.source?.kind==='worldbook'?`世界书设定：${value.source.locator}`:'已存正文地点资料'}）`).join('\n');
  if(base)blocks.push(`${legacy ? '[地点基础资料（场所条件与归属，不代表人物在场或知情）]' : '[地点基础资料]'}\n${base}`);
  return blocks;
@@ -502,7 +573,10 @@ export function formatRecallInjection(input) {
   let base = formatBaseRecallInjection({ ...input, states, timeDependencies });
   const quantified = states.some(value => formatCseQuantification(value, value.layer))
     || (input.cseChanges ?? []).some(value => [value.before, value.after].some(item => formatCseQuantification(item, value.layer)));
-  if (quantified && base) base = base.replace(CSE_RECALL_KNOWLEDGE_BOUNDARY, `${CSE_RECALL_KNOWLEDGE_BOUNDARY}\n${CSE_QUANTIFICATION_GUIDANCE}`);
+  if (quantified && base) {
+    const boundary = input.legacyStateLabels ? CSE_RECALL_KNOWLEDGE_BOUNDARY : RECALL_KNOWLEDGE_GUIDANCE;
+    base = base.replace(boundary, `${boundary}\n${CSE_QUANTIFICATION_GUIDANCE}`);
+  }
   for (const block of placeRecallBlocks(input.manualPlaces ?? [], false, input.groupPlaces !== false, input.deduplicatePlaces !== false)) base = base ? base.replace('</qqj_recalled_context>', `${block}\n</qqj_recalled_context>`) : `<qqj_recalled_context>\n${block}\n</qqj_recalled_context>`;
   const correctedIds = new Set(timeDependencies.corrections.map(value => value.itemId));
   const reminders = (input.timeReminders ?? []).filter(value => !correctedIds.has(value.itemId));
@@ -511,7 +585,8 @@ export function formatRecallInjection(input) {
     ...references.map(value => `- ${value.sourceFloorId ? `旧楼 AI #${value.assistantSeq ?? '?'}：` : `原消息${Number.isSafeInteger(value.hostLocator?.messageIndex) ? `第 ${value.hostLocator.messageIndex + 1} 楼` : ''}：`}${value.text}`)].join('\n') : '';
   if (!reminders.length && !referenceBlock) return base;
   input.timeDependencies?.reminders.push(...reminders.map(item => ({ itemId: item.itemId, text: item.text, sourceSignature: item.sourceSignature ?? null,
-    ...(item.qianshiRef ? { qianshiRef: { ...item.qianshiRef } } : {}) })));
+    ...(item.qianshiRef ? { qianshiRef: { ...item.qianshiRef } } : {}), ...(item.linkedDeadline ? { linkedDeadline: true } : {}),
+    ...(item.linkedSchedule ? { linkedSchedule: item.linkedSchedule } : {}) })));
   const blocks = [referenceBlock, reminders.length ? ['[时间参考]', ...reminders.map(item => `- ${item.text}`)].join('\n') : ''].filter(Boolean).join('\n');
   if (base) return base.replace('</qqj_recalled_context>', `${blocks}\n</qqj_recalled_context>`);
   return referenceBlock
@@ -519,21 +594,24 @@ export function formatRecallInjection(input) {
     : `<qqj_recalled_context>\n${blocks}\n</qqj_recalled_context>`;
 }
 
-function formatBaseRecallInjection({ coverage, floors, states, cseChanges = [], entityById, storylines = [], timeDependencies }) {
+function formatBaseRecallInjection({ coverage, floors, states, cseChanges = [], entityById, storylines = [], timeDependencies, legacyStateLabels = false }) {
   if (!floors.length && !states.length && !cseChanges.length) return '';
-  if (storylines.length) return formatStorylineInjection({ coverage, floors, states, cseChanges, entityById, storylines, timeDependencies });
+  if (storylines.length) return formatStorylineInjection({ coverage, floors, states, cseChanges, entityById, storylines, timeDependencies, legacyStateLabels });
   const scopeLine = materialScopeLine(coverage);
+  const stateTiming = !legacyStateLabels && (states.length || cseChanges.length);
   const lines = [
     '<qqj_recalled_context>',
     '本轮选中的历史资料与人物状态：',
-    CSE_RECALL_KNOWLEDGE_BOUNDARY,
+    stateTiming ? RECALL_KNOWLEDGE_GUIDANCE : CSE_RECALL_KNOWLEDGE_BOUNDARY,
     ...(scopeLine ? [scopeLine] : []),
+    ...(stateTiming ? [CSE_RECALL_STATE_TIMING] : []),
   ];
+  const previousRawFragments = [];
   const renderFloors = (selectedFloors, heading) => {
     if (!selectedFloors.length) return;
     lines.push('', heading);
     const narrative = [], objective = [], shared = [], privateByOwner = new Map();
-    for (const floor of selectedFloors) for (const value of floor.items) {
+    for (const floor of selectedFloors) for (const value of formatOverlappingRawFragments(floor.items, previousRawFragments)) {
       const sourceSeq = historicalPlaceSourceSeq(value);
       const time = value.rawWitness || sourceSeq !== null ? '' : formatChronologyAnchor(floor.chronology);
       const prefix = `AI #${sourceSeq ?? floor.assistantSeq}${time ? `（${time}）` : ''}`;
@@ -547,14 +625,8 @@ function formatBaseRecallInjection({ coverage, floors, states, cseChanges = [], 
       else if (value.category === 'private') {
         const owner = entityName(value.ownerEntityId, entityById);
         privateByOwner.set(owner, [...(privateByOwner.get(owner) ?? []), `${prefix}：${relation}${value.text}`]);
-      } else if (value.category === 'transfer') {
-        const from = value.fromEntityId ? entityName(value.fromEntityId, entityById) : '来源不明';
-        const recipients = value.toEntityIds.map(id => entityName(id, entityById)).join('、');
-        shared.push(`${prefix}：${relation}表达者：${from}；接收者：${recipients}；渠道：${value.kind}；内容：${value.text}`);
-      } else if (value.category === 'shared') {
-        const speaker = value.speakerEntityId ? entityName(value.speakerEntityId, entityById) : null;
-        const targets = (value.targetEntityIds ?? []).map(id => entityName(id, entityById)).join('、');
-        shared.push(`${prefix}：${relation}表达者：${speaker || '来源不明'}。接收者：${targets || '未列明'}。内容：${value.text}`);
+      } else if (value.category === 'transfer' || value.category === 'shared') {
+        shared.push(`${prefix}：${relation}${historyExpressionBoundary(value, entityById, true)}`);
       } else if (value.kind === 'action') {
         const actor = entityName(value.actorEntityId, entityById);
         const targets = (value.targetEntityIds ?? []).map(id => entityName(id, entityById)).join('、');
@@ -575,23 +647,11 @@ function formatBaseRecallInjection({ coverage, floors, states, cseChanges = [], 
   renderFloors(distantFloors, '[远期相关旧事]');
   if (states.length) {
     lines.push('', '[已保存人物状态依据]');
-    for (const value of states) {
-      if (value._timeDependency) timeDependencies?.corrections.push(value._timeDependency);
-      const target = value.toward ? `，态度对象：${value.toward}` : '';
-      const source = value.sourceAssistantSeq ? `，来源 AI #${value.sourceAssistantSeq}` : '';
-        lines.push(`- ${value._timeCorrection ? '[时间校正] ' : ''}${value.layer === 'situational' ? '[已保存场景快照] ' : ''}主体：${value.subject} / ${value.layer}${target} / 可见性：${recallVisibility(value.visibility)}：${value.text}${formatCseQuantification(value, value.layer)}（依据：${value.reason}${source}）`);
-    }
+    for (const value of states) lines.push(formatSavedCseState(value, timeDependencies, legacyStateLabels));
   }
   if (cseChanges.length) {
-    const stateSide = (value, currentEquivalent = false, priorAssistantSeq = null, layer) => {
-      if (!value) return '无';
-      const target = value.toward ? `，态度对象：${value.toward}` : '';
-        const source = Number.isSafeInteger(value.sourceAssistantSeq) ? `，来源 AI #${value.sourceAssistantSeq}` : '';
-      const basis = `依据：${value.reason || '未提供'}${source}`;
-      if (currentEquivalent) return  `可见性：${recallVisibility(value.visibility)}${target}：正文与该人物当前快照相同（${basis}）`;
-      if (Number.isSafeInteger(priorAssistantSeq)) return  `可见性：${recallVisibility(value.visibility)}${target}：正文相同，完整正文见 AI #${priorAssistantSeq} 上述“之后”状态（本条${basis}）`;
-      return  `可见性：${recallVisibility(value.visibility)}${target}：${value.text}${formatCseQuantification(value, layer)}（${basis}）`;
-    };
+    const stateSide = (value, currentEquivalent, priorAssistantSeq, layer) => formatCseStateSide(value,
+      { currentEquivalent, priorAssistantSeq, layer, legacyStateLabels });
     const action = { add: '新增', remove: '移除', update: '更新', refine: '调整' };
     const renderedAfters = [];
     lines.push('', '[人物状态历史变化]');
@@ -621,14 +681,14 @@ function formatBaseRecallInjection({ coverage, floors, states, cseChanges = [], 
 
 // The .7/.2/.1 branch blend follows the STBME shared-ranking.js starting point
 // (AGPL-3.0, commit 593b061b29b2ecc8153b7346df985a6d229a4973).
-function recallQueries(queryContext, fallbackText) {
+function recallQueries(queryContext, fallbackText, people = null) {
   const definitions = [
     { key: 'latestUser', text: clean(queryContext?.latestUserText, 4000) || fallbackText, weight: 0.7 },
     { key: 'recentAssistant', text: clean(queryContext?.recentAssistantText, 4000), weight: 0.2 },
     { key: 'previousUser', text: clean(queryContext?.previousUserText, 4000), weight: 0.1 },
   ].filter(value => value.text);
   const weightTotal = definitions.reduce((sum, value) => sum + value.weight, 0) || 1;
-  return definitions.map(value => ({ ...value, normalizedWeight: value.weight / weightTotal }));
+  return definitions.map(value => ({ ...value, normalizedWeight: value.weight / weightTotal, ...(people ? { personIds: people.mentions(value.text) } : {}) }));
 }
 
 function scoreCandidates(candidates, queries, { summaryAssist = false, keepUnmatched = false } = {}) {
@@ -658,10 +718,9 @@ function scoreCandidates(candidates, queries, { summaryAssist = false, keepUnmat
   }).filter(value => keepUnmatched || value.score > 0);
 }
 
-const timeUrgencyBoost = value => ['cycle', 'deadline', 'annual'].includes(value?.type)
-  && Number.isFinite(value?.distance) && Math.abs(value.distance) <= 7
-  ? 0.12 * (1 - Math.abs(value.distance) / 8)
-  : 0;
+const timeUrgencyBoost = value => value?.alwaysRemind === true ? 0.12
+  : ['cycle', 'deadline', 'annual'].includes(value?.type) && Number.isFinite(value.distance) && Math.abs(value.distance) <= 7
+    ? 0.12 * (1 - Math.abs(value.distance) / 8) : 0;
 
 function rankedTimeReminders(source, queryContext, query, entityById) {
   const candidates = (source.timeProjection?.reminders ?? []).map((value, index) => ({
@@ -687,6 +746,18 @@ export function buildRecallAnnualCandidatePool({ source, queryContext, historyCo
     characters += value.text.length;
   }
   return candidates;
+}
+
+export function buildRecallOverdueCandidates({ source, queryContext, historyContext } = {}) {
+  if (!historyContext) return [];
+  return rankedTimeReminders(source, queryContext, historyContext.query, historyContext.entityById)
+    .filter(value => value.reviewOverdue && value.score > 0).slice(0, 8)
+    .map((value, index) => {
+      const fact = value.dueTime && !value.linkedDeadline
+        ? `${clean(value.label, 65)}；期限 ${value.dueTime.raw || value.dueTime.date}，已过${-value.distance}天。${clean(value.observation, 120)}`
+        : clean(value.text, value.linkedDeadline ? 1200 : 220);
+      return { key: `D${index + 1}`, itemId: value.itemId, fact };
+    });
 }
 
 const stateSourceKey = value => {
@@ -727,40 +798,37 @@ function distinctCseChanges(values) {
   return values.filter(value => !dropped.has(value));
 }
 
-function foregroundCseDirections(queryContext, entityById) {
+function foregroundCseDirections(queryContext, entityById, directory) {
   const latestText = String(queryContext?.latestUserText ?? ''), recentText = String(queryContext?.recentAssistantText ?? '');
-  const latest = compact(latestText), recent = compact(recentText);
-  const people = [...entityById.values()].filter(entity => entity.entityType === 'person').map(entity => ({ entity,
-    labels: entityLabels(entity).filter(label => !genericAlias(label) && compact(label).length >= 2) }));
-  const exact = text => new Set(people.filter(({ labels }) => labels.some(label => text.includes(compact(label)))).map(({ entity }) => entity.entityId));
-  const recentNamed = exact(recent), latestNamed = exact(latest);
-  let named = latestNamed;
-  if (!named.size && recentNamed.size) {
-    // 只在上文全名已确认的人中比较本轮姓名词元；歧义不认定唯一焦点，不写入别名。
-    const candidates = people.filter(({ entity }) => recentNamed.has(entity.entityId));
-    const ranked = rankRecallDocuments({ documents: candidates.map(({ entity, labels }) => ({ id: entity.entityId, text: labels.join(' ') })),
-      queries: [{ key: 'latestUser', text: latestText, weight: 1 }] });
-    const matched = ranked.filter(row => row.score > 0);
-    named = matched.length === 1 ? new Set([matched[0].id]) : matched.length ? new Set() : recentNamed;
-  }
-  if (named.size === 1 && /[我你您]|\b(?:I|me|my|you|your)\b/iu.test(`${latestText} ${recentText}`)) {
-    for (const entity of entityById.values()) if (entity.specialRole === 'user') named.add(entity.entityId);
-  }
-  if (named.size !== 2) return () => false;
-  return value => named.has(value.subjectEntityId) && named.has(value.towardEntityId) && value.subjectEntityId !== value.towardEntityId;
+  const closingText = recentText.slice(-400);
+  const recent = directory.mentions(recentText), closing = directory.mentions(closingText), latest = directory.contextualMentions(latestText, recent);
+  const users = [...entityById.values()].filter(entity => entity.entityType === 'person' && entity.specialRole === 'user');
+  const addressed = /[你您]|\b(?:you|your)\b/iu.test(latestText)
+    || latest.size === 1 && /[我你您]|\b(?:I|me|my|you|your)\b/iu.test(`${latestText} ${recentText}`)
+    || !latest.size && closing.size === 1 && /[你您]|\b(?:you|your)\b/iu.test(closingText);
+  const userId = users.length === 1 && addressed ? users[0].entityId : null;
+  // 末段姓名可能是谈论对象；信号只给已存单向关系排序，不把它们改写成对话双方。
+  return (subjectId, targetId) => {
+    if (!targetId || subjectId === targetId || entityById.get(targetId)?.entityType !== 'person') return 0;
+    if (latest.has(subjectId) && latest.has(targetId)) return 4;
+    const other = subjectId === userId ? targetId : targetId === userId ? subjectId : null;
+    if (other && latest.has(other)) return 4;
+    if (other && closing.has(other)) return 3;
+    if ((latest.has(subjectId) && closing.has(targetId)) || (latest.has(targetId) && closing.has(subjectId))) return 3;
+    if (closing.has(subjectId) && closing.has(targetId)) return 2;
+    if ((closing.has(subjectId) && recent.has(targetId)) || (closing.has(targetId) && recent.has(subjectId))) return 1;
+    return 0;
+  };
 }
 
 export function cseSelectionContext(source, queryContext) {
   const query = clean(queryContext?.text, MAX_QUERY_CHARACTERS);
   if (source?.status !== 'ready' || !query) return null;
-  const queries = recallQueries(queryContext, query);
-  const queryParts = [queryContext?.latestUserText, queryContext?.recentAssistantText, queryContext?.previousUserText, query].map(value => compact(value));
-  const mentioned = new Set();
-  for (const entity of source.entities ?? []) {
-    if (entityLabels(entity).some(label => !genericAlias(label) && compact(label).length >= 2 && queryParts.some(part => part.includes(compact(label))))) mentioned.add(entity.entityId);
-  }
-  const involvedIds = new Set((source.entities ?? []).map(entity => entity.entityId));
   const entityById = new Map((source.entities ?? []).map(entity => [entity.entityId, entity]));
+  const people = recallPeopleDirectory(entityById.values());
+  const queries = recallQueries(queryContext, query, people);
+  const mentioned = new Set(queries.flatMap(query => [...query.personIds]));
+  const involvedIds = new Set(entityById.keys());
   const entityOrder = [...involvedIds]
     .sort((a, b) => Number(mentioned.has(b)) - Number(mentioned.has(a))
       || (entityById.get(a)?.displayName ?? '').localeCompare(entityById.get(b)?.displayName ?? '', 'zh-CN')
@@ -791,7 +859,7 @@ const cseStableKey = value => value._recallCseKind === 'change'
   ? ['change', value.deltaId, value.floorId, value.assistantSeq, value.subjectEntityId, value.layer, value.action, stateSourceKey(value.before), stateSourceKey(value.after)].join('|')
   : ['current', value.subjectEntityId, value.layer, stateSourceKey(value), duplicateKey(value)].join('|');
 const publicItem = value => {
-  const { _placeMembers, _contextScore, _rankText, _entityText, _coreText, _summary, _summarySource, _summaryScore, _subjectKey, _visibilityKey, _statusKey, _sourceOrder, _chronology, _poolGroup, _adjacentSummary, _recallCseKind, _relationEvidence, _relationAnchorFloorId, _relationAnchorStableKey, _relationAnchorCseKey, _relationTerms, _storylineId, floorId, floorMemoryId, assistantSeq, branchScores, entityBranchScores, summaryScores, score, ...rest } = value;
+  const { _placeMembers, _manualPlaceField, _contextScore, _rankText, _entityText, _coreText, _summary, _summarySource, _summaryScore, _subjectKey, _visibilityKey, _statusKey, _sourceOrder, _chronology, _poolGroup, _adjacentSummary, _recallCseKind, _relationEvidence, _relationAnchorFloorId, _relationAnchorStableKey, _relationAnchorCseKey, _relationTerms, _storylineId, floorId, floorMemoryId, assistantSeq, branchScores, entityBranchScores, summaryScores, score, ...rest } = value;
   return { ...rest, ...(_relationEvidence ? { relationEvidence: _relationEvidence } : {}), ...(_storylineId ? { storylineId: _storylineId } : {}), rankScore: Number(score.toFixed(6)), rankBranches: branchScores, rankEntityBranches: entityBranchScores };
 };
 
@@ -917,15 +985,57 @@ function bundlePlaceCandidates(facts) {
 function manualPlaceCandidates(source, entityById) {
   return manualPlaceFacts(source.placeWorkspace).flatMap(row => {
     if (!entityById.has(row.entityId)) return [];
-    const texts = [Object.hasOwn(row, 'description') && row.description.trim() ? `地点描述：${row.description}` : '',
-      ...String(row.relations ?? '').split(/\r?\n/u).filter(text => text.trim()).map(text => `方位说明：${text}`),
-      row.parentEntityId ? `所属地点：${entityName(row.parentEntityId, entityById)}` : ''].filter(Boolean);
-    return texts.map((text, index) => ({ category: 'objective', kind: 'manualPlace', manual: true, placeEntityId: row.entityId,
+    const texts = [
+      ...(Object.hasOwn(row, 'description') && row.description.trim() ? [['description', `地点描述：${row.description}`]] : []),
+      ...String(row.relations ?? '').split(/\r?\n/u).filter(text => text.trim()).map(text => ['relations', `方位说明：${text}`]),
+      ...(row.parentEntityId ? [['parentEntityId', `所属地点：${entityName(row.parentEntityId, entityById)}`]] : []),
+    ];
+    return texts.map(([field, text], index) => ({ category: 'objective', kind: 'manualPlace', manual: true, placeEntityId: row.entityId,
       itemId: `manual-place-${row.entityId}-${index}`, text: `${entityName(row.entityId, entityById)}：${text}`,
       floorId: `manual-place-${row.entityId}`, floorMemoryId: null, assistantSeq: 0, priority: 110,
       _rankText: `${entityName(row.entityId, entityById)} ${text}`, _coreText: text, _entityText: entityName(row.entityId, entityById), _summary: '',
-      _subjectKey: row.entityId, _visibilityKey: 'manualPlace', _statusKey: String(index), _sourceOrder: 400000 + index, _chronology: [], _poolGroup: 'fact' }));
+      _subjectKey: row.entityId, _visibilityKey: 'manualPlace', _statusKey: String(index), _sourceOrder: 400000 + index, _chronology: [], _poolGroup: 'fact', _manualPlaceField: field }));
   });
+}
+
+export function recallPlaceCorrections(source, entityById = new Map(source.entities.map(entity => [entity.entityId, entity]))) {
+  const indexed = new Map();
+  if (!source.placeCorrectionLinks?.size || source.unavailableSources?.includes('places')) return indexed;
+  const fields = new Map();
+  const key = (id, field) => `${id}|${field}`;
+  for (const entry of manualPlaceCandidates(source, entityById)) {
+    const label = key(entry.placeEntityId, entry._manualPlaceField), members = fields.get(label) ?? [];
+    members.push(publicItem({ ...entry, score: 0, correctionField: entry._manualPlaceField }));
+    fields.set(label, members);
+  }
+  for (const [memoryId, links] of source.placeCorrectionLinks) {
+    const members = new Map();
+    for (const { placeEntityId, field } of links) {
+      if (!entityById.has(placeEntityId)) continue;
+      const row = source.placeWorkspace?.placesByEntityId?.[placeEntityId];
+      if (!row || !Object.hasOwn(row, field)) continue;
+      const label = key(placeEntityId, field), corrections = fields.get(label);
+      for (const item of corrections ?? [{ category: 'objective', kind: 'manualPlace', manual: true, correctionField: field, placeEntityId,
+        itemId: `manual-place-${placeEntityId}-${field}-cleared`,
+        text: `${entityName(placeEntityId, entityById)}：旧${field === 'description' ? '地点描述' : '方位说明'}不作当前依据（人工清空）` }]) members.set(item.itemId, item);
+    }
+    if (members.size) indexed.set(memoryId, [...members.values()]);
+  }
+  return indexed;
+}
+
+// Keep explicitly chosen place rows when the same field is already included.
+export function mergeRecallPlaceRows(selected, corrections) {
+  const items = new Map();
+  for (const item of [...selected, ...corrections]) {
+    const id = item.itemId ? `${item.placeEntityId}|${item.itemId}` : Symbol();
+    const previous = items.get(id);
+    if (!previous) items.set(id, item);
+    else if (previous.correctionFloorIds && item.correctionFloorIds) items.set(id, {
+      ...previous, correctionFloorIds: [...new Set([...previous.correctionFloorIds, ...item.correctionFloorIds])],
+    });
+  }
+  return [...items.values()];
 }
 
 export function projectSelectedRecallPlaces(source, selectedPlaceIds) {
@@ -940,6 +1050,63 @@ export function projectSelectedRecallPlaces(source, selectedPlaceIds) {
     ]).flatMap(item => item._placeMembers ?? [item])
       .filter(item => ids.has(item.placeEntityId) && ['manualPlace', 'placeFoundation'].includes(item.kind));
   } catch { return null; }
+}
+
+function relationshipHistorySummaries(source, queryContext, memories, summaries, entityById) {
+  const latest = String(queryContext?.latestUserText ?? '');
+  let query = latest.replace(/(?:回想|想起|回忆|记得|从前|此前|以前|第一次|最初|当初|先前|曾经|之前|后来|怎么|怎样|如何|为什么|为何)/gu, ' ');
+  if (query === latest) return [];
+  const people = recallPeopleDirectory(entityById.values());
+  const foreground = foregroundCseDirections(queryContext, entityById, people);
+  const named = people.mentions(latest);
+  const focusIds = new Set([...named, ...people.mentions(queryContext?.recentAssistantText),
+    ...[...entityById.values()].filter(entity => entity.specialRole === 'user').map(entity => entity.entityId)]);
+  const directions = new Map([...focusIds].map(id => [id, new Set([...focusIds].filter(target => foreground(id, target) >= 3))]));
+  if (![...directions.values()].some(targets => targets.size)) return [];
+  const personTerms = new Set([...entityById.values()].filter(value => value.entityType === 'person').flatMap(personLabels).flatMap(tokenizeRecallText));
+  for (const label of [...named].flatMap(id => people.byId.get(id) ?? []).sort((a, b) => b.length - a.length)) {
+    if (label.length > 1) query = query.replaceAll(label, ' ');
+  }
+  const searchText = [...relationTokens(query, personTerms)].join(' ');
+  if (!searchText) return [];
+  const byFloor = new Map(summaries.filter(value => (value.sourceAssistantSeqs?.length ?? 0) <= 1).map(value => [value.floorId, value]));
+  const related = (subject, target, description) => {
+    const targets = directions.get(subject);
+    return targets?.size && (targets.has(target) || [...people.mentions(description)].some(id => targets.has(id)));
+  };
+  const signals = memories.flatMap(memory => (memory.cseSignals ?? [])
+    .filter(item => related(item.subjectEntityId, item.objectEntityId, item.description))
+    .map(item => ({ floorId: memory.floorId, text: item.description })));
+  const states = [];
+  const addState = (subject, item) => {
+    if (!item || item.origin === 'baseline' || !byFloor.has(item.sourceFloorId)) return;
+    const description = `${item.text} ${item.reason ?? ''}`;
+    if (related(subject, item.towardEntityId, description)) states.push({ floorId: item.sourceFloorId, text: description });
+  };
+  for (const subject of source.currentState ?? []) for (const item of [...subject.adaptive ?? [], ...subject.situational ?? []]) addState(subject.subjectEntityId, item);
+  for (const change of source.cseChanges ?? []) {
+    addState(change.subjectEntityId, change.after);
+    if (change.action === 'remove') addState(change.subjectEntityId, change.before);
+  }
+  const rankFloors = rows => {
+    const unique = [...new Map(rows.filter(row => byFloor.has(row.floorId)).map(row => [`${row.floorId}|${row.text}`, row])).values()];
+    const ranked = rankRecallDocuments({ documents: unique.map((row, id) => ({ id, text: [...relationTokens(row.text, personTerms)].join(' ') })),
+      queries: [{ key: 'relation', text: searchText, weight: 1 }] });
+    const rankedFloors = new Map();
+    for (const entry of ranked.filter(row => row.score > 0).sort((a, b) => b.score - a.score)) {
+      const floorId = unique[entry.id].floorId;
+      if (!rankedFloors.has(floorId)) rankedFloors.set(floorId, entry.score);
+    }
+    return [...rankedFloors];
+  };
+  const selected = new Map();
+  for (const rows of [signals, states]) for (const [floorId, score] of rankFloors(rows).slice(0, 3)) {
+    selected.set(floorId, Math.max(selected.get(floorId) ?? 0, score));
+  }
+  return [...selected].map(([floorId, score]) => {
+    const summary = byFloor.get(floorId);
+    return { ...summary, score: Math.max(summary.score, score * 0.5) };
+  });
 }
 
 export function historySelectionContext(source, queryContext) {
@@ -1003,8 +1170,9 @@ export function historySelectionContext(source, queryContext) {
     texts.add(compact(fact._coreText));
     compactFactTextsByFloor.set(fact.floorId, texts);
   }
-  const summaries = scoreCandidates(oldMemories.map(memory => historySummary(memory)).filter(Boolean)
+  const summaries = scoreCandidates(oldMemories.map(memory => historySummary(memory, source.effectiveMemory?.summaryForSearch?.get(memory.floorMemoryId))).filter(Boolean)
     .filter(summary => !compactFactTextsByFloor.get(summary.floorId)?.has(compact(summary._coreText))), queries, { keepUnmatched: true });
+  const relationSummaries = relationshipHistorySummaries(source, queryContext, oldMemories, summaries, entityById);
   const direct = [...facts, ...summaries].filter(value => value.score > 0)
     .sort((a, b) => b.score - a.score || b.priority - a.priority || b.assistantSeq - a.assistantSeq || String(a.floorId ?? '').localeCompare(String(b.floorId ?? '')) || a._sourceOrder - b._sourceOrder);
   const summaryByFloor = new Map(summaries.map(value => [value.floorId, value]));
@@ -1020,28 +1188,20 @@ export function historySelectionContext(source, queryContext) {
   // Aggregate summaries cannot be split by member here; partial body overlap is retained for diagnostics, not removal.
   const partialAggregateBodyOverlap = floorMemories.some(memory => (memory.sourceFloorIds?.length ?? 0) > 1 && bodyCoverage(memory) === 'partial');
   const fullyCoveredMemoryCount = floorMemories.filter(memory => bodyCoverage(memory) === 'all').length;
-  return { query, queries, floorMemories, oldMemories, entityById, facts, summaries, direct, adjacent, manualArtifacts, bodyCoveredFloorIds,
+  return { query, queries, floorMemories, oldMemories, entityById, facts, summaries, relationSummaries, direct, adjacent, manualArtifacts, bodyCoveredFloorIds,
+    placeCorrections: placesUnavailable ? new Map() : recallPlaceCorrections(source, entityById),
     fullyCoveredMemoryCount, partialAggregateBodyOverlap, recentWindow, recentWindowFloorIds, recentSummaries, placesUnavailable };
 }
 
 const setIntersection = (left, right) => [...left].filter(value => right.has(value));
-const RELATION_STOP_WORDS = Object.freeze([
-  '当时', '后来', '之后', '此后', '随后', '如今', '现在', '已经', '仍然', '继续', '最后', '发生', '事情', '情况', '对方', '处理', '很多', '他们', '她们', '众人',
-]);
-const RELATION_STOP_TOKENS = new Set([...RELATION_STOP_WORDS, '的', '了', '很', '并', '与', '和', '又', '也', '都', '他', '她']);
 const RELATION_GENERIC_ACTION_TOKENS = new Set(['看向', '看着', '望向']);
-const RELATION_STOP_PATTERN = new RegExp(`(?:${RELATION_STOP_WORDS.join('|')})`, 'gu');
-
-export function relationTokens(value, entityTokenSet) {
-  const withoutNarrativeGlue = clean(value, 12000).replace(RELATION_STOP_PATTERN, ' ');
-  return new Set(tokenizeRecallText(withoutNarrativeGlue).filter(token => !entityTokenSet.has(token) && !RELATION_STOP_TOKENS.has(token)));
-}
 
 const relationAnchorOrder = (left, right) => Math.max(Number(right.branchScores?.latestUser) || 0, right._contextScore ?? 0) - Math.max(Number(left.branchScores?.latestUser) || 0, left._contextScore ?? 0)
   || (Number(right.score) || 0) - (Number(left.score) || 0)
   || (Number(right.priority) || 0) - (Number(left.priority) || 0)
   || (Number(right.assistantSeq ?? right.sourceAssistantSeq) || 0) - (Number(left.assistantSeq ?? left.sourceAssistantSeq) || 0)
   || (Number(left._sourceOrder) || 0) - (Number(right._sourceOrder) || 0);
+
 
 const materialText = value => value?._coreText ?? value?.text;
 const prepareMaterial = (value, compactText = compact) => {
@@ -1205,8 +1365,9 @@ function buildStorylinePlan({ context, history, states, changes }) {
   for (const [entityId, entity] of context.entityById) for (const label of entityLabels(entity)) {
     tokenizeRecallText(label).forEach(token => entityTokens.add(token));
     const compactLabel = compactForPlan(label);
-    if (!genericAlias(label) && compactLabel.length >= 2) searchableEntityLabels.push({ entityId, compactLabel });
+    if (entity.entityType !== 'person' && !genericAlias(label) && compactLabel.length >= 2) searchableEntityLabels.push({ entityId, compactLabel });
   }
+  const people = recallPeopleDirectory(context.entityById.values());
   const memoryByFloor = new Map(context.oldMemories.map(memory => [memory.floorId, memory]));
   const recordsByValue = new WeakMap();
   const recordFor = value => {
@@ -1216,6 +1377,7 @@ function buildStorylinePlan({ context, history, states, changes }) {
     for (const entityId of String(value._subjectKey ?? '').split(',').filter(Boolean)) participants.add(entityId);
     for (const entityId of [value.subjectEntityId, value.towardEntityId, value.before?.towardEntityId, value.after?.towardEntityId].filter(Boolean)) participants.add(entityId);
     const relationText = value._rankText ?? value.text ?? `${value.before?.text ?? ''} ${value.after?.text ?? ''}`;
+    for (const id of people.mentions(relationText)) participants.add(id);
     const compactText = compactForPlan(relationText);
     for (const { entityId, compactLabel } of searchableEntityLabels) {
       if (compactText.includes(compactLabel)) participants.add(entityId);
@@ -1441,7 +1603,7 @@ function manualKnowledgeBoundary(value, entityById) {
 function historyCandidateText(value, entityById, originByFloor = new Map()) {
   if (value._placeMembers) return `地点资料：${placeRecallText(value._placeMembers)}`;
   if (value.kind === 'placeFoundation') return `地点基础资料（${value.source?.kind === 'worldbook' ? '世界书设定' : '已存正文'}）：${value.text}`;
-  if (value.kind === 'manualPlace') return `当前地点事实（人工修订优先）：${value.text}`;
+  if (value.kind === 'manualPlace') return `当前地点事实（人工资料）：${value.text}`;
   if (value.kind === 'manualArtifact') {
     const speaker = value.speakerEntityId ? `；已知说话人：${entityName(value.speakerEntityId, entityById)}` : '';
     const knowledge = manualKnowledgeBoundary(value, entityById).candidate;
@@ -1460,15 +1622,22 @@ function historyCandidateText(value, entityById, originByFloor = new Map()) {
   let boundary = '客观剧情事实';
   if (value.category === 'narrative') boundary = '叙事回顾';
   else if (value.category === 'private') boundary = `私有资料；知情：${entityName(value.ownerEntityId, entityById)}`;
-  else if (value.category === 'transfer') boundary = `信息传递；表达者：${value.fromEntityId ? entityName(value.fromEntityId, entityById) : '来源不明'}；接收者：${names(value.toEntityIds)}；渠道：${value.kind}`;
-  else if (value.category === 'shared') boundary = `已表达信息。表达者：${value.speakerEntityId ? entityName(value.speakerEntityId, entityById) : '来源不明'}。接收者：${names(value.targetEntityIds) || '未列明'}`;
+  else if (value.category === 'transfer' || value.category === 'shared') {
+    const prefix = value.category === 'transfer' ? '信息传递；' : '已表达信息。';
+    boundary = `${prefix}${historyExpressionBoundary(value, entityById)}`;
+  }
   else if (value.kind === 'placeFeature') boundary = '当前地点设施';
   else if (value.kind === 'placeScene') boundary = '当时现场';
   else if (value.kind === 'placeDescription') boundary = '历史地点描述；持续性未分类';
   else if (value.kind === 'spatialRelation') boundary = '当时空间关系';
   else if (value.kind === 'action') boundary = `行动；主体 ${entityName(value.actorEntityId, entityById)}${names(value.targetEntityIds) ? `；对象 ${names(value.targetEntityIds)}` : ''}`;
-  else if (value._entityText) boundary += `；相关人物 ${value._entityText}`;
+  else if (value._subjectKey && value._entityText) boundary += `；相关人物 ${entityNameText(value._subjectKey.split(','), entityById, false)}`;
   return `${source}｜${boundary}｜类型 ${value.kind}｜${value.text}`;
+}
+
+function correctionTextFor(value, context) {
+  const corrected = value.kind === 'summary' || value.placeCorrectionEligible ? context.placeCorrections?.get(value.floorMemoryId) : null;
+  return corrected?.length ? `\n当前地点资料：${groupRecallPlaces(corrected).map(items => placeRecallText(items)).join('；')}` : '';
 }
 
 export function buildRecallHistoryCandidatePool({ source, queryContext, historyContext = null, maxCandidates = MAX_LLM_HISTORY_CANDIDATES, maxCharacters = MAX_LLM_HISTORY_CHARACTERS } = {}) {
@@ -1498,7 +1667,7 @@ export function buildRecallHistoryCandidatePool({ source, queryContext, historyC
     if (candidates.length >= itemLimit || addedValues.has(value)) return false;
     const group = value._poolGroup ?? 'fact';
     const key = `R${candidates.length + 1}`;
-    const text = historyCandidateText(value, context.entityById, originByFloor);
+    const text = historyCandidateText(value, context.entityById, originByFloor) + correctionTextFor(value, context);
     const line = `${key}｜${text}`;
     const separator = lines.length ? 1 : 0;
     if (totalCharacters() + separator + line.length > charLimit) return false;
@@ -1533,11 +1702,34 @@ export function buildRecallHistoryCandidatePool({ source, queryContext, historyC
     if (candidates.length >= itemLimit) break;
     tryAdd(value);
   }
+  // 为真实回查增加少量来源摘要，沿用原 R 数量与字符预算；人工原件保持原位置。
+  const relationLimit = Math.min(6, Math.floor(itemLimit / 6));
+  const relationSummaries = (context.relationSummaries ?? []).slice(0, relationLimit);
+  const relationKeys = new Set(relationSummaries.map(historyStableKey));
+  for (const value of relationSummaries) {
+    const stableKey = historyStableKey(value);
+    if (candidates.some(candidate => candidate.stableKey === stableKey || duplicateKey(candidate.value) === duplicateKey(value))) continue;
+    if (tryAdd(value)) continue;
+    const text = historyCandidateText(value, context.entityById, originByFloor) + correctionTextFor(value, context);
+    for (let index = candidates.length - 1; index >= Math.max(0, candidates.length - relationLimit); index--) {
+      const previous = candidates[index];
+      if (previous.sourceKind === 'manualArtifact' || previous.value._summarySource === 'user' || relationKeys.has(previous.stableKey)) continue;
+      const line = `${previous.key}｜${text}`;
+      if (totalCharacters() - lines[index].length + line.length > charLimit) continue;
+      candidates[index] = Object.freeze({ key: previous.key, stableKey, source: 'summary', sourceKind: 'matched', text, value });
+      lines[index] = line;
+      break;
+    }
+  }
+  for (const group of groupOrder) {
+    const groupLines = lines.filter((_, index) => candidates[index].source === group);
+    groupCharacters[group] = groupLines.join('\n').length;
+  }
   const formatted = lines.join('\n');
   return Object.freeze({
     candidates: Object.freeze(candidates),
     text: formatted,
-    limits: Object.freeze({ maxCandidates: itemLimit, maxCharacters: charLimit, actualCandidates: candidates.length, actualCharacters: formatted.length, groupCandidates: Object.freeze(Object.fromEntries(groupOrder.map(group => [group, candidates.filter(value => value.source === group).length]))), groupCharacters: Object.freeze({ ...groupCharacters }) }),
+    limits: Object.freeze({ maxCandidates: Math.max(itemLimit, candidates.length), maxCharacters: charLimit, actualCandidates: candidates.length, actualCharacters: formatted.length, groupCandidates: Object.freeze(Object.fromEntries(groupOrder.map(group => [group, candidates.filter(value => value.source === group).length]))), groupCharacters: Object.freeze({ ...groupCharacters }) }),
   });
 }
 
@@ -1572,9 +1764,9 @@ function cseCandidatePayload(candidate) {
   };
 }
 
-export function buildRecallCseCandidatePool({ source, queryContext, cseContext = null, maxCandidates = MAX_LLM_CSE_CANDIDATES, maxCharacters = MAX_LLM_CSE_CHARACTERS } = {}) {
+export function buildRecallCseCandidatePool({ source, queryContext, cseContext = null, historyCandidates = [], maxCandidates, maxCharacters = MAX_LLM_CSE_CHARACTERS } = {}) {
   const context = cseContext ?? cseSelectionContext(source, queryContext);
-  const itemLimit = Math.max(0, Math.min(MAX_LLM_CSE_CANDIDATES, Math.floor(Number(maxCandidates) || 0)));
+  const itemLimit = Math.max(0, Math.min(MAX_LLM_CSE_CANDIDATES, Math.floor(Number(maxCandidates === undefined ? MAX_LLM_CSE_CANDIDATES : maxCandidates) || 0)));
   const charLimit = Math.max(0, Math.min(MAX_LLM_CSE_CHARACTERS, Math.floor(Number(maxCharacters) || 0)));
   const empty = () => Object.freeze({ candidates: Object.freeze([]), groups: Object.freeze([]), text: '', limits: Object.freeze({ maxCandidates: itemLimit, maxCharacters: charLimit, actualCandidates: 0, actualCharacters: 0, currentCandidates: 0, changeCandidates: 0 }) });
   if (!context || itemLimit === 0 || charLimit === 0) return empty();
@@ -1587,21 +1779,71 @@ export function buildRecallCseCandidatePool({ source, queryContext, cseContext =
     });
   };
   const currentOrder = unique(context.states).filter(value => value.score > 0).sort(relationAnchorOrder);
-  const changeOrder = unique(context.changes).filter(value => value.score > 0).sort(relationAnchorOrder);
-  const foreground = foregroundCseDirections(queryContext, context.entityById);
-  const directions = new Map();
-  for (const value of currentOrder) if (foreground(value)) {
-    const direction = JSON.stringify([value.subjectEntityId, value.towardEntityId]);
-    const prior = directions.get(direction);
-    // 每向先露出一条最近情境，其余现态和关系转折仍按原相关性竞争。
-    if (!prior || value.layer === 'situational' && (prior.layer !== 'situational' || value.sourceAssistantSeq > prior.sourceAssistantSeq)) directions.set(direction, value);
+  const changes = unique(context.changes);
+  const changeOrder = changes.filter(value => value.score > 0).sort(relationAnchorOrder);
+  const historyByFloor = new Map();
+  const people = recallPeopleDirectory(context.entityById.values());
+  for (const candidate of historyCandidates) {
+    const value = candidate.value;
+    const lexical = Object.entries(value.branchScores ?? {}).some(([branch, score]) => score > (value.entityBranchScores?.[branch] ?? 0) * 0.15);
+    if (candidate.sourceKind !== 'matched' || !lexical || !value._subjectKey || (value.sourceAssistantSeqs?.length ?? 0) > 1) continue;
+    const floorId = value.sourceFloorId ?? value.floorId;
+    if (!floorId) continue;
+    let subjects = value._subjectKey.split(',');
+    if (value.kind === 'summary') {
+      const sentences = (value.text.match(/[^。！？!?\n]+/gu) ?? []).map((text, id) => ({ id, text }));
+      const matching = rankRecallDocuments({ documents: sentences, queries: context.queries }).filter(row => row.score > 0)
+        .map(row => sentences[row.id].text);
+      const named = new Set(matching.flatMap(sentence => [...people.mentions(sentence)]));
+      subjects = subjects.filter(id => named.has(id));
+    }
+    if (!subjects.length) continue;
+    const anchors = historyByFloor.get(floorId) ?? [];
+    anchors.push({ key: candidate.key, subjects, score: value.score });
+    historyByFloor.set(floorId, anchors);
   }
-  const directionLeads = new Set(directions.values());
+  const historyChanges = changes.flatMap(value => {
+    if (value.score > 0 || !['update', 'refine'].includes(value.action) || !value.before || !value.after
+      || compact(value.before.text) === compact(value.after.text)) return [];
+    const matches = (historyByFloor.get(value.floorId) ?? []).filter(anchor => anchor.subjects.includes(value.subjectEntityId));
+    if (!matches.length) return [];
+    return [{ source: 'change', value: { ...value, score: Math.max(...matches.map(anchor => anchor.score)) }, historyKeys: matches.map(anchor => anchor.key) }];
+  }).sort((left, right) => relationAnchorOrder(left.value, right.value));
+  const foreground = foregroundCseDirections(queryContext, context.entityById, people);
+  const through = source.coverage?.cseThroughAssistantSeq;
+  const recentlySaved = seq => Number.isSafeInteger(seq) && Number.isSafeInteger(through) && seq <= through && seq > through - RECENT_CONTINUITY_FLOORS;
+  const leadingDirections = (values, targetFor, seqFor) => {
+    const directions = new Map();
+    for (const value of values) {
+      const target = targetFor(value), sequence = seqFor(value);
+      const strength = foreground(value.subjectEntityId, target);
+      if (!strength || strength === 1 && !recentlySaved(sequence)) continue;
+      const direction = JSON.stringify([value.subjectEntityId, target]);
+      const entry = directions.get(direction) ?? { strength, relevant: value, recent: null };
+      if (recentlySaved(sequence) && sequence > (seqFor(entry.recent ?? {}) ?? 0)) entry.recent = value;
+      directions.set(direction, entry);
+    }
+    const leads = new Map();
+    for (const { strength, relevant, recent } of directions.values()) {
+      leads.set(relevant, strength * 2 - 1);
+      if (recent) leads.set(recent, strength * 2);
+    }
+    return leads;
+  };
+  // 关系快照与有独立前后的转折分别竞争。新增、移除和较早依据仍可按相关性进入池。
+  const stateLeads = leadingDirections(currentOrder, value => value.towardEntityId, value => value.sourceAssistantSeq);
+  const changeLeads = leadingDirections(changeOrder.filter(value => ['update', 'refine'].includes(value.action)
+    && value.before?.towardEntityId && value.before.towardEntityId === value.after?.towardEntityId
+    && compact(value.before.text) !== compact(value.after.text)), value => value.after?.towardEntityId, value => value.assistantSeq);
+  const explicit = people.mentions(queryContext?.latestUserText || context.query);
+  const foregroundRank = value => stateLeads.get(value) ?? changeLeads.get(value) ?? 0;
+  const clearForegroundRank = value => foregroundRank(value) >= 3 ? foregroundRank(value) : 0;
   const priorityOrder = [
     ...currentOrder.map(value => ({ source: 'current', value })),
     ...changeOrder.map(value => ({ source: 'change', value })),
-  ].sort((a, b) => Number(directionLeads.has(b.value)) - Number(directionLeads.has(a.value))
+  ].sort((a, b) => clearForegroundRank(b.value) - clearForegroundRank(a.value)
     || relationAnchorOrder(a.value, b.value)
+    || foregroundRank(b.value) - foregroundRank(a.value)
     || context.entityOrder.indexOf(a.value.subjectEntityId) - context.entityOrder.indexOf(b.value.subjectEntityId)
     || Number(a.source === 'change') - Number(b.source === 'change'));
   const candidates = [];
@@ -1620,13 +1862,59 @@ export function buildRecallCseCandidatePool({ source, queryContext, cseContext =
       return { subject: entity?.displayName ?? items[0].value.subject, specialRole: entity?.specialRole ?? 'none', items: items.map(cseCandidatePayload) };
     });
   };
-  for (const entry of priorityOrder) {
-    if (candidates.length >= itemLimit) break;
-    const candidate = Object.freeze({ key: `C${candidates.length + 1}`, stableKey: cseStableKey(entry.value), source: entry.source, value: entry.value });
-    const attempted = [...candidates, candidate];
-    const groups = groupsFor(attempted);
-    if (JSON.stringify(groups).length > charLimit) continue;
+  const append = entry => {
+    const candidate = Object.freeze({ key: `C${candidates.length + 1}`, stableKey: cseStableKey(entry.value), source: entry.source, value: entry.value,
+      ...(entry.historyKeys ? { historyKeys: Object.freeze(entry.historyKeys) } : {}) });
+    if (JSON.stringify(groupsFor([...candidates, candidate])).length > charLimit) return false;
     candidates.push(candidate);
+    return true;
+  };
+  for (const entry of [...priorityOrder, ...historyChanges]) {
+    if (candidates.length >= itemLimit) break;
+    append(entry);
+  }
+  // Keep the regular lexical pool intact. The explicit participant can be
+  // absent from its own history when a nickname has little lexical overlap.
+  // Offer missing own material and meaningful directions within the existing
+  // character budget; selection and injection remain model-driven.
+  const supplementLimit = maxCandidates === undefined ? itemLimit + 4 : itemLimit;
+  const represented = () => new Set(candidates.map(candidate => cseStableKey(candidate.value)));
+  const supplemental = [];
+  for (const id of explicit) {
+    if (!candidates.some(candidate => candidate.source === 'current' && candidate.value.subjectEntityId === id && !targetedCse(candidate.value))) {
+      const current = context.states.filter(value => value.subjectEntityId === id && !targetedCse(value)).sort(relationAnchorOrder)[0];
+      if (current) supplemental.push({ source: 'current', value: current });
+    }
+    if (!candidates.some(candidate => candidate.source === 'change' && candidate.value.subjectEntityId === id && !targetedCse(candidate.value))) {
+      const change = changes.filter(value => value.subjectEntityId === id && !targetedCse(value)).sort(relationAnchorOrder)[0];
+      if (change) supplemental.push({ source: 'change', value: change });
+    }
+    const related = [...context.states.map(value => ({ source: 'current', value })), ...changes.map(value => ({ source: 'change', value }))]
+      .filter(({ value }) => targetedCse(value) && [value.subjectEntityId, value.towardEntityId, value.before?.towardEntityId, value.after?.towardEntityId].includes(id))
+      .sort((a, b) => Math.max(...[b.value.towardEntityId, b.value.before?.towardEntityId, b.value.after?.towardEntityId].map(target => foreground(b.value.subjectEntityId, target)))
+        - Math.max(...[a.value.towardEntityId, a.value.before?.towardEntityId, a.value.after?.towardEntityId].map(target => foreground(a.value.subjectEntityId, target)))
+        || relationAnchorOrder(a.value, b.value));
+    for (const source of ['current', 'change']) {
+      const target = related.find(({ source: type, value }) => type === source && value.subjectEntityId === id
+        && !candidates.some(candidate => candidate.source === source && targetedCse(candidate.value) && candidate.value.subjectEntityId === id));
+      if (target) supplemental.push(target);
+    }
+  }
+  for (const entry of supplemental.sort((a, b) => relationAnchorOrder(a.value, b.value))) {
+    if (candidates.length >= supplementLimit) break;
+    if (!represented().has(cseStableKey(entry.value))) append(entry);
+  }
+  if (supplemental.length) {
+    const sides = value => [value.towardEntityId, value.before?.towardEntityId, value.after?.towardEntityId].filter(Boolean);
+    // A missing participant's self material must not hide related evidence in
+    // the opposite direction that the normal lexical order already surfaced.
+    for (const entry of priorityOrder) {
+      if (candidates.length >= supplementLimit) break;
+      const { value } = entry;
+      if (entry.source !== 'change' || represented().has(cseStableKey(value))
+        || !sides(value).some(target => (explicit.has(value.subjectEntityId) || explicit.has(target)) && foreground(value.subjectEntityId, target) >= 2)) continue;
+      append(entry);
+    }
   }
   if (!candidates.length) return empty();
   const groups = groupsFor(candidates);
@@ -1635,11 +1923,11 @@ export function buildRecallCseCandidatePool({ source, queryContext, cseContext =
     candidates: Object.freeze(candidates),
     groups: Object.freeze(groups.map(group => Object.freeze({ ...group, items: Object.freeze(group.items.map(item => Object.freeze(item))) }))),
     text,
-    limits: Object.freeze({ maxCandidates: itemLimit, maxCharacters: charLimit, actualCandidates: candidates.length, actualCharacters: text.length, currentCandidates: candidates.filter(value => value.source === 'current').length, changeCandidates: candidates.filter(value => value.source === 'change').length }),
+    limits: Object.freeze({ maxCandidates: Math.max(itemLimit, candidates.length), maxCharacters: charLimit, actualCandidates: candidates.length, actualCharacters: text.length, currentCandidates: candidates.filter(value => value.source === 'current').length, changeCandidates: candidates.filter(value => value.source === 'change').length }),
   });
 }
 
-export function selectRecall({ source, queryContext, historyContext: providedHistoryContext = null, cseContext: providedCseContext = null, contextSize = 8192, recallTokenLimit = 8000, maxFloors = null, maxItems = null, selectedHistoryCandidates, selectedCseCandidates, selectedAnnualReminderIds, excludedHistoryCandidates = [], excludedCseCandidates = [], priorityCandidates = [], reservedTokens = 0, reservedCharacters = 0 } = {}) {
+export function selectRecall({ source, queryContext, historyContext: providedHistoryContext = null, cseContext: providedCseContext = null, contextSize = 8192, recallTokenLimit = 8000, maxFloors = null, maxItems = null, selectedHistoryCandidates, selectedCseCandidates, selectedAnnualReminderIds, selectedOverdueReminderIds, excludedHistoryCandidates = [], excludedCseCandidates = [], priorityCandidates = [], preferSummaryOverUnprioritizedRaw = false, reservedTokens = 0, reservedCharacters = 0 } = {}) {
   const emptyStages = input => Object.freeze({ input, candidates: 0, dropRecent: 0, dropPersistent: 0, dropVisibility: 0, selected: 0, recentSummaryCount: 0, distantHistoryItemCount: 0, linkedHistoryItemCount: 0, stateCount: 0, currentStateCount: 0, cseChangeCount: 0, linkedCseChangeCount: 0, budgetDroppedCount: 0, finalInjectionItemCount: 0 });
   if (source?.status !== 'ready') return Object.freeze({ status: 'empty', injectionText: '', floors: Object.freeze([]), states: Object.freeze([]), cseChanges: Object.freeze([]), timeDependencies: Object.freeze({ mode: 'selected', corrections: Object.freeze([]), reminders: Object.freeze([]) }), stages: emptyStages(0), skipReasons: Object.freeze(['sourceUnavailable']) });
   const query = clean(queryContext?.text, MAX_QUERY_CHARACTERS);
@@ -1649,7 +1937,7 @@ export function selectRecall({ source, queryContext, historyContext: providedHis
   const oldMemories = historyContext.oldMemories;
   const entityById = historyContext.entityById;
   const explicitHistorySelection = Array.isArray(selectedHistoryCandidates);
-  const historicalByStableKey = new Map([...historyContext.direct, ...historyContext.adjacent, ...(historyContext.manualArtifacts ?? [])].map(value => [historyStableKey(value), value]));
+  const historicalByStableKey = new Map([...historyContext.direct, ...historyContext.adjacent, ...(historyContext.manualArtifacts ?? []), ...(historyContext.relationSummaries ?? [])].map(value => [historyStableKey(value), value]));
   const historical = (explicitHistorySelection
     ? selectedHistoryCandidates.map(candidate => {
       const value = historicalByStableKey.get(candidate?.stableKey ?? historyStableKey(candidate?.value ?? candidate));
@@ -1723,7 +2011,13 @@ export function selectRecall({ source, queryContext, historyContext: providedHis
   let manualArtifactBudgetOmitted = false;
   const render = (states = chosenStates, changes = chosenChanges, history = chosenHistory) => {
     const floorMap = new Map();
-    const manualPlaces = history.filter(value => ['manualPlace','placeFoundation'].includes(value.kind)).flatMap(value => value._placeMembers ?? [value]).map(publicItem);
+    const selectedPlaces = history.filter(value => ['manualPlace','placeFoundation'].includes(value.kind)).flatMap(value => value._placeMembers ?? [value]).map(publicItem);
+    const relatedPlaces = history.filter(value => value.kind === 'summary' || value.placeCorrectionEligible)
+      .flatMap(value => (historyContext.placeCorrections?.get(value.floorMemoryId) ?? [])
+        .map(place => ({ ...place, correctionFloorIds: [value.floorId] })));
+    const manualPlaces = mergeRecallPlaceRows(selectedPlaces, relatedPlaces);
+    const explicitlySelectedPlaceIds = new Set(selectedPlaces.map(item => item.placeEntityId));
+    const linkedPlaceCount = new Set(relatedPlaces.map(item => item.placeEntityId).filter(id => !explicitlySelectedPlaceIds.has(id))).size;
     for (const value of history.filter(value => !['manualPlace','placeFoundation'].includes(value.kind))) {
       const floor = floorMap.get(value.floorId) ?? { floorId: value.floorId, floorMemoryId: value.floorMemoryId, assistantSeq: value.assistantSeq, chronology: value._chronology ?? [], score: 0, reasons: new Set(), items: [] };
       if (!value.rawWitness && value._chronology?.length) floor.chronology = value._chronology;
@@ -1756,17 +2050,49 @@ export function selectRecall({ source, queryContext, historyContext: providedHis
     ].filter(Boolean));
     const storylines = storylineDefinitions.filter(value => activeIds.has(value.storylineId));
     const locationReferences = [];
-    const timeDependencies = { mode: 'selected', corrections: [], reminders: [] };
+    let timeDependencies = { mode: 'selected', corrections: [], reminders: [] };
     const format = () => formatRecallInjection({ coverage: source.coverage, floors, manualPlaces, states: publicStates, cseChanges: publicChanges, entityById, storylines, locationReferences, timeProjection: source.timeProjection, timeReminders: chosenTimeReminders, timeDependencies });
     let text = format();
     if (!fitsBudget(text) && (publicStates.some(value => value.quantification) || publicChanges.some(value => value.before?.quantification || value.after?.quantification))) {
       publicStates = publicStates.map(withoutQuantification);
       publicChanges = publicChanges.map(value => ({ ...value, before: withoutQuantification(value.before), after: withoutQuantification(value.after) }));
+      timeDependencies = { mode: 'selected', corrections: [], reminders: [] };
       text = format();
     }
-    return { floors, manualPlaces, states: publicStates, cseChanges: publicChanges, storylines, locationReferences, timeDependencies, text };
+    return { floors, manualPlaces, linkedPlaceCount, states: publicStates, cseChanges: publicChanges, storylines, locationReferences, timeDependencies, text };
   };
-  let dropSemanticDuplicate = 0, budgetDropped = 0, evidenceFiltered = 0;
+  let dropSemanticDuplicate = 0, dropSameSourceHistory = 0, budgetDropped = 0, evidenceFiltered = 0;
+  const priorityStableKeys = new Set(priorityCandidates.map(candidate => candidate.stableKey));
+  const asksForRawText = /原文|原话|原句|逐字|怎么说|说了什么|exact words|quote|verbatim/iu.test(queryContext?.latestUserText ?? '');
+  const recallPeople = recallPeopleDirectory(entityById.values());
+  const personTerms = new Set([...entityById.values()].flatMap(entity => entityLabels(entity).flatMap(tokenizeRecallText)));
+  const focusTerms = relationTokens(queryContext?.latestUserText ?? query, personTerms);
+  const sameSource = (left, right) => left.floorMemoryId === right.floorMemoryId
+    && (left.rawWitness?.memoryFloorId ?? left.floorId) === (right.rawWitness?.memoryFloorId ?? right.floorId);
+  const summaryCoversHistory = (summary, value) => {
+    if (summary.kind !== 'summary' || summary.truncated || !sameSource(summary, value)) return false;
+    if (!['event', 'observation', 'sourceFragment'].includes(value.kind)) return false;
+    const content = value.kind === 'sourceFragment' ? value.text.replace(/^\[历史原文；时间未标注\] /u, '') : value._coreText;
+    const material = compact(content), summaryText = compact(summary.text);
+    if (!material || !summaryText) return false;
+    if (value.kind === 'sourceFragment') {
+      if (!preferSummaryOverUnprioritizedRaw || asksForRawText || priorityStableKeys.has(historyStableKey(value))) return false;
+      if (summaryText.includes(material)) return true;
+      // 旧排除式回包没有确认原文是否带来新信息。只有同源摘要实际覆盖
+      // 了原文命中的本轮意图时，才优先使用摘要；独有的本轮线索继续保留。
+      const rawTerms = relationTokens(content, personTerms), summaryTerms = relationTokens(summary.text, personTerms);
+      const matches = [...focusTerms].filter(term => rawTerms.has(term));
+      return matches.length > 0 && matches.every(term => summaryTerms.has(term));
+    }
+    // 普通事实不复述同楼摘要的完整事实；保留人物、来源及事态状态另有含义的条目。
+    if (value.kind === 'observation' && value.subjectEntityId) {
+      const entity = entityById.get(value.subjectEntityId);
+      if (entity?.entityType === 'person' ? !recallPeople.mentions(summary.text).has(value.subjectEntityId)
+        : !entityLabels(entity ?? {}).some(name => name && summary.text.includes(name))) return false;
+    }
+    return summaryText.includes(material);
+  };
+  const sourceSummaryCandidates = [...recentHistory, ...uniqueHistory].filter(value => value.kind === 'summary');
   const fitsBudget = text => text.length <= charLimit && estimateRecallTokens(text) <= tokenLimit;
   const sideCoveredByHistory = (sideText, oppositeSideText, historyItem) => {
     const side = compact(sideText), opposite = compact(oppositeSideText);
@@ -1777,6 +2103,8 @@ export function selectRecall({ source, queryContext, historyContext: providedHis
     return history.includes(side);
   };
   const historyCoversCse = value => {
+    // 旧事中的字词重合不足以核实同向态度、当事人内心或谁知情。模型同次比较后仍保留的关系事实按人物记录交付。
+    if (targetedCse(value)) return false;
     const sourceFloors = new Set([value.floorId, value.sourceFloorId, value.before?.sourceFloorId, value.after?.sourceFloorId].filter(Boolean));
     const parts = value._recallCseKind === 'change' ? [value.before?.text, value.after?.text].filter(Boolean) : [value.text].filter(Boolean);
     if (!sourceFloors.size || !parts.length) return false;
@@ -1787,7 +2115,7 @@ export function selectRecall({ source, queryContext, historyContext: providedHis
         [value.after.text, value.before.text],
       ].every(([side, opposite]) => sameFloorHistory.some(itemValue => sideCoveredByHistory(side, opposite, itemValue)));
     }
-    return parts.every(part => sameFloorHistory.some(itemValue => materiallySame({ text: part }, itemValue)));
+    return parts.every(part => sameFloorHistory.some(itemValue => sideCoveredByHistory(part, null, itemValue)));
   };
   const tryAddCse = (value, kind) => {
     if (chosenHistory.some(selected => sameSelectionDuplicate(selected, value))) { dropPersistent += 1; return false; }
@@ -1801,11 +2129,21 @@ export function selectRecall({ source, queryContext, historyContext: providedHis
   };
   const tryAddHistory = value => {
     if (chosenHistory.includes(value) || chosenHistory.length >= allowedItems) return false;
+    const covered = chosenHistory.some(selected => summaryCoversHistory(selected, value));
+    const witness = value.rawWitness;
+    const rawContained = witness && chosenHistory.some(selected => {
+      const other = selected.rawWitness;
+      return other && sameSource(selected, value) && other.floorId === witness.floorId && other.fingerprint === witness.fingerprint
+        && other.offset <= witness.offset && other.offset + other.length >= witness.offset + witness.length;
+    });
+    if (covered || rawContained) { dropSemanticDuplicate += 1; dropSameSourceHistory += 1; return false; }
     if ([...chosenStates, ...chosenChanges].some(selected => sameSelectionDuplicate(selected, value))) return false;
     const newFloor = !chosenFloorIds.has(value.floorId);
     if (newFloor && chosenFloorIds.size >= floorLimit) return false;
-    const text = render(chosenStates, chosenChanges, [...chosenHistory, value]).text;
-    if (!fitsBudget(text)) { budgetDropped += 1; if (value.kind === 'manualArtifact') manualArtifactBudgetOmitted = true; return false; }
+    const attempted = render(chosenStates, chosenChanges, [...chosenHistory, value]);
+    if (!fitsBudget(attempted.text) || chosenHistory.length + 1 + attempted.linkedPlaceCount > allowedItems) {
+      budgetDropped += 1; if (value.kind === 'manualArtifact') manualArtifactBudgetOmitted = true; return false;
+    }
     chosenHistory.push(value);
     (value.recallSection === 'recent' ? chosenRecent : chosenDistant).push(value);
     chosenFloorIds.add(value.floorId);
@@ -1818,41 +2156,50 @@ export function selectRecall({ source, queryContext, historyContext: providedHis
   };
   for (const value of recentHistory) tryAddHistory(value);
   const annualSelection = Array.isArray(selectedAnnualReminderIds) ? new Set(selectedAnnualReminderIds) : null;
+  const overdueSelection = Array.isArray(selectedOverdueReminderIds) ? new Set(selectedOverdueReminderIds) : null;
   const timeRanked = rankedTimeReminders(source, queryContext, query, entityById)
-    .filter(value => value.type !== 'annual' || timeUrgencyBoost(value) > 0 || annualSelection === null || annualSelection.has(value.itemId));
+    .filter(value => value.type !== 'annual' || timeUrgencyBoost(value) > 0 || annualSelection === null || annualSelection.has(value.itemId))
+    .filter(value => !value.reviewOverdue || (overdueSelection ? overdueSelection.has(value.itemId) : value.distance >= -7));
   evidenceFiltered += timeRanked.filter(value => value.score <= 0).length;
   evidenceFiltered += [...(cseContext?.states ?? []), ...(cseContext?.changes ?? [])].filter(value => value.score <= 0).length;
   evidenceFiltered += [...historyContext.facts, ...historyContext.summaries].filter(value => value.score <= 0).length;
   const relationRank = value => value._relationEvidence === 'source' ? 1 : value._relationEvidence === 'topic' ? 2 : value._relationEvidence === 'nearby' ? 3 : 0;
   const competitionPrimary = entry => (Number(entry.value.branchScores?.latestUser) || 0) + (entry.kind === 'time' ? timeUrgencyBoost(entry.value) : 0);
-  // LLM 保留的直接证据先于自动关联材料竞争；仍共用原有时间、分数和预算约束。
-  // A relevant time candidate disables priority for this round so its original time ordering remains intact.
+  // 模型优先级只重排直接历史和人物材料，时间和关联材料沿用原有竞争位置。
   const priorityRanks = new Map((Array.isArray(priorityCandidates) ? priorityCandidates : [])
     .filter(candidate => typeof candidate?.stableKey === 'string').map((candidate, index) => [candidate.stableKey, index]));
-  const timeGuard = priorityRanks.size > 0 && timeRanked.some(value => value.score > 0);
   const priorityRankCache = new WeakMap();
   const priorityRank = entry => {
-    if (!priorityRanks.size || timeGuard || !['history', 'state', 'change'].includes(entry.kind)) return undefined;
+    if (!priorityRanks.size || !['history', 'state', 'change'].includes(entry.kind)) return undefined;
     if (priorityRankCache.has(entry.value)) return priorityRankCache.get(entry.value);
     const stableKey = entry.kind === 'history' ? historyStableKey(entry.value) : cseStableKey(entry.value);
     const rank = priorityRanks.get(stableKey);
     priorityRankCache.set(entry.value, rank);
     return rank;
   };
+  const coveredByOfferedSummary = new Set(uniqueHistory.filter(value => sourceSummaryCandidates.some(summary => summaryCoversHistory(summary, value))));
   const competitionOrder = (a, b) => Number(Boolean(a.value._relationEvidence)) - Number(Boolean(b.value._relationEvidence))
-    || (!priorityRanks.size || timeGuard ? 0 : (priorityRank(a) ?? Number.MAX_SAFE_INTEGER) - (priorityRank(b) ?? Number.MAX_SAFE_INTEGER))
+    || Number(coveredByOfferedSummary.has(a.value)) - Number(coveredByOfferedSummary.has(b.value))
     || competitionPrimary(b) - competitionPrimary(a)
     || (Number(b.value.score) || 0) - (Number(a.value.score) || 0)
     || relationRank(a.value) - relationRank(b.value)
     || (Number(b.value.priority) || 0) - (Number(a.value.priority) || 0)
     || (Number(b.value.assistantSeq ?? b.value.sourceAssistantSeq) || 0) - (Number(a.value.assistantSeq ?? a.value.sourceAssistantSeq) || 0)
     || (Number(a.value._sourceOrder) || 0) - (Number(b.value._sourceOrder) || 0);
-  const competition = [
+  const orderMaterials = entries => {
+    entries.sort(competitionOrder);
+    if (!priorityRanks.size) return entries;
+    const isDirect = entry => entry.kind !== 'time' && !entry.value._relationEvidence;
+    const direct = entries.filter(isDirect).sort((a, b) => (priorityRank(a) ?? Number.MAX_SAFE_INTEGER) - (priorityRank(b) ?? Number.MAX_SAFE_INTEGER));
+    let next = 0;
+    return entries.map(entry => isDirect(entry) ? direct[next++] : entry);
+  };
+  const competition = orderMaterials([
     ...uniqueHistory.map(value => ({ kind: 'history', value })),
     ...plannedStates.map(value => ({ kind: 'state', value })),
     ...plannedChanges.map(value => ({ kind: 'change', value })),
     ...timeRanked.filter(value => value.score > 0).map(value => ({ kind: 'time', value })),
-  ].sort(competitionOrder);
+  ]);
   const competitionHistoryByKey = new Map(competition.filter(entry => entry.kind === 'history').map(entry => [historyStableKey(entry.value), entry]));
   const competitionCseByKey = new Map(competition.filter(entry => ['state', 'change'].includes(entry.kind)).map(entry => [cseStableKey(entry.value), entry]));
   const orderedCompetition = [], orderedEntries = new Set(), orderingEntries = new Set();
@@ -1884,12 +2231,12 @@ export function selectRecall({ source, queryContext, historyContext: providedHis
     storylineDefinitions = [...(recentStoryline && chosenRecent.length ? [recentStoryline] : []), ...finalPlan.storylines];
   };
   const dropLowestSelected = () => {
-    const selected = [
+    const selected = orderMaterials([
       ...chosenDistant.map(value => ({ kind: 'history', value })),
       ...chosenStates.map(value => ({ kind: 'state', value })),
       ...chosenChanges.map(value => ({ kind: 'change', value })),
       ...chosenTimeReminders.map(value => ({ kind: 'time', value })),
-    ].sort(competitionOrder);
+    ]);
     const dropped = selected.at(-1);
     if (!dropped) return false;
     const remove = (values, predicate) => { const index = values.findIndex(predicate); if (index >= 0) values.splice(index, 1); };
@@ -1936,7 +2283,7 @@ export function selectRecall({ source, queryContext, historyContext: providedHis
     ...chosenChanges.map(cseStableKey),
   ]);
   const prioritySelection = Array.isArray(priorityCandidates) && priorityCandidates.length
-    ? Object.freeze({ timeGuard, selectedKeys: Object.freeze(priorityCandidates.filter(candidate => selectedPriorityStableKeys.has(candidate.stableKey)).map(candidate => candidate.key)) })
+    ? Object.freeze({ selectedKeys: Object.freeze(priorityCandidates.filter(candidate => selectedPriorityStableKeys.has(candidate.stableKey)).map(candidate => candidate.key)) })
     : null;
   const skipReasons = [...(source.degradedReasons ?? [])];
   if (historyContext.placesUnavailable) skipReasons.push('placeSourceUnavailable');
@@ -1959,26 +2306,43 @@ export function selectRecall({ source, queryContext, historyContext: providedHis
     locationReferences: Object.freeze(rendered.locationReferences.map(value => Object.freeze({ ...value }))),
     ...(prioritySelection ? { prioritySelection } : {}),
     storylines: Object.freeze(storylines.map(value => Object.freeze({ ...value }))),
-    stages: Object.freeze({ input: queryContext?.messageCount ?? 0, candidates: source.floorMemories.length, dropRecent: source.floorMemories.length - oldMemories.length, dropPersistent, dropVisibility: source.coverage.cseCurrent ? 0 : source.currentState.reduce((sum, subject) => sum + subject.core.length + subject.adaptive.length + subject.situational.length, 0), selected: floors.length, recentSummaryCount: chosenRecent.length, distantHistoryItemCount: chosenDistant.length, linkedHistoryItemCount: chosenDistant.filter(value => value._relationEvidence === 'source' || value._relationEvidence === 'topic').length, stateCount: states.length, currentStateCount: states.length, cseChangeCount: cseChanges.length, linkedCseChangeCount: chosenChanges.filter(value => value._relationEvidence === 'source').length, locationReferenceCount: rendered.locationReferences.length, timeReminderCount, timeCorrectionCount: rendered.timeDependencies.corrections.length, timeBudgetDropped, storylineCount: storylines.length, semanticDuplicateCount: dropSemanticDuplicate, relevanceFilteredCount: evidenceFiltered, recentSummaryDroppedByBudget: recentHistory.length - chosenRecent.length, distantHistoryDroppedByBudget: uniqueHistory.length - chosenDistant.length, budgetDroppedCount: budgetDropped, finalInjectionItemCount: chosenHistory.length + states.length + cseChanges.length + rendered.locationReferences.length + timeReminderCount, estimatedTokenCount: estimateRecallTokens(injectionText), estimatedTokenBudget: tokenLimit }),
+    stages: Object.freeze({ input: queryContext?.messageCount ?? 0, candidates: source.floorMemories.length, dropRecent: source.floorMemories.length - oldMemories.length, dropPersistent, dropVisibility: source.coverage.cseCurrent ? 0 : source.currentState.reduce((sum, subject) => sum + subject.core.length + subject.adaptive.length + subject.situational.length, 0), selected: floors.length, recentSummaryCount: chosenRecent.length, distantHistoryItemCount: chosenDistant.length + rendered.linkedPlaceCount, linkedHistoryItemCount: chosenDistant.filter(value => value._relationEvidence === 'source' || value._relationEvidence === 'topic').length, stateCount: states.length, currentStateCount: states.length, cseChangeCount: cseChanges.length, linkedCseChangeCount: chosenChanges.filter(value => value._relationEvidence === 'source').length, locationReferenceCount: rendered.locationReferences.length, timeReminderCount, timeCorrectionCount: rendered.timeDependencies.corrections.length, timeBudgetDropped, storylineCount: storylines.length, semanticDuplicateCount: dropSemanticDuplicate, relevanceFilteredCount: evidenceFiltered, recentSummaryDroppedByBudget: recentHistory.length - chosenRecent.length, distantHistoryDroppedByBudget: Math.max(0, uniqueHistory.length - chosenDistant.length - dropSameSourceHistory), budgetDroppedCount: budgetDropped, finalInjectionItemCount: chosenHistory.length + rendered.linkedPlaceCount + states.length + cseChanges.length + rendered.locationReferences.length + timeReminderCount, estimatedTokenCount: estimateRecallTokens(injectionText), estimatedTokenBudget: tokenLimit }),
     skipReasons: Object.freeze(skipReasons),
     limits: Object.freeze({ maxFloors: requestedFloorLimit, maxItems: requestedItemLimit, maxCharacters: charLimit, actualCharacters: injectionText.length, estimatedTokenBudget: tokenLimit, estimatedTokenCount: estimateRecallTokens(injectionText), tokenEstimateMethod: 'cjk1-latin4-punctuation2' }),
   });
 }
 
 // 原文只是叙事材料，不推导共享知识、当前 CSE 或归档摘要的故事时间。
-export function addSemanticHistory(context, semanticCandidates) {
+export function addSemanticHistory(context, semanticCandidates, source) {
   if (!context) return context;
-  // 只消费带原文见证的候选；旧回执保留人工摘要见证，但不再映射新摘要候选。
-  const rawCandidates = semanticCandidates.filter(value => value?.witness).slice(0, 12);
-  const values = rawCandidates.map(({ text, witness }, index) => ({
-    category: 'narrative', kind: 'sourceFragment', text: `[历史原文；时间未标注] ${clean(text, 400)}`,
-    priority: 130, floorId: witness.floorId, floorMemoryId: witness.floorMemoryId, assistantSeq: witness.assistantSeq,
-    rawWitness: witness, sourceAssistantSeqs: [witness.assistantSeq], _chronology: [], _poolGroup: 'fact',
-    _rankText: text, _coreText: text, _entityText: '', _subjectKey: '', _visibilityKey: 'narrative',
-    _statusKey: `${witness.floorId}:${witness.offset}`, _sourceOrder: 1000000 + index,
-  }));
+  const memoryById = new Map(context.oldMemories.map(memory => [memory.floorMemoryId, memory]));
+  const rawSources = new Map((source?.rawSources ?? []).map(value => [JSON.stringify([value.floorId, value.fingerprint]), value]));
+  const manualHits = new Map(), values = [];
+  for (const { text, witness } of semanticCandidates.filter(value => value?.witness).slice(0, 12)) {
+    const memory = memoryById.get(witness.floorMemoryId);
+    const raw = rawSources.get(JSON.stringify([witness.floorId, witness.fingerprint]));
+    const effective = raw ? projectEffectiveText(source?.effectiveMemory, { ...witness, sourceType: 'assistant' }, raw.canonicalContent, witness.offset) : null;
+    if (effective?.summary || memory?.summarySource === 'user') {
+      if (memory && !manualHits.has(memory.floorMemoryId)) {
+        const summary = historySummary(memory);
+        if (summary) manualHits.set(memory.floorMemoryId, summary);
+      }
+      continue;
+    }
+    const visible = clean(effective?.text ?? text, 400);
+    if (!visible) continue;
+    values.push({ category: 'narrative', kind: 'sourceFragment', text: `[历史原文；时间未标注] ${visible}`,
+      priority: 130, floorId: witness.floorId, floorMemoryId: witness.floorMemoryId, assistantSeq: witness.assistantSeq,
+      rawWitness: witness, ...(effective?.changed ? { placeCorrectionEligible: true } : {}), sourceAssistantSeqs: [witness.assistantSeq], _chronology: [], _poolGroup: 'fact',
+      _rankText: visible, _coreText: visible, _entityText: '', _subjectKey: '', _visibilityKey: 'narrative',
+      _statusKey: `${witness.floorId}:${witness.offset}`, _sourceOrder: 1000000 + values.length });
+  }
   const ranked = scoreCandidates(values, context.queries, { keepUnmatched: true });
-  return { ...context, semantic: ranked, facts: [...context.facts, ...ranked], direct: [...context.direct, ...ranked] };
+  const semanticSummaries = scoreCandidates([...manualHits.values()], context.queries, { keepUnmatched: true })
+    .map(summary => ({ ...summary, score: Math.max(1, summary.score) }));
+  const summaries = new Set(semanticSummaries.map(summary => summary.floorMemoryId));
+  return { ...context, semantic: [...ranked, ...semanticSummaries], facts: [...context.facts, ...ranked],
+    direct: [...context.direct.filter(value => value.kind !== 'summary' || !summaries.has(value.floorMemoryId)), ...semanticSummaries, ...ranked] };
 }
 
 export function mergeSemanticHistoryPool(nativePool, context, maxCharacters = MAX_LLM_HISTORY_CHARACTERS) {
@@ -1994,7 +2358,7 @@ export function mergeSemanticHistoryPool(nativePool, context, maxCharacters = MA
       continue;
     }
     if (semanticKeys.size >= 12) continue;
-    const key = `R${candidates.length + 1}`, text = historyCandidateText(value, context.entityById);
+    const key = `R${candidates.length + 1}`, text = historyCandidateText(value, context.entityById) + correctionTextFor(value, context);
     const added = `${key}｜${text}`.length + (candidates.length ? 1 : 0);
     if (characters + added > maxCharacters || candidates.length >= 48) continue;
     characters += added;
@@ -2005,4 +2369,4 @@ export function mergeSemanticHistoryPool(nativePool, context, maxCharacters = MA
     limits: Object.freeze({ ...nativePool.limits, maxCandidates: 48, actualCandidates: candidates.length, actualCharacters: characters }) });
 }
 
-export const semanticHistoryCharacters = context => (context?.semantic ?? []).reduce((sum, value) => sum + `R48｜${historyCandidateText(value, context.entityById)}`.length + 1, 0);
+export const semanticHistoryCharacters = context => (context?.semantic ?? []).reduce((sum, value) => sum + `R48｜${historyCandidateText(value, context.entityById)}${correctionTextFor(value, context)}`.length + 1, 0);

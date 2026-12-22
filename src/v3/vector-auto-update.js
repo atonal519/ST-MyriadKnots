@@ -1,24 +1,23 @@
-const stableSnapshotKey = (state, config) => {
+const stableSnapshotKey = (state, config, getSourceKey, account) => {
   if (!state || state.status !== 'ready' || state.memorySnapshotStatus !== 'ready' || state.memorySyncStatus !== 'idle'
     || state.memoryWorkBusy || state.activeExtraction || state.qianshiHistoryActive || typeof state.chatId !== 'string' || !state.chatId || !config) return null;
-  const floors = (state.floors ?? []).filter(floor => floor?.status === 'ready' && typeof floor.floorId === 'string'
-    && typeof floor.canonicalFingerprint === 'string').map(floor => [floor.floorId, floor.assistantSeq,
-    floor.canonicalFingerprint, floor.rawFingerprint ?? null,
-    floor.memoryId ?? null, Array.isArray(floor.memory?.sourceFloorIds) ? floor.memory.sourceFloorIds : null]);
   const targetKey = state.chatId;
-  const sourceKey = JSON.stringify([state.chatId, floors]);
-  return { targetKey, signature: JSON.stringify([targetKey, sourceKey, config]), sourceKey,
+  const sourceKey = getSourceKey();
+  if (sourceKey === null) return null;
+  return { targetKey, signature: JSON.stringify([account, targetKey, sourceKey, config]), sourceKey, account,
     targetIdentity: Object.freeze({ chatId: state.chatId }),
     config: structuredClone(config) };
 };
 
 // Keep only the committed target identity and source signature; the reader rechecks that target before use.
 export function createVectorAutoUpdater({ memoryRuntime, vectorRuntime,
-  configProvider, isEnabled = () => true, isMainGenerationActive = () => false } = {}) {
-  if (typeof memoryRuntime?.subscribe !== 'function' || typeof vectorRuntime?.updateIncrementally !== 'function') return Object.freeze({ dispose() {}, refresh() {} });
+  configProvider, accountHandleProvider = () => '', isEnabled = () => true, isMainGenerationActive = () => false } = {}) {
+  if (typeof memoryRuntime?.subscribe !== 'function' || typeof memoryRuntime.getVectorScheduleKey !== 'function'
+    || typeof vectorRuntime?.updateIncrementally !== 'function') return Object.freeze({ dispose() {}, refresh() {} });
+  const getSourceKey = () => memoryRuntime.getVectorScheduleKey();
   const pending = new Map();
   let lastAttemptedKey = null, runningTask = null, draining = false, disposed = false;
-  const configSignature = () => { try { return JSON.stringify(configProvider()); } catch { return null; } };
+  const configSignature = () => { try { return JSON.stringify([accountHandleProvider(), configProvider()]); } catch { return null; } };
   let observedConfig = configSignature();
   const nextTask = () => pending.values().next().value ?? null;
   const drain = async () => {
@@ -28,7 +27,7 @@ export function createVectorAutoUpdater({ memoryRuntime, vectorRuntime,
       while (pending.size && !disposed && !isMainGenerationActive()) {
         const [targetKey, task] = pending.entries().next().value;
         pending.delete(targetKey);
-        if (task.signature === lastAttemptedKey || task.signature === runningTask?.signature) continue;
+        if (task.account !== accountHandleProvider() || task.signature === lastAttemptedKey || task.signature === runningTask?.signature) continue;
         const vectorState = vectorRuntime.getState?.();
         if (vectorState?.active || vectorState?.updating) { pending.set(targetKey, task); return; }
         runningTask = task;
@@ -40,12 +39,19 @@ export function createVectorAutoUpdater({ memoryRuntime, vectorRuntime,
       }
     } finally { runningTask = null; draining = false; }
   };
-  const schedule = state => {
+  const schedule = (state, manual = false) => {
     if (disposed || !isEnabled()) return;
     let config;
     try { config = configProvider(); } catch { return; }
-    const task = stableSnapshotKey(state, config);
-    if (!task || task.signature === lastAttemptedKey || task.signature === runningTask?.signature) return;
+    const task = stableSnapshotKey(state, config, getSourceKey, accountHandleProvider());
+    if (!task) return;
+    // 手动建立已经处理本轮来源和配置。只有后续不同的稳定快照才补齐。
+    if (manual) {
+      pending.delete(task.targetKey);
+      lastAttemptedKey = task.signature;
+      return;
+    }
+    if (task.signature === lastAttemptedKey || task.signature === runningTask?.signature) return;
     pending.set(task.targetKey, task);
     void drain();
   };
@@ -60,9 +66,9 @@ export function createVectorAutoUpdater({ memoryRuntime, vectorRuntime,
       return;
     }
     const nextConfig = configSignature();
-    if (nextConfig !== observedConfig) {
+    if (state?.manualBuildStarted === true || nextConfig !== observedConfig) {
       observedConfig = nextConfig;
-      schedule(memoryRuntime.getState?.());
+      schedule(memoryRuntime.getState?.(), state?.manualBuildStarted === true);
       return;
     }
     if (pending.size) void drain();

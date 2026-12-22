@@ -1,13 +1,14 @@
+import { timeRecallProjection } from '../src/v3/time-recall-projection.js';
 import * as timeBodyDomain from '../src/v3/time-body.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { scanAssistantCandidates, createFloorRecord } from '../src/v3/foundation-domain.js';
 import { readTimeBody, readRecentBodyStoryTimes, planTimeBody, timeBodyStart, resolveTimeStart, clockContentFingerprint } from '../src/v3/time-body.js';
-import { compileQianshiDelta } from '../src/v3/qianshi-domain.js';
+import { compileQianshiDelta, projectQianshiRecall, qianshiFrozenRecallWitness } from '../src/v3/qianshi-domain.js';
 import { createExtractorEnvelope, normalizeExtractorResponse } from '../src/v3/extractor.js';
 import { createTimeRuntime, createTimeStore, prepareTimeRequest } from '../src/v3/time-runtime.js';
-import { compileTimeResponse, compileTimeEdit, compileTimeEdits, replayTimeBatches, sanitizeTimeBatchForDeletion, sanitizeTimeHeadForDeletion, timeBodyReads, timeItemFailures, projectTime, timeFingerprint, validTimeProjection, timeRecallProjection, normalizeTimeKeywords, serializeTimeRequest, estimateTimeRequestTokens, TIME_INPUT_TOKENS, TIME_SYSTEM_PROMPT, TIME_CURRENT_REVIEW_PROMPT } from '../src/v3/time-engine.js';
+import { compileTimeResponse, compileTimeEdit, compileTimeEdits, replayTimeBatches, sanitizeTimeBatchForDeletion, sanitizeTimeHeadForDeletion, timeBodyReads, timeItemFailures, projectTime, formatStoryTime, timeFingerprint, validTimeProjection, normalizeTimeKeywords, serializeTimeRequest, estimateTimeRequestTokens, TIME_INPUT_TOKENS, TIME_SYSTEM_PROMPT, TIME_CURRENT_REVIEW_PROMPT } from '../src/v3/time-engine.js';
 import { estimateRecallTokens, selectRecall, buildRecallQueryContext } from '../src/v3/recall-selector.js';
 import { projectInlineRecallReceipt } from '../src/ui/inline-projection.js';
 import { createV3FoundationView } from '../src/ui/v3-foundation-view.js';
@@ -45,19 +46,34 @@ function backend() {
     setPermanentDelete(value){permanentDelete=value;},setRemoveHook(value){removeHook=value;} };
 }
 const raw = (i, body='陌生人阿岚的手腕擦伤仍疼痛。') => `<!-- QQJ-start | date=2026-05-${String(i+1).padStart(2,'0')} | weekday=周一 | time=08:00 -->${body}<!-- QQJ-end | date=2026-05-${String(i+1).padStart(2,'0')} | weekday=周一 | time=09:00 -->`;
-async function harness({ count=2, unstable=false, generate=()=>({changes:[]}), sanitizer={}, tags='', annualSettingsProvider=()=>({ready:false}), memoryStateProvider=null, memoryActivityStateProvider=null, waitForCurrentSummary, storyCalendarProvider }={}) {
+async function harness({ count=2, unstable=false, generate=()=>({changes:[]}), sanitizer={}, tags='', annualSettingsProvider=()=>({ready:false}), memoryStateProvider=null, memoryActivityStateProvider=null, waitForCurrentSummary, storyCalendarProvider, getNonQianshiSourceKey }={}) {
   let chatId=CHAT,on=true,calls=0,busy=true,cse=false,sync='idle', counter=0;
   const chat=[]; for(let i=0;i<count;i++) { chat.push({is_user:false,mes:raw(i)}); if(!unstable||i<count-1) chat.push({is_user:true,mes:'继续'}); }
-  const source={status:'ready',root:{chatId:CHAT,narrativeGeneration:'gen',headCheckpointId:'head'},rootRevision:1,floors:[],floorMemories:[],stateDeltas:[],entities:[],capabilities:{}};
+  let source={status:'ready',root:{chatId:CHAT,narrativeGeneration:'gen',headCheckpointId:'head'},rootRevision:1,floors:[],floorMemories:[],stateDeltas:[],entities:[],capabilities:{}};
   async function seal() { const candidates=await scanAssistantCandidates(chat,{sanitizerOptions:sanitizer,chatId:CHAT}); source.floors=candidates.filter(candidate=>candidate.stabilityProof).map((candidate,i)=>createFloorRecord({candidate,id:`floor-${i+1}`,chatId:CHAT,narrativeGeneration:'gen'})); }
   await seal(); const back=backend(),store=createTimeStore(back),hostAdapter={snapshot:()=>({chat,chatId:'host',context:{chatMetadata:{qianqianjie:{chatId}}}})};
   const options={store,hostAdapter,storyCalendarProvider,newUuid:()=>`test-${++counter}`,foundationStore:{readRoot:async()=>({data:source.root})},session:{identity:()=>({chatId,hostChatId:'host'})},
-    getReachable:()=>source,waitForCurrentSummary,getMemoryState:()=>memoryStateProvider ? memoryStateProvider() : ({memoryWorkBusy:busy,activeCse:cse?{}:null,memorySyncStatus:sync}),sanitizerOptions:()=>sanitizer,storyClockReferenceTags:()=>tags,isEnabled:()=>on,annualSettingsProvider,logger:{warn(){}},
+    getReachable:()=>source,getNonQianshiSourceKey,waitForCurrentSummary,getMemoryState:()=>memoryStateProvider ? memoryStateProvider() : ({memoryWorkBusy:busy,activeCse:cse?{}:null,memorySyncStatus:sync}),sanitizerOptions:()=>sanitizer,storyClockReferenceTags:()=>tags,isEnabled:()=>on,annualSettingsProvider,logger:{warn(){}},
     generateTimeTask:async task=>{calls++;assert.equal(task.transportBudget.remaining,1);assert.equal(task.transportRetries,0);assert.ok(estimateRecallTokens(task.systemPrompt+task.taskMessages[0].content)<=TIME_INPUT_TOKENS);return generate(JSON.parse(task.taskMessages[0].content),calls,task);}};
   if (memoryActivityStateProvider) options.getMemoryActivityState = memoryActivityStateProvider;
   let runtime=createTimeRuntime(options);
-  return {source,chat,store,back,seal,hostAdapter,foundationStore:options.foundationStore,get runtime(){return runtime;},reload(){runtime=createTimeRuntime(options);return runtime;},calls:()=>calls,setChat:value=>chatId=value,setEnabled:value=>on=value,setSync:value=>sync=value,body:()=>readTimeBody(source,hostAdapter.snapshot(),{sanitizerOptions:sanitizer,storyClockReferenceTags:tags})};
+  return {get source(){return source;},setSource:value=>{source=value;},chat,store,back,seal,hostAdapter,foundationStore:options.foundationStore,get runtime(){return runtime;},reload(){runtime=createTimeRuntime(options);return runtime;},calls:()=>calls,setChat:value=>chatId=value,setEnabled:value=>on=value,setSync:value=>sync=value,body:()=>readTimeBody(source,hostAdapter.snapshot(),{sanitizerOptions:sanitizer,storyClockReferenceTags:tags})};
 }
+
+test('千结全部替换近期事项的名称和描述，冷读可见，旧确认不得覆盖新编辑', async () => {
+  const h = await harness({ generate: bodyModel });
+  await h.runtime.organize(await h.runtime.prepareHistoryPlan());
+  const calls = h.calls();
+  const snapshot = await h.runtime.readReplacementItems(h.source);
+  const [item] = snapshot.items;
+  const edits = [{ itemId: item.id, observationKey: item.observationKey, fields: { label: '右手擦伤', observation: '右手擦伤仍疼痛' } }];
+  await h.runtime.replaceItems(edits, snapshot);
+  await assert.rejects(h.runtime.replaceItems(edits, snapshot), /近期事项已变化/u);
+  h.reload(); await h.runtime.refreshStatus();
+  const [saved] = h.runtime.getState().trackedItems;
+  assert.equal(saved.label, '右手擦伤'); assert.equal(saved.observation, '右手擦伤仍疼痛');
+  assert.equal(h.calls(), calls);
+});
 
 test('Studio can overlap an earlier summary while time waits, then waits for time preparation', { timeout: 5000 }, async () => {
   const summaryWait = Promise.withResolvers(), finishSummaryWait = Promise.withResolvers();
@@ -157,6 +173,15 @@ test('时间人物目录归并明确redirect，保同名不同人和人工别名
   assert.deepEqual(renamed.sourceKeys,prepared.sourceKeys,'正文来源见证不随身份目录修改');
   await assert.rejects(compileTimeResponse(bodyModel(prepared.request),prepared),error=>error.itemErrors?.some(x=>x.reason==='时间事项人物归属不明确。'));
   const exact=await compileTimeResponse(bodyModel(prepared.request,{subjectEntityId:old}),prepared);
+  const directChange = bodyModel(prepared.request, { subjectEntityId: old }).changes[0];
+  const { sourceKeys, subjectEntityId, ...rest } = directChange;
+  const wrapped = { result: { changes: [{ ...rest, source_keys: sourceKeys, subject_entity_id: subjectEntityId }] } };
+  const aliasBatch = await compileTimeResponse({ responseText: JSON.stringify(wrapped) }, prepared);
+  assert.deepEqual(aliasBatch.changes, exact.changes);
+  wrapped.result.changes[0].sourceKeys = [];
+  await assert.rejects(compileTimeResponse({ responseText: JSON.stringify(wrapped) }, prepared), error =>
+    error.itemErrors?.some(item => /冲突/u.test(item.reason)));
+
   assert.equal(exact.changes[0].subjectEntityId,PERSON,'明确旧ID可解析到同一现人物，不能因同名另一人而失效');
 });
 
@@ -293,6 +318,85 @@ test('正文时间读取跳过排除楼且不让它成为后楼时间参照', as
   assert.equal(recent.some(item => item.floorId === 'floor-1'), false);
 });
 
+test('模型明确的今明早晚期限按原观察日与历法保存，保留时段和钟点精度', async () => {
+  const calendar = calendarForAxisTest(50);
+  const samples = [
+    ['2026-05-02 18:00', '今晚', '2026-05-02', null, '2026-05-02 晚上'],
+    ['2026-05-02 18:00', '今晚19:30', '2026-05-02', '19:30'],
+    ['2026-05-02 18:00', '今晚8:00', '2026-05-02', '20:00'],
+    ['2026-12-31 18:00', '明早8:50', '2027-01-01', '08:50'],
+    ['2025-02-28 18:00', '明早', '2025-03-01', null],
+    ['2024-02-28 18:00', '明早', '2024-03-01', null],
+    ['2024-02-28 18:00', '明早', '2024年2月29日', null, null,
+      { months: 12, prefix: '', yearTables: [{ year: 2024, days: [31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31] }] }],
+    ['星夜纪7年朔月50日 18:00', '明夜', '星夜纪7年芒月1日', null, '星夜纪7年芒月1日 夜间', calendar],
+    ['昭元三十年正月初六 17:30', '明早', '昭元30年1月7日', null],
+    ['昭元三十年正月三十 17:30', '明早', null, null],
+    ['星期五 20:00', '明早', null, null],
+    ['2026-05-02', '明早前后', null, null],
+    ['2026-05-02', '明早20:00', null, '20:00'],
+    ['2026-05-02', '今晚00:30', null, '00:30'],
+  ];
+  for (const [observed, rawDue, date, clock, formatted, savedCalendar] of samples) {
+    const observationTime = projectTime(observed, null, { calendar: savedCalendar });
+    const observedSource = { sourceKey: 'S1', floorId: 'floor-1', assistantSeq: 1, canonicalFingerprint: 'body-1',
+      subjectEntityId: PERSON, description: '阿岚与同伴约定见面。', observationTime };
+    const prepared = { request: { chatId: CHAT, currentTime: projectTime('2027-01-11'), currentStates: [], trackedItems: [] },
+      sourceObservations: [observedSource], identityPeople: [{ entityId: PERSON, name: '阿岚', aliases: [] }],
+      floorSequences: new Map([['floor-1', 1]]), existingRecords: [], trackedRecords: [],
+      cutoffFloorId: 'floor-1', cutoffAssistantSeq: 1, signature: 'test-deadline', sourceKeys: ['S1'], bodyReads: [] };
+    const batch = await compileTimeResponse({ changes: [{ itemId: null, sourceKeys: ['S1'], subjectEntityId: PERSON,
+      type: 'deadline', label: '见面', observation: '约好见面', occurrenceTime: '', dueTime: rawDue,
+      periodDays: null, status: 'active', stateRefs: [], progression: '' }] }, prepared);
+    const [item] = replayTimeBatches([batch], { floors: [{ id: 'floor-1' }], calendar: savedCalendar });
+    assert.equal(item.dueTime.date, date, `${observed} / ${rawDue}`);
+    assert.equal(item.dueTime.clock, clock);
+    assert.equal(item.dueTime.raw, rawDue);
+    if (formatted) assert.equal(formatStoryTime(item.dueTime), formatted);
+  }
+  assert.equal(projectTime('明早', projectTime('2026-05-02')).date, null, '正文时间解析保持独立');
+});
+
+test('旧期限冷读沿最初观察不回写，人工明确日期保持，暂停完成删除不送召回', async () => {
+  const h = await harness({ count: 2 });
+  h.source.entities.push({ id: PERSON, displayName: '阿岚', entityType: 'person', recordStatus: 'active', status: 'active' });
+  await h.runtime.createItem({ subjectEntityId: PERSON, type: 'deadline', label: '归还道具', observation: '约好归还道具',
+    observationTime: '2026-05-02 17:00', dueTime: '明早8:50' });
+  const saved = (await h.store.read(CHAT)).batches[0], first = saved.changes[0];
+  assert.deepEqual([first.dueTime.date, first.dueTime.clock, first.dueTime.raw], ['2026-05-03', '08:50', '明早8:50']);
+  const old = { ...first, dueTime: projectTime(first.dueTime.raw) };
+  const continued = { ...old, observationKey: 'updated', previousObservationKey: old.observationKey,
+    observationTime: projectTime('2026-05-06'), manualFields: ['observation'] };
+  const oldBatches = [{ ...saved, changes: [old] }, { ...saved, changes: [continued] }];
+  const copy = structuredClone(oldBatches), [recalled] = replayTimeBatches(oldBatches, h.source);
+  assert.equal(recalled.dueTime.date, '2026-05-03', '不能借后楼的观察日重新解释旧期限');
+  assert.deepEqual(oldBatches, copy);
+  assert.deepEqual(recalled.sourceRefs, continued.sourceRefs);
+  const source = { status: 'ready', chatId: CHAT, entities: [{ entityId: PERSON, displayName: '阿岚', aliases: [], entityType: 'person' }],
+    currentState: [], floorMemories: [], cseChanges: [], identityProjection: {}, coverage: { memoryComplete: true, cseCurrent: true },
+    bodyMatch: { visibleFloorIds: [], summaryCoveredFloorIds: [] } };
+  const current = projectTime('2026-05-06 10:00');
+  source.timeProjection = timeRecallProjection([recalled], source, current);
+  assert.equal(source.timeProjection.reminders[0].distance, -3);
+  const queryContext = buildRecallQueryContext({ coreChat: [{ is_user: true, mes: '阿岚归还道具的约定期限' }] });
+  const selected = selectRecall({ source, queryContext, contextSize: 8192 });
+  assert.match(selected.injectionText, /\[时间参考\][\s\S]*2026-05-03 08:50.*已过3天.*是否履行以之后的剧情为准/u);
+  for (const status of ['completed', 'paused', 'cancelled']) {
+    assert.equal(timeRecallProjection([{ ...recalled, status }], source, current).reminders.length, 0);
+  }
+  assert.equal(replayTimeBatches(oldBatches.map(batch => sanitizeTimeBatchForDeletion(batch, [old.id])), h.source).length, 0);
+  const latest = { ...continued, dueTime: { ...projectTime('2026-05-04 08:50'), raw: '明早8:50' }, manualFields: ['dueTime'] };
+  assert.equal(replayTimeBatches([oldBatches[0], { ...saved, changes: [latest] }], h.source)[0].dueTime.date, '2026-05-04');
+  assert.equal(replayTimeBatches([saved, oldBatches[1]], h.source)[0].dueTime.date, '2026-05-03', '后续旧增量缺日期时沿用已经保存的日期');
+  await h.runtime.editItem(first.id, { dueTime: '今夜' }, first.observationKey);
+  h.reload(); await h.runtime.refreshStatus();
+  const [item] = h.runtime.getState().trackedItems;
+  assert.equal(item.dueTime.date, '2026-05-02');
+  assert.equal(item.dueTime.minute, null);
+  assert.equal(formatStoryTime(item.dueTime), '2026-05-02 夜间');
+  assert.equal(h.calls(), 0);
+});
+
 test('刻度关联只接受本次千事候选，省略与坏key保留旧关联，null解链且人工操作不改剧情语义', async () => {
   const observation = { sourceKey:'S1', floorId:'floor-1', assistantSeq:1, canonicalFingerprint:'body-1', timeSourceFingerprint:'time-1',
     subjectEntityId:PERSON, description:'阿岚答应明日归还旧书。', observationTime:projectTime('2026-05-01') };
@@ -334,7 +438,10 @@ test('有效千事关联合并刻度当前提醒，明确完成或剧情取消�
     origin:{eventId:'event-origin-1',title:'归还旧书',description:'答应归还',storyTime:'2026-05-01'}};
   const active = timeRecallProjection([item],source,projectTime('2026-05-01'),[],{matters:[matter]});
   assert.equal(active.reminders.length,1); assert.deepEqual(active.reminders[0].qianshiRef,item.qianshiRef);
-  assert.match(active.reminders[0].text,/千事事项 \/ 归还旧书（旧书）；当前进展：已从书架取下旧书；刻度/u);
+  assert.match(active.reminders[0].text,/千事事项 \/ 已从书架取下旧书（旧书）；起始记录：归还旧书；刻度/u);
+  assert.doesNotMatch(active.reminders[0].text, /刻度旧名/u);
+  const manual = timeRecallProjection([{ ...item, manualFields:['label'] }],source,projectTime('2026-05-01'),[],{matters:[matter]});
+  assert.match(manual.reminders[0].text, /刻度旧名/u);
   for (const status of ['completed','cancelled']) assert.equal(timeRecallProjection([item],source,projectTime('2026-05-01'),[],{matters:[{...matter,status}]}).reminders.length,0,status);
   for (const projection of [null,{matters:[]},{matters:[{...matter,matterId:'matter-other'}]}]) {
     const ordinary = timeRecallProjection([item],source,projectTime('2026-05-01'),[],projection);
@@ -350,7 +457,7 @@ test('千事删首条后的旧刻度沿原事项继续，删空后撤提醒；�
   const deletedEvents = [{ eventId: ref.originEventId, matterId: ref.matterId }];
   const next = timeRecallProjection([item], source, projectTime('2026-05-01'), [], { matters: [matter], deletedEvents });
   assert.equal(next.reminders.length, 1); assert.deepEqual(next.reminders[0].qianshiRef, ref);
-  assert.match(next.reminders[0].text, /千事事项 \/ 取得旧书/u);
+  assert.match(next.reminders[0].text, /千事事项 \/ 准备归还；起始记录：取得旧书/u);
   assert.equal(timeRecallProjection([item], source, projectTime('2026-05-01'), [], { matters: [], deletedEvents }).reminders.length, 0);
   const unrelated = timeRecallProjection([item], source, projectTime('2026-05-01'), [], { matters: [], deletedEvents: [{ ...deletedEvents[0], matterId: 'other' }] });
   assert.equal(unrelated.reminders.length, 1); assert.equal(unrelated.reminders[0].qianshiRef, undefined);
@@ -393,6 +500,31 @@ test('召回时钟取未摘要可见正文；覆盖49变50不推进时间，同r
   assert.equal(h.calls(), 0);
 });
 
+test('时间召回复用同一身份下的地图样式更新，人物名字、别名及合并删除仍失效', async () => {
+  const h = await harness({ count: 2, tags: 'Ti' });
+  h.chat[2].mes = '<Ti>7月19日 20:30</Ti>最新正文。';
+  await h.seal();
+  const workspace = { placesByEntityId: { hall: { name: '大厅', mapStyle: 'terrain' } }, foundation: { entities: [], facts: [] } };
+  const identityProjection = { userEntityId: PERSON, currentNamesByEntityId: { [PERSON]: '阿岚' }, placeWorkspace: workspace };
+  const input = { status: 'ready', chatId: CHAT, headCheckpointId: 'head', rootRevision: 1,
+    floorMemories: [], entities: [], currentState: [], identityProjection };
+  const first = await h.runtime.recallProjection(input);
+  assert.equal(first.currentTime.clock, '20:30');
+  const visuals = { ...identityProjection, placeWorkspaceRevision: 2, placeWorkspace: { ...workspace,
+    placesByEntityId: { hall: { name: '大厅', mapStyle: 'city', facilities: '长椅' } }, foundation: { ...workspace.foundation, facts: [{ text: '设施' }] } } };
+  assert.equal(await h.runtime.recallProjection({ ...input, identityProjection: visuals }), first);
+  let last = first;
+  for (const patch of [{ currentNamesByEntityId: { [PERSON]: '岚' } }, { manualAliasesByEntityId: { [PERSON]: ['安安'] } },
+    { userEntityId: null }, { placeWorkspace: { ...workspace, identityRedirectsByEntityId: { hall: 'other' } } },
+    { placeWorkspace: { ...workspace, deletionsByEntityId: { hall: { knownThroughFloorId: null, coveredFloorIds: [] } } } }]) {
+    const next = await h.runtime.recallProjection({ ...input, identityProjection: { ...identityProjection, ...patch } });
+    assert.notEqual(next, last);
+    assert.deepEqual(next, first);
+    last = next;
+  }
+  assert.equal(h.calls(), 0);
+});
+
 test('千事当前时钟关闭刻度仍只取正文可靠时间，不把摘要 fallback 当当前时间', async () => {
   const h = await harness({ count: 4 });
   h.setEnabled(false);
@@ -404,13 +536,21 @@ test('千事当前时钟关闭刻度仍只取正文可靠时间，不把摘要 f
   h.chat[6].mes = '这楼正文没有可识别的故事时间。';
   await h.seal();
   context = await h.runtime.currentStoryContext(source);
-  assert.equal(context.currentTime.date, '2026-05-03');
-  assert.equal(context.currentTime.clock, '09:00');
+  assert.equal(context.currentTime.date, null);
+  assert.equal(context.currentTime.clock, null);
+  assert.equal(context.lastKnownTime.observationTime.date, '2026-05-03');
+  assert.equal(context.lastKnownTime.observationTime.clock, '09:00');
+  assert.equal(context.lastKnownTime.assistantSeq, 3);
   assert.equal(context.recentStoryTimes.length, 3);
   h.chat[4].is_hidden = true;
   context = await h.runtime.currentStoryContext(source);
-  assert.equal(context.currentTime.date, '2026-05-02');
-  assert.equal(context.currentTime.clock, '09:00');
+  assert.equal(context.currentTime.date, null);
+  assert.equal(context.lastKnownTime.observationTime.date, '2026-05-02');
+  assert.equal(context.lastKnownTime.observationTime.clock, '09:00');
+  h.setEnabled(true);
+  const projection = await h.runtime.recallProjection({ ...source, entities:[], currentState:[], floorMemories:[], identityProjection:{} });
+  assert.equal(projection.currentTime.date, null);
+  assert.equal(projection.lastKnownTime.assistantSeq, 2);
   assert.equal(context.recentStoryTimes.length, 2);
   assert.equal(h.calls(), 0);
 });
@@ -1363,6 +1503,30 @@ test('partial同正文不自动重发，新增正文仍正常处理且保留先�
   await h.runtime.runBatch();assert.equal(h.calls(),2,'新正文处理完成后重复通知仍不额外请求');
 });
 
+test('失去旧尝试楼后只检查MESSAGE_SENT确认的替代楼，刷新及重复消息不补历史', async () => {
+  const calls = [];
+  const h = await harness({ count: 4, generate: request => { calls.push(request.observations.map(row => row.floorId)); return { changes: [] }; } });
+  await h.runtime.runBatch();
+  assert.deepEqual(calls, [['floor-4']]);
+  h.chat[6].mes = raw(3, '新补写的当前剧情，和旧楼不同。');
+  await h.seal();
+  h.source.floors[3] = { ...h.source.floors[3], id: 'replacement-4' };
+  const handlers = new Map(), subscribers = [];
+  const runtime = h.reload();
+  runtime.bind({ eventSource: { on: (event, handler) => handlers.set(event, handler) }, eventTypes: { MESSAGE_SENT: 'sent' },
+    foundationRuntime: { subscribe: listener => subscribers.push(listener) } });
+  await runtime.runBatch();
+  assert.deepEqual(calls, [['floor-4']], '刚加载既不补原空洞也不付费重算同序新楼');
+  handlers.get('sent')(7);
+  for (const listener of subscribers) listener({ status: 'ready' });
+  await runtime.runBatch();
+  assert.deepEqual(calls, [['floor-4'], ['replacement-4']]);
+  handlers.get('sent')(7);
+  await runtime.runBatch();
+  assert.deepEqual(calls, [['floor-4'], ['replacement-4']]);
+  assert.equal((await runtime.prepareHistoryPlan()).floorCount, 3);
+});
+
 test('旧partial按原截止楼恢复尝试范围，不把升级后新增正文误标为已处理',async()=>{
   const h=await harness({count:1,generate:(request,calls)=>{
     if(calls===1)return {changes:[bodyModel(request).changes[0],bodyModel(request,{sourceKeys:['S99']}).changes[0]]};
@@ -1971,6 +2135,10 @@ test('N+1同次归并成员算已处理，不漏答，不需要单独API',async(
 test('错误组隔离不暂停从项，合法独立变化保存；归并回放坏前置键全组不应用',async()=>{
   const h=await harness({count:3}),{source,rows,batches,items}=await seedMergeItems(h),prepared=await prepareTimeRequest(source,batches,{fragments:rows});
   const independent=bodyModel(prepared.request,{itemId:items[2].id,sourceKeys:[],status:'cancelled'}).changes[0];
+  for (const merges of [null, {}, Array(41).fill(null)]) {
+    const value=await compileTimeResponse({changes:[independent],merges},prepared,batches);
+    assert.deepEqual(value.changes.map(row=>row.id),[items[2].id]);
+  }
   const badMain=bodyModel(prepared.request,{itemId:items[0].id,sourceKeys:['unknown']}).changes[0];
   const pausedMember=bodyModel(prepared.request,{itemId:items[1].id,sourceKeys:[],status:'paused'}).changes[0];
   const partial=await compileTimeResponse({changes:[badMain,pausedMember,independent],merges:[mergeProposal(items[0],items[1])]},prepared,batches);
@@ -2277,6 +2445,93 @@ test('time聚合成员USER严格按源楼取快照，更新USER版本有新sourc
   assert.notEqual(next.signature, prepared.signature);
 });
 
+
+test('年度资料通知忽略外观、排序和非年度文句，仍响应有效日期和新正文', async () => {
+  let cleanReads = 0, storeReads = 0;
+  const sanitizer = Object.defineProperty({}, 'keepTags', { enumerable: true, get() { cleanReads++; return ''; } });
+  const profile = { name: '阿岚', birthday: '5月2日', appearance: '长发', notes: '常去图书馆。' };
+  const other = { entityId: '77777777-7777-4777-8777-777777777777', profile: { name: '另一位人物', appearance: '短发' } };
+  let people = [{ entityId: PERSON, profile }, other];
+  const h = await harness({ count: 2, sanitizer, annualSettingsProvider: () => ({ ready: true, people }),
+    generate: request => request.task === 'annual-settings' ? { sources: request.sources.map(source => ({
+      sourceId: source.sourceId, items: [{ category: 'birthday', label: '生日', originalDate: profile.birthday, note: '' }],
+    })) } : bodyModel(request) });
+  const get = h.back.client.get;
+  h.back.client.get = (...args) => { storeReads++; return get(...args); };
+  await h.runtime.runBatch();
+  assert.equal(h.runtime.getState().annualItems.length, 1);
+  const calls = h.calls();
+  cleanReads = 0; storeReads = 0;
+  profile.appearance = '短发'; profile.notes = '常去河边。'; people = [...people].reverse();
+  for (let i=0;i<4;i++) await h.runtime.runBatch({ chatId: CHAT, annualOnly: true });
+  assert.equal(cleanReads,0);
+  assert.equal(storeReads,0);
+  assert.equal(h.calls(),calls);
+  profile.birthday = '5月3日';
+  await h.runtime.runBatch({ chatId: CHAT, annualOnly: true });
+  assert.equal(h.calls(),calls+1);
+  assert.match(h.runtime.getState().annualItems[0].originalDate,/5月3日/u);
+  h.chat.push({ is_user:false, mes:raw(2) },{ is_user:true, mes:'继续' }); await h.seal();
+  await h.runtime.runBatch({ chatId: CHAT, annualOnly: true });
+  assert.equal(h.calls(),calls+2,'即使千人通知是调用入口，新正文也不会被年度过滤截掉');
+});
+
+async function linkedDeadlineFixture() {
+  let sanitizerReads=0;
+  const sourceTokens=new WeakMap();
+  const sanitizer=Object.defineProperty({},'keepTags',{enumerable:true,get(){sanitizerReads++;return '';}});
+  const h=await harness({count:1,sanitizer,getNonQianshiSourceKey:source=>sourceTokens.get(source)});
+  const floor=h.source.floors[0]; floor.id='11111111-1111-4111-8111-111111111111';
+  const delta=await compileQianshiDelta({floor,packet:{qianshi:{events:[
+    {key:'event-1',title:'交还钥匙',description:'在柜台交还钥匙。',status:'planned',matter:true,following:true,scheduledTime:'2026-05-01'},
+  ],order:[]}}});
+  const memory={id:'44444444-4444-4444-8444-444444444444',floorId:floor.id,recordStatus:'active',qianshiDelta:delta};
+  h.source.floorMemories=[memory];
+  const token={}; sourceTokens.set(h.source,token);
+  const source=await h.body(), now=await prepareTimeRequest(source,[],{fragments:planTimeBody(source,[],{history:true}).groups[0]});
+  const batch=await compileTimeResponse({changes:[{itemId:null,sourceKeys:['S1'],subjectName:'阿岚',subjectEntityId:null,type:'deadline',
+    label:'交还钥匙',observation:'约定今晚交还钥匙',occurrenceTime:'',dueTime:'今晚8:00',periodDays:null,status:'active',stateRefs:[],progression:'',
+    qianshiCandidateKey:now.request.qianshiCandidates[0].key}]},now);
+  await h.store.putHead(CHAT,{schemaVersion:1,chatId:CHAT,batchIds:[]},0);await saveTimeBatch(h,batch);
+  await h.runtime.refreshStatus({force:true});
+  assert.equal(h.runtime.getState().trackedItems.length,1);
+  return { h, delta, memory, token, sourceTokens, reset: () => { sanitizerReads=0; }, reads: () => sanitizerReads };
+}
+
+test('只选千事时手动改刻度同步新发送与冻结回执，超出七天仍保留日期和地点', async () => {
+  const { h, delta } = await linkedDeadlineFixture();
+  const matterIds = [delta.events[0].matterId];
+  const item = h.runtime.getState().trackedItems[0];
+  await h.runtime.editItem(item.id, { dueTime: '2026-05-16' }, item.observationKey);
+  const source = { status:'ready', chatId:CHAT, rootRevision:1, headCheckpointId:'head', floorMemories:[], currentState:[], entities:[], identityProjection:{} };
+  const projection = await h.runtime.recallProjection(source);
+  assert.equal(projection.reminders.length, 0);
+  const text = projectQianshiRecall({ ...h.source, recallSchedules: projection.qianshiSchedules }, { selectedMatterIds: matterIds }).text;
+  assert.match(text, /柜台/u); assert.match(text, /2026-05-16/u); assert.doesNotMatch(text, /2026-05-01/u);
+  const timeEdits = h.runtime.getQianshiTimeEdits(matterIds);
+  const witness = qianshiFrozenRecallWitness(h.source, { narrativeGeneration: 'gen', throughAssistantSeq: 1, matterIds, timeEdits });
+  assert.equal(witness.manual.schedules[matterIds[0]], projection.qianshiSchedules[matterIds[0]].time);
+  assert.equal(h.calls(), 0);
+});
+
+test('正式纯千事换版本只复用正文日期，关联期限立刻从近期事项及召回撤下', async () => {
+  const { h, delta, memory, token, sourceTokens, reset, reads } = await linkedDeadlineFixture();
+  const before=h.source, after={...before,rootRevision:2,root:{...before.root,headCheckpointId:'head-after'},
+    floorMemories:[{...memory,id:'55555555-5555-4555-8555-555555555555',
+      qianshiDelta:{...delta,events:delta.events.map(event=>({...event,following:false}))}}]};
+  sourceTokens.set(after,token); h.setSource(after); reset();
+  await h.runtime.runBatch();
+  assert.equal(reads(),1,'只比较清洗配置，没有重新清洗正文');
+  const state=h.runtime.getState();
+  assert.equal(state.trackedItems.length,0);
+  assert.equal(state.stoppedItems[0].following,false);
+  const recallSource={status:'ready',chatId:CHAT,rootRevision:2,headCheckpointId:'head-after',floorMemories:[],currentState:[],entities:[],identityProjection:{}};
+  const recalled=await h.runtime.recallProjection(recallSource);
+  assert.equal(recalled.reminders.length,0);
+  assert.deepEqual(recalled.pausedQianshiReminderIds,[state.stoppedItems[0].id]);
+  assert.equal((await h.store.read(CHAT)).batches[0].changes[0].status,'active','跟进变化不改动时间事实');
+  assert.equal(h.calls(),0);
+});
 
 test('关联待办自动停跟只改变近期有效跟进与列表，不改time事实状态或提供无效恢复动作', async () => {
   const h = await harness({ count: 1 });
@@ -2839,3 +3094,109 @@ test('328时间提交状态暂不明保原数据，原强制刷新可从耐久he
  await h.runtime.organize(await h.runtime.prepareHistoryPlan());assert.equal(h.runtime.getState().status,'failed');assert.equal(h.runtime.getState().last.persisted,false);blocked=false;
  await h.runtime.refreshStatus({force:true});assert.equal(h.runtime.getState().status,'completed');assert.equal((await h.runtime.prepareHistoryPlan()).apiCalls,0);assert.equal(h.calls(),2);
 });
+
+test('千事人工改期、清空、冲突和恢复只影响关联期限', () => {
+  const item = { ...rankedItem('linked',{ label:'交钥匙', dueTime:'2026-05-02' }), qianshiRef:{matterId:'matter', originEventId:'origin'} };
+  const source = { entities:[{entityId:PERSON, displayName:'阿岚'}], currentState:[], identityProjection:{} };
+  const matter = { matterId:'matter', origin:{eventId:'origin', title:'交钥匙'}, title:'交钥匙', status:'planned', scheduledTime:'2026-05-05', scheduleManuallyEdited:true };
+  const project = (patch, value=item) => timeRecallProjection([value], source, projectTime('2026-05-01'), [], {matters:[{...matter,...patch}]});
+  assert.equal(project({following:false}).reminders.length,0);
+  assert.equal(project({scheduledTime:null}).reminders.length,0);
+  assert.equal(project({}, {...item, manualFields:['dueTime']}).reminders.length,0);
+  const auto=project({scheduleManuallyEdited:false}).reminders[0];
+  assert.match(auto.text,/刻度记录期限 2026-05-02；千事计划时间 2026-05-05/u);
+  assert.doesNotMatch(auto.text,/还有1天/u);
+  assert.equal(auto.linkedSchedule,'2026-05-05');
+  const resumed=project({following:true}).reminders[0];
+  assert.equal(resumed.distance,4);assert.match(resumed.text,/2026-05-05/);assert.doesNotMatch(resumed.text,/2026-05-02/);
+});
+
+test('千语近期事项按需预览原生时间编译，确认新增、改期限及人物、暂停与永久删除后冷读',async()=>{
+  const {createMemoryAdapter,readTools}=await import('../src/v3/qianyu/memory-adapter.js');
+  const {createProposalBook,executeConfirmed}=await import('../src/v3/qianyu/plans.js');
+  const {previewTimeMutation}=await import('../src/v3/qianyu/manual-plans.js');
+  const h=await harness({count:1});const other='cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+  h.source.entities.push({id:PERSON,displayName:'阿岚',entityType:'person',recordStatus:'active',status:'active'},{id:other,displayName:'阿青',entityType:'person',recordStatus:'active',status:'active'});
+  const directory=h.source.entities.map(e=>({entityId:e.id,name:e.displayName,aliases:[]}));
+  const adapter=runtime=>createMemoryAdapter({store:{readReachable:async()=>h.source},memoryRuntime:{getState:()=>({rootRevision:h.source.rootRevision,cseSubjects:[]}),getQianshiSnapshot:()=>({events:[],matters:[]}),getQianshiEditPeople:()=>directory},timeRuntime:runtime,identity:()=>({chatId:CHAT})});
+  let active=adapter(h.runtime),snapshot=await active.read();assert.equal(snapshot.time,undefined);
+  await active.loadOptional(snapshot,'time');assert.equal(snapshot.time.available,true);assert.equal(readTools(snapshot,'time_items',{}).entries.length,0);
+  const confirm=async(input)=>{const book=createProposalBook();const native=await previewTimeMutation(snapshot,input);const proposal=book.addDomain(snapshot,{...input,reason:'作者核对'},native);const plan=book.makePreview(snapshot);const saved=await executeConfirmed(active,book,plan.token,plan.selected);assert.equal(saved.status,'saved',JSON.stringify(saved));assert.equal(saved.readback[0].exact,true);snapshot=await active.read({modules:['time']});return proposal;};
+  await confirm({kind:'time_create',fields:{type:'deadline',subjectRef:`R:${PERSON}`,label:'交书',observation:'人工登记',observationTime:'2026-05-01',dueTime:'2026-05-03'}});
+  const item=snapshot.time.items[0];assert.equal(item.label,'交书');assert.equal(item.dueTime.date,'2026-05-03');
+  await confirm({kind:'time_update',ref:item.ref,fields:{dueTime:'2026-05-04',subjectRef:`R:${other}`}});assert.equal(snapshot.time.items[0].dueTime.date,'2026-05-04');assert.equal(snapshot.time.items[0].subjectEntityId,other);
+  await assert.rejects(previewTimeMutation(snapshot,{kind:'time_delete',ref:item.ref}),/已停止/);
+  await confirm({kind:'time_update',ref:item.ref,fields:{status:'paused'}});assert.ok(snapshot.time.stoppedIds.includes(item.id));
+  active=adapter(h.reload());snapshot=await active.read({modules:['time']});assert.equal(snapshot.time.items[0].status,'paused');
+  await confirm({kind:'time_delete',ref:item.ref});assert.equal(snapshot.time.items.length,0);assert.equal(snapshot.time.pendingDeletionCount,0);assert.equal(h.calls(),0);
+  active=adapter(h.reload());snapshot=await active.read({modules:['time']});assert.equal(snapshot.time.items.length,0);
+});
+
+test('千语经真实时间编译预览修订已有有效推测，后续事实修改清除旧推测',async()=>{
+  const {createMemoryAdapter}=await import('../src/v3/qianyu/memory-adapter.js');const {createProposalBook,executeConfirmed}=await import('../src/v3/qianyu/plans.js');const {previewTimeMutation}=await import('../src/v3/qianyu/manual-plans.js');
+  const h=await harness({count:1,generate:request=>bodyModel(request)});await h.runtime.runBatch();
+  const adapter=createMemoryAdapter({store:{readReachable:async()=>h.source},memoryRuntime:{getState:()=>({rootRevision:h.source.rootRevision,cseSubjects:[]}),getQianshiSnapshot:()=>({events:[],matters:[]}),getQianshiEditPeople:()=>[]},timeRuntime:h.runtime,identity:()=>({chatId:CHAT})});
+  let snapshot=await adapter.read({modules:['time']});const item=snapshot.time.items[0];assert.ok(item.projectionCurrent&&item.projection?.text);
+  const apply=async(fields)=>{const input={kind:'time_update',ref:item.ref,fields,reason:'作者核对'},native=await previewTimeMutation(snapshot,input),book=createProposalBook();book.addDomain(snapshot,input,native);const plan=book.makePreview(snapshot);const result=await executeConfirmed(adapter,book,plan.token,plan.selected);assert.equal(result.status,'saved',JSON.stringify(result));snapshot=await adapter.read({modules:['time']});return plan;};
+  await apply({projectionText:'人工确认当前推测'});assert.equal(snapshot.time.items[0].projection.text,'人工确认当前推测');
+  const plan=await apply({observation:'人工观察更新'});assert.ok(plan.items[0].effects.some(effect=>effect.includes('旧推测清除')));assert.equal(snapshot.time.items[0].projection,null);assert.equal(h.calls(),1,'只有夹具构建模拟分析，人工修订零模型');
+});
+
+test('千语多项独立近期事项修订合并为一个原生时间批次，冷读分别核对',async()=>{
+  const {createMemoryAdapter}=await import('../src/v3/qianyu/memory-adapter.js');
+  const {createProposalBook,executeConfirmed}=await import('../src/v3/qianyu/plans.js');
+  const {previewTimeMutation}=await import('../src/v3/qianyu/manual-plans.js');
+  const h=await harness();await seedTimeItems(h,3);await h.runtime.refreshStatus();
+  const adapter=createMemoryAdapter({store:{readReachable:async()=>h.source},memoryRuntime:{getState:()=>({rootRevision:h.source.rootRevision,cseSubjects:[]}),getQianshiSnapshot:()=>({events:[],matters:[]}),getQianshiEditPeople:()=>[]},timeRuntime:h.runtime,identity:()=>({chatId:CHAT})});
+  const snapshot=await adapter.read({modules:['time']}),book=createProposalBook();
+  const selected=snapshot.time.items.slice(0,2);
+  for(const item of selected){
+    const args={kind:'time_update',ref:item.ref,fields:{status:'paused'},reason:'作者确认'};
+    book.addDomain(snapshot,args,await previewTimeMutation(snapshot,args));
+  }
+  const preview=book.makePreview(snapshot),before=await h.store.read(CHAT);
+  const result=await executeConfirmed(adapter,book,preview.token,preview.selected);
+  assert.equal(result.status,'saved',JSON.stringify(result));assert.equal(result.readback.filter(item=>item.exact).length,2);
+  const after=await h.store.read(CHAT);assert.equal(after.revision,before.revision+1);
+  assert.equal(after.batches.length,before.batches.length+1);assert.equal(after.batches.at(-1).changes.length,2);
+  const cold=h.reload();await cold.refreshStatus();assert.equal(cold.getState().stoppedItems.filter(item=>item.status==='paused').length,2);
+  assert.equal(h.calls(),0);
+});
+
+async function qianyuTimeBatchFixture(t,mode){
+  const {createMemoryAdapter}=await import('../src/v3/qianyu/memory-adapter.js');
+  const {createProposalBook,executeConfirmed}=await import('../src/v3/qianyu/plans.js');
+  const {previewTimeMutation}=await import('../src/v3/qianyu/manual-plans.js');
+  const h=await harness({count:1});await seedTimeItems(h,15);await h.runtime.refreshStatus();
+  h.source.entities.push({id:PERSON,displayName:'阿岚',entityType:'person',recordStatus:'active',status:'active'});
+  const timeRuntime=mode==='failure'?{...h.runtime,applyManualChanges:(changes,expected)=>h.runtime.applyManualChanges(changes.map(change=>change.id==='P7'?{...change,edit:{...change.edit,itemId:'invalid'}}:change),expected)}:h.runtime;
+  const adapter=createMemoryAdapter({store:{readReachable:async()=>h.source},memoryRuntime:{getState:()=>({rootRevision:h.source.rootRevision,cseSubjects:[]}),getQianshiSnapshot:()=>({events:[],matters:[]}),getQianshiEditPeople:()=>[{entityId:PERSON,name:'阿岚',aliases:[]}]},timeRuntime,identity:()=>({chatId:CHAT})});
+  const snapshot=await adapter.read({modules:['time']}),book=createProposalBook();
+  assert.equal(snapshot.time.items.length,15);
+  for(const item of snapshot.time.items){
+    const args={kind:'time_update',ref:item.ref,fields:{status:'paused'},reason:'核对旧事项'};
+    book.addDomain(snapshot,args,await previewTimeMutation(snapshot,args));
+  }
+  for(let i=0;i<15;i++){
+    const args={kind:'time_create',fields:{type:'deadline',subjectRef:`R:${PERSON}`,label:'新期限'+i,observation:'人工登记',observationTime:'2026-05-01',dueTime:'2026-05-03'},reason:'新增事项'};
+    book.addDomain(snapshot,args,await previewTimeMutation(snapshot,args));
+  }
+  const preview=book.makePreview(snapshot),before=await h.store.read(CHAT);
+  const wrapped={...adapter};if(mode==='baseline')delete wrapped.writeTimeBatch;
+  let reads=0;const read=wrapped.read;wrapped.read=options=>{reads++;return read(options);};
+  const start=performance.now(),result=await executeConfirmed(wrapped,book,preview.token,preview.selected),after=await h.store.read(CHAT);
+  const counts={mode,ms:Math.round(performance.now()-start),adapterReads:reads,headPuts:after.revision-before.revision,
+    batchPuts:after.batches.length-before.batches.length,completed:result.completed.length};
+  t.diagnostic(JSON.stringify(counts));
+  // Legacy groups existing edits together, but every new item used a separate head.
+  assert.equal(counts.headPuts,mode==='baseline'?17:1);
+  assert.equal(counts.batchPuts,mode==='baseline'?16:1);
+  assert.equal(result.completed.length,mode==='failure'?29:30,JSON.stringify(result));
+  assert.ok(result.readback.every(item=>item.exact),JSON.stringify(result.readback));
+  const cold=h.reload();await cold.refreshStatus();
+  assert.equal(cold.getState().stoppedItems.filter(item=>item.status==='paused').length,mode==='failure'?14:15);
+  assert.equal(cold.getState().trackedItems.filter(item=>item.label.startsWith('新期限')).length,15);assert.equal(h.calls(),0);
+}
+test('千语30项近期事项新增和修订一次原生时间批次',t=>qianyuTimeBatchFixture(t,'batch'));
+test('千语30项近期事项单项失效后其余29项一次原生时间批次',t=>qianyuTimeBatchFixture(t,'failure'));
+test('千语30项近期事项存量分组保存对照',t=>qianyuTimeBatchFixture(t,'baseline'));

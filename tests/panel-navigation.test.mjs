@@ -36,7 +36,7 @@ const waitFor = async (condition, message, timeoutMs = 2000) => {
   assert.fail(message);
 };
 
-test('真实面板入口按千人/千结/千事/千窗/双丝网/设置映射视图，并恢复各页滚动位置', async () => {
+test('真实面板入口按千人/千结/千事/千窗/双丝网/千语/设置映射视图，并恢复各页滚动位置', async () => {
   const [source, panelHtml, panelCss] = await Promise.all([
     readFile(new URL('../src/ui/panel.js', import.meta.url), 'utf8'),
     readFile(new URL('../src/ui/panel.html', import.meta.url), 'utf8'),
@@ -48,9 +48,9 @@ test('真实面板入口按千人/千结/千事/千窗/双丝网/设置映射视
   const panelNode = new Node('section'), body = new Node('main'), view = new Node('div');
   const topbar = new Node('header'), resize = new Node('button'), close = new Node('button'), themeButton = new Node('button'), fabButton = new Node('button');
   const themeSvg = new Node('svg'); themeButton.querySelector = selector => selector === 'svg' ? themeSvg : null;
-  const profileTab = new Node('button'), eventTab = new Node('button'), qianshiTab = new Node('button'), qianchuangTab = new Node('button'), peopleTab = new Node('button'), settingsTab = new Node('button'); profileTab.dataset.tab = 'profiles'; eventTab.dataset.tab = 'events'; qianshiTab.dataset.tab = 'qianshi'; qianchuangTab.dataset.tab = 'qianchuang'; peopleTab.dataset.tab = 'people'; settingsTab.dataset.tab = 'settings';
+  const profileTab = new Node('button'), eventTab = new Node('button'), qianshiTab = new Node('button'), qianchuangTab = new Node('button'), peopleTab = new Node('button'), qianyuTab = new Node('button'), settingsTab = new Node('button'); profileTab.dataset.tab = 'profiles'; eventTab.dataset.tab = 'events'; qianshiTab.dataset.tab = 'qianshi'; qianchuangTab.dataset.tab = 'qianchuang'; peopleTab.dataset.tab = 'people'; qianyuTab.dataset.tab = 'qianyu'; settingsTab.dataset.tab = 'settings';
   const nodeMap = new Map([['.panel', panelNode], ['.body', body], ['.view', view], ['.topbar', topbar], ['.panel-resize-handle', resize], ['.close', close], ['.theme-btn', themeButton], ['.fab-toggle-btn', fabButton]]);
-  const root = { innerHTML: '', querySelector: selector => nodeMap.get(selector) ?? null, querySelectorAll: selector => selector === '.tab' ? [profileTab, eventTab, qianshiTab, qianchuangTab, peopleTab, settingsTab] : [] };
+  const root = { innerHTML: '', querySelector: selector => nodeMap.get(selector) ?? null, querySelectorAll: selector => selector === '.tab' ? [profileTab, eventTab, qianshiTab, qianchuangTab, peopleTab, qianyuTab, settingsTab] : [] };
   const host = new Node('host'); host.attachShadow = () => root;
   let firstElement = true;
   const documentEvents = {}, documentListeners = new Map();
@@ -190,7 +190,7 @@ test('真实面板入口按千人/千结/千事/千窗/双丝网/设置映射视
   const calendarContextProvider = ({ includeAxis = false } = {}) => ({
     chatId: calendarChatId, calendar: savedCalendar, axisCalendar: includeAxis ? axisCalendar : null, axisApiAvailable,
   });
-  panel = entry.namespace.createPanel({ pluginUpdates, calendarContextProvider, onCalendarChange: async value => { calendarChanges.push(value); savedCalendar = value.calendar; }, settings, v3FoundationView, timeRuntime, memoryRuntime, peopleProfilesView, qianshiTimelineView, qianchuangView: { mount(target) { calls.push(['window-mount',target]); }, activate() { calls.push(['window-activate']); return Promise.resolve({status:'ready'}); }, deactivate() { calls.push(['window-deactivate']); } }, storageManagementView, memoryTransferViewFactory, documentRef, isSevenDaysLedgerInjectionEnabled: () => ledgerInjectionEnabled, onPluginEnabledChange: async value => { if (rejectPluginDisable && value === false) throw pluginDisableError; }, onPluginEnableFailure: (error, phase) => pluginFailures.push({ error, phase, settingsEnabled: settings.isEnabled() }), onTimeEvolutionChange: () => { timeChanges += 1; }, navigatorRef: { clipboard: { async writeText(value) { clipboardWrites.push(value); if (clipboardFail) throw new Error('clipboard denied'); } } }, dialog: { setAppearance(value) { dialogAppearances.push(value); }, confirm(options) { timeConfirms.push(options); dialogActive = true; return new Promise(resolve => { resolveTimeConfirm = result => { dialogActive = false; resolve(result); }; }); }, custom(options) { helpDialog = options; dialogActive = true; return Promise.resolve(true); }, closeAll() { resolveTimeConfirm?.(false); dialogActive = false; }, hasActive: () => dialogActive, cancelTop() { dialogCancels += 1; dialogActive = false; } }, onFabShowChange: value => { fabVisible = value; }, onAutoHideChange: async value => { autoHideApplies.push(value); return autoHideApplyStatus ? { status: autoHideApplyStatus } : undefined; } });
+  panel = entry.namespace.createPanel({ pluginUpdates, calendarContextProvider, onCalendarChange: async value => { calendarChanges.push(value); savedCalendar = value.calendar; }, settings, v3FoundationView, timeRuntime, memoryRuntime, peopleProfilesView, qianshiTimelineView, qianchuangView: { mount(target) { calls.push(['window-mount',target]); }, activate() { calls.push(['window-activate']); return Promise.resolve({status:'ready'}); }, deactivate() { calls.push(['window-deactivate']); } }, qianyuView: { mount(target) { calls.push(['qianyu-mount',target]); }, activate() { calls.push(['qianyu-activate']); return Promise.resolve({status:'ready'}); }, deactivate() { calls.push(['qianyu-deactivate']); } }, storageManagementView, memoryTransferViewFactory, documentRef, isSevenDaysLedgerInjectionEnabled: () => ledgerInjectionEnabled, onPluginEnabledChange: async value => { if (rejectPluginDisable && value === false) throw pluginDisableError; }, onPluginEnableFailure: (error, phase) => pluginFailures.push({ error, phase, settingsEnabled: settings.isEnabled() }), onTimeEvolutionChange: () => { timeChanges += 1; }, navigatorRef: { clipboard: { async writeText(value) { clipboardWrites.push(value); if (clipboardFail) throw new Error('clipboard denied'); } } }, dialog: { setAppearance(value) { dialogAppearances.push(value); }, confirm(options) { timeConfirms.push(options); dialogActive = true; return new Promise(resolve => { resolveTimeConfirm = result => { dialogActive = false; resolve(result); }; }); }, custom(options) { helpDialog = options; dialogActive = true; return Promise.resolve(true); }, closeAll() { resolveTimeConfirm?.(false); dialogActive = false; }, hasActive: () => dialogActive, cancelTop() { dialogCancels += 1; dialogActive = false; } }, onFabShowChange: value => { fabVisible = value; }, onAutoHideChange: async value => { autoHideApplies.push(value); return autoHideApplyStatus ? { status: autoHideApplyStatus } : undefined; } });
 
   await panel.show();
   await Promise.resolve();
@@ -406,7 +406,7 @@ test('真实面板入口按千人/千结/千事/千窗/双丝网/设置映射视
   const placeGuide = helpSections.find(node => node.children[0].textContent === '千窗：地点与地图');
   assert.ok(placeGuide);
   const placeGuideCopy = flatten(placeGuide).map(node => node.textContent).join('|');
-  assert.match(placeGuideCopy, /添加子地点.*未归属地点.*24张通用图/u);
+  assert.match(placeGuideCopy, /添加子地点.*地图外地点.*24张通用图/u);
   assert.match(placeGuideCopy, /有可处理材料时调用一次摘要 API.*不需要先补完逐楼摘要/u);
   assert.equal(helpSections.at(-1).children[0].textContent, '排障手册');
   assert.match(flatten(helpDialog.content).map(node => node.textContent).join('|'), /保留包裹符.*清洗包裹符.*人物状态重构/);
@@ -471,7 +471,15 @@ test('真实面板入口按千人/千结/千事/千窗/双丝网/设置映射视
   assert.equal(hideToggle.children[0].textContent, '自动隐藏');
   assert.equal(hideToggle.children.at(-1).tag, 'input', '自动隐藏也应文字左/开关右');
   assert.match(panelCss, /\.qqj-settings-management \.qqj-view-heading>p:not\(\.qqj-page-health\)\{display:none\}/u, '嵌入管理页仅隐藏说明，读取状态保持可见');
-  assert.match(panelCss, /#qqj-settings-time,#qqj-settings-auto-hide,#qqj-settings-core-cache\{justify-content:space-between\}/u);
+  assert.match(panelCss, /#qqj-settings-time,#qqj-settings-echo,#qqj-settings-auto-hide,#qqj-settings-core-cache\{justify-content:space-between\}/u);
+  const echoToggle = memoryControls.find(node => node.id === 'qqj-settings-echo');
+  assert.equal(echoToggle.tag, 'label');
+  assert.equal(echoToggle.children[0].textContent, '回声');
+  const echoInput = echoToggle.children.at(-1);
+  assert.equal(echoInput.tag, 'input');
+  assert.equal(echoInput.checked, false);
+  echoInput.checked = true; echoInput.fire('change'); assert.equal(values.threadEchoEnabled, true);
+  echoInput.checked = false; echoInput.fire('change'); assert.equal(values.threadEchoEnabled, false);
   const memoryHints = memoryControls.filter(node => node.className === 'settings-hint');
   assert.match(memoryHints[0]?.textContent ?? '', /身体状态、周期与期限.*AI 正文.*召回 API.*当前楼.*近期事项/u);
   const calendarSection = flatten(memoryControls.find(node => node.id === 'qqj-settings-calendar'));
@@ -698,7 +706,26 @@ test('真实面板入口按千人/千结/千事/千窗/双丝网/设置映射视
   assert.equal(panel.getState().activeTab,'people','第四次左滑应进入双丝网');
   body.fire('touchstart', { touches: [touch(260, 100)], target: swipeTarget });
   body.fire('touchend', { changedTouches: [touch(160, 105)], target: swipeTarget });
-  assert.equal(panel.getState().screen, 'settings', '第四次左滑应进入设置页');
+  assert.equal(panel.getState().activeTab, 'qianyu', '第五次左滑应进入千语');
+  assert.ok(calls.some(([kind])=>kind==='qianyu-activate'));
+  // Markdown 横向容器从手势起点获取整次触摸，包含表格单元格和代码元素的后代。
+  for (const selector of ['.qqj-qianyu-markdown table', '.qqj-qianyu-markdown pre']) {
+    const markdownChild = { closest: list => list.split(',').some(part => part.trim() === selector) ? {} : null };
+    for (const direction of [-1, 1]) {
+      body.fire('touchstart', touchEvent({ touches: [touch(180, 100)], target: markdownChild }));
+      const move = touchEvent({ touches: [touch(180+direction*90, 103)], target: swipeTarget });
+      body.fire('touchmove', move);
+      const end = touchEvent({ changedTouches: [touch(180+direction*120, 105)], target: swipeTarget });
+      body.fire('touchend', end);
+      assert.equal(move.defaultPrevented, false);
+      assert.equal(end.defaultPrevented, false);
+      assert.equal(panel.getState().activeTab, 'qianyu');
+    }
+  }
+  assert.match(panelCss,/\.qqj-qianyu-markdown th,\.qqj-qianyu-markdown td\{[^}]*white-space:normal/);
+  body.fire('touchstart', { touches: [touch(260, 100)], target: swipeTarget });
+  body.fire('touchend', { changedTouches: [touch(160, 105)], target: swipeTarget });
+  assert.equal(panel.getState().screen, 'settings', '第六次左滑应进入设置页');
   const settingsInputTarget = { closest: selector => selector.includes('input') ? {} : null };
   body.fire('touchstart', { touches: [touch(100, 100)], target: settingsInputTarget });
   body.fire('touchend', { changedTouches: [touch(200, 105)], target: settingsInputTarget });
@@ -709,7 +736,10 @@ test('真实面板入口按千人/千结/千事/千窗/双丝网/设置映射视
   assert.equal(panel.getState().screen, 'settings', '内联选择器横向操作应保留自身手势，不触发切页');
   body.fire('touchstart', { touches: [touch(100, 100)], target: swipeTarget });
   body.fire('touchend', { changedTouches: [touch(200, 105)], target: swipeTarget });
-  assert.equal(panel.getState().activeTab, 'people'); assert.equal(panel.getState().screen, 'content', '设置页右滑应回到双丝网');
+  assert.equal(panel.getState().activeTab, 'qianyu'); assert.equal(panel.getState().screen, 'content', '设置页右滑应回到千语');
+  body.fire('touchstart', { touches: [touch(100, 100)], target: swipeTarget });
+  body.fire('touchend', { changedTouches: [touch(200, 105)], target: swipeTarget });
+  assert.equal(panel.getState().activeTab, 'people');
   body.fire('touchstart', { touches: [touch(200, 100)], target: swipeTarget });
   const verticalMove = touchEvent({ touches: [touch(190, 190)], target: swipeTarget }); body.fire('touchmove', verticalMove);
   const verticalEnd = touchEvent({ changedTouches: [touch(185, 220)], target: swipeTarget }); body.fire('touchend', verticalEnd);

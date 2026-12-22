@@ -1,6 +1,7 @@
 import test from 'node:test';
+import { deriveUserIdentityProjection, storyIdentityKey } from '../src/v3/entity-identity.js';
 import assert from 'node:assert/strict';
-import { QIANSHI_RECALL_PROJECTION_VERSION, compileQianshiDelta, createQianshiCandidateIndex, effectiveQianshiDelta, hasUnfinishedQianshiHistory, orderQianshiLineRecords, prepareQianshiCandidates, prepareQianshiRecallCandidates, projectQianshiCandidateSelection, projectQianshiGraph, projectQianshiRecall, projectQianshiTimeline, publicQianshiSnapshot } from '../src/v3/qianshi-domain.js';
+import { QIANSHI_RECALL_PROJECTION_VERSION, compileQianshiDelta, createQianshiCandidateIndex, effectiveQianshiDelta, hasUnfinishedQianshiHistory, orderQianshiLineRecords, prepareQianshiCandidates, prepareQianshiRecallCandidates, qianshiFrozenRecallWitness, projectQianshiCandidateSelection, projectQianshiGraph, projectQianshiRecall, projectQianshiTimeline, publicQianshiSnapshot } from '../src/v3/qianshi-domain.js';
 import { projectTime, timeDistance, formatStoryTimeFields, storyTimeFields } from '../src/v3/time-engine.js';
 import { createExtractorEnvelope, runExtractorRequest } from '../src/v3/extractor.js';
 import { createPublicQianshiBridge } from '../src/v3/public-qianshi-bridge.js';
@@ -11,6 +12,32 @@ const GENERATION = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
 const NOW = '2026-09-16T00:00:00.000Z';
 const floor = (id, assistantSeq) => ({ id, chatId: CHAT, narrativeGeneration: GENERATION, assistantSeq, hostLocator: { messageIndex: assistantSeq * 2 }, content: { canonicalContent: `第${assistantSeq}楼` } });
 const memory = (id, source, qianshiDelta) => ({ id, floorId: source.id, recordStatus: 'active', chronology: [], qianshiDelta });
+
+test('冻结千事只核对回执覆盖楼内的整线人工决定，局部动作和未来进展不改旧范围', () => {
+  const first = floor('11111111-1111-4111-8111-111111111111', 1), future = floor('22222222-2222-4222-8222-222222222222', 2);
+  const base = { status: 'ready', events: [
+    { id: 'early-event', matterId: 'early', title: '正文旧事件', updatesMatter: true, sourceFloorId: first.id },
+    { id: 'tracking-event', matterId: 'tracking', title: '实际仍未完成', updatesMatter: true, sourceFloorId: first.id },
+    { id: 'partial-event', matterId: 'partial', title: '局部动作已完成', updatesMatter: true, sourceFloorId: first.id },
+    { id: 'retitled-event', matterId: 'retitled', title: '人工修订标题', updatesMatter: true, sourceFloorId: first.id },
+  ], manualMatterStatusOverrides: [{ matterId: 'early', status: 'occurred' }, { matterId: 'retitled', status: 'cancelled' }],
+  manualEventOverrides: [{ eventId: 'partial-event', actionStatus: 'completed' }, { eventId: 'retitled-event', title: '人工修订标题' }],
+  trackingOverrides: [{ matterId: 'tracking', following: false }] };
+  const later = { status: 'ready', events: [{ id: 'later-event', matterId: 'partial', title: '后楼进展', updatesMatter: true, sourceFloorId: future.id }],
+    manualMatterStatusOverrides: [{ matterId: 'partial', status: 'completed' }] };
+  const reachable = { root: { narrativeGeneration: GENERATION }, floors: [first,future],
+    floorMemories: [memory('before', first, base), memory('after', future, later)] };
+  const scope = { narrativeGeneration: GENERATION, throughAssistantSeq: 1,
+    eventIds: [...base.events.map(event => event.id), 'later-event'], matterIds: ['early', 'tracking', 'partial', 'retitled'] };
+  const before = qianshiFrozenRecallWitness(reachable, scope);
+  assert.deepEqual(before.manual, { closedMatterIds: ['early', 'retitled'], stoppedMatterIds: ['tracking'],
+    closedTimeline: [{ eventId: 'early-event', matterId: 'early', title: '正文旧事件' }] });
+  assert.equal(qianshiFrozenRecallWitness(reachable, { ...scope, narrativeGeneration: 'other' }).manual, undefined);
+  const next = qianshiFrozenRecallWitness(reachable, { ...scope, throughAssistantSeq: 2 });
+  assert.deepEqual(next.manual.closedMatterIds, ['early', 'partial', 'retitled']);
+  base.trackingOverrides = [{ matterId: 'tracking', following: true }];
+  assert.deepEqual(qianshiFrozenRecallWitness(reachable, scope).manual.stoppedMatterIds, []);
+});
 
 test('千事公开覆盖跳过已排除开场楼，真正缺摘要的稳定楼仍未完成', () => {
   const opening = floor('11111111-1111-4111-8111-111111111111', 1);
@@ -2082,8 +2109,36 @@ test('人工参与人物与约定时间在全图和增量候选投影中一致',
   const hot = index.prepare(reachable, options), cold = prepareQianshiCandidates(reachable, options);
   assert.equal(projections, 1, '从空前缀增长时追加投影复用增量路径，而非回建整图');
   assert.deepEqual(hot, cold, '增量候选与完整投影采用同一人工覆盖');
+  const workspace = { placesByEntityId: { hall: { name: '大厅', mapStyle: 'terrain' } }, foundation: { entities: [], facts: [] } };
+  const before = { ...options, identityProjection: { placeWorkspace: workspace } };
+  assert.deepEqual(index.prepare(reachable, before), cold);
+  const fastCount = projections;
+  assert.deepEqual(index.prepare(reachable, { ...before, identityProjection: {
+    placeWorkspace: { ...workspace, placesByEntityId: { hall: { name: '大厅', mapStyle: 'city', facilities: '一张长椅' } },
+      foundation: { ...workspace.foundation, facts: [{ text: '设施'.repeat(500) }] } }, placeWorkspaceRevision: 2,
+  } }), cold);
+  assert.equal(projections, fastCount, '地图改样式或设施复用已有千事候选图');
+  index.prepare(reachable, { ...before, identityProjection: { ...before.identityProjection, manualAliasesByEntityId: { [personId]: ['人工别名'] } } });
+  assert.equal(projections, fastCount + 1);
+  index.prepare(reachable, { ...before, identityProjection: { placeWorkspace: { ...workspace, identityRedirectsByEntityId: { oldHall: 'hall' } } } });
+  assert.equal(projections, fastCount + 2);
+  index.prepare(reachable, { ...before, identityProjection: { placeWorkspace: { ...workspace, identityRedirectsByEntityId: { oldHall: 'hall' },
+    deletionsByEntityId: { hall: { knownThroughFloorId: null, coveredFloorIds: [] } } } } });
+  assert.equal(projections, fastCount + 3);
   assert.deepEqual(stored.qianshiDelta.events[0].people, [], '人工参与者覆盖不改写模型原事件');
   assert.equal(stored.qianshiDelta.events[0].scheduledTime, '周末');
+});
+
+test('时间和千事身份按实际适用的地点删除范围失效', () => {
+  const source = { floors: [{ id: 'current' }], floorMemories: [{ floorId: 'current', recordStatus: 'active',
+    locations: [{ entityId: 'hall', evidenceRefs: [{ floorId: 'current' }] }] }] };
+  const scope = coveredFloorIds => deriveUserIdentityProjection({ ...source, identityProjection: {
+    placeWorkspace: { deletionsByEntityId: { hall: { knownThroughFloorId: null, coveredFloorIds } } },
+  } });
+  const restored = scope(['earlier']), deleted = scope(['earlier', 'current']);
+  assert.deepEqual(restored.deletedEntityIds, []);
+  assert.deepEqual(deleted.deletedEntityIds, ['hall']);
+  assert.notEqual(storyIdentityKey(restored), storyIdentityKey(deleted));
 });
 
 test('删首中尾与整线沿统一线性投影，人工整线状态优先且异常诊断可定位楼号', async () => {
@@ -2631,6 +2686,36 @@ test('千事时效预算跳过超长整项后保健康后项，二次扩容保�
   assert.equal((result.text.match(/- 独立健康短项/gu) ?? []).length, 1);
   assert.equal((result.text.match(/- 第二健康短项/gu) ?? []).length, 1);
   assert.ok(result.characterCount <= 1000);
+});
+
+test('人工持续关注优先进入Q候选及提醒预算，同时按已选ID顺序复验', async () => {
+  const first = floor('11111111-1111-4111-8111-111111111111', 1);
+  const delta = await compileQianshiDelta({ floor: first, now: NOW, packet: { qianshi: { events: [
+    { key: 'auto', title: '匹配自动工作安排', description: '匹配自动工作安排仍需跟进。'.repeat(8), status: 'planned', matter: true, following: true },
+    { key: 'manual-a', title: '人工未完约定', description: '另有重要的私人约定。', status: 'planned', matter: true, following: true },
+    { key: 'manual-b', title: '人工已完成关注', description: '已完成事项仍希望持续关注。', status: 'completed', matter: true },
+  ], order: [] } } });
+  const [automatic, manualA, manualB] = delta.events;
+  const stored = { ...delta, trackingOverrides: [manualA, manualB].map(event => ({ matterId: event.matterId, following: true })) };
+  const graph = { root: { chatId: CHAT, narrativeGeneration: GENERATION }, floors: [first], entities: [],
+    floorMemories: [memory('44444444-4444-4444-8444-444444444444', first, stored)] };
+  const queryContext = { text: '匹配自动工作安排', latestUserText: '匹配自动工作安排' };
+  const pool = prepareQianshiRecallCandidates(graph, { queryContext });
+  const manual = pool.candidates.filter(candidate => candidate.kind === 'pending' && candidate.fact.tracking === 'manual');
+  assert.equal(manual.length, 2);
+  assert.deepEqual(pool.candidates.slice(0, 2), manual);
+  const manualCost = manual.map(({ key, kind, fact }) => JSON.stringify({ key, kind, fact })).join('\n').length;
+  assert.deepEqual(prepareQianshiRecallCandidates(graph, { queryContext, characterBudget: manualCost }).candidates, manual);
+  const protectedOnly = projectQianshiCandidateSelection(manual);
+  const selected = projectQianshiCandidateSelection(pool.candidates, { characterBudget: protectedOnly.characterCount });
+  assert.deepEqual(selected.matterIds, protectedOnly.matterIds);
+  assert.equal(selected.text, protectedOnly.text);
+  assert.match(selected.text, /人工已完成关注[^\n]*记录状态：已完成/u);
+  const verified = projectQianshiRecall(graph, { selectedEventIds: selected.eventIds, selectedMatterIds: selected.matterIds });
+  assert.equal(verified.text, selected.text);
+  assert.deepEqual(verified.matterIds, selected.matterIds);
+  const olderOrder = [automatic.matterId, ...selected.matterIds];
+  assert.deepEqual(projectQianshiRecall(graph, { selectedMatterIds: olderOrder, selectedEventIds: [] }).matterIds, olderOrder);
 });
 
 test('pending候选保完整事项真实来源楼，不受五代表抽样或同名先后事项影响', async () => {

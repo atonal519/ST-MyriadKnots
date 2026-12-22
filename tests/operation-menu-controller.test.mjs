@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createOperationMenuController } from '../src/ui/operation-menu-controller.js';
+import { createOperationMenuController, visibleAnchorBounds } from '../src/ui/operation-menu-controller.js';
 
 class Node {
   constructor(tag, ownerDocument) { this.tagName = tag.toUpperCase(); this.ownerDocument = ownerDocument; this.children = []; this.listeners = new Map(); this.attributes = {}; this.open = false; this.disabled = false; }
@@ -77,4 +77,24 @@ test('共享菜单按实际裁切容器上下避让，重开重新测位且受�
  h.doc.fire('click',{target:new Node('div',h.doc)});menuTop=60;current.menu.open=true;current.menu.fire('toggle');rect=current.body.getBoundingClientRect();assert.ok(rect.top>=menuTop+20&&rect.bottom<=clipBottom,'靠顶部重开恢复向下，不沿用上次位置');
  h.doc.fire('click',{target:new Node('div',h.doc)});menuTop=140;clipTop=100;clipBottom=190;current.menu.open=true;current.menu.fire('toggle');rect=current.body.getBoundingClientRect();assert.ok(rect.top>=clipTop&&rect.bottom<=clipBottom);assert.ok(rect.height<110);assert.equal(current.body.style.overflowY,'auto');assert.equal(clip.scrollTop,undefined,'不滚动外层列表');
  h.controller.deactivate();
+});
+
+test('无布局盒的 display:contents 容器不裁切浮层，实际滚动容器仍限定可见区', () => {
+  const scroll = {
+    clientTop: 2, clientHeight: 360,
+    getBoundingClientRect: () => ({ top: 40, bottom: 404, height: 364 }),
+    style: { display: 'block', overflowY: 'scroll' },
+  };
+  const contents = {
+    parentNode: scroll, clientHeight: 0,
+    getBoundingClientRect: () => ({ top: 0, bottom: 0, height: 0 }),
+    style: { display: 'contents', overflowY: 'clip' },
+  };
+  const view = { innerWidth: 375, innerHeight: 780, getComputedStyle: node => node.style };
+  const anchor = { parentNode: contents };
+  assert.deepEqual(visibleAnchorBounds(anchor, view), { left: 0, right: 375, top: 42, bottom: 402 });
+  // A genuine zero-height clipping box still clips its descendants.
+  contents.style.display = 'block';
+  contents.getBoundingClientRect = () => ({ top: 100, bottom: 100, height: 0 });
+  assert.deepEqual(visibleAnchorBounds(anchor, view), { left: 0, right: 375, top: 100, bottom: 100 });
 });
