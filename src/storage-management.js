@@ -912,13 +912,33 @@ export function createStorageManagement({
     }
   }
 
+  // Home usage is an observation, not a foreground task. Background jobs keep
+  // their own operation slot and the backend yields the storage lock between reads.
+  let readingUsage = false;
   async function maintenance(action, options = {}) {
     const home = ttHome();
     if (!['compact', 'scan', 'delete'].includes(action) || (home && action === 'delete')) {
       throw errorWith('QQJ_STORAGE_CHAT_REQUIRED', '请先打开已有记忆的单人聊天并重新核对。');
     }
-    const checkAvailable = () => {
+    const checkEnabled = () => {
       if (disposed || options.signal?.aborted || !isEnabled()) throw errorWith('QQJ_STORAGE_STOPPED', '操作已停止。');
+    };
+    if (readingUsage || operation?.kind === 'maintenance') throw errorWith('QQJ_STORAGE_BUSY', '请等当前任务结束后重试。');
+    if (home && action === 'scan') {
+      const check = () => {
+        checkEnabled();
+        if (!ttHome()) throw errorWith('QQJ_STORAGE_CHAT_CHANGED', '已离开首页，操作停止。');
+      };
+      check();
+      readingUsage = true;
+      try {
+        const result = await client.maintenance('scan', { ...options, selected: [], current: null, check });
+        check();
+        return result;
+      } finally { readingUsage = false; }
+    }
+    const checkAvailable = () => {
+      checkEnabled();
       if (automaticCleanupBusy() || isMaintenanceBusy()) throw errorWith('QQJ_STORAGE_BUSY', '请等当前任务结束后重试。');
     };
     if (operation) throw errorWith('QQJ_STORAGE_BUSY', '请等当前任务结束后重试。');

@@ -150,6 +150,35 @@ test('TT scan is read-only, keeps current, renamed, grouped and rollback-linked 
   assert.deepEqual(await f.client.list(c(orphan)), []);
 });
 
+test('TT 首页快速统计近五万文件只列键，不读正文、不写入、不授权删除', async t => {
+  const f = await fixture(40);
+  await f.run();
+  const before = { ...f.stats };
+  const home = { current: null, summaryOnly: true };
+  const snapshot = new Map(f.files);
+  const summary = await f.run('scan', [orphan], home);
+  assert.equal(summary.files, f.files.size);
+  assert.ok(summary.summaryOnly && summary.usageOnly && !summary.verified);
+  assert.deepEqual(summary.rows, []);
+  assert.deepEqual(f.stats, before);
+  await assert.rejects(f.run('delete', [orphan]));
+  assert.deepEqual(f.files, snapshot);
+  const native = f.store;
+  const keys = Array.from({ length: 48727 }, (_, i) => i < 37128
+    ? 'p-' + i.toString(16).padStart(4, '0') : item(i).replace('v3-time-batch-', 'r-') + '0'.repeat(32));
+  native.listTables = async () => ['r-' + '1'.repeat(64)];
+  native.listKeys = async o => o.namespace === DATA ? keys : ['complete'];
+  const start = performance.now();
+  const result = await f.run('scan', [], home);
+  t.diagnostic(JSON.stringify({ files: result.files, ms: Math.round(performance.now() - start), nativeRecordReads: f.stats.reads - before.reads }));
+  assert.deepEqual([result.files, result.pages, result.expiryFiles], [48728, 37128, 1]);
+  assert.ok(result.manifest > 9 * 1048576 && result.manifest < 10 * 1048576);
+  assert.deepEqual(f.stats, before);
+  let stopped = false;
+  await assert.rejects(f.run('scan', [], { ...home, onProgress() { stopped = true; },
+    check() { if (stopped) throw new Error('stop'); } }), /stop/);
+});
+
 test('TT 首页真实整理与冷读全部记忆，仅统计占用且不能沿用旧聊天的删除预览', async () => {
   const f = await fixture(320);
   const before = await f.client.list(c(orphan));

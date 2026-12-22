@@ -37,6 +37,32 @@ function fixture() {
   return { manager, calls, setState(patch) { state = { ...state, ...patch }; publish(); } };
 }
 
+test('TT 首页回收站和记忆任务忙时仍可查看概览和明细，整理与删除入口保持受限', async () => {
+  const f = fixture(), container = new Node('div'), calls = [];
+  f.setState({ ttHome: true, chatId: null, busy: true, trashGc: { status: 'running' } });
+  f.manager.maintenance = async (action, { summaryOnly }) => {
+    calls.push([action, summaryOnly]);
+    return { files: 12, pages: 3, expiryFiles: 2, usageOnly: true, summaryOnly, manifest: 4096, rows: [] };
+  };
+  const view = createStorageManagementView({ manager: f.manager, documentRef, confirmImpl: async () => true });
+  view.mount(container); await view.activate();
+  const button = label => flatten(container).find(node => node.tag === 'button' && node.textContent.startsWith(label));
+  assert.equal(button('查看本机占用').disabled, false);
+  assert.equal(button('整理同步文件').disabled, true);
+  assert.equal(button('查看各聊天明细').hidden, true);
+  await button('整理同步文件').fire('click');
+  await button('查看本机占用').fire('click');
+  assert.match(container.textContent, /按文件名估算/);
+  assert.equal(button('查看各聊天明细').hidden, false);
+  await button('查看各聊天明细').fire('click');
+  assert.equal(button('永久删除所选').hidden, true);
+  assert.deepEqual(calls, [['scan', true], ['scan', false]]);
+  f.setState({ ttHome: false, chatId: 'chat-a', trashGc: { status: 'idle' } });
+  assert.equal(button('核对聊天与占用').disabled, true);
+  assert.equal(button('查看各聊天明细').hidden, true);
+  view.deactivate();
+});
+
 test('TT 首页不启动聊天统计，支持整理、查看本机占用并区分忙碌提示', async () => {
   const f = fixture(), container = new Node('div');
   f.setState({ ttHome: true, chatId: null });

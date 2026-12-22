@@ -93,7 +93,7 @@ function fixture({ oldCount = 3, busy = false, rootChanged = false, rootChatId =
   trashGcSupport = undefined, pluginEnabled = true, trashGcCompletedAt = '', trashGcPages = null, streamRecords = false,
   extraRecords = [], reachableOverride = null, rootHeadCheckpointId = null, settingsStore = null, memoryRuntimeOverride = null,
   trashGcProgressStore = null, foregroundBusy = false, studioRewriteBusy = false, tuiqiao = null,
-  documentRef, maintenance } = {}) {
+  documentRef, maintenance, isMaintenanceBusy } = {}) {
   let items = [...recordsWithOld(oldCount), ...extraRecords], memoryState = { chatId: CHAT, stableCount, memorySnapshotStatus: 'ready', memorySyncStatus: 'idle' }, isBusy = busy;
   const removes = [], ordinaryRemoves = [], listeners = new Set(), sessionCalls = [];
   const trashGcRequests = [], foregroundListeners = new Set();
@@ -182,7 +182,7 @@ function fixture({ oldCount = 3, busy = false, rootChanged = false, rootChatId =
   let enabled = pluginEnabled;
   const hostAdapter = { snapshot: () => ({ chatId: HOST, context: { chatMetadata: { qianqianjie: { chatId: CHAT } } } }) };
   const manager = createStorageManagement({
-    client: maintenance ? { ...client, maintenance } : client, documentRef,
+    client: maintenance ? { ...client, maintenance } : client, documentRef, isMaintenanceBusy,
     store, settings, memoryRuntime: memoryRuntimeOverride ?? memoryRuntime, foundationRuntime: { getReachable: () => warmCache ? reachable() : null },
     vectorRuntime,
     session,
@@ -239,7 +239,41 @@ test('Studio 排队时推迟自动清理；重写结束后仍先等千千结前�
   assert.equal(f.manager.getState().lastResult?.deletedCount, 100);
 });
 
-test('TT 首页整理和查看占用不创建聊天，离开首页、忙碌、停用和删除请求均停止', async () => {
+test('TT 首页忙碌时可只读统计，拒绝重复请求、聊天切换、停用和任何写操作', async () => {
+  const wait = Promise.withResolvers();
+  const f = fixture({ busy: true, foregroundBusy: true, studioRewriteBusy: true, isMaintenanceBusy: () => true,
+    maintenance: async (action, { selected, check, current }) => {
+      check();
+      assert.equal(action, 'scan');
+      assert.equal(current, null);
+      assert.deepEqual(selected, []);
+      await wait.promise;
+      check();
+      return { usageOnly: true };
+    } });
+  const host = f.hostAdapter.snapshot;
+  f.hostAdapter.snapshot = () => ({ chatId: '', context: {} });
+  const scan = f.manager.maintenance('scan', { summaryOnly: true, selected: [CHAT] });
+  assert.equal(f.manager.getActivityState().busy, false);
+  for (const action of ['scan', 'compact']) await assert.rejects(f.manager.maintenance(action), { code: 'QQJ_STORAGE_BUSY' });
+  await assert.rejects(f.manager.maintenance('delete'), { code: 'QQJ_STORAGE_CHAT_REQUIRED' });
+  wait.resolve();
+  assert.ok((await scan).usageOnly);
+  assert.ok((await f.manager.maintenance('scan')).usageOnly);
+  await assert.rejects(f.manager.maintenance('compact'), { code: 'QQJ_STORAGE_BUSY' });
+  await assert.rejects(f.manager.maintenance('scan', { signal: AbortSignal.abort() }), { code: 'QQJ_STORAGE_STOPPED' });
+  f.setPluginEnabled(false);
+  await assert.rejects(f.manager.maintenance('scan'), { code: 'QQJ_STORAGE_STOPPED' });
+  f.setPluginEnabled(true);
+  const changed = f.manager.maintenance('scan');
+  f.hostAdapter.snapshot = host;
+  await assert.rejects(changed, { code: 'QQJ_STORAGE_CHAT_CHANGED' });
+  for (const action of ['scan', 'compact', 'delete']) await assert.rejects(f.manager.maintenance(action), { code: 'QQJ_STORAGE_BUSY' });
+  assert.deepEqual(f.sessionCalls, []);
+  f.manager.dispose();
+});
+
+test('TT 首页整理和查看占用不创建聊天，离开首页、停用和删除请求均停止', async () => {
   const calls = [];
   let open = false;
   const f = fixture({ maintenance: async (action, { current, check }) => {
@@ -683,6 +717,28 @@ function gate() {
 const TT_TRASH_AFTER_FIRST = { table: 'table-a', key: 'key-032' };
 const TT_TRASH_FIRST = { scanned: 32, deleted: 1, failed: 0, complete: false, nextCursor: TT_TRASH_AFTER_FIRST };
 const TT_TRASH_LAST = { scanned: 8, deleted: 2, failed: 0, complete: true, nextCursor: null };
+
+test('TT 首页统计可在后台回收站任务期间执行且不覆盖其状态', async () => {
+  const tt = createNativeProgressFixture(), page = gate();
+  const f = fixture({ trashGcSupport: true, trashGcPages: [TT_TRASH_LAST], trashGcProgressStore: tt.adapter(),
+    foregroundBusy: true, maintenance: async (action, { check }) => { check(); return action; } });
+  f.hostAdapter.snapshot = () => ({ chatId: '', context: {} });
+  f.setTrashGcOnCall(() => page.promise);
+  try {
+    await tick();
+    f.setForegroundBusy(false);
+    await waitForState(() => f.trashGcCalls().collect === 1);
+    const state = f.manager.getActivityState();
+    assert.equal(state.phase, 'trashGc');
+    assert.equal(await f.manager.maintenance('scan', { summaryOnly: true }), 'scan');
+    assert.deepEqual(f.manager.getActivityState(), state);
+    await assert.rejects(f.manager.maintenance('compact'), { code: 'QQJ_STORAGE_BUSY' });
+  } finally {
+    page.release();
+    await tick();
+    f.manager.dispose();
+  }
+});
 
 test('TT 前台占用初次及页间让行，已确认页存档，回收站活动不阻塞 Studio', async () => {
   const tt = createNativeProgressFixture(), page = gate(), save = gate();

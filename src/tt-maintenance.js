@@ -58,7 +58,7 @@ function dependencies(data, refs) {
 export function createTtMaintenance({ globalRef, io, unpack, keyFor, tableFor, invalidate }) {
   // Preview data is kept private. Confirmation cannot supply a table or key.
   let preview = null;
-  return async function run(action, { current, selected, check, signal, onProgress = () => {} }) {
+  return async function run(action, { current, selected, check, signal, summaryOnly = false, onProgress = () => {} }) {
     const old = preview;
     if (action !== 'dedupe') preview = null;
     const native = globalRef.__TAURITAVERN__.api.extension.store;
@@ -77,6 +77,30 @@ export function createTtMaintenance({ globalRef, io, unpack, keyFor, tableFor, i
       ensure(Array.isArray(names) && new Set(names).size === names.length);
       return names.sort();
     };
+    // TT lists keys without metadata. Estimate the size field from the key
+    // type. Never open records, invalidate the page cache or issue a delete preview.
+    if (action === 'scan' && !current && summaryOnly) {
+      let files = 0, pages = 0, manifest = 0, expiryFiles = 0;
+      const targets = (await read(tables)).map(table => ({ namespace: DATA, table }));
+      for (const target of [...targets, expiry]) {
+        const keys = await read(() => native.listKeys(target));
+        guard();
+        ensure(Array.isArray(keys));
+        if (target === expiry) expiryFiles = keys.length;
+        for (const key of keys) {
+          const page = isPage(key);
+          if (page) pages++;
+          manifest += manifestBytes(target, key, page ? 10000 : target === expiry ? 150 : 1000);
+          if (++files % 2048 === 0) {
+            onProgress(files);
+            await tick();
+            guard();
+          }
+        }
+      }
+      guard();
+      return { usageOnly: true, summaryOnly: true, verified: false, rows: [], files, pages, expiryFiles, manifest };
+    }
     const verifiedSlot = async (table, key, value, collection) => {
       const slot = await unpack(value, NAMESPACE, collection);
       ensure(key === await keyFor(slot.recordId) && (collection || table === await tableFor(NAMESPACE, slot.collection)));
@@ -197,7 +221,7 @@ export function createTtMaintenance({ globalRef, io, unpack, keyFor, tableFor, i
       const rows = [], refs = new Set(), bindings = new Map(), signs = [];
       const selectedIds = new Set(selected ?? []);
       let files = 0, pages = 0, unknown = 0, unsafe = false, manifest = 0;
-      store.invalidate();
+      if (current) store.invalidate();
       const dataTables = await lock(tables);
       for (const table of dataTables) {
         const target = { namespace: DATA, table };
@@ -221,7 +245,7 @@ export function createTtMaintenance({ globalRef, io, unpack, keyFor, tableFor, i
             const size = sizeOf(value);
             bytes += size;
             entryBytes += manifestBytes(target, key, size);
-            signatures.push([key, await digest(value)]);
+            if (current) signatures.push([key, await digest(value)]);
             const entries = entriesOf({ ...target, key }, value);
             let checked;
             for (const [row, [logical, payload]] of entries.entries()) {
@@ -248,15 +272,17 @@ export function createTtMaintenance({ globalRef, io, unpack, keyFor, tableFor, i
                 if (!data && !slot.current) continue;
                 ensure(data?.kind === 'qqj-chat-identity-binding' && data.schemaVersion === 1 && isUuid(data.chatId)
                   && slot.recordId === 'binding-' + data.chatId && data.owner?.hostChatId && data.owner?.characterLocator);
-                bindings.set(data.chatId, { data, key, signature: signatures.at(-1)[1], safe: !slot.trash.length && data.state === 'ready' && !isPage(key) });
+                bindings.set(data.chatId, { data, key, signature: signatures.at(-1)?.[1], safe: !slot.trash.length && data.state === 'ready' && !isPage(key) });
               }
               for (const item of [slot.current, ...slot.trash.map(t => t.envelope)]) {
                 if (!item) continue;
-                dependencies(item.data, refs);
-                if (id && !owns(id, item.data, slot.recordId)) valid = false;
+                if (current) {
+                  dependencies(item.data, refs);
+                  if (id && !owns(id, item.data, slot.recordId)) valid = false;
+                }
                 if (item.updatedAt > updated) updated = item.updatedAt;
               }
-              if (slot.recordId === 'v3-root' && id && data) {
+              if (current && slot.recordId === 'v3-root' && id && data) {
                 root = validateFoundationRoot(data, { expectedChatId: id });
                 if (isPage(key)) valid = false;
               }
@@ -265,8 +291,7 @@ export function createTtMaintenance({ globalRef, io, unpack, keyFor, tableFor, i
           }
           if (start % 96 === 0) await tick();
         }
-        const signature = await digest(signatures);
-        signs.push([table, signature]);
+        if (current) signs.push([table, await digest(signatures)]);
         manifest += entryBytes;
         const id = idOf(collection);
         if (!id) {
@@ -280,7 +305,7 @@ export function createTtMaintenance({ globalRef, io, unpack, keyFor, tableFor, i
       const expiryKeys = await lock(() => native.listKeys(expiry));
       layout(expiryKeys);
       for (const key of expiryKeys) manifest += manifestBytes(expiry, key, isPage(key) ? 10000 : 150);
-      const snapshot = await digest(signs);
+      const snapshot = current ? await digest(signs) : null;
       let host;
       try { if (current) host = await hostInventory(globalRef, current, guard, signal); }
       catch { guard(); }

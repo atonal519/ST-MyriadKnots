@@ -17,6 +17,7 @@ export function createMaintenanceView({ manager, element, confirmImpl }) {
     return b;
   }
   const scan = button('核对聊天与占用', () => start('scan'));
+  const details = button('查看各聊天明细', () => start('scan', true));
   const pack = button('整理同步文件', () => start('compact'));
   const erase = button('永久删除所选', () => start('delete'), true);
   const stop = button('停止', () => task?.abort());
@@ -43,16 +44,19 @@ export function createMaintenanceView({ manager, element, confirmImpl }) {
     if (!local.parentNode) section.append(hint, local);
   }
   local.append(choose, off);
-  actions.append(scan, pack, stop);
+  actions.append(scan, details, pack, stop);
   section.append(element('strong', '', 'TT 同步文件整理与' + title),
     element('p', 'settings-hint', '新增小记录会自动合并写入。手动整理仅处理旧散文件。同步前请将所有设备升级到兼容版本。清理只核对本机，请先备份、暂停同步并确认其他设备没有独有聊天。'),
     duplicates, actions, status, output, erase);
   function controls() {
     showChoice();
-    scan.disabled = pack.disabled = busy || !!task || pending;
+    scan.disabled = !!task || pending || (!home && busy);
+    details.hidden = !home || !report?.summaryOnly;
+    details.disabled = scan.disabled;
+    pack.disabled = busy || !!task || pending;
     stop.hidden = !task;
     erase.hidden = home || !report?.rows.some(row => row.selectable);
-    erase.disabled = scan.disabled || !selection.size;
+    erase.disabled = home || pack.disabled || !selection.size;
     erase.textContent = '永久删除所选（' + selection.size + '）';
   }
   function clear() {
@@ -64,7 +68,8 @@ export function createMaintenanceView({ manager, element, confirmImpl }) {
       + report.files + ' 个文件，含到期索引 ' + report.expiryFiles + ' 个，合并文件 ' + report.pages
       + ' 个。' + (report.usageOnly ? '首页仅统计占用，不判定废弃聊天。'
         : report.verified ? '可选 ' + rows.filter(row => row.selectable).length + ' 个未匹配存档。' : '身份或记录未核对完整，禁止删除。')
-      + '容量按记录估算，不代表整个 TT 同步清单大小。';
+      + (report.summaryOnly ? '按文件名估算，后台写入时数量可能变化。查看各聊天明细需读取记录，耗时较长。' : '容量按记录估算。')
+      + '不代表整个 TT 同步清单大小。';
     let offset = 0;
     function next() {
       for (const row of rows.slice(offset, offset + 30)) {
@@ -90,8 +95,9 @@ export function createMaintenanceView({ manager, element, confirmImpl }) {
     }
     next();
   }
-  async function start(action) {
-    if (task || pending || busy) return;
+  async function start(action, detailed = false) {
+    const usage = home && action === 'scan';
+    if (task || pending || (busy && !usage)) return;
     const selected = [...selection];
     if (action === 'delete' && (home || !selected.length)) return;
     const controller = new AbortController();
@@ -116,9 +122,9 @@ export function createMaintenanceView({ manager, element, confirmImpl }) {
       }
       pending = false;
       clear(); controls();
-      const phase = { scan: home ? '正在统计本机占用' : '正在核对聊天', compact: '正在整理文件', delete: '正在复核并删除' }[action];
+      const phase = { scan: usage ? (detailed ? '正在读取聊天明细' : '正在统计本机占用') : '正在核对聊天', compact: '正在整理文件', delete: '正在复核并删除' }[action];
       status.textContent = phase + '…';
-      const result = await manager.maintenance(action, { selected, signal: controller.signal,
+      const result = await manager.maintenance(action, { selected, signal: controller.signal, summaryOnly: usage && !detailed,
         onProgress: count => { if (live()) status.textContent = phase + ' · 已处理 ' + count + ' 项'; } });
       if (live()) {
         if (action === 'scan') { report = result; render(); }

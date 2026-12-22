@@ -9235,20 +9235,45 @@ function Wc(e, t) {
 }
 function Gc({ globalRef: e, io: t, unpack: n, keyFor: r, tableFor: i, invalidate: a }) {
 	let o = null;
-	return async function(s, { current: c, selected: l, check: u, signal: d, onProgress: f = () => {} }) {
-		let p = o;
+	return async function(s, { current: c, selected: l, check: u, signal: d, summaryOnly: f = !1, onProgress: p = () => {} }) {
+		let m = o;
 		s !== "dedupe" && (o = null);
-		let m = e.__TAURITAVERN__.api.extension.store, h = zs(m), g = await i(hs, Pc), _ = {
+		let h = e.__TAURITAVERN__.api.extension.store, g = zs(h), _ = await i(hs, Pc), v = {
 			namespace: vs,
 			table: await r(hs)
-		}, v = () => {
-			u(), Ic(m === e.__TAURITAVERN__.api.extension.store);
-		}, y = 0, b = () => {
-			++y % 64 == 0 && f(y);
-		}, x = (e) => t(async () => (v(), e())), S = async () => {
-			let e = await m.listTables({ namespace: _s });
+		}, y = () => {
+			u(), Ic(h === e.__TAURITAVERN__.api.extension.store);
+		}, b = 0, x = () => {
+			++b % 64 == 0 && p(b);
+		}, S = (e) => t(async () => (y(), e())), C = async () => {
+			let e = await h.listTables({ namespace: _s });
 			return Ic(Array.isArray(e) && new Set(e).size === e.length), e.sort();
-		}, C = async (e, t, a, o) => {
+		};
+		if (s === "scan" && !c && f) {
+			let e = 0, t = 0, n = 0, r = 0, i = (await S(C)).map((e) => ({
+				namespace: _s,
+				table: e
+			}));
+			for (let a of [...i, v]) {
+				let i = await S(() => h.listKeys(a));
+				y(), Ic(Array.isArray(i)), a === v && (r = i.length);
+				for (let r of i) {
+					let i = Ts(r);
+					i && t++, n += Uc(a, r, i ? 1e4 : a === v ? 150 : 1e3), ++e % 2048 == 0 && (p(e), await Lc(), y());
+				}
+			}
+			return y(), {
+				usageOnly: !0,
+				summaryOnly: !0,
+				verified: !1,
+				rows: [],
+				files: e,
+				pages: t,
+				expiryFiles: r,
+				manifest: n
+			};
+		}
+		let w = async (e, t, a, o) => {
 			let s = await n(a, hs, o);
 			return Ic(t === await r(s.recordId) && (o || e === await i("qianqianjie", s.collection))), s;
 		};
@@ -9257,16 +9282,16 @@ function Gc({ globalRef: e, io: t, unpack: n, keyFor: r, tableFor: i, invalidate
 				removed: 0,
 				conflicts: 0,
 				skipped: 0
-			}, n = (e) => /^r-[a-f0-9]{64}$/.test(e), i = await x(async () => (h.invalidate(), a(), S()));
+			}, n = (e) => /^r-[a-f0-9]{64}$/.test(e), i = await S(async () => (g.invalidate(), a(), C()));
 			for (let s of [...i, null]) {
-				if (v(), s !== null && (!n(s) || s === g)) continue;
-				let i = s === null ? _ : {
+				if (y(), s !== null && (!n(s) || s === _)) continue;
+				let i = s === null ? v : {
 					namespace: _s,
 					table: s
 				};
 				try {
-					let c = await Bs(m, i, await x(() => m.listKeys(i)), e, x, async () => {
-						await Lc(), v();
+					let c = await Bs(h, i, await S(() => h.listKeys(i)), e, S, async () => {
+						await Lc(), y();
 					});
 					if (!c.size) continue;
 					let l, u, d = {
@@ -9274,8 +9299,8 @@ function Gc({ globalRef: e, io: t, unpack: n, keyFor: r, tableFor: i, invalidate
 						key: e
 					};
 					if (s !== null) {
-						u = await x(() => Is(m, d));
-						let t = await C(s, e, u);
+						u = await S(() => Is(h, d));
+						let t = await w(s, e, u);
 						l = t.collection;
 						let n = zc(l);
 						Ic(n && t.recordId === "v3-root");
@@ -9284,67 +9309,67 @@ function Gc({ globalRef: e, io: t, unpack: n, keyFor: r, tableFor: i, invalidate
 					}
 					let f = 0;
 					for (let [e, p] of c) {
-						if (++f % 8 == 0 && await Lc(), v(), !p) {
+						if (++f % 8 == 0 && await Lc(), y(), !p) {
 							t.conflicts++;
 							continue;
 						}
-						await x(async () => {
+						await S(async () => {
 							let c = {
 								...i,
 								key: e
 							}, f = {
 								...i,
 								key: p
-							}, g = async () => Fs(f, await Is(m, f)).find(([t]) => t === e)?.[1], _ = await Is(m, c), y = JSON.stringify(_);
-							if (!y || y !== JSON.stringify(await g())) {
+							}, m = async () => Fs(f, await Is(h, f)).find(([t]) => t === e)?.[1], _ = await Is(h, c), v = JSON.stringify(_);
+							if (!v || v !== JSON.stringify(await m())) {
 								t.conflicts++;
 								return;
 							}
 							if (s === null) Ic(n(_?.table) && n(_?.key) && Object.keys(_).length === 2 && e.slice(17) === await r(_.table + ":" + _.key));
 							else {
 								Ic(_?.format === "qqj-tt-json-v2" && Object.keys(_).length === 2);
-								let t = await C(s, e, _, l);
-								Ic((t.current || t.trash.length) && Hc(t)), Ic(JSON.stringify(u) === JSON.stringify(await Is(m, d)));
+								let t = await w(s, e, _, l);
+								Ic((t.current || t.trash.length) && Hc(t)), Ic(JSON.stringify(u) === JSON.stringify(await Is(h, d)));
 							}
-							v(), Ic(y === JSON.stringify(await Is(m, c))), Ic(y === JSON.stringify(await g())), v();
+							y(), Ic(v === JSON.stringify(await Is(h, c))), Ic(v === JSON.stringify(await m())), y();
 							try {
-								await m.deleteJson(c), t.removed++;
+								await h.deleteJson(c), t.removed++;
 							} finally {
-								o = null, h.invalidate(), a();
+								o = null, g.invalidate(), a();
 							}
 						});
 					}
 				} catch {
-					v(), t.skipped++;
+					y(), t.skipped++;
 				}
 			}
 			return t;
 		}
-		let w = s === "scan" || s === "compact" ? St() : null, T = w ? await i(hs, "chat-" + w) : null;
+		let T = s === "scan" || s === "compact" ? St() : null, E = T ? await i(hs, "chat-" + T) : null;
 		if (s === "compact") {
-			let e = 0, t = await x(S);
+			let e = 0, t = await S(C);
 			for (let n of [...t, null]) {
-				if (n === g) continue;
-				let t = n === null ? _ : {
+				if (n === _) continue;
+				let t = n === null ? v : {
 					namespace: _s,
 					table: n
-				}, i = await x(() => m.listKeys(t));
+				}, i = await S(() => h.listKeys(t));
 				Ls(i);
 				for (let o of "0123456789abcdef") {
 					let s = i.filter((e) => Ts(e) ? e.startsWith("p-" + o) : e.slice(-64)[0] === o);
-					s.length < 2 || (e += await x(async () => {
+					s.length < 2 || (e += await S(async () => {
 						let e;
 						try {
 							return await Vs({
-								native: m,
+								native: h,
 								target: t,
-								parallelRead: !!w && n === T,
+								parallelRead: !!T && n === E,
 								keys: s,
-								check: v,
-								progress: b,
+								check: y,
+								progress: x,
 								accept: async (t, i) => {
 									if (n === null) return /^r-[a-f0-9]{64}$/.test(i?.table) && /^r-[a-f0-9]{64}$/.test(i?.key) && t.slice(17) === await r(i.table + ":" + i.key);
-									let a = await C(n, t, i, e);
+									let a = await w(n, t, i, e);
 									return e = a.collection, i.format === "qqj-tt-json-v2" && Hc(a);
 								}
 							});
@@ -9356,93 +9381,92 @@ function Gc({ globalRef: e, io: t, unpack: n, keyFor: r, tableFor: i, invalidate
 			}
 			return { reduced: e };
 		}
-		async function E(t) {
-			let n = [], i = /* @__PURE__ */ new Set(), a = /* @__PURE__ */ new Map(), o = [], u = new Set(l ?? []), f = 0, p = 0, g = 0, y = !1, x = 0;
-			h.invalidate();
-			let E = await t(S);
-			for (let e of E) {
-				let c = {
+		async function D(t) {
+			let n = [], i = /* @__PURE__ */ new Set(), a = /* @__PURE__ */ new Map(), o = [], u = new Set(l ?? []), f = 0, p = 0, m = 0, _ = !1, b = 0;
+			c && g.invalidate();
+			let S = await t(C);
+			for (let e of S) {
+				let l = {
 					namespace: _s,
 					table: e
-				}, l = (await t(() => m.listKeys(c))).sort();
-				if (!l.length) continue;
-				Ls(l), f += l.length;
-				let d, h, _ = !0, S = 0, E = 0, D = "", O = /* @__PURE__ */ new Set(), k = [], A = [], M = 0;
-				for (let n = 0; n < l.length; n += 6) {
-					let o = l.slice(n, n + 6), f = await t(async () => (await Promise.allSettled(o.map((e) => Is(m, {
-						...c,
+				}, d = (await t(() => h.listKeys(l))).sort();
+				if (!d.length) continue;
+				Ls(d), f += d.length;
+				let g, v, S = !0, C = 0, D = 0, O = "", k = /* @__PURE__ */ new Set(), A = [], M = [], N = 0;
+				for (let n = 0; n < d.length; n += 6) {
+					let o = d.slice(n, n + 6), f = await t(async () => (await Promise.allSettled(o.map((e) => Is(h, {
+						...l,
 						key: e
 					})))).map((e) => (Ic(e.status === "fulfilled"), e.value)));
 					for (let [t, n] of f.entries()) {
-						v();
-						let l = o[t];
-						Ts(l) && p++;
+						y();
+						let d = o[t];
+						Ts(d) && p++;
 						let f = Cs(n);
-						S += f, M += Uc(c, l, f), k.push([l, await Rc(n)]);
+						C += f, N += Uc(l, d, f), c && A.push([d, await Rc(n)]);
 						let m = Fs({
-							...c,
-							key: l
-						}, n), g;
+							...l,
+							key: d
+						}, n), h;
 						for (let [t, [n, o]] of m.entries()) {
-							e === T && t % 8 == 0 && (v(), g = await Promise.all(m.slice(t, t + 8).map(([t, n]) => C(e, t, n, "chat-" + w)))), O.has(n) && (_ = !1), O.add(n);
-							let c = g ? g[t % 8] : await C(e, n, o, d);
-							d = c.collection, E++;
-							let f = zc(d), p = c.current?.data;
-							if (s === "delete" && u.has(f) && c.trash.length) {
+							e === E && t % 8 == 0 && (y(), h = await Promise.all(m.slice(t, t + 8).map(([t, n]) => w(e, t, n, "chat-" + T)))), k.has(n) && (S = !1), k.add(n);
+							let l = h ? h[t % 8] : await w(e, n, o, g);
+							g = l.collection, D++;
+							let f = zc(g), p = l.current?.data;
+							if (s === "delete" && u.has(f) && l.trash.length) {
 								let t = await r(e + ":" + n);
-								for (let e of new Set(c.trash.map((e) => Date.parse(e.expiresAt)))) Ic(Number.isFinite(e)), A.push({
+								for (let e of new Set(l.trash.map((e) => Date.parse(e.expiresAt)))) Ic(Number.isFinite(e)), M.push({
 									key: String(e).padStart(16, "0") + "-" + t,
 									logical: n
 								});
 							}
-							if (d === Pc) {
-								if (!p && !c.current) continue;
-								Ic(p?.kind === "qqj-chat-identity-binding" && p.schemaVersion === 1 && j(p.chatId) && c.recordId === "binding-" + p.chatId && p.owner?.hostChatId && p.owner?.characterLocator), a.set(p.chatId, {
+							if (g === Pc) {
+								if (!p && !l.current) continue;
+								Ic(p?.kind === "qqj-chat-identity-binding" && p.schemaVersion === 1 && j(p.chatId) && l.recordId === "binding-" + p.chatId && p.owner?.hostChatId && p.owner?.characterLocator), a.set(p.chatId, {
 									data: p,
-									key: l,
-									signature: k.at(-1)[1],
-									safe: !c.trash.length && p.state === "ready" && !Ts(l)
+									key: d,
+									signature: A.at(-1)?.[1],
+									safe: !l.trash.length && p.state === "ready" && !Ts(d)
 								});
 							}
-							for (let e of [c.current, ...c.trash.map((e) => e.envelope)]) e && (Wc(e.data, i), f && !Vc(f, e.data, c.recordId) && (_ = !1), e.updatedAt > D && (D = e.updatedAt));
-							c.recordId === "v3-root" && f && p && (h = za(p, { expectedChatId: f }), Ts(l) && (_ = !1));
+							for (let e of [l.current, ...l.trash.map((e) => e.envelope)]) e && (c && (Wc(e.data, i), f && !Vc(f, e.data, l.recordId) && (S = !1)), e.updatedAt > O && (O = e.updatedAt));
+							c && l.recordId === "v3-root" && f && p && (v = za(p, { expectedChatId: f }), Ts(d) && (S = !1));
 						}
-						b();
+						x();
 					}
 					n % 96 == 0 && await Lc();
 				}
-				let N = await Rc(k);
-				o.push([e, N]), x += M;
-				let P = zc(d);
+				c && o.push([e, await Rc(A)]), b += N;
+				let P = zc(g);
 				if (!P) {
-					d !== Pc && (g += l.length);
+					g !== Pc && (m += d.length);
 					continue;
 				}
-				_ || (y = !0), n.push({
+				S || (_ = !0), n.push({
 					id: P,
 					table: e,
-					entryBytes: M,
-					pointers: A,
-					signatures: u.has(P) ? k : null,
-					bytes: S,
-					count: E,
-					files: l.length,
-					updated: D,
-					ready: _ && h?.status === "ready" && !h.activeRunId
+					entryBytes: N,
+					pointers: M,
+					signatures: u.has(P) ? A : null,
+					bytes: C,
+					count: D,
+					files: d.length,
+					updated: O,
+					ready: S && v?.status === "ready" && !v.activeRunId
 				});
 			}
-			let D = await t(() => m.listKeys(_));
+			let D = await t(() => h.listKeys(v));
 			Ls(D);
-			for (let e of D) x += Uc(_, e, Ts(e) ? 1e4 : 150);
-			let O = await Rc(o), k;
+			for (let e of D) b += Uc(v, e, Ts(e) ? 1e4 : 150);
+			let O = c ? await Rc(o) : null, k;
 			try {
-				c && (k = await Gs(e, c, v, d));
+				c && (k = await Gs(e, c, y, d));
 			} catch {
-				v();
+				y();
 			}
 			return {
 				rows: n.map((e) => {
-					let t = e.id.toLowerCase(), n = a.get(e.id), r = n?.data.owner, o = r && k?.files.has(JSON.stringify([r.characterLocator, r.hostChatId])), s = c ? t === c.chatId.toLowerCase() ? "当前聊天" : k ? k.ids.has(t) || o ? "现存聊天" : i.has(t) ? "分支、搬家或撤销引用" : y || !e.ready || n && !n.safe ? "需保留核查" : "" : "身份核对不完整" : "仅统计占用";
+					let t = e.id.toLowerCase(), n = a.get(e.id), r = n?.data.owner, o = r && k?.files.has(JSON.stringify([r.characterLocator, r.hostChatId])), s = c ? t === c.chatId.toLowerCase() ? "当前聊天" : k ? k.ids.has(t) || o ? "现存聊天" : i.has(t) ? "分支、搬家或撤销引用" : _ || !e.ready || n && !n.safe ? "需保留核查" : "" : "身份核对不完整" : "仅统计占用";
 					return {
 						...e,
 						binding: n,
@@ -9454,17 +9478,17 @@ function Gc({ globalRef: e, io: t, unpack: n, keyFor: r, tableFor: i, invalidate
 				files: f + D.length,
 				expiryFiles: D.length,
 				pages: p + D.filter(Ts).length,
-				unknown: g,
-				manifest: x,
+				unknown: m,
+				manifest: b,
 				snapshot: O,
 				inventory: k?.fingerprint,
-				verified: !!k && !y
+				verified: !!k && !_
 			};
 		}
 		if (s === "scan") {
-			let e = await E(x);
-			return v(), c && e.verified && (o = {
-				native: m,
+			let e = await D(S);
+			return y(), c && e.verified && (o = {
+				native: h,
 				current: c.chatId,
 				snapshot: e.snapshot,
 				inventory: e.inventory,
@@ -9487,24 +9511,24 @@ function Gc({ globalRef: e, io: t, unpack: n, keyFor: r, tableFor: i, invalidate
 				}))
 			};
 		}
-		return Ic(s === "delete" && c && p?.native === m && p.current === c.chatId && Array.isArray(l) && l.length && l.every((e) => p.allowed.has(e)) && new Set(l).size === l.length), x(async () => {
-			let t = await E(async (e) => (v(), e()));
-			Ic(t.verified && p.snapshot === t.snapshot && p.inventory === t.inventory);
+		return Ic(s === "delete" && c && m?.native === h && m.current === c.chatId && Array.isArray(l) && l.length && l.every((e) => m.allowed.has(e)) && new Set(l).size === l.length), S(async () => {
+			let t = await D(async (e) => (y(), e()));
+			Ic(t.verified && m.snapshot === t.snapshot && m.inventory === t.inventory);
 			let n = l.map((e) => t.rows.find((t) => t.id === e && t.selectable));
 			Ic(n.every(Boolean));
 			let i = 0, o = await r("v3-root"), s = async (e, t, n) => {
-				v();
+				y();
 				let r = {
 					namespace: _s,
 					table: e,
 					key: t
 				};
-				Ic(await Rc(await Is(m, r)) === n), v(), await m.deleteJson(r), i++, b();
+				Ic(await Rc(await Is(h, r)) === n), y(), await h.deleteJson(r), i++, x();
 			};
 			try {
 				for (let [t, r] of n.entries()) {
-					t && Ic((await Gs(e, c, v, d)).fingerprint === p.inventory);
-					let n = await m.listKeys({
+					t && Ic((await Gs(e, c, y, d)).fingerprint === m.inventory);
+					let n = await h.listKeys({
 						namespace: _s,
 						table: r.table
 					});
@@ -9512,21 +9536,21 @@ function Gc({ globalRef: e, io: t, unpack: n, keyFor: r, tableFor: i, invalidate
 					let a = r.signatures.sort(([e], [t]) => Number(e === o) - Number(t === o));
 					for (let [e, t] of a) await s(r.table, e, t);
 					for (let { key: e, logical: t } of r.pointers) {
-						v();
+						y();
 						let n = {
-							..._,
+							...v,
 							key: e
-						}, a = await h.tryGetJson(n);
-						a?.found && a.value.table === r.table && a.value.key === t && (v(), await h.deleteJson(n), i++);
+						}, a = await g.tryGetJson(n);
+						a?.found && a.value.table === r.table && a.value.key === t && (y(), await g.deleteJson(n), i++);
 					}
-					r.binding && await s(g, r.binding.key, r.binding.signature);
+					r.binding && await s(_, r.binding.key, r.binding.signature);
 				}
 				return {
 					deleted: n.length,
 					removed: i
 				};
 			} finally {
-				h.invalidate(), a();
+				g.invalidate(), a();
 			}
 		});
 	};
@@ -16510,7 +16534,7 @@ async function sm({ store: e, targetIdentity: t, cachedReachable: n = null, getR
 }
 //#endregion
 //#region manifest.json
-var cm = "1.3.10-tt-studio.14", lm = "VERSION-NOTES.md", um = /* @__PURE__ */ new Set([
+var cm = "1.3.10-tt-studio.15", lm = "VERSION-NOTES.md", um = /* @__PURE__ */ new Set([
 	"bodyVersion",
 	"replySelection",
 	"timeEvidence",
@@ -47508,28 +47532,28 @@ function DM({ manager: e, element: t, confirmImpl: n }) {
 		let i = t("button", r ? "danger-action" : "secondary-action", e);
 		return i.type = "button", i.addEventListener("click", n), i;
 	}
-	let g = h("核对聊天与占用", () => k("scan")), _ = h("整理同步文件", () => k("compact")), v = h("永久删除所选", () => k("delete"), !0), y = h("停止", () => c?.abort()), b = t("div", "settings-actions"), x = t("p", "settings-hint"), S = h("仅加速当前聊天", () => w(d)), C = h("关闭本机加速", () => w(null));
-	function w(t) {
-		!d || f || u || p || c || e.getState().chatId !== d || (Ct(t) ? T() : x.textContent = "本机无法保存选择。");
+	let g = h("核对聊天与占用", () => A("scan")), _ = h("查看各聊天明细", () => A("scan", !0)), v = h("整理同步文件", () => A("compact")), y = h("永久删除所选", () => A("delete"), !0), b = h("停止", () => c?.abort()), x = t("div", "settings-actions"), S = t("p", "settings-hint"), C = h("仅加速当前聊天", () => T(d)), w = h("关闭本机加速", () => T(null));
+	function T(t) {
+		!d || f || u || p || c || e.getState().chatId !== d || (Ct(t) ? E() : S.textContent = "本机无法保存选择。");
 	}
-	function T() {
+	function E() {
 		if (!xt() || f || !d) {
-			b.parentNode && (b.remove(), x.remove());
+			x.parentNode && (x.remove(), S.remove());
 			return;
 		}
 		let e = St(), t = u || !!c || p;
-		S.disabled = t || e === d, C.disabled = t || !e, x.textContent = (e === d ? "已选择当前聊天。" : e ? "已选择另一聊天，重新选择会替换它。" : "未开启。") + "仅本机生效。选中后加速该聊天的读取、导出、预览和整理，记忆格式不变。", b.parentNode || r.append(x, b);
+		C.disabled = t || e === d, w.disabled = t || !e, S.textContent = (e === d ? "已选择当前聊天。" : e ? "已选择另一聊天，重新选择会替换它。" : "未开启。") + "仅本机生效。选中后加速该聊天的读取、导出、预览和整理，记忆格式不变。", x.parentNode || r.append(S, x);
 	}
-	b.append(S, C), i.append(g, _, y), r.append(t("strong", "", "TT 同步文件整理与废弃聊天记忆清理"), t("p", "settings-hint", "新增小记录会自动合并写入。手动整理仅处理旧散文件。同步前请将所有设备升级到兼容版本。清理只核对本机，请先备份、暂停同步并确认其他设备没有独有聊天。"), o, i, s, a, v);
-	function E() {
-		T(), g.disabled = _.disabled = u || !!c || p, y.hidden = !c, v.hidden = f || !l?.rows.some((e) => e.selectable), v.disabled = g.disabled || !m.size, v.textContent = "永久删除所选（" + m.size + "）";
-	}
+	x.append(C, w), i.append(g, _, v, b), r.append(t("strong", "", "TT 同步文件整理与废弃聊天记忆清理"), t("p", "settings-hint", "新增小记录会自动合并写入。手动整理仅处理旧散文件。同步前请将所有设备升级到兼容版本。清理只核对本机，请先备份、暂停同步并确认其他设备没有独有聊天。"), o, i, s, a, y);
 	function D() {
-		l = null, m.clear(), a.replaceChildren(), s.textContent = "";
+		E(), g.disabled = !!c || p || !f && u, _.hidden = !f || !l?.summaryOnly, _.disabled = g.disabled, v.disabled = u || !!c || p, b.hidden = !c, y.hidden = f || !l?.rows.some((e) => e.selectable), y.disabled = f || v.disabled || !m.size, y.textContent = "永久删除所选（" + m.size + "）";
 	}
 	function O() {
+		l = null, m.clear(), a.replaceChildren(), s.textContent = "";
+	}
+	function k() {
 		let e = l.rows.slice().sort((e, t) => Number(t.selectable) - Number(e.selectable) || t.bytes - e.bytes);
-		s.textContent = "千千结记录及到期索引的清单估计占 " + EM(l.manifest) + "（不含可选哈希）。共 " + l.files + " 个文件，含到期索引 " + l.expiryFiles + " 个，合并文件 " + l.pages + " 个。" + (l.usageOnly ? "首页仅统计占用，不判定废弃聊天。" : l.verified ? "可选 " + e.filter((e) => e.selectable).length + " 个未匹配存档。" : "身份或记录未核对完整，禁止删除。") + "容量按记录估算，不代表整个 TT 同步清单大小。";
+		s.textContent = "千千结记录及到期索引的清单估计占 " + EM(l.manifest) + "（不含可选哈希）。共 " + l.files + " 个文件，含到期索引 " + l.expiryFiles + " 个，合并文件 " + l.pages + " 个。" + (l.usageOnly ? "首页仅统计占用，不判定废弃聊天。" : l.verified ? "可选 " + e.filter((e) => e.selectable).length + " 个未匹配存档。" : "身份或记录未核对完整，禁止删除。") + (l.summaryOnly ? "按文件名估算，后台写入时数量可能变化。查看各聊天明细需读取记录，耗时较长。" : "容量按记录估算。") + "不代表整个 TT 同步清单大小。";
 		let n = 0;
 		function r() {
 			for (let r of e.slice(n, n + 30)) {
@@ -47541,7 +47565,7 @@ function DM({ manager: e, element: t, confirmImpl: n }) {
 						i.checked = m.has(r.id);
 						return;
 					}
-					i.checked ? m.add(r.id) : m.delete(r.id), E();
+					i.checked ? m.add(r.id) : m.delete(r.id), D();
 				}), e.append(i, n), a.append(e);
 			}
 			if (n += 30, n < e.length) {
@@ -47553,16 +47577,17 @@ function DM({ manager: e, element: t, confirmImpl: n }) {
 		}
 		r();
 	}
-	async function k(t) {
-		if (c || p || u) return;
-		let r = [...m];
-		if (t === "delete" && (f || !r.length)) return;
-		let i = new AbortController();
-		c = i;
-		let a = () => c === i && !i.signal.aborted;
+	async function A(t, r = !1) {
+		let i = f && t === "scan";
+		if (c || p || u && !i) return;
+		let a = [...m];
+		if (t === "delete" && (f || !a.length)) return;
+		let o = new AbortController();
+		c = o;
+		let d = () => c === o && !o.signal.aborted;
 		try {
 			if (t !== "scan") {
-				p = !0, E();
+				p = !0, D();
 				let e = l?.rows.filter((e) => m.has(e.id)) ?? [];
 				if (!await n(t === "compact" ? {
 					title: "整理 TT 同步文件",
@@ -47574,39 +47599,40 @@ function DM({ manager: e, element: t, confirmImpl: n }) {
 					body: e.map((e) => (e.name || "未登记") + " · " + e.id).join("\n") + "\n共 " + e.length + " 个存档，约 " + EM(e.reduce((e, t) => e + t.bytes, 0)) + "。含这些存档的回收站版本，无法恢复。不会删除聊天正文。请确认其他设备不再需要这些记忆。",
 					confirmText: "确认永久删除",
 					cancelText: "取消"
-				}) || !a()) return;
+				}) || !d()) return;
 			}
-			p = !1, D(), E();
-			let o = {
-				scan: f ? "正在统计本机占用" : "正在核对聊天",
+			p = !1, O(), D();
+			let c = {
+				scan: i ? r ? "正在读取聊天明细" : "正在统计本机占用" : "正在核对聊天",
 				compact: "正在整理文件",
 				delete: "正在复核并删除"
 			}[t];
-			s.textContent = o + "…";
-			let c = await e.maintenance(t, {
-				selected: r,
-				signal: i.signal,
+			s.textContent = c + "…";
+			let u = await e.maintenance(t, {
+				selected: a,
+				signal: o.signal,
+				summaryOnly: i && !r,
 				onProgress: (e) => {
-					a() && (s.textContent = o + " · 已处理 " + e + " 项");
+					d() && (s.textContent = c + " · 已处理 " + e + " 项");
 				}
 			});
-			a() && (t === "scan" ? (l = c, O()) : s.textContent = (t === "compact" ? "整理完成，减少 " + c.reduced + " 个同步文件。" : "已永久删除 " + c.deleted + " 个存档的记忆。") + "请重新核对占用。");
+			d() && (t === "scan" ? (l = u, k()) : s.textContent = (t === "compact" ? "整理完成，减少 " + u.reduced + " 个同步文件。" : "已永久删除 " + u.deleted + " 个存档的记忆。") + "请重新核对占用。");
 		} catch (e) {
-			let n = i.signal.aborted ? "已停止。" : e?.code === "QQJ_STORAGE_BUSY" ? "有其他任务正在运行，请等它结束后重试。" : e?.code === "QQJ_STORAGE_CHAT_CHANGED" ? "已切换聊天或离开首页，请重新操作。" : e?.code === "QQJ_STORAGE_STOPPED" ? "已停止。" : e?.code === "QQJ_STORAGE_CHAT_REQUIRED" || e?.code?.startsWith?.("CHAT_SESSION_") ? "当前聊天身份未就绪，请返回首页整理或等待聊天加载完成。" : "文件读取或校验未通过，请暂停同步、核对备份后重试。";
-			c === i && (s.textContent = n + (t === "scan" ? "" : "已完成的部分会保留。"));
+			let n = o.signal.aborted ? "已停止。" : e?.code === "QQJ_STORAGE_BUSY" ? "有其他任务正在运行，请等它结束后重试。" : e?.code === "QQJ_STORAGE_CHAT_CHANGED" ? "已切换聊天或离开首页，请重新操作。" : e?.code === "QQJ_STORAGE_STOPPED" ? "已停止。" : e?.code === "QQJ_STORAGE_CHAT_REQUIRED" || e?.code?.startsWith?.("CHAT_SESSION_") ? "当前聊天身份未就绪，请返回首页整理或等待聊天加载完成。" : "文件读取或校验未通过，请暂停同步、核对备份后重试。";
+			c === o && (s.textContent = n + (t === "scan" ? "" : "已完成的部分会保留。"));
 		} finally {
-			c === i && (c = null, p = !1, E());
+			c === o && (c = null, p = !1, D());
 		}
 	}
-	function A() {
-		c?.abort(), c = null, p = !1, D(), E();
+	function j() {
+		c?.abort(), c = null, p = !1, O(), D();
 	}
 	return {
-		reset: A,
+		reset: j,
 		mount(e, t, n) {
-			(d !== t.chatId || f !== !!t.ttHome) && (A(), d = t.chatId, f = !!t.ttHome), g.textContent = f ? "查看本机占用" : "核对聊天与占用";
+			(d !== t.chatId || f !== !!t.ttHome) && (j(), d = t.chatId, f = !!t.ttHome), g.textContent = f ? "查看本机占用" : "核对聊天与占用";
 			let i = t.duplicateReport;
-			o.textContent = i ? i.failed ? "自动去重未完成，请在同步结束后重新加载。" : "最近一次自动去重移除 " + i.removed + " 个相同副本。" + (i.conflicts || i.skipped ? "有 " + i.conflicts + " 个冲突，" + i.skipped + " 张表未完成核验。已保留疑似冲突的文件，请暂停同步并核对备份。" : "") : "重新加载或返回前台后，空闲时自动核对重复散文件。", u = n || t.busy, E(), e.append(r);
+			o.textContent = i ? i.failed ? "自动去重未完成，请在同步结束后重新加载。" : "最近一次自动去重移除 " + i.removed + " 个相同副本。" + (i.conflicts || i.skipped ? "有 " + i.conflicts + " 个冲突，" + i.skipped + " 张表未完成核验。已保留疑似冲突的文件，请暂停同步并核对备份。" : "") : "重新加载或返回前台后，空闲时自动核对重复散文件。", u = n || t.busy, D(), e.append(r);
 		}
 	};
 }
@@ -53296,7 +53322,8 @@ function MF({ client: e, store: t, session: n, hostAdapter: r, settings: i, memo
 			ke = !1, Ae && !j && Fe();
 		}
 	}
-	async function Le(t, n = {}) {
+	let Le = !1;
+	async function Re(t, n = {}) {
 		let r = U();
 		if (![
 			"compact",
@@ -53305,29 +53332,49 @@ function MF({ client: e, store: t, session: n, hostAdapter: r, settings: i, memo
 		].includes(t) || r && t === "delete") throw gF("QQJ_STORAGE_CHAT_REQUIRED", "请先打开已有记忆的单人聊天并重新核对。");
 		let i = () => {
 			if (j || n.signal?.aborted || !h()) throw gF("QQJ_STORAGE_STOPPED", "操作已停止。");
-			if (V() || f()) throw gF("QQJ_STORAGE_BUSY", "请等当前任务结束后重试。");
+		};
+		if (Le || _?.kind === "maintenance") throw gF("QQJ_STORAGE_BUSY", "请等当前任务结束后重试。");
+		if (r && t === "scan") {
+			let t = () => {
+				if (i(), !U()) throw gF("QQJ_STORAGE_CHAT_CHANGED", "已离开首页，操作停止。");
+			};
+			t(), Le = !0;
+			try {
+				let r = await e.maintenance("scan", {
+					...n,
+					selected: [],
+					current: null,
+					check: t
+				});
+				return t(), r;
+			} finally {
+				Le = !1;
+			}
+		}
+		let a = () => {
+			if (i(), V() || f()) throw gF("QQJ_STORAGE_BUSY", "请等当前任务结束后重试。");
 		};
 		if (_) throw gF("QQJ_STORAGE_BUSY", "请等当前任务结束后重试。");
-		i();
-		let a = r ? null : q(), o = {
+		a();
+		let o = r ? null : q(), s = {
 			kind: "maintenance",
-			identity: a,
+			identity: o,
 			home: r,
 			promise: null
-		}, s = () => {
-			if (i(), !r) L(a);
+		}, c = () => {
+			if (a(), !r) L(o);
 			else if (!U()) throw gF("QQJ_STORAGE_CHAT_CHANGED", "已离开首页，操作停止。");
 		};
-		return o.promise = Promise.resolve().then(() => e.maintenance(t, {
+		return s.promise = Promise.resolve().then(() => e.maintenance(t, {
 			...n,
-			current: a,
-			check: s
+			current: o,
+			check: c
 		})).finally(() => {
-			_ === o && (_ = null), G(), Ce();
-		}), _ = o, G(), o.promise;
+			_ === s && (_ = null), G(), Ce();
+		}), _ = s, G(), s.promise;
 	}
 	return Ce(), Object.freeze({
-		...typeof e.maintenance == "function" ? { maintenance: Le } : {},
+		...typeof e.maintenance == "function" ? { maintenance: Re } : {},
 		...De ? { requestDuplicateCheck: Fe } : {},
 		scan: oe,
 		cleanup: fe,
