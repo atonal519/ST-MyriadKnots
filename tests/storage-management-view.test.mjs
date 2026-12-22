@@ -109,6 +109,27 @@ test('TT 首页重置要求两次确认，输入不匹配、取消、离开和�
   view.deactivate();
 });
 
+test('TT 重置失败只显示步骤编号，不泄露聊天内容或将部分删除误报为未删除', async () => {
+  const f = fixture(), container = new Node('div');
+  f.setState({ ttHome: true, chatId: null });
+  let code;
+  f.manager.maintenance = async () => { throw Object.assign(Error('sensitive'), { code }); };
+  const view = createStorageManagementView({ manager: f.manager, documentRef });
+  view.mount(container); await view.activate();
+  const button = flatten(container).find(n => n.tag === 'button' && n.textContent === '重置本机千千结存储');
+  for (const [i, suffix] of ['TABLES', 'BLOBS', 'KEYS', 'HASH', 'OWNER', 'MARKER', 'DIALOG', 'UNVERIFIED', 'UNKNOWN'].entries()) {
+    code = 'QQJ_TT_RESET_' + suffix;
+    await button.fire('click');
+    assert.match(container.textContent, new RegExp('R0' + (i + 1) + '.*未删除文件'));
+    assert.doesNotMatch(container.textContent, /sensitive/);
+  }
+  code = 'QQJ_TT_RESET_INCOMPLETE';
+  await button.fire('click');
+  assert.match(container.textContent, /部分文件可能已删除/);
+  assert.doesNotMatch(container.textContent, /未删除文件/);
+  view.deactivate();
+});
+
 test('TT 首页不启动聊天统计，支持整理、查看本机占用并区分忙碌提示', async () => {
   const f = fixture(), container = new Node('div');
   f.setState({ ttHome: true, chatId: null });

@@ -1,71 +1,121 @@
 import { DATA, entriesOf, isPage, physical } from './tt-pages.js';
 import { sha256 } from './identity.js';
+import { NAMESPACE } from './constants.js';
 
 export const TRASH_GC_CHECKPOINT = Object.freeze({ namespace: 'qqj-trash-gc-maintenance-v1', table: 'maintenance', key: 'trash-gc' });
 const hashed = /^r-[a-f0-9]{64}$/;
 const expiryKey = /^(?:complete|\d{16}-r-[a-f0-9]{64})$/;
 const fail = code => { throw Object.assign(new Error(code), { code }); };
 const requireSafe = ok => { if (!ok) fail('QQJ_TT_RESET_UNVERIFIED'); };
+async function stage(code, task) {
+  try { return await task(); }
+  catch { fail('QQJ_TT_RESET_' + code); }
+}
 
-// Never accept a namespace, table, or key from the UI. A chat's table name
-// commits to its namespace and collection. Verify it against the publication
-// root (or one surviving record for a rootless archive), not every floor.
-export async function resetTtStorage({ native, tables, expiry, bindingTable, rootKey, verifiedSlot, idOf,
-  guard, read, confirmReset, onProgress, invalidate }) {
+// Avoid a single multi-MiB join and UTF-8 copy in Android's WebView.
+async function keySignature(keys, pattern, guard) {
+  const chunks = [];
+  for (let start = 0; start < keys.length; start += 2048) {
+    const block = keys.slice(start, start + 2048);
+    for (const [offset, key] of block.entries()) {
+      requireSafe(typeof key === 'string' && (pattern.test(key) || isPage(key)) && key !== keys[start + offset - 1]);
+    }
+    chunks.push(await stage('HASH', () => sha256(block.join('\n'))));
+    if (chunks.length % 4 === 0) await new Promise(resolve => setTimeout(resolve, 0));
+    guard();
+  }
+  return chunks.join('');
+}
+
+// Never accept a namespace, table, or key from the UI. Only an unreadable
+// record may be replaced as evidence. A readable identity conflict is fatal.
+export async function resetTtStorage({ native, tables, expiry, bindingTable, rootKey, decodeSlot, keyFor, tableFor, idOf,
+  guard, read, hostIds, confirmReset, onProgress, invalidate }) {
   guard();
   if (typeof native.deleteTable !== 'function' || typeof native.listBlobKeys !== 'function') fail('QQJ_TT_RESET_UNSUPPORTED');
+  async function owner(target, keys, knownTables) {
+    const candidates = new Set();
+    if (keys.includes(rootKey)) candidates.add(rootKey);
+    // Sample a bounded spread of loose records and pages, even after a truncated sync.
+    const samples = Math.min(8, keys.length);
+    for (let i = 0; i < samples; i++) candidates.add(keys[Math.floor(i * keys.length / samples)]);
+    const failed = [];
+    for (const key of candidates) {
+      guard();
+      const address = { ...target, key };
+      let value;
+      try { value = await physical(native, address); }
+      catch { failed.push([key, null]); continue; }
+      const fingerprint = await stage('HASH', () => sha256(JSON.stringify(value)));
+      const [logical, raw] = await stage('UNVERIFIED', () => entriesOf(address, value)[0]);
+      let slot;
+      try { slot = decodeSlot(raw).slot; }
+      catch { failed.push([key, fingerprint]); continue; }
+      // A reset needs the record's identity, not a readable memory or trash payload.
+      requireSafe(slot?.format === 'qqj-tt-record-v1' && slot.namespace === NAMESPACE
+        && typeof slot.collection === 'string' && idOf(slot.collection)
+        && typeof slot.recordId === 'string' && slot.recordId.length > 0);
+      requireSafe(logical === await stage('HASH', () => keyFor(slot.recordId))
+        && target.table === await stage('HASH', () => tableFor(NAMESPACE, slot.collection)));
+      return { key, fingerprint, failed };
+    }
+    // A single truncated root may be all that remains on the receiver.
+    // Require BOTH the exact root key and a table derived from live TT metadata.
+    if (keys.includes(rootKey) && (await knownTables()).has(target.table)) return { metadata: true, failed };
+    fail('QQJ_TT_RESET_OWNER');
+  }
   async function inventory() {
     const targets = [];
-    let files = 0, chats = 0;
-    const names = await tables();
+    let known;
+    async function knownTables() {
+      if (known) return known;
+      known = new Set();
+      const ids = await stage('OWNER', hostIds);
+      for (const id of ids) {
+        guard();
+        known.add(await stage('HASH', () => tableFor(NAMESPACE, 'chat-' + id)));
+      }
+      return known;
+    }
+    let files = 0, chats = 0, recovered = 0;
+    const names = await stage('TABLES', tables);
     for (const name of [...names, null]) {
       guard();
       const target = name === null ? expiry : { namespace: DATA, table: name };
-      requireSafe(hashed.test(target.table));
-      const blobs = await native.listBlobKeys(target);
+      requireSafe(typeof target.table === 'string' && hashed.test(target.table));
+      const blobs = await stage('BLOBS', () => native.listBlobKeys(target));
       requireSafe(Array.isArray(blobs) && !blobs.length);
-      const keys = await native.listKeys(target);
+      const keys = await stage('KEYS', () => native.listKeys(target));
       requireSafe(Array.isArray(keys));
       if (!keys.length) continue;
-      const pattern = name === null ? expiryKey : hashed;
-      keys.sort();
-      for (let i = 0; i < keys.length; i++) {
-        const key = keys[i];
-        requireSafe(typeof key === 'string' && (pattern.test(key) || isPage(key)) && key !== keys[i - 1]);
-        if (i && i % 8192 === 0) {
-          await new Promise(resolve => setTimeout(resolve, 0));
-          guard();
-        }
+      const sorted = Object.isFrozen(keys) ? [...keys].sort() : keys.sort();
+      const signature = await keySignature(sorted, name === null ? expiryKey : hashed, guard);
+      // Both fixed tables are computed from QQJ constants, not a discovered chat.
+      const witness = name !== null && name !== bindingTable ? await owner(target, sorted, knownTables) : null;
+      if (witness) {
+        chats++;
+        if (witness.failed.length) recovered++;
       }
-      let witness = null;
-      if (name !== null) {
-        const address = { ...target, key: keys.includes(rootKey) ? rootKey : keys[0] };
-        const value = await physical(native, address);
-        const [key, raw] = entriesOf(address, value)[0];
-        const slot = await verifiedSlot(name, key, raw);
-        if (name !== bindingTable) {
-          requireSafe(idOf(slot.collection));
-          chats++;
-        }
-        witness = await sha256(JSON.stringify(value));
-      }
-      targets.push({ target, signature: await sha256(keys.join('\n')), witness });
+      targets.push({ target, signature, witness });
       files += keys.length;
     }
-    const marker = await native.tryGetJson(TRASH_GC_CHECKPOINT);
-    requireSafe(typeof marker?.found === 'boolean');
-    if (marker.found) files++;
+    // A damaged GC cursor must not block resetting the one exact QQJ key.
+    const { namespace, table, key } = TRASH_GC_CHECKPOINT;
+    const progress = await stage('MARKER', () => native.listKeys({ namespace, table }));
+    requireSafe(Array.isArray(progress));
+    const marker = progress.includes(key);
+    if (marker) files++;
     guard();
-    return { targets, marker, files, chats };
+    return { targets, marker, files, chats, recovered };
   }
 
   const before = await read(inventory);
-  const { files, chats } = before;
+  const { files, chats, recovered } = before;
   if (!files) return { cleared: 0 };
   // Keep the manager busy, but release the storage lock during both dialogs.
   for (const step of [1, 2]) {
     guard();
-    if (await confirmReset({ step, files, chats }) !== true) return { cancelled: true };
+    if (await stage('DIALOG', () => confirmReset({ step, files, chats, recovered })) !== true) return { cancelled: true };
   }
   guard();
   return read(async () => {
@@ -80,7 +130,7 @@ export async function resetTtStorage({ native, tables, expiry, bindingTable, roo
         await native.deleteTable(target);
         onProgress(++done);
       }
-      if (fresh.marker.found) {
+      if (fresh.marker) {
         guard();
         started = true;
         await native.deleteJson(TRASH_GC_CHECKPOINT);
@@ -93,7 +143,7 @@ export async function resetTtStorage({ native, tables, expiry, bindingTable, roo
       if (started) fail('QQJ_TT_RESET_INCOMPLETE');
       throw error;
     } finally {
-      if (started) invalidate();
+      if (started) await stage('INCOMPLETE', invalidate);
     }
   });
 }

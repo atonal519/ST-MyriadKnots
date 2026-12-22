@@ -2,7 +2,7 @@ import { isUuid, sha256 } from './identity.js';
 import { NAMESPACE } from './constants.js';
 import { resetTtStorage } from './tt-reset.js';
 import { selectedChat } from './solo-target.js';
-import { hostInventory } from './tt-inventory.js';
+import { hostInventory, resetHostIds } from './tt-inventory.js';
 import { DATA, EXPIRY, compactTable, duplicateCandidates, entriesOf, isPage, layout, pagedStore, physical, sizeOf } from './tt-pages.js';
 import { validateFoundationRoot } from './v3/foundation-schema.js';
 import { validateMigrationDescriptor } from './v3/migration-prefix.js';
@@ -56,7 +56,7 @@ function dependencies(data, refs) {
   }
 }
 
-export function createTtMaintenance({ globalRef, io, unpack, keyFor, tableFor, invalidate }) {
+export function createTtMaintenance({ globalRef, io, unpack, decodeSlot, keyFor, tableFor, invalidate }) {
   // Preview data is kept private. Confirmation cannot supply a table or key.
   let preview = null;
   return async function run(action, { current, selected, check, signal, confirmReset, summaryOnly = false, onProgress = () => {} }) {
@@ -76,7 +76,7 @@ export function createTtMaintenance({ globalRef, io, unpack, keyFor, tableFor, i
     const tables = async () => {
       const names = await native.listTables({ namespace: DATA });
       ensure(Array.isArray(names) && new Set(names).size === names.length);
-      return names.sort();
+      return [...names].sort();
     };
     // TT lists keys without metadata. Estimate the size field from the key
     // type. Never open records, invalidate the page cache or issue a delete preview.
@@ -110,7 +110,8 @@ export function createTtMaintenance({ globalRef, io, unpack, keyFor, tableFor, i
     if (action === 'reset') {
       ensure(current === null && typeof confirmReset === 'function');
       return resetTtStorage({ native, tables, expiry, bindingTable, rootKey: await keyFor('v3-root'),
-        verifiedSlot, idOf, guard, read, confirmReset, onProgress,
+        decodeSlot, keyFor, tableFor, idOf, guard, read, confirmReset, onProgress,
+        hostIds: () => resetHostIds(globalRef, guard, signal),
         invalidate() { store.invalidate({ afterReset: true }); invalidate(); } });
     }
     if (action === 'dedupe') {

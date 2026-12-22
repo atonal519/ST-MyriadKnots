@@ -1,6 +1,20 @@
 import { selectedChat, selectChat, soloHost } from '../solo-target.js';
 const mib = bytes => (bytes / 1048576).toFixed(2) + ' MiB';
 const title = '废弃聊天记忆清理';
+const resetErrors = {
+  QQJ_TT_RESET_TABLES: 'R01 · 无法列出千千结存储表',
+  QQJ_TT_RESET_BLOBS: 'R02 · TT 无法核对表内的二进制文件',
+  QQJ_TT_RESET_KEYS: 'R03 · 无法列出记忆或到期索引文件',
+  QQJ_TT_RESET_HASH: 'R04 · 无法计算文件清单或记录校验值',
+  QQJ_TT_RESET_OWNER: 'R05 · 找不到可读取的记录来确认聊天归属',
+  QQJ_TT_RESET_MARKER: 'R06 · 无法列出回收站清理进度',
+  QQJ_TT_RESET_DIALOG: 'R07 · 无法打开重置确认窗口',
+  QQJ_TT_RESET_UNVERIFIED: 'R08 · 文件类型或记录归属不匹配',
+};
+function resetFailure(error) {
+  const reason = resetErrors[error?.code] ?? 'R09 · 无法完成重置前检查';
+  return reason + '，未删除文件。请保持暂停同步，重新加载 TT 后重试。若仍失败，请反馈提示编号。';
+}
 export function createMaintenanceView({ manager, element, confirmImpl, promptImpl }) {
   if (!manager.maintenance) return null;
   const section = element('section', 'qqj-maintenance');
@@ -99,10 +113,11 @@ export function createMaintenanceView({ manager, element, confirmImpl, promptImp
     }
     next();
   }
-  async function confirmReset({ step, files, chats }) {
+  async function confirmReset({ step, files, chats, recovered }) {
     if (step === 1) return confirmImpl({
       title: '重置本机千千结存储（1/2）',
       body: '涉及本机 ' + chats + ' 个聊天存档，共 ' + files + ' 个文件。现存和废弃聊天的记忆、回收站、向量索引及身份绑定都会永久删除。'
+        + (recovered ? '其中 ' + recovered + ' 个存档有记录无法读取，已通过其他记录或聊天元数据核实归属。' : '')
         + '保留聊天正文、同步配对、插件设置和其他插件数据。请暂停同步，确认另一端或备份可用。',
       confirmText: '已暂停同步并确认有备份', cancelText: '取消',
     });
@@ -163,12 +178,12 @@ export function createMaintenanceView({ manager, element, confirmImpl, promptImp
         : controller.signal.aborted ? '已停止。'
         : error?.code === 'QQJ_TT_RESET_UNSUPPORTED' ? '当前 TT 缺少按表重置接口，未删除文件。'
         : error?.code === 'QQJ_TT_RESET_CHANGED' ? '确认期间存储已变化，未删除文件。请暂停同步后重试。'
-        : error?.code === 'QQJ_TT_RESET_UNVERIFIED' ? '存在无法确认归属的文件，已停止重置。'
         : error?.code === 'QQJ_STORAGE_BUSY' ? '有其他任务正在运行，请等它结束后重试。'
         : error?.code === 'QQJ_STORAGE_CHAT_CHANGED' ? '已切换聊天或离开首页，请重新操作。'
         : error?.code === 'QQJ_STORAGE_STOPPED' ? '已停止。'
         : error?.code === 'QQJ_STORAGE_CHAT_REQUIRED' || error?.code?.startsWith?.('CHAT_SESSION_')
           ? '当前聊天身份未就绪，请返回首页整理或等待聊天加载完成。'
+          : action === 'reset' ? resetFailure(error)
           : '文件读取或校验未通过，请暂停同步、核对备份后重试。';
       if (task === controller) status.textContent = reason + (action === 'compact' || action === 'delete' ? '已完成的部分会保留。' : '');
     } finally {

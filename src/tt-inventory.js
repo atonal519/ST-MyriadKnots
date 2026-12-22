@@ -7,9 +7,20 @@ const valid = v => typeof v === 'string' && v.length && v.trim() === v && !/[\\/
 // TT 2.5.1: simple:true enumerates JSONL filenames, including files for which
 // summary generation failed. Never infer absence from recent chats or search.
 export async function hostInventory(globalRef, current, check, signal) {
+  ensure(isUuid(current?.chatId));
+  return readInventory(globalRef, current, check, signal);
+}
+
+// Reset may use a positive metadata match without an open chat. This API
+// exposes no orphan candidates and cannot authorize selective deletion.
+export async function resetHostIds(globalRef, check, signal) {
+  return (await readInventory(globalRef, null, check, signal)).ids;
+}
+
+async function readInventory(globalRef, current, check, signal) {
   const api = globalRef.__TAURITAVERN__?.api?.chat;
   const context = globalRef.SillyTavern?.getContext?.();
-  ensure(api?.open && context && isUuid(current.chatId));
+  ensure(api?.open && context);
   async function list(path, body = {}) {
     check();
     const response = await globalRef.fetch('/api/' + path, { method: 'POST', cache: 'no-store', signal,
@@ -35,7 +46,7 @@ export async function hostInventory(globalRef, current, check, signal) {
       const id = item.chatId.toLowerCase();
       ids.add(id);
       names.set(id, name);
-      if (id === current.chatId.toLowerCase() && avatar === current.characterLocator && name === current.hostChatId) witnessed = true;
+      if (current && id === current.chatId.toLowerCase() && avatar === current.characterLocator && name === current.hostChatId) witnessed = true;
     }
     fingerprint.push([path, item?.chatId ?? null]);
   }
@@ -56,6 +67,6 @@ export async function hostInventory(globalRef, current, check, signal) {
     }
   }
   check();
-  ensure(witnessed);
+  if (current) ensure(witnessed);
   return { ids, names, files, fingerprint: JSON.stringify(fingerprint.sort()) };
 }

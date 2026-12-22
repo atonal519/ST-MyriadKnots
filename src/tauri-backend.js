@@ -687,7 +687,7 @@ export function createTauriBackendFetch({ globalRef = globalThis, writePages = t
       async return() { closed = true; keys = null; buffered = []; emitted.clear(); return { done: true }; },
     };
   };
-  fetch.maintenance = createTtMaintenance({ globalRef, unpack, keyFor, tableFor,
+  fetch.maintenance = createTtMaintenance({ globalRef, unpack, decodeSlot, keyFor, tableFor,
     io: task => locked(globalRef, STORAGE_NAMESPACE + ':' + NAMESPACE, task),
     invalidate() {
       const store = pagedStore(globalRef.__TAURITAVERN__.api.extension.store);

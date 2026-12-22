@@ -165,6 +165,98 @@ test('TT 重置部分失败和静默未删除必须提示未完成，可从余�
   }
 });
 
+test('TT 重置首页能统计但根文件无法读取时，改用同表散文件或合并页核实归属', async () => {
+  for (const packed of [false, true]) {
+    const f = await resetFixture(16, packed);
+    const path = [...f.files.keys()][2];
+    const get = f.store.tryGetJson;
+    f.store.tryGetJson = async o => {
+      if (addr(o) === path) throw new Error('TT JSON read failed');
+      return get(o);
+    };
+    assert.equal((await f.run('scan', [], { current: null, summaryOnly: true })).files, f.files.size);
+    const before = structuredClone(f.files), calls = [];
+    const result = await f.reset(({ step, recovered }) => {
+      calls.push(step);
+      assert.equal(recovered, 1);
+      assert.deepEqual(f.files, before);
+      return true;
+    });
+    assert.deepEqual(calls, [1, 2]);
+    assert.equal(result.cleared, before.size);
+    assert.equal(f.files.size, 0);
+  }
+});
+
+test('TT 重置不依赖清理进度 JSON 可读性，仅删除专属键', async () => {
+  const f = await resetFixture();
+  const gc = 'qqj-trash-gc-maintenance-v1/maintenance/';
+  f.files.set(gc + 'trash-gc', null);
+  f.files.set(gc + 'preserve', { intact: true });
+  const get = f.store.tryGetJson;
+  f.store.tryGetJson = async o => {
+    if (o.key === 'trash-gc') throw Error('bad checkpoint');
+    return get(o);
+  };
+  await f.reset();
+  assert.deepEqual([...f.files], [[gc + 'preserve', { intact: true }]]);
+});
+
+test('TT 重置损坏记录不能掩盖归属冲突，确认时根恢复也要停止', async () => {
+  for (const reason of ['mismatch', 'changed', 'unknown']) {
+    const f = await resetFixture(12, false);
+    const [first, , root] = [...f.files.keys()];
+    const old = f.files.get(root);
+    if (reason === 'unknown') f.names.delete('现在');
+    const path = reason === 'unknown' ? first : root;
+    f.files.set(path, reason === 'mismatch' ? f.files.get(first) : { format: 'qqj-tt-json-v2', serialized: '{' });
+    let prompts = 0;
+    await assert.rejects(f.reset(({ step }) => {
+      prompts++;
+      if (step === 2) f.files.set(root, old);
+      return true;
+    }), { code: 'QQJ_TT_RESET_' + ({ mismatch: 'UNVERIFIED', changed: 'CHANGED', unknown: 'OWNER' })[reason] });
+    assert.equal(prompts, reason === 'changed' ? 2 : 0);
+    assert.equal(f.deleted.length, 0);
+  }
+});
+
+test('TT 重置仅剩损坏根时须匹配 TT 元数据，二次确认后重新取证，健康表不枚举聊天', async () => {
+  for (const mode of ['healthy', 'confirmed', 'changed']) {
+    const f = await resetFixture();
+    const root = f.files.keys().next().value;
+    if (mode !== 'healthy') f.files.set(root, { format: 'qqj-tt-json-v2', serialized: '{' });
+    let scans = 0;
+    const fetch = f.globalRef.fetch;
+    f.globalRef.fetch = (...args) => {
+      if (args[0] === '/api/characters/all') scans++;
+      return fetch(...args);
+    };
+    const result = f.reset(({ step, recovered }) => {
+      assert.equal(recovered, mode === 'healthy' ? 0 : 1);
+      if (step === 2 && mode === 'changed') f.names.delete('现在');
+      return true;
+    });
+    if (mode === 'changed') {
+      await assert.rejects(result, { code: 'QQJ_TT_RESET_OWNER' });
+      assert.equal(f.deleted.length, 0);
+    } else assert.ok((await result).cleared > 0);
+    assert.equal(scans, mode === 'healthy' ? 0 : 2);
+  }
+});
+
+test('TT 重置每一步读取失败均返回具体位置，错误不携带路径或聊天内容', async () => {
+  for (const [method, code] of [['listKeys', 'KEYS'], ['listTables', 'TABLES'], ['listBlobKeys', 'BLOBS'], ['tryGetJson', 'OWNER']]) {
+    const f = await resetFixture();
+    f.store[method] = async () => { throw Error('private path'); };
+    await assert.rejects(f.reset(), error => error.code === 'QQJ_TT_RESET_' + code && !error.message.includes('private'));
+    assert.equal(f.deleted.length, 0);
+  }
+  const f = await resetFixture();
+  await assert.rejects(f.reset(() => { throw Error('dialog'); }), { code: 'QQJ_TT_RESET_DIALOG' });
+  assert.equal(f.deleted.length, 0);
+});
+
 test('TT 重置大目录按表读取归属，避免逐文件打开或删除', async t => {
   const f = await resetFixture(0, false);
   const first = f.files.keys().next().value;
@@ -173,7 +265,7 @@ test('TT 重置大目录按表读取归属，避免逐文件打开或删除', as
   const before = f.stats.reads, start = performance.now();
   assert.equal((await f.reset()).cleared, 135003);
   t.diagnostic(JSON.stringify({ files: 135003, ms: Math.round(performance.now() - start), reads: f.stats.reads - before, dropped: f.deleted.length }));
-  assert.equal(f.stats.reads - before, 9);
+  assert.equal(f.stats.reads - before, 6);
   assert.equal(f.deleted.length, 3);
   assert.equal(f.stats.deletes, 0);
 });
