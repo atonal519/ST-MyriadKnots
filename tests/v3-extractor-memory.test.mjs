@@ -147,6 +147,12 @@ const rejudgeBatchResponse = (request, decide) => ({ jsonData: { floors: request
   floorKey: floor.floorKey, qianshi: decide({ ...floor, floor: floor.floorKey,
     qianshiCandidates: request.qianshiCandidates.filter(candidate => floor.qianshiCandidateKeys.includes(candidate.key)) }),
 })) } });
+const assertSummaryGuidance = prompt => {
+  assert.match(prompt, /禁止.*未确认.*未决定.*未取回.*未明确/u);
+  assert.match(prompt, /猜想.*整条省略.*未证实.*openLoops.*千事/u);
+  assert.match(prompt, /猜测.*来源.*甲怀疑信来自叛军/u);
+  assert.doesNotMatch(prompt, /篇末尚未出发|时间未明确/u);
+};
 const assertQianshiLifecycleGuidance = prompt => {
   assert.match(prompt, /普通临时事项.*主动结束跟进.*following:false/u);
   assert.match(prompt, /新建 matter=true.*跨场景.*具体目标/u);
@@ -1784,6 +1790,7 @@ test('高楼压缩把 23 个连续 AI 楼按 10/10/3 写成三份记忆并各分
   await waitFor(() => registeredGraphCaughtUp(h.runtime.getState()) && !h.runtime.getState().activeAutoMemory,
     () => JSON.stringify(h.runtime.getState()));
   aggregatePrompts.forEach(assertQianshiLifecycleGuidance);
+  aggregatePrompts.forEach(assertSummaryGuidance);
   const graph = await h.store.readReachable({ mode: 'runtime' });
   assert.deepEqual(sourceBatchSizes, [10, 10, 3]);
   assert.deepEqual(graph.floorMemories.map(memory => memory.sourceFloorIds.length), [10, 10, 3]);
@@ -3657,8 +3664,10 @@ test('Extractor 输入只含浅层语义提示，不暴露作用域、UUID 或�
   assertQianshiLifecycleGuidance(buildExtractorSystemPrompt('用户自定义偏好'));
   assert.doesNotMatch(buildHighFloorExtractorSystemPrompt(), /普通单楼 summary 通常以 200–300 字、3–5 句为目标/u);
   assert.match(call.systemPrompt, /summary、承诺与千事description保留原有知情范围/u);
-  assert.equal(EXTRACTOR_PROMPT_VERSION, 'qqj-v3-extractor-prompt-80');
-  assert.equal(EXTRACTOR_VERSION, 'qqj-v3-extractor-prompt-80/schema-3/semantic-compiler-45');
+  assertSummaryGuidance(call.systemPrompt);
+  assertSummaryGuidance(buildHighFloorExtractorSystemPrompt('用户自定义偏好'));
+  assert.equal(EXTRACTOR_PROMPT_VERSION, 'qqj-v3-extractor-prompt-81');
+  assert.equal(EXTRACTOR_VERSION, 'qqj-v3-extractor-prompt-81/schema-3/semantic-compiler-45');
   for (const field of ['actions', 'informationTransfers', 'privateThoughts']) {
     const item = EXTRACTOR_RESPONSE_SCHEMA.properties[field].items;
     assert.equal(item.properties.exactQuote.type, 'string');
@@ -3744,6 +3753,8 @@ test('摘要字段合同示例经生产提取、保存、冷读和召回保留�
   const sampleLine = EXTRACTOR_FIXED_CONTRACT.split('\n').find(line => line.startsWith('示例（此例'));
   assert.ok(sampleLine, '固定合同包含示例行');
   const example = JSON.parse(sampleLine.slice(sampleLine.indexOf('{')));
+  assert.doesNotMatch(example.summary, /篇末|尚未|仍未|已拿到/u);
+  assert.match(example.summary, /若清单无误.*晚上八点.*钟楼会合.*向导失联/u);
   const h = harness({ text: '林岚把钥匙交给裴晚生，裴晚生拿到钥匙。林岚仍在核对清单。两人约定：若清单确认无误，则晚上八点在钟楼会合；正文结束时尚未出发。失联向导仍未找到。', utility: options => {
     const request = JSON.parse(options.taskMessages[0].content);
     return request.task === 'extractFloorSemantics' ? { jsonData: example } : { jsonData: reviewedCsePacket(options) };
@@ -3763,16 +3774,24 @@ test('摘要字段合同示例经生产提取、保存、冷读和召回保留�
   assert.equal(memory.actions[1].targetEntityIds.length, 0);
   assert.equal(memory.actions[2].targetEntityIds.length, 1);
   assert.match(memory.actions[2].action, /若清单确认无误/u, '会合动作保留条件，避免单项召回时丢失条件');
-  assert.deepEqual(memory.openLoops.map(item => item.description), ['失联向导仍未找到']);
+  assert.deepEqual(memory.openLoops.map(item => item.description), ['向导失联']);
   assert.equal(memory.commitments[0].content, '若清单确认无误，则晚上八点在钟楼会合');
   assert.equal(memory.qianshiDelta.events.length, 3, '示例中的 event-N 与 sourceFloorKey 可由生产编译器接受');
   assert.equal(memory.qianshiDelta.events[0].status, 'completed');
   assert.equal(memory.qianshiDelta.events[1].status, 'inProgress');
   assert.equal(memory.qianshiDelta.events[1].actionStatus, 'inProgress');
   assert.equal(memory.qianshiDelta.events[2].status, 'planned');
-  assert.equal(memory.qianshiDelta.events[2].description, '已约定:若清单确认无误,则晚上八点会合;篇末尚未出发');
+  assert.equal(memory.qianshiDelta.events[2].description, '已约定:若清单确认无误,则晚上八点会合');
   assert.equal(memory.qianshiDelta.events[2].scheduledTime, '晚上八点');
-  const cold = harness({ sharedBackend: h.backend, sharedContext: h.context, utility: options => { throw new Error('冷读不得调用模型'); } });
+  const oldVersion = 'qqj-v3-extractor-prompt-80/schema-3/semantic-compiler-45';
+  h.backend.records.get(`chat-${CHAT}/v3-floor-memory-${memory.id}`).data.extractorVersion = oldVersion;
+  const cold = harness({ sharedBackend: h.backend, sharedContext: h.context, automation: { enabled: true, batchSize: 1 },
+    utility: () => assert.fail('提示词升级后冷读不得调用模型') });
+  await cold.runtime.start();
+  assert.equal(cold.runtime.getState().floors[0].extractorVersion, oldVersion);
+  assert.equal(cold.runtime.getState().floors[0].memoryId, memory.id);
+  assert.equal(cold.runtime.getState().floors[0].status, 'ready');
+  assert.equal(cold.calls.length, 0);
   const coldStored = await cold.store.readReachable({ mode: 'runtime' });
   assert.equal(coldStored.floorMemories[0].qianshiDelta.events[1].actionStatus, 'inProgress');
   assert.equal(coldStored.floorMemories[0].qianshiDelta.events[2].scheduledTime, '晚上八点');
@@ -3790,7 +3809,7 @@ test('摘要字段合同示例经生产提取、保存、冷读和召回保留�
   assert.equal(entityNames.get(recalled.actions[2].targetEntityIds[0]), '裴晚生');
   const selected = selectRecall({ source, queryContext: { text: '钟楼会合钥匙', latestUserText: '钟楼会合钥匙', messageCount: 1 }, contextSize: 12000 });
   assert.match(selected.injectionText, /把钥匙交给裴晚生/);
-  assert.match(selected.injectionText, /失联向导仍未找到/);
+  assert.match(selected.injectionText, /向导失联/);
   const emptyLoops = await direct({ summary: '本楼没有具体未决事项。', openLoops: [] });
   assert.deepEqual(emptyLoops.memory.openLoops, []);
 });
@@ -3848,6 +3867,9 @@ test('破限、摘要与 CSE 指导按任务取最新快照，设置变化不追
   assert.doesNotMatch(summaryCalls[0].systemPrompt, /CSE 自定义/); assert.doesNotMatch(cseCalls[0].systemPrompt, /摘要自定义/);
   const sent=transport.bodies.map(body=>({systemPrompt:body.messages[0].content,task:JSON.parse(body.messages[1].content).task}));
   const summarySent=sent.filter(call=>call.task==='extractFloorSemantics'),cseSent=sent.filter(call=>call.task==='understandCharacterStateAfterFloor');
+  assert.equal(summarySent.length, 3);
+  for (const call of summarySent) assertSummaryGuidance(call.systemPrompt);
+  for (const call of cseSent) assert.doesNotMatch(call.systemPrompt, /禁止.*未确认.*未决定.*未取回.*未明确/u);
   for (const call of [summarySent[0], cseSent[0]]) {
     assert.ok(call.systemPrompt.startsWith('  破限自定义第一版\n\n\n'), '自定义破限文本必须保留首尾空白并逐字置于系统提示开头');
     assert.equal(call.systemPrompt.split('破限自定义第一版').length - 1, 1);
