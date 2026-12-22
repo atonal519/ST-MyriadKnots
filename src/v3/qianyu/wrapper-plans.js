@@ -1,7 +1,7 @@
 import { normalizeWrapperRules } from '../../shared-body-wrappers.js';
 import { readMemoryTagBlocks, sanitizeMemoryContent } from '../../memory-content-sanitizer.js';
 import { selectAssistantMessage } from '../foundation-domain.js';
-import { readHostState } from '../../host-context.js';
+import { readCurrentHost } from '../../host-context.js';
 import { sha256 } from '../../identity.js';
 
 const ruleFields=['keepTags','extraTags'];
@@ -14,13 +14,8 @@ export async function readWrapperSource(settings,hostSnapshot,indexes=[],expecte
   if(!settings?.wrappers||!settings?.updateWrappers||typeof hostSnapshot!=='function')throw Error('共享正文清洗规则暂不可用');
   const current=settings.wrappers();
   const rules=Object.fromEntries(ruleFields.map(key=>[key,String(current[key]??'')]));
-  const host=hostSnapshot();
-  if(expectedIdentity?.hostChatId&&host.chatId!==expectedIdentity.hostChatId)throw Error('宿主聊天已变化');
-  if(expectedIdentity&&host.context){
-    const actual=readHostState(host.context);
-    if(!actual.ok||actual.chatId!==expectedIdentity.chatId
-      ||actual.characterAvatar!==expectedIdentity.characterLocator||actual.personaAvatar!==expectedIdentity.personaLocator)throw Error('宿主聊天身份已变化');
-  }
+  const host = readCurrentHost(hostSnapshot, expectedIdentity);
+  if (!host) throw Error('宿主聊天不可用');
   const samples=host.chat.flatMap((message,messageIndex)=>{
     const selected=selectAssistantMessage(message);
     return selected?[{messageIndex,swipeId:selected.swipeId,raw:selected.rawContent}]:[];

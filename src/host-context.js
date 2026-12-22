@@ -9,7 +9,7 @@ export function cloneHostJsonMetadata(value) {
   return JSON.parse(JSON.stringify(value));
 }
 
-export function readHostState(ctx = getHostContext()) {
+export function readHostState(ctx = getHostContext(), currentUserAvatar = ctx.userAvatar) {
   const characterId = ctx.characterId;
   if (ctx.groupId) return { ok: false, reason: '仅支持单人聊天' };
   const chatId = String(ctx.chatId ?? ctx.getCurrentChatId?.() ?? '').trim();
@@ -17,11 +17,30 @@ export function readHostState(ctx = getHostContext()) {
   if (characterId === undefined || characterId === null || characterId === '') return { ok: false, reason: '仅支持单人聊天' };
   const character = Array.isArray(ctx.characters) ? ctx.characters[characterId] : ctx.characters?.[characterId];
   const characterAvatar = String(character?.avatar ?? ctx.characterAvatar ?? '').trim();
-  const personaAvatar = String(ctx.userAvatar ?? ctx.personaAvatar ?? globalThis.user_avatar ?? '').trim();
+  const personaAvatar = String(currentUserAvatar ?? ctx.personaAvatar ?? globalThis.user_avatar ?? '').trim();
   if (!characterAvatar) return { ok: false, reason: '缺少角色身份' };
   if (!personaAvatar) return { ok: false, reason: '缺少 Persona 身份' };
   const metadata = ctx.chatMetadata?.qianqianjie;
   return { ok: true, hostChatId: chatId, chatId: isUuid(metadata?.chatId) && [1, 2].includes(metadata.schemaVersion) ? metadata.chatId : null, characterAvatar, personaAvatar, characterId: String(characterId) };
+}
+
+// A host snapshot captures the avatar from the imported live binding when the
+// host context does not expose it. The semantic personaIdentifier is separate.
+export function readHostSnapshotState(snapshot) {
+  return readHostState(snapshot.context, snapshot.personaAvatar);
+}
+
+export function readCurrentHost(hostSnapshot, identity) {
+  if (typeof hostSnapshot !== 'function') return null;
+  const host = hostSnapshot();
+  if (identity?.hostChatId && host.chatId !== identity.hostChatId) throw Error('宿主聊天已变化');
+  if (host.context && identity) {
+    const current = readHostSnapshotState(host);
+    if (!current.ok || current.chatId !== identity.chatId
+      || current.characterAvatar !== identity.characterLocator || current.personaAvatar !== identity.personaLocator
+      || identity.hostChatId && current.hostChatId !== identity.hostChatId) throw Error('宿主聊天身份已变化');
+  }
+  return Array.isArray(host.chat) ? host : null;
 }
 
 export function isUuid(value) { return typeof value === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value); }

@@ -15,7 +15,8 @@ import { FACT_TYPES, manualFactLookup } from '../fact-provenance.js';
 import { deliveryRecipients, deliveryWitness } from '../delivery-evidence.js';
 import { searchableFacts } from './fact-plans.js';
 import { applyPrequel, displayTime } from './manual-plans.js';
-import { floorEvidence, readHistoricalRecall, readCurrentHost } from './evidence.js';
+import { floorEvidence, readHistoricalRecall } from './evidence.js';
+import { readCurrentHost } from '../../host-context.js';
 
 const floorRef = seq => `M${seq}`;
 const pickMemory = (m,delivery) => m ? {

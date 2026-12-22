@@ -1,5 +1,4 @@
 import { namedFloorEvidence } from './fact-plans.js';
-import { readHostState } from '../../host-context.js';
 import { sanitizeMemoryContent } from '../../memory-content-sanitizer.js';
 import { selectAssistantMessage, precedingStoryMessageIndex, isConfirmedGenerationPlaceholder } from '../foundation-domain.js';
 import { selectedUserInput } from '../user-input-source.js';
@@ -8,18 +7,6 @@ import { isMemoryExcludedMessage } from '../memory-exclusion.js';
 import { isStudioFeedbackMessage } from '../studio-message.js';
 import { projectHistoricalRecallReceipt, RECALL_RECEIPT_KEY } from '../recall-receipt.js';
 import { classifyInlineMessage, projectInlineRecallReceipt } from '../../ui/inline-projection.js';
-
-export function readCurrentHost(hostSnapshot, identity) {
-  if (typeof hostSnapshot !== 'function') return null;
-  const host = hostSnapshot();
-  if (identity?.hostChatId && host.chatId !== identity.hostChatId) throw Error('宿主聊天已变化');
-  if (host.context && identity) {
-    const current = readHostState(host.context);
-    if (!current.ok || current.chatId !== identity.chatId
-      || current.characterAvatar !== identity.characterLocator || current.personaAvatar !== identity.personaLocator) throw Error('宿主聊天身份已变化');
-  }
-  return Array.isArray(host.chat) ? host : null;
-}
 
 function paginate(rows, args, defaultSize = 12, maxSize = 40) {
   const start = Math.max(0, args.cursor ?? 0), size = Math.max(1, Math.min(maxSize, args.limit ?? defaultSize));

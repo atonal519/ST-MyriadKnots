@@ -12,7 +12,7 @@ import { normalizeStoryCalendar, readAxisCalendar } from '../src/v3/calendar-rul
 import { captureCalendarYears, liveAxisCalendar, sameAxis, switchCalendar } from '../src/v3/calendar-history.js';
 import { DEFAULT_MYKNOTS_STORY_CLOCK_PROMPT } from '../src/story-clock.js';
 import { ChatSessionError } from '../src/chat-session.js';
-import { cloneHostJsonMetadata, readHostState } from '../src/host-context.js';
+import { cloneHostJsonMetadata, readHostState, readHostSnapshotState, readCurrentHost } from '../src/host-context.js';
 import { createHostAdapter } from '../src/v3/host-adapter.js';
 import { createFoundationStore } from '../src/v3/foundation-store.js';
 import { createFoundationRuntime } from '../src/v3/foundation-runtime.js';
@@ -337,7 +337,11 @@ test('生产入口行为接线：V3 memory 区分分析与摘要 API，session/l
   define('./src/place-worldbook-material.js',{captureQianchuangCharacterSources});
   define('./src/v3/host-adapter.js', {
     captureTargetChatCoordinates: (_snapshot, identity) => ({ hostChatId: identity.hostChatId, characterLocator: identity.characterLocator, characterName: '角色', avatarUrl: 'char.png', requestHeaders: {} }),
-    createHostAdapter: options => { hostAdapterOptions = options; return { getContext: () => productionHostContext, getWorldInfoBindings: () => ({}), snapshot: () => ({}) }; },
+    createHostAdapter: options => {
+      hostAdapterOptions = options;
+      const adapter = createHostAdapter({ ...options, globalRef: { Luker: { getContext: () => productionHostContext } } });
+      return { ...adapter, getWorldInfoBindings: () => ({}) };
+    },
   });
   define('./src/v3/foundation-store.js', { createFoundationStore: options => { foundationStoreOptions.push(options); return {}; } });
   define('./src/v3/historical-rebuild-task.js', { runHistoricalRebuildTask: async options => { historicalRebuildOptions = options; return { status: 'complete' }; } });
@@ -784,6 +788,30 @@ test('生产入口行为接线：V3 memory 区分分析与摘要 API，session/l
   assert.equal(qianyuOptions.recallRuntime, v3RecallRuntime);
   assert.equal(qianyuOptions.placeStore, placeStore);
   assert.equal(qianyuOptions.echoStore, echoStore);
+  Object.assign(productionHostContext, {
+    chatId: 'identity-fixture', chat: [], personaId: 'semantic-persona',
+    chatMetadata: { qianqianjie: { schemaVersion: 2, chatId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa' } },
+  });
+  const actualIdentity = readHostState(sessionOptions.contextProvider());
+  const targetIdentity = {
+    hostChatId: actualIdentity.hostChatId, chatId: actualIdentity.chatId,
+    characterLocator: actualIdentity.characterAvatar, personaLocator: actualIdentity.personaAvatar,
+  };
+  assert.equal(Object.hasOwn(productionHostContext, 'userAvatar'), false);
+  assert.equal(targetIdentity.personaLocator, 'me.png');
+  assert.equal(qianyuOptions.hostSnapshot().userIdentity.personaIdentifier, 'semantic-persona');
+  assert.equal(readHostSnapshotState(qianyuOptions.hostSnapshot()).personaAvatar, 'me.png');
+  assert.equal(readCurrentHost(qianyuOptions.hostSnapshot, targetIdentity).context, productionHostContext);
+  const personasModule = modules.get('/scripts/personas.js');
+  personasModule.setExport('user_avatar', 'another.png');
+  assert.equal(readHostState(sessionOptions.contextProvider()).personaAvatar, 'another.png');
+  assert.throws(() => readCurrentHost(qianyuOptions.hostSnapshot, targetIdentity), /宿主聊天身份已变化/);
+  personasModule.setExport('user_avatar', 'me.png');
+  delete productionHostContext.personaId;
+  delete productionHostContext.chatId;
+  delete productionHostContext.chat;
+  delete productionHostContext.chatMetadata;
+
   assert.equal(bootstrapOptions.qianyuRuntime, qianyuRuntime);
   assert.equal(bootstrapOptions.peopleWorkspaceRuntime, peopleWorkspaceRuntime);
   assert.equal(bootstrapOptions.chatMemoryManagement, chatMemoryManagement);
@@ -963,7 +991,7 @@ test('生产 bundle 在 Luker-only 兼容全局下也可隔离加载，关闭时
 });
 
 test('生产 bundle 在 Luker-only 且插件启用时按文件身份读取旧 V3 root', async () => {
-  const result = await isolateBundle('Luker', { enabled: true, fileOwnedIdentity: true });
+  const result = await isolateBundle('Luker', { enabled: true, fileOwnedIdentity: true, omitUserAvatar: true });
   assert.equal(result.status, 'evaluated');
   assert.ok(result.backendDataRequestPaths.some(path => path.endsWith('/v3-root')), '实际读取文件ID对应的V3 root');
   assert.equal(result.backendDataRequestPaths.some(path => path.includes('/chat-identity-bindings/')), false, '普通有归属文件不读目录');
@@ -976,7 +1004,7 @@ test('生产 bundle 在 Luker-only 且插件启用时按文件身份读取旧 V3
 });
 
 test('生产 bundle 在 official-only 且插件启用时按文件身份读取旧 V3 root', async () => {
-  const result = await isolateBundle('SillyTavern', { enabled: true, fileOwnedIdentity: true });
+  const result = await isolateBundle('SillyTavern', { enabled: true, fileOwnedIdentity: true, omitUserAvatar: true });
   assert.equal(result.status, 'evaluated');
   assert.ok(result.backendDataRequestPaths.some(path => path.endsWith('/v3-root')), '实际读取文件ID对应的V3 root');
   assert.equal(result.backendDataRequestPaths.some(path => path.includes('/chat-identity-bindings/')), false, '普通有归属文件不读目录');

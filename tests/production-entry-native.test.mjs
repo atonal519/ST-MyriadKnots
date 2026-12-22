@@ -68,7 +68,7 @@ test('TT production bridge allows Studio while an automatic trash page holds the
 });
 
 test('TT production bundle reads the file identity graph through native store without BaiNiao HTTP', async () => {
-  const result = await isolateBundle('SillyTavern', { enabled: true, tauri: true, fileOwnedIdentity: true });
+  const result = await isolateBundle('SillyTavern', { enabled: true, tauri: true, fileOwnedIdentity: true, omitUserAvatar: true });
   assert.equal(result.status, 'evaluated');
   assert.equal(result.startupWarnings.length, 0);
   const messageId = result.hostChat.findIndex(message => message.is_user === false && message.is_system !== true);

@@ -76,7 +76,7 @@ const readMainGenerationState = () => {
     return inFlight || Boolean(is_group_generating) || memoryTransfer?.getState().active === true;
   } catch { return null; }
 };
-const hostAdapter = createHostAdapter({ personaIdentifierProvider: () => user_avatar, worldInfoBindings: {
+const hostAdapter = createHostAdapter({ personaAvatarProvider: () => user_avatar, worldInfoBindings: {
   loadWorldInfo,
   getSelectedWorldInfo: () => selected_world_info,
   getWorldInfoSettings: () => world_info,
@@ -86,7 +86,7 @@ const hostAdapter = createHostAdapter({ personaIdentifierProvider: () => user_av
 } });
 const hostContext = () => hostAdapter.getContext();
 const newUuid = () => hostContext().uuidv4();
-const contextProvider = () => ({ ...hostContext(), userAvatar: user_avatar });
+const contextProvider = () => hostAdapter.getIdentityContext();
 const settings = createSettingsStore({ extensionSettings: extension_settings, save: saveSettingsDebounced });
 settings.migrateLegacyApiSettings();
 const sevenDaysClockState = () => extensionStoryClockState({ extensionNames, disabledExtensions: extension_settings.disabledExtensions, extensionSuffix: '/ST-SevenDaysCal', peerSettings: extension_settings['schedule-planner'] });

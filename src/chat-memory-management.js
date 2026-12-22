@@ -1,5 +1,5 @@
 import { CHAT_IDENTITY_COLLECTION } from './chat-identity.js';
-import { isUuid, readHostState } from './host-context.js';
+import { isUuid, readHostSnapshotState } from './host-context.js';
 import { V3_ROOT_RECORD_ID } from './v3/foundation-store.js';
 import { captureTargetChatDescriptor } from './v3/host-adapter.js';
 import { readTargetChat, sameChatQqjData, snapshotChatQqjData, sameQqjChatMetadata } from './v3/message-floor-anchor.js';
@@ -370,7 +370,7 @@ export function createChatMemoryManagement({
         try { identity = session.identity(); }
         catch (error) {
           const metadataChatId = initialSnapshot.context?.chatMetadata?.qianqianjie?.chatId;
-          const host = readHostState(initialSnapshot.context);
+          const host = readHostSnapshotState(initialSnapshot);
           if (error?.code !== 'CHAT_SESSION_NOT_READY' || isUuid(metadataChatId) || !host.ok || typeof freshUuid !== 'function') throw error;
           identity = Object.freeze({ hostChatId: host.hostChatId, chatId: freshUuid(), characterLocator: host.characterAvatar,
             personaLocator: host.personaAvatar });

@@ -30,7 +30,7 @@ function userIdentityFrom(context, source, personaIdentifierProvider) {
   });
 }
 
-export function createHostAdapter({ globalRef = globalThis, mutationMetadataCapability = false, worldInfoBindings = {}, personaIdentifierProvider = null } = {}) {
+export function createHostAdapter({ globalRef = globalThis, mutationMetadataCapability = false, worldInfoBindings = {}, personaIdentifierProvider = null, personaAvatarProvider = null } = {}) {
   const standardContext = () => contextFrom(globalRef?.SillyTavern);
   const fallbackContext = () => contextFrom(globalRef?.Luker);
   let observedMutationMetadata = mutationMetadataCapability === true;
@@ -39,6 +39,14 @@ export function createHostAdapter({ globalRef = globalThis, mutationMetadataCapa
     const context = standardContext() ?? fallbackContext();
     if (!context) throw new Error('宿主上下文不可用');
     return context;
+  }
+
+  // Identity consumers use the same live avatar that is captured in snapshots.
+  // Keep the original host context for message and metadata operations.
+  function getIdentityContext() {
+    const context = getContext();
+    const avatar = personaAvatarProvider?.();
+    return avatar == null ? context : { ...context, userAvatar: avatar };
   }
 
   function snapshot() {
@@ -51,6 +59,7 @@ export function createHostAdapter({ globalRef = globalThis, mutationMetadataCapa
       context.getMutationMetadata,
       context.messageMutationMetadata,
     ].some(value => typeof value === 'function' || (value && typeof value === 'object'));
+    const personaAvatar = personaAvatarProvider?.() ?? context.userAvatar;
     const integrity = context.chatMetadata?.integrity;
     const chatComplete = integrity === undefined ? null : Boolean(integrity);
     return Object.freeze({
@@ -61,7 +70,8 @@ export function createHostAdapter({ globalRef = globalThis, mutationMetadataCapa
       eventTypes: context.eventTypes ?? {},
       mode: metadataCapability ? 'enhanced' : 'standard',
       source: standard ? 'SillyTavern' : 'Luker',
-      userIdentity: userIdentityFrom(context, standard ? 'SillyTavern' : 'Luker', personaIdentifierProvider),
+      personaAvatar,
+      userIdentity: userIdentityFrom(context, standard ? 'SillyTavern' : 'Luker', () => personaIdentifierProvider?.() ?? personaAvatar),
       capabilities: Object.freeze({ mutationMetadata: metadataCapability, chatComplete }),
     });
   }
@@ -70,7 +80,7 @@ export function createHostAdapter({ globalRef = globalThis, mutationMetadataCapa
     const standard = standardContext();
     const context = standard ?? fallbackContext();
     if (!context) throw new Error('宿主上下文不可用');
-    return userIdentityFrom(context, standard ? 'SillyTavern' : 'Luker', personaIdentifierProvider);
+    return userIdentityFrom(context, standard ? 'SillyTavern' : 'Luker', () => personaIdentifierProvider?.() ?? personaAvatarProvider?.());
   }
 
   function mutationMetadata(args = []) {
@@ -87,7 +97,7 @@ export function createHostAdapter({ globalRef = globalThis, mutationMetadataCapa
 
   function getWorldInfoBindings() { return worldInfoBindings && typeof worldInfoBindings === 'object' ? worldInfoBindings : {}; }
 
-  return Object.freeze({ getContext, getUserIdentity, getWorldInfoBindings, snapshot, mutationMetadata });
+  return Object.freeze({ getContext, getIdentityContext, getUserIdentity, getWorldInfoBindings, snapshot, mutationMetadata });
 }
 
 export function captureTargetChatCoordinates(snapshot, identity) {

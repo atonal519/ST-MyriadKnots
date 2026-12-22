@@ -50,7 +50,7 @@ export function captureHistoricalRebuildSources(snapshot, {
   });
   const context = Object.freeze({
     name1: String(rawContext.name1 ?? ''), name2: String(rawContext.name2 ?? character.name ?? ''), characterId: 0, characters: [character],
-    personaId: String(rawContext.personaId ?? ''), userAvatar: String(rawContext.userAvatar ?? snapshot.userIdentity?.personaIdentifier ?? ''),
+    personaId: String(rawContext.personaId ?? ''), userAvatar: String(snapshot.personaAvatar ?? rawContext.userAvatar ?? rawContext.personaAvatar ?? ''),
     personaDescription: String(rawContext.personaDescription ?? rawContext.powerUserSettings?.persona_description ?? ''),
     powerUserSettings: { persona_description: rawContext.powerUserSettings?.persona_description,
       persona_description_lorebook: rawContext.powerUserSettings?.persona_description_lorebook },
