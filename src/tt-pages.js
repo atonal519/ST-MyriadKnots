@@ -57,9 +57,16 @@ const adapters = new WeakMap();
 export function pagedStore(native) {
   if (adapters.has(native)) return adapters.get(native);
   const tables = new Map(), pending = new Map(), edits = new Map();
+  let awaitingRestore = false;
   function remember(o, keys) {
     const names = layout(keys);
     if (names.size) names.loose = new Set(keys.filter(key => !isPage(key)));
+    // After a local reset a mirror pull can recreate packed pages outside JS.
+    // Don't let an intervening empty listing hide those pages until reload.
+    if (awaitingRestore && !keys.length) {
+      tables.delete(tableId(o));
+      return names;
+    }
     if (tables.size >= 48) tables.delete(tables.keys().next().value);
     tables.set(tableId(o), names);
     return names;
@@ -266,7 +273,10 @@ export function pagedStore(native) {
     },
     setJson: o => mutate(o, false),
     deleteJson: o => mutate(o, true),
-    invalidate() { tables.clear(); },
+    invalidate({ afterReset = false } = {}) {
+      tables.clear();
+      if (afterReset) awaitingRestore = true;
+    },
   };
   async function checkCollision(o, key, value) {
     const loose = tables.get(tableId(o))?.loose;

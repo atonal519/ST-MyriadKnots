@@ -1,5 +1,6 @@
 import { isUuid, sha256 } from './identity.js';
 import { NAMESPACE } from './constants.js';
+import { resetTtStorage } from './tt-reset.js';
 import { selectedChat } from './solo-target.js';
 import { hostInventory } from './tt-inventory.js';
 import { DATA, EXPIRY, compactTable, duplicateCandidates, entriesOf, isPage, layout, pagedStore, physical, sizeOf } from './tt-pages.js';
@@ -58,7 +59,7 @@ function dependencies(data, refs) {
 export function createTtMaintenance({ globalRef, io, unpack, keyFor, tableFor, invalidate }) {
   // Preview data is kept private. Confirmation cannot supply a table or key.
   let preview = null;
-  return async function run(action, { current, selected, check, signal, summaryOnly = false, onProgress = () => {} }) {
+  return async function run(action, { current, selected, check, signal, confirmReset, summaryOnly = false, onProgress = () => {} }) {
     const old = preview;
     if (action !== 'dedupe') preview = null;
     const native = globalRef.__TAURITAVERN__.api.extension.store;
@@ -106,6 +107,12 @@ export function createTtMaintenance({ globalRef, io, unpack, keyFor, tableFor, i
       ensure(key === await keyFor(slot.recordId) && (collection || table === await tableFor(NAMESPACE, slot.collection)));
       return slot;
     };
+    if (action === 'reset') {
+      ensure(current === null && typeof confirmReset === 'function');
+      return resetTtStorage({ native, tables, expiry, bindingTable, rootKey: await keyFor('v3-root'),
+        verifiedSlot, idOf, guard, read, confirmReset, onProgress,
+        invalidate() { store.invalidate({ afterReset: true }); invalidate(); } });
+    }
     if (action === 'dedupe') {
       // Only remove an extra physical copy. No orphan decisions, repacking,
       // writes to pages, or changes to logical record versions in this pass.

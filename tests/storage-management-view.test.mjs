@@ -63,6 +63,52 @@ test('TT 首页回收站和记忆任务忙时仍可查看概览和明细，整�
   view.deactivate();
 });
 
+test('TT 首页重置要求两次确认，输入不匹配、取消、离开和聊天内均不清除', async () => {
+  const f = fixture(), container = new Node('div');
+  f.setState({ ttHome: true, chatId: null });
+  let first = false, answer = '重置', prompts = 0, deleted = 0, leave = false;
+  f.manager.maintenance = async (action, { confirmReset }) => {
+    assert.equal(action, 'reset');
+    for (const step of [1, 2]) if (!await confirmReset({ step, chats: 2, files: 123 })) return { cancelled: true };
+    deleted++;
+    return { cleared: 123 };
+  };
+  const view = createStorageManagementView({ manager: f.manager, documentRef,
+    confirmImpl: ({ body }) => {
+      assert.match(body, /2 个聊天存档，共 123 个文件/);
+      assert.match(body, /同步配对/);
+      return first;
+    },
+    promptImpl: ({ validate }) => {
+      prompts++;
+      assert.ok(validate('错误'));
+      assert.equal(validate('重置'), '');
+      if (leave) view.deactivate();
+      return answer;
+    },
+  });
+  view.mount(container); await view.activate();
+  const button = flatten(container).find(n => n.tag === 'button' && n.textContent === '重置本机千千结存储');
+  assert.equal(button.hidden, false);
+  await button.fire('click');
+  assert.equal(prompts, 0);
+  first = true;
+  for (answer of [null, '错误']) await button.fire('click');
+  assert.match(container.textContent, /已取消重置/);
+  answer = '重置'; leave = true;
+  await button.fire('click');
+  assert.equal(deleted, 0);
+  leave = false;
+  await view.activate();
+  await button.fire('click');
+  assert.match(container.textContent, /重置完成，已清除 123/);
+  f.setState({ ttHome: false, chatId: 'chat-a' });
+  assert.equal(button.hidden, true);
+  await button.fire('click');
+  assert.equal(deleted, 1);
+  view.deactivate();
+});
+
 test('TT 首页不启动聊天统计，支持整理、查看本机占用并区分忙碌提示', async () => {
   const f = fixture(), container = new Node('div');
   f.setState({ ttHome: true, chatId: null });

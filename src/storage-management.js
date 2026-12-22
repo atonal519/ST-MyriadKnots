@@ -1,5 +1,6 @@
 import { VECTOR_INDEX_ID, vectorRecordOwned } from './v3/vector-index.js';
 import { NAMESPACE } from './constants.js';
+import { TRASH_GC_CHECKPOINT } from './tt-reset.js';
 import { isTauriStorageSegment, isTauriTavern } from './tauri-backend.js';
 import {
   validateFoundationCheckpoint,
@@ -157,8 +158,7 @@ function sameIdentity(left, right) {
     && left.characterLocator === right.characterLocator && left.personaLocator === right.personaLocator);
 }
 
-const TRASH_GC_CHECKPOINT = Object.freeze({ namespace: 'qqj-trash-gc-maintenance-v1', table: 'maintenance', key: 'trash-gc' });
-const TRASH_GC_LOCK = 'qqj-trash-gc-maintenance-v1';
+const TRASH_GC_LOCK = TRASH_GC_CHECKPOINT.namespace;
 
 export function createTauriTrashGcProgressStore({ globalRef = globalThis } = {}) {
   if (!isTauriTavern(globalRef)) return null;
@@ -275,7 +275,7 @@ export function createStorageManagement({
   const automaticCleanupBusy = () => workBusy() || foregroundStorageBusy() || studioRewriteBusy();
   const operationPhase = () => operation?.refreshing ? 'scanning' : operation?.kind ?? null;
   // Only TT's table-wide tools work on the home screen. Never create a
-  // placeholder chat identity or authorize deletion without a live chat.
+  // placeholder identity or authorize selective deletion without a live chat.
   function ttHome() {
     if (typeof client.maintenance !== 'function') return false;
     try {
@@ -917,7 +917,8 @@ export function createStorageManagement({
   let readingUsage = false;
   async function maintenance(action, options = {}) {
     const home = ttHome();
-    if (!['compact', 'scan', 'delete'].includes(action) || (home && action === 'delete')) {
+    if (action === 'reset' && !home) throw errorWith('QQJ_STORAGE_HOME_REQUIRED', '请返回 TT 首页后再重置。');
+    if (!['compact', 'scan', 'delete', 'reset'].includes(action) || (home && action === 'delete')) {
       throw errorWith('QQJ_STORAGE_CHAT_REQUIRED', '请先打开已有记忆的单人聊天并重新核对。');
     }
     const checkEnabled = () => {
@@ -939,7 +940,8 @@ export function createStorageManagement({
     }
     const checkAvailable = () => {
       checkEnabled();
-      if (automaticCleanupBusy() || isMaintenanceBusy()) throw errorWith('QQJ_STORAGE_BUSY', '请等当前任务结束后重试。');
+      if (automaticCleanupBusy() || isMaintenanceBusy() || (action === 'reset' && trashGcCheck))
+        throw errorWith('QQJ_STORAGE_BUSY', '请等当前任务结束后重试。');
     };
     if (operation) throw errorWith('QQJ_STORAGE_BUSY', '请等当前任务结束后重试。');
     checkAvailable();
@@ -951,6 +953,17 @@ export function createStorageManagement({
       else if (!ttHome()) throw errorWith('QQJ_STORAGE_CHAT_CHANGED', '已离开首页，操作停止。');
     };
     current.promise = Promise.resolve().then(() => client.maintenance(action, { ...options, current: identity, check }))
+      .then(result => {
+        if (action === 'reset' && result.cleared > 0) {
+          duplicateReport = trashGcProgress = reusableAutomaticSnapshot = null;
+          trashGcCheckpointLoaded = true;
+          trashGcCompletedAt = Date.now();
+          trashGcState = { status: 'idle', scanned: 0, deleted: 0, failed: 0, error: null, automatic: false };
+          automaticAttempts.clear();
+          resultState = { status: 'idle', chatId: null, stats: null, lastResult: null, error: null, autoPending: false };
+        }
+        return result;
+      })
       .finally(() => { if (operation === current) operation = null; notify(); scheduleAutomatic(); });
     operation = current; notify();
     return current.promise;

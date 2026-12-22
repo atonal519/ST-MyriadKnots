@@ -63,6 +63,121 @@ async function fixture(count = 40, writePages = false) {
   return { client, store, files, names, groups, globalRef, run, stats, fetchImpl };
 }
 
+async function resetFixture(count = 8, packed = true) {
+  const f = await fixture(count, packed);
+  const deleted = [];
+  f.store.listBlobKeys = async () => [];
+  f.store.deleteTable = async target => {
+    deleted.push(target);
+    for (const key of await f.store.listKeys(target)) f.files.delete(addr({ ...target, key }));
+  };
+  const reset = (confirmReset = () => true, options = {}) => f.run('reset', [], { current: null, confirmReset, ...options });
+  return { ...f, reset, deleted };
+}
+
+test('TT 重置仅清理千千结的聊天、绑定、到期表和专属进度，读回为空且允许重新拉取', async () => {
+  const f = await resetFixture(64);
+  await f.client.remove(c(orphan), item(1), 1);
+  await f.client.put('chat-identity-bindings', 'binding-' + orphan, { chatId: orphan }, 0);
+  await f.client.put(c(chat), 'qqj-vector-index', { recordType: 'vectorCache', chatId: chat }, 0);
+  f.files.set('qqj-trash-gc-maintenance-v1/maintenance/trash-gc', { version: 1 });
+  const count = f.files.size;
+  const keep = new Map(['tt-sync/pairing/phone', 'tt-sync/pairing/laptop', 'settings/extension/qianqianjie',
+    'qqj-trash-gc-maintenance-v1/maintenance/other', 'another-plugin/table/item',
+    DATA + '-other/table/key', EXPIRY + '/other/key'].map(k => [k, { keep: k }]));
+  for (const [k, v] of keep) f.files.set(k, v);
+  const before = structuredClone(f.files), steps = [];
+  await f.client.list(c(orphan));
+  const result = await f.reset(info => {
+    steps.push(info.step);
+    assert.equal(info.files, count);
+    assert.equal(info.chats, 3);
+    assert.deepEqual(f.files, before);
+    return true;
+  });
+  assert.deepEqual(steps, [1, 2]);
+  assert.deepEqual(result, { cleared: count });
+  assert.equal(f.deleted.length, 5);
+  assert.deepEqual(f.files, keep);
+  assert.deepEqual(await f.client.list(c(orphan)), []);
+  assert.deepEqual(await f.reset(() => assert.fail()), { cleared: 0 });
+  for (const [k, v] of before) f.files.set(k, v);
+  assert.equal((await f.client.get(c(orphan), item(2))).data.text, '故事2');
+});
+
+test('TT 重置禁止聊天内调用、无确认、取消任一步、缺接口和未知文件，先核完整范围再删除', async () => {
+  const f = await resetFixture();
+  const original = structuredClone(f.files);
+  await assert.rejects(f.run('reset', [], { confirmReset: () => true }));
+  await assert.rejects(f.run('reset', [], { current: null }));
+  for (const cancel of [1, 2]) {
+    const calls = [];
+    assert.deepEqual(await f.reset(({ step }) => { calls.push(step); return step === cancel ? 'true' : true; }), { cancelled: true });
+    assert.equal(calls.length, cancel);
+  }
+  const fn = f.store.deleteTable;
+  f.store.deleteTable = undefined;
+  await assert.rejects(f.reset(), { code: 'QQJ_TT_RESET_UNSUPPORTED' });
+  f.store.deleteTable = fn;
+  f.store.listBlobKeys = async o => o.namespace === EXPIRY ? ['other'] : [];
+  await assert.rejects(f.reset(), { code: 'QQJ_TT_RESET_UNVERIFIED' });
+  f.store.listBlobKeys = async () => [];
+  const path = f.files.keys().next().value;
+  for (const bad of [path.slice(0, path.lastIndexOf('/')) + '/foreign', path.replace(/r-[a-f0-9]{64}/, 'r-' + '0'.repeat(64))]) {
+    f.files.set(bad, f.files.get(path));
+    await assert.rejects(f.reset());
+    f.files.delete(bad);
+  }
+  assert.equal(f.deleted.length, 0);
+  assert.deepEqual(f.files, original);
+});
+
+test('TT 重置确认期间新增文件、根修订变化、切换宿主或离开首页均停止', async () => {
+  for (const change of ['keys', 'root', 'store', 'leave']) {
+    const f = await resetFixture(2, false);
+    let home = true;
+    await assert.rejects(f.reset(async ({ step }) => {
+      if (step === 2) {
+        if (change === 'keys') await f.client.put(c(other), item(10), payload(other, 10), 0);
+        if (change === 'root') await f.client.put(c(chat), 'v3-root', root(chat), 1);
+        if (change === 'store') f.globalRef.__TAURITAVERN__.api.extension.store = { ...f.store };
+        if (change === 'leave') home = false;
+      }
+      return true;
+    }, { check() { assert.ok(home); } }));
+    assert.equal(f.deleted.length, 0);
+  }
+});
+
+test('TT 重置部分失败和静默未删除必须提示未完成，可从余下表重试', async () => {
+  for (const silent of [false, true]) {
+    const f = await resetFixture();
+    const drop = f.store.deleteTable;
+    f.store.deleteTable = async target => {
+      if (f.deleted.length !== 1) return drop(target);
+      if (!silent) throw Error('IO');
+    };
+    await assert.rejects(f.reset(), { code: 'QQJ_TT_RESET_INCOMPLETE' });
+    assert.equal(f.deleted.length, 1);
+    f.store.deleteTable = drop;
+    assert.ok((await f.reset()).cleared > 0);
+    assert.equal(f.files.size, 0);
+  }
+});
+
+test('TT 重置大目录按表读取归属，避免逐文件打开或删除', async t => {
+  const f = await resetFixture(0, false);
+  const first = f.files.keys().next().value;
+  const prefix = first.slice(0, first.lastIndexOf('/') + 1);
+  for (let i = 0; i < 135000; i++) f.files.set(prefix + 'r-' + i.toString(16).padStart(64, '0'), null);
+  const before = f.stats.reads, start = performance.now();
+  assert.equal((await f.reset()).cleared, 135003);
+  t.diagnostic(JSON.stringify({ files: 135003, ms: Math.round(performance.now() - start), reads: f.stats.reads - before, dropped: f.deleted.length }));
+  assert.equal(f.stats.reads - before, 9);
+  assert.equal(f.deleted.length, 3);
+  assert.equal(f.stats.deletes, 0);
+});
+
 test('Windows TT 单聊天加速只复用同批页面，首页整理结果和版本与关闭时一致', async t => {
   const host = mockWindowsTt(t);
   assert.equal(selectedChat(), null);

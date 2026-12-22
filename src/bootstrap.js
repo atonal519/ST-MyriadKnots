@@ -74,7 +74,8 @@ export function bootstrap({
   const peopleProfilesView = peopleProfilesViewFactory({ runtime: peopleWorkspaceRuntime, sessionStateProvider, prepareSession, documentRef, dialog });
   const qianshiTimelineView = qianshiTimelineViewFactory({ runtime: v3FoundationRuntime, documentRef, dialog, calendarContextProvider });
   const qianchuangView = qianchuangViewFactory({ runtime: v3FoundationRuntime, settings, sessionStateProvider, prepareSession, dialog, moduleUrl, userAvatarProvider, documentRef });
-  const storageManagementView = storageManagementViewFactory({ manager: storageManagement, documentRef, confirmImpl: options => dialog.confirm(options) });
+  const storageManagementView = storageManagementViewFactory({ manager: storageManagement, documentRef,
+    confirmImpl: options => dialog.confirm(options), promptImpl: options => dialog.prompt(options) });
   const syncAppearance = value => {
     fab?.setAppearance?.(value); inlineRenderer?.setAppearance?.(value);
     const current = settings?.get?.();

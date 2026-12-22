@@ -1,7 +1,7 @@
 import { selectedChat, selectChat, soloHost } from '../solo-target.js';
 const mib = bytes => (bytes / 1048576).toFixed(2) + ' MiB';
 const title = '废弃聊天记忆清理';
-export function createMaintenanceView({ manager, element, confirmImpl }) {
+export function createMaintenanceView({ manager, element, confirmImpl, promptImpl }) {
   if (!manager.maintenance) return null;
   const section = element('section', 'qqj-maintenance');
   const actions = element('div', 'settings-actions');
@@ -21,6 +21,8 @@ export function createMaintenanceView({ manager, element, confirmImpl }) {
   const pack = button('整理同步文件', () => start('compact'));
   const erase = button('永久删除所选', () => start('delete'), true);
   const stop = button('停止', () => task?.abort());
+  const wipe = button('重置本机千千结存储', () => start('reset'), true);
+  const warning = element('p', 'settings-hint', '仅用于从备份或另一台设备重新拉取。重置会清空本机所有聊天的千千结记忆，包括现存聊天。');
   const local = element('div', 'settings-actions');
   const hint = element('p', 'settings-hint');
   const choose = button('仅加速当前聊天', () => changeTarget(chatId));
@@ -47,13 +49,15 @@ export function createMaintenanceView({ manager, element, confirmImpl }) {
   actions.append(scan, details, pack, stop);
   section.append(element('strong', '', 'TT 同步文件整理与' + title),
     element('p', 'settings-hint', '新增小记录会自动合并写入。手动整理仅处理旧散文件。同步前请将所有设备升级到兼容版本。清理只核对本机，请先备份、暂停同步并确认其他设备没有独有聊天。'),
-    duplicates, actions, status, output, erase);
+    duplicates, actions, status, output, erase, warning, wipe);
   function controls() {
     showChoice();
     scan.disabled = !!task || pending || (!home && busy);
     details.hidden = !home || !report?.summaryOnly;
     details.disabled = scan.disabled;
     pack.disabled = busy || !!task || pending;
+    wipe.hidden = warning.hidden = !home;
+    wipe.disabled = !home || pack.disabled;
     stop.hidden = !task;
     erase.hidden = home || !report?.rows.some(row => row.selectable);
     erase.disabled = home || pack.disabled || !selection.size;
@@ -95,16 +99,31 @@ export function createMaintenanceView({ manager, element, confirmImpl }) {
     }
     next();
   }
+  async function confirmReset({ step, files, chats }) {
+    if (step === 1) return confirmImpl({
+      title: '重置本机千千结存储（1/2）',
+      body: '涉及本机 ' + chats + ' 个聊天存档，共 ' + files + ' 个文件。现存和废弃聊天的记忆、回收站、向量索引及身份绑定都会永久删除。'
+        + '保留聊天正文、同步配对、插件设置和其他插件数据。请暂停同步，确认另一端或备份可用。',
+      confirmText: '已暂停同步并确认有备份', cancelText: '取消',
+    });
+    const answer = await promptImpl({
+      title: '永久清空本机记忆（2/2）',
+      body: '此操作无法撤销。请确认这是要重新拉取数据的设备，切勿在保留原件的设备上操作。输入「重置」继续。',
+      placeholder: '重置', confirmText: '永久清空本机记忆', cancelText: '取消',
+      validate: value => value === '重置' ? '' : '请输入“重置”或取消。',
+    });
+    return answer === '重置';
+  }
   async function start(action, detailed = false) {
     const usage = home && action === 'scan';
-    if (task || pending || (busy && !usage)) return;
+    if (task || pending || (busy && !usage) || (action === 'reset' && !home)) return;
     const selected = [...selection];
     if (action === 'delete' && (home || !selected.length)) return;
     const controller = new AbortController();
     task = controller;
     const live = () => task === controller && !controller.signal.aborted;
     try {
-      if (action !== 'scan') {
+      if (action === 'compact' || action === 'delete') {
         pending = true; controls();
         const items = report?.rows.filter(row => selection.has(row.id)) ?? [];
         const ok = await confirmImpl(action === 'compact' ? {
@@ -122,24 +141,36 @@ export function createMaintenanceView({ manager, element, confirmImpl }) {
       }
       pending = false;
       clear(); controls();
-      const phase = { scan: usage ? (detailed ? '正在读取聊天明细' : '正在统计本机占用') : '正在核对聊天', compact: '正在整理文件', delete: '正在复核并删除' }[action];
+      const phase = { scan: usage ? (detailed ? '正在读取聊天明细' : '正在统计本机占用') : '正在核对聊天',
+        compact: '正在整理文件', delete: '正在复核并删除', reset: '正在核对本机千千结存储' }[action];
       status.textContent = phase + '…';
       const result = await manager.maintenance(action, { selected, signal: controller.signal, summaryOnly: usage && !detailed,
-        onProgress: count => { if (live()) status.textContent = phase + ' · 已处理 ' + count + ' 项'; } });
+        confirmReset: async info => live() && await confirmReset(info) === true && live(),
+        onProgress: count => {
+          if (live()) status.textContent = action === 'reset' ? '正在重置，已清空 ' + count + ' 张表。请勿退出。'
+            : phase + ' · 已处理 ' + count + ' 项';
+        } });
       if (live()) {
         if (action === 'scan') { report = result; render(); }
+        else if (action === 'reset') status.textContent = result.cancelled ? '已取消重置，未删除文件。'
+          : !result.cleared ? '本机没有需要重置的千千结存储文件。'
+            : '重置完成，已清除 ' + result.cleared + ' 个文件。请从有完整记忆的设备单向拉取，完成后重新加载 TT。请勿反向覆盖。';
         else status.textContent = (action === 'compact' ? '整理完成，减少 ' + result.reduced + ' 个同步文件。'
           : '已永久删除 ' + result.deleted + ' 个存档的记忆。') + '请重新核对占用。';
       }
     } catch (error) {
-      const reason = controller.signal.aborted ? '已停止。'
+      const reason = error?.code === 'QQJ_TT_RESET_INCOMPLETE' ? '重置未完成，部分文件可能已删除。请保持暂停同步，重新执行重置。'
+        : controller.signal.aborted ? '已停止。'
+        : error?.code === 'QQJ_TT_RESET_UNSUPPORTED' ? '当前 TT 缺少按表重置接口，未删除文件。'
+        : error?.code === 'QQJ_TT_RESET_CHANGED' ? '确认期间存储已变化，未删除文件。请暂停同步后重试。'
+        : error?.code === 'QQJ_TT_RESET_UNVERIFIED' ? '存在无法确认归属的文件，已停止重置。'
         : error?.code === 'QQJ_STORAGE_BUSY' ? '有其他任务正在运行，请等它结束后重试。'
         : error?.code === 'QQJ_STORAGE_CHAT_CHANGED' ? '已切换聊天或离开首页，请重新操作。'
         : error?.code === 'QQJ_STORAGE_STOPPED' ? '已停止。'
         : error?.code === 'QQJ_STORAGE_CHAT_REQUIRED' || error?.code?.startsWith?.('CHAT_SESSION_')
           ? '当前聊天身份未就绪，请返回首页整理或等待聊天加载完成。'
           : '文件读取或校验未通过，请暂停同步、核对备份后重试。';
-      if (task === controller) status.textContent = reason + (action === 'scan' ? '' : '已完成的部分会保留。');
+      if (task === controller) status.textContent = reason + (action === 'compact' || action === 'delete' ? '已完成的部分会保留。' : '');
     } finally {
       if (task === controller) { task = null; pending = false; controls(); }
     }

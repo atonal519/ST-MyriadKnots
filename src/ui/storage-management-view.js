@@ -6,6 +6,7 @@ const countAndSize = value => `${value?.count ?? 0} 条 · 约 ${mib(value?.byte
 
 export function createStorageManagementView({
   manager,
+  promptImpl = () => null,
   documentRef = globalThis.document,
   confirmImpl = options => globalThis.confirm?.(`${options?.title ?? '请确认'}\n\n${options?.body ?? ''}`) === true,
 } = {}) {
@@ -20,7 +21,7 @@ export function createStorageManagementView({
     if (value !== '') node.textContent = value;
     return node;
   };
-  const maintenance = createMaintenanceView({ manager, element, confirmImpl });
+  const maintenance = createMaintenanceView({ manager, element, confirmImpl, promptImpl });
   const metric = (label, value) => {
     const row = element('div', 'qqj-storage-row');
     row.append(element('span', '', label), element('strong', '', value));

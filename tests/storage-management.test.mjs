@@ -273,6 +273,34 @@ test('TT 首页忙碌时可只读统计，拒绝重复请求、聊天切换、�
   f.manager.dispose();
 });
 
+test('TT 重置只在空闲首页执行，拒绝重复、聊天内和改写中发起', async () => {
+  const wait = Promise.withResolvers();
+  const f = fixture({ maintenance: async (action, { current, check }) => {
+    assert.equal(action, 'reset');
+    assert.equal(current, null);
+    check();
+    await wait.promise;
+    check();
+    return { cleared: 5 };
+  } });
+  let open = true;
+  f.hostAdapter.snapshot = () => ({ chatId: open ? 'chat' : '', context: {} });
+  await assert.rejects(f.manager.maintenance('reset'), { code: 'QQJ_STORAGE_HOME_REQUIRED' });
+  open = false;
+  f.setStudioRewriteBusy(true);
+  await assert.rejects(f.manager.maintenance('reset'), { code: 'QQJ_STORAGE_BUSY' });
+  f.setStudioRewriteBusy(false);
+  const job = f.manager.maintenance('reset');
+  await assert.rejects(f.manager.maintenance('reset'), { code: 'QQJ_STORAGE_BUSY' });
+  open = true;
+  wait.resolve();
+  await assert.rejects(job, { code: 'QQJ_STORAGE_CHAT_CHANGED' });
+  open = false;
+  assert.equal((await f.manager.maintenance('reset')).cleared, 5);
+  assert.deepEqual(f.sessionCalls, []);
+  f.manager.dispose();
+});
+
 test('TT 首页整理和查看占用不创建聊天，离开首页、停用和删除请求均停止', async () => {
   const calls = [];
   let open = false;
