@@ -389,7 +389,7 @@ async function isolateBundle(hostGlobalName, { enabled = false, manualAliases = 
   const ttKey = ({ namespace, table = 'main', key }) => `${namespace}/${table}/${key}`;
   const ttMaintenance = new Map();
   const gcMayStart = Promise.withResolvers(), gcMayFinish = Promise.withResolvers();
-  let gcPageStarted = false;
+  let gcPageStarted = false, gcLockAcquired = false;
   const ttStore = {
     async tryGetJson(options) {
       const key = ttKey(options);
@@ -404,9 +404,10 @@ async function isolateBundle(hostGlobalName, { enabled = false, manualAliases = 
       ttWritesInFlight++; ttMaxWritesInFlight = Math.max(ttMaxWritesInFlight, ttWritesInFlight);
       try {
         await new Promise(resolve => setImmediate(resolve));
-        const slot = JSON.parse(options.value.serialized), data = slot.current?.data;
+        const slot = options.value.serialized ? JSON.parse(options.value.serialized) : null, data = slot?.current?.data;
         if (data?.recordType === 'root' && data.chatId !== branchSource?.chatId && data.headCheckpointId) {
-          const saved = new Map([...ttRecords.values()].map(value => JSON.parse(value.serialized))
+          const saved = new Map([...ttRecords.values()].flatMap(value => value.rows?.map(([, row]) => row) ?? [value])
+            .filter(value => value.serialized).map(value => JSON.parse(value.serialized))
             .filter(item => item.collection === slot.collection).map(item => [item.recordId, item.current?.data]));
           const checkpoint = saved.get(`v3-checkpoint-${data.headCheckpointId}`);
           assert.ok(checkpoint, 'TT root不能先于checkpoint保存');
@@ -420,7 +421,8 @@ async function isolateBundle(hostGlobalName, { enabled = false, manualAliases = 
       } finally { ttWritesInFlight--; }
     },
     async listKeys({ namespace, table = 'main' }) {
-      if (probeTtTrashStudio && namespace === 'qqj-bainiao-v1') { gcPageStarted = true; await gcMayFinish.promise; }
+      // Startup may enumerate the page directory. Only hold the actual GC listing.
+      if (probeTtTrashStudio && gcLockAcquired && namespace === 'qqj-bainiao-v1') { gcPageStarted = true; await gcMayFinish.promise; }
       const prefix = `${namespace}/${table}/`; return [...ttRecords.keys()].filter(key => key.startsWith(prefix)).map(key => key.slice(prefix.length)); },
     async listTables({ namespace }) { return [...new Set([...ttRecords.keys()].filter(key => key.startsWith(`${namespace}/`)).map(key => key.split('/')[1]))]; },
   };
@@ -561,7 +563,7 @@ async function isolateBundle(hostGlobalName, { enabled = false, manualAliases = 
     ...(tauri ? { __TAURITAVERN__: { ready: Promise.resolve(), api: { extension: { store: ttStore } } },
       location: { origin: 'tauri://localhost' }, indexedDB: ttIdb.indexedDB, IDBKeyRange: ttIdb.keyRange } : {}),
     ...(probeTtTrashStudio ? { navigator: { locks: { async request(name, optionsOrTask, task) {
-      if (name === 'qqj-trash-gc-maintenance-v1') await gcMayStart.promise;
+      if (name === 'qqj-trash-gc-maintenance-v1') { await gcMayStart.promise; gcLockAcquired = true; }
       return (task ?? optionsOrTask)({ name });
     } } } } : {}),
     ...(recallOverlap ? { toastr: { warning(text) { overlapNotices.push(text); if (recallOverlap.notifyThrows) throw new Error('synthetic notification failure'); } } } : {}),
@@ -705,11 +707,14 @@ async function isolateBundle(hostGlobalName, { enabled = false, manualAliases = 
     // APP_READY starts the original asynchronous load without awaiting it.
     // Observe its real public terminal state without issuing another read.
     let snapshot;
-    for (let attempt = 0; attempt < (nativeBranch ? 1000 : 200); attempt++) {
+    // A fixed number of immediate turns can finish before pending host IO
+    // under concurrent test load. Keep the same terminal-state assertions.
+    const deadline = performance.now() + 3000;
+    do {
       snapshot = context.qqj_v3_public_bridge_v1?.getSnapshot?.();
       if (snapshot?.memory?.status === 'ready' && (nativeBranch ? snapshot.memory.syncStatus !== 'syncing' : snapshot.memory.syncStatus === 'idle')) break;
-      await new Promise(resolvePromise => setImmediate(resolvePromise));
-    }
+      await new Promise(resolvePromise => setTimeout(resolvePromise, 5));
+    } while (performance.now() < deadline);
     assert.equal(snapshot?.memory?.status, 'ready', JSON.stringify({ snapshot,
       startupWarnings: startupWarnings.map(args => args.map(value => value instanceof Error ? { message: value.message, code: value.code } : String(value))),
       backendDataRequestPaths }));
@@ -1061,6 +1066,7 @@ test('TT生产默认路由分支批写四路并在全部引用保存后才发布
   assert.equal(snapshot.identity.qqjChatId, target); assert.notEqual(target, result.branchSource.chatId);
   assert.deepEqual(snapshot.memory.floors.map(floor => floor.summary), ['源旧摘要1', '源旧摘要2', '源旧摘要3']);
   assert.ok(result.ttMaxWritesInFlight > 1 && result.ttMaxWritesInFlight <= 4);
+  assert.ok([...result.ttRecords.keys()].some(key => key.includes('/w-')), 'TT production writes native pages');
   assert.ok(result.ttRootChecks.length > 0 && result.ttRootChecks.every(chatId => chatId === target));
   assert.equal(result.fetchRequests.some(request => request.url.includes('/api/plugins/st-bainiaodata')), false, '默认TT保存走真实装配的native适配器');
   assert.equal(result.fetchRequests.some(request => /generate|completion|openai|embedding/iu.test(request.url)), false);
@@ -1184,9 +1190,9 @@ test('manifest 唯一登记主入口，生产分包依赖完整、内容哈希�
   const cacheDate = new Date(Date.UTC(Number(year), Number(month) - 1, Number(day)));
   assert.equal(cacheDate.toISOString().slice(0, 10), `${year}-${month}-${day}`, 'cache key 必须包含合法日期');
   assert.equal(manifest.generate_interceptor, 'qqj_v3_recall_interceptor');
-  assert.equal(manifest.version, '1.3.10-tt-studio.9');
+  assert.equal(manifest.version, '1.3.10-tt-studio.11');
   const notice = await readFile(resolve(dirname(manifestPath), manifest.update_notice), 'utf8');
-  assert.deepEqual([...notice.matchAll(/^## (\S+?)（\d{4}-\d{2}-\d{2}）$/gm)].map(m => m[1]), [manifest.version, '1.3.10-tt-studio.8']);
+  assert.deepEqual([...notice.matchAll(/^## (\S+?)（\d{4}-\d{2}-\d{2}）$/gm)].map(m => m[1]), [manifest.version, '1.3.10-tt-studio.9']);
   assert.equal(typeof manifest.author, 'string', 'TT 2.2.0 installer requires author');
   assert.ok(manifest.author.length > 0);
   const bundlePath = resolve(process.env.QQJ_TEST_BUNDLE ?? resolve(root, manifest.js.split('?')[0]));
@@ -2471,7 +2477,7 @@ test('分包原构建重复执行保素材属性，仅提示词变化只写核�
   assert.equal(modules.size, 2);
   const materialPath = [...modules.keys()].find(path => path !== entryPath);
   const directory = await mkdtemp(resolve(tmpdir(), 'qqj-build-stable-'));
-  t.after(() => rm(directory, { recursive: true, force: true }));
+  t.after(() => rm(directory, { recursive: true, force: true, maxRetries: 5 }));
   await writeBuildOutputs([...modules].map(([path, value]) => ({ type: 'chunk', fileName: basename(path), code: value.source, isEntry: path === entryPath })), directory);
   const oldTime = new Date('2020-02-03T04:05:06Z');
   for (const path of modules.keys()) await utimes(resolve(directory, basename(path)), oldTime, oldTime);

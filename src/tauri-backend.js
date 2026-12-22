@@ -1,9 +1,10 @@
-import { sha256 } from './identity.js';
-import { API_BASE } from './constants.js';
+import { isUuid, sha256 } from './identity.js';
+import { API_BASE, NAMESPACE } from './constants.js';
+import { fitsPage, pagedStore, DATA as STORAGE_NAMESPACE, EXPIRY as EXPIRY_NAMESPACE } from './tt-pages.js';
+import { createTtMaintenance, packableChatSlot } from './tt-maintenance.js';
 
 // This transport is private to the BaiNiao client; it never replaces window.fetch.
-const STORAGE_NAMESPACE = 'qqj-bainiao-v1';
-const EXPIRY_NAMESPACE = 'qqj-bainiao-trash-expiry-v1';
+
 const EXPIRY_COMPLETE = 'complete';
 // A legacy backend resumes before all r- tables if it sees this cursor.
 const EXPIRY_CURSOR = 'expiry-index';
@@ -88,7 +89,7 @@ export function isTauriTavern(globalRef = globalThis) {
   return Boolean(globalRef.__TAURITAVERN__ || globalRef.__TAURITAVERN_MAIN_READY__);
 }
 
-export function createTauriBackendFetch({ globalRef = globalThis } = {}) {
+export function createTauriBackendFetch({ globalRef = globalThis, writePages = true } = {}) {
   const listingVersions = globalRef[LISTING_VERSIONS] ??= new WeakMap();
   let trashSweep = null;
   let expirySweep = null;
@@ -98,20 +99,31 @@ export function createTauriBackendFetch({ globalRef = globalThis } = {}) {
     for (const method of ['tryGetJson', 'setJson', 'deleteJson', 'listKeys', 'listTables']) {
       if (typeof store?.[method] !== 'function') throw new Error('TT 本地存储接口不可用，请确认 TauriTavern 版本并重启应用');
     }
-    return store;
+    return pagedStore(store);
   };
   const options = (table, key) => ({ namespace: STORAGE_NAMESPACE, table, key });
   const tableFor = async (namespace, collection) => `r-${await sha256(JSON.stringify([namespace, collection]))}`;
   const keyFor = async recordId => `r-${await sha256(recordId)}`;
   const expiryOptions = (table, key) => ({ namespace: EXPIRY_NAMESPACE, table, key });
   const expiryPrefix = timestamp => String(Math.max(0, timestamp)).padStart(16, '0');
-  async function indexTrash(store, indexTable, table, key, items, signal) {
+  async function insertOne(store, entry, signal) {
+    const failures = await store.insert([entry], () => abort(signal));
+    if (failures.has(entry.key)) throw failures.get(entry.key);
+  }
+  async function indexTrash(store, indexTable, table, key, items, signal, collection) {
     const times = new Set(items.map(item => Date.parse(item.expiresAt)).filter(Number.isFinite));
     if (!times.size) return;
     const locator = await keyFor(`${table}:${key}`);
     for (const time of times) {
       abort(signal);
-      await store.setJson({ ...expiryOptions(indexTable, `${expiryPrefix(time)}-${locator}`), value: { table, key } });
+      const o = expiryOptions(indexTable, `${expiryPrefix(time)}-${locator}`);
+      const entry = { ...o, value: { table, key } };
+      if (writePages && store.insert && collection?.startsWith('chat-') && isUuid(collection.slice(5))) {
+        const prior = await store.tryGetJson(o);
+        if (prior?.found === false) await insertOne(store, entry, signal);
+        else if (prior?.found !== true || prior.value?.table !== table || prior.value?.key !== key)
+          throw error(500, 'Invalid expiry locator');
+      } else await store.setJson(entry);
     }
   }
   const validateSlot = (value, namespace, collection, recordId) => {
@@ -138,7 +150,10 @@ export function createTauriBackendFetch({ globalRef = globalThis } = {}) {
     return slot;
   };
   const read = async (store, table, key, namespace, collection, recordId) => {
-    const result = await store.tryGetJson(options(table, key));
+    // A root is always a standalone publication marker. Never read an
+    // unrelated page or enumerate a directory to check its revision.
+    const source = recordId === 'v3-root' && store.direct ? store.direct : store;
+    const result = await source.tryGetJson(options(table, key));
     if (result?.found === false) return null;
     if (result?.found !== true) throw error(500, 'Invalid storage response');
     return unpack(result.value, namespace, collection, recordId);
@@ -174,7 +189,7 @@ export function createTauriBackendFetch({ globalRef = globalThis } = {}) {
       else retained.push(item);
     }
     try {
-      if (buildTable && retained.length) await indexTrash(store, buildTable, table, key, retained, signal);
+      if (buildTable && retained.length) await indexTrash(store, buildTable, table, key, retained, signal, slot.collection);
     } catch (failure) {
       if (signal?.aborted || failure?.name === 'AbortError') throw failure;
       failed += 1;
@@ -189,7 +204,8 @@ export function createTauriBackendFetch({ globalRef = globalThis } = {}) {
     } catch { return { deleted: 0, failed: failed + expired.length }; }
   }
   const emptySlot = (namespace, collection, recordId) => ({ format: 'qqj-tt-record-v1', namespace, collection, recordId, current: null, trash: [] });
-  const saveSlot = async (store, table, key, slot, body, signal) => {
+  const saveSlot = async (store, table, key, existing, namespace, collection, recordId, body, signal, stage) => {
+    const slot = existing ?? emptySlot(namespace, collection, recordId);
     const expected = revision(body?.expectedRevision), actual = slot.current?.revision ?? 0;
     if (actual !== expected) throw error(409, 'Revision conflict');
     if (!Object.hasOwn(body, 'data') || actual === Number.MAX_SAFE_INTEGER) throw error(400, 'Invalid record data or revision');
@@ -199,8 +215,16 @@ export function createTauriBackendFetch({ globalRef = globalThis } = {}) {
     slot.current = { schemaVersion: 1, revision: actual + 1, generationId,
       createdAt: slot.current?.createdAt ?? timestamp, updatedAt: timestamp, data: body.data };
     abort(signal);
-    if (!actual && !slot.trash.length) listingVersions.set(store, {});
-    await store.setJson({ ...options(table, key), value: encodeSlot(slot) });
+    // A persisted empty slot or one with archived generations still owns its
+    // address. Only a real native miss is eligible for automatic placement.
+    const fresh = existing === null;
+    const entry = { ...options(table, key), value: encodeSlot(slot) };
+    if (fresh) listingVersions.set(store.versionOwner ?? store, {});
+    if (fresh && writePages && store.insert && packableChatSlot(slot) && fitsPage(entry)) {
+      if (stage) stage(entry);
+      else await insertOne(store, entry, signal);
+    } else if (slot.recordId === 'v3-root' && store.direct) await store.direct.setJson(entry);
+    else await store.setJson(entry);
     return slot.current;
   };
   const dispatch = async (url, init) => {
@@ -211,7 +235,12 @@ export function createTauriBackendFetch({ globalRef = globalThis } = {}) {
     const method = init.method ?? 'GET';
     const signal = init.signal;
     abort(signal);
-    const store = await ready();
+    const adapter = await ready();
+    // No packed files outside UUID chat tables. Keep the direct backend for
+    // ordinary collections (including identity bindings) and injected clients.
+    const recordRoute = parts[0] === 'records' || parts[0] === 'record-batch';
+    const store = recordRoute && !(parts[1] === NAMESPACE && parts[2]?.startsWith('chat-') && isUuid(parts[2].slice(5)))
+      ? adapter.direct : adapter;
     abort(signal);
     if (parts.length === 1 && parts[0] === 'health' && method === 'GET') {
       await store.listTables({ namespace: STORAGE_NAMESPACE });
@@ -245,6 +274,7 @@ export function createTauriBackendFetch({ globalRef = globalThis } = {}) {
         return locked(globalRef, lockName, async () => {
           abort(signal);
           const table = await tableFor(namespace, collection), results = new Array(records.length);
+          const inserts = new Map();
           let cursor = 0;
           async function worker() {
             while (cursor < records.length) {
@@ -253,9 +283,10 @@ export function createTauriBackendFetch({ globalRef = globalThis } = {}) {
               try {
                 const key = await keyFor(item.recordId);
                 abort(signal);
-                const slot = await read(store, table, key, namespace, collection, item.recordId) ?? emptySlot(namespace, collection, item.recordId);
+                const slot = await read(store, table, key, namespace, collection, item.recordId);
                 abort(signal);
-                results[index] = { recordId: item.recordId, status: 200, envelope: await saveSlot(store, table, key, slot, item, signal) };
+                results[index] = { recordId: item.recordId, status: 200, envelope: await saveSlot(store, table, key, slot, namespace, collection, item.recordId, item, signal,
+                  entry => inserts.set(index, entry)) };
               } catch (cause) {
                 abort(signal);
                 const status = [400, 409].includes(cause?.status) ? cause.status : 500;
@@ -269,6 +300,13 @@ export function createTauriBackendFetch({ globalRef = globalThis } = {}) {
           abort(signal);
           const failed = workers.find(item => item.status === 'rejected');
           if (failed) throw failed.reason;
+          if (inserts.size) {
+            const staged = [...inserts].sort(([a], [b]) => a - b);
+            const failures = await store.insert(staged.map(([, entry]) => entry), () => abort(signal));
+            for (const [index, entry] of staged) if (failures.has(entry.key)) {
+              results[index] = { recordId: records[index].recordId, status: 500, error: 'storage_error', message: 'Unable to save record' };
+            }
+          }
           return results;
         });
       }
@@ -481,18 +519,17 @@ export function createTauriBackendFetch({ globalRef = globalThis } = {}) {
         const table = await tableFor(namespace, collection);
         const recordId = segment(parts[3]);
         const key = await keyFor(recordId);
-        const slot = await read(store, table, key, namespace, collection, recordId)
-          ?? emptySlot(namespace, collection, recordId);
+        const slot = await read(store, table, key, namespace, collection, recordId);
         if (method === 'GET') {
-          if (!slot.current) throw error(404, 'Record not found');
+          if (!slot?.current) throw error(404, 'Record not found');
           return slot.current;
         }
         if (!['PUT', 'DELETE'].includes(method)) throw error(405, 'Unsupported method');
         let body;
         try { body = JSON.parse(init.body); } catch { throw error(400, 'Invalid JSON'); }
-        if (method === 'PUT') return saveSlot(store, table, key, slot, body, signal);
+        if (method === 'PUT') return saveSlot(store, table, key, slot, namespace, collection, recordId, body, signal);
         const expected = revision(body?.expectedRevision);
-        if (method === 'DELETE' && !slot.current) throw error(404, 'Record not found');
+        if (method === 'DELETE' && !slot?.current) throw error(404, 'Record not found');
         const actual = slot.current?.revision ?? 0;
         if (actual !== expected) throw error(409, 'Revision conflict');
         if (permanent) {
@@ -502,7 +539,7 @@ export function createTauriBackendFetch({ globalRef = globalThis } = {}) {
           abort(signal);
           if (slot.trash.length) await store.setJson({ ...options(table, key), value: encodeSlot(slot) });
           else {
-            listingVersions.set(store, {});
+            listingVersions.set(store.versionOwner ?? store, {});
             await store.deleteJson(options(table, key));
           }
           return { permanentlyDeleted: true, deletedRevision: actual };
@@ -522,7 +559,7 @@ export function createTauriBackendFetch({ globalRef = globalThis } = {}) {
         // lose data between a separate trash write and an unlink on iOS suspension.
         abort(signal);
         // Write the derived entry first. A failed slot commit leaves a harmless stale candidate.
-        await indexTrash(store, await keyFor(namespace), table, key, [existing ?? trash], signal);
+        await indexTrash(store, await keyFor(namespace), table, key, [existing ?? trash], signal, collection);
         abort(signal);
         await store.setJson({ ...options(table, key), value: encodeSlot(slot) });
         return result;
@@ -582,7 +619,8 @@ export function createTauriBackendFetch({ globalRef = globalThis } = {}) {
     const namespace = segment(rawNamespace), collection = segment(rawCollection);
     if (namespace === 'system-trash') throw error(400, 'Reserved namespace');
     const lockName = `${STORAGE_NAMESPACE}:${namespace}`;
-    let store, table, keys, position = 0, closed = false;
+    let store, table, keys, position = 0, closed = false, buffered = [];
+    const emitted = new Set();
     // Keep each native read window small so queued foreground writes get the lock between pages.
     const nextPage = (limit, signal = outerSignal) =>
       abortable(async () => {
@@ -591,30 +629,42 @@ export function createTauriBackendFetch({ globalRef = globalThis } = {}) {
         store ??= await ready(); table ??= await tableFor(namespace, collection);
         if (!keys) keys = await locked(globalRef, lockName, async () => {
           abort(outerSignal); abort(signal);
-          const listed = await store.listKeys({ namespace: STORAGE_NAMESPACE, table });
+          const listed = await store.physicalKeys({ namespace: STORAGE_NAMESPACE, table });
           abort(outerSignal); abort(signal);
           if (!Array.isArray(listed)) throw error(500, 'Invalid storage listing');
           return listed;
         });
+        if (buffered.length) return { done: false, value: buffered.splice(0, limit) };
         while (position < keys.length) {
           const page = keys.slice(position, position + limit);
           position += page.length;
           const records = await locked(globalRef, lockName, async () => {
             abort(outerSignal); abort(signal);
             const settled = await Promise.allSettled(page.map(async key => {
-              // read validates the exact namespace and collection; the table was derived from both.
-              const slot = await read(store, table, key, namespace, collection);
-              abort(outerSignal); abort(signal);
-              if (!slot || key !== await keyFor(slot.recordId)) throw error(500, 'Stored record identity mismatch');
-              return slot.current ? { recordId: slot.recordId, ...slot.current } : null;
+              const rows = await store.physicalEntries(options(table, key));
+              const result = [];
+              for (const [logical, value] of rows) {
+                abort(outerSignal); abort(signal);
+                const slot = await unpack(value, namespace, collection);
+                if (logical !== await keyFor(slot.recordId)) throw error(500, 'Stored record identity mismatch');
+                if (slot.current) result.push({ recordId: slot.recordId, ...slot.current });
+              }
+              return result;
             }));
             return settled.map(result => {
               if (result.status === 'rejected') throw result.reason;
               return result.value;
-            }).filter(Boolean);
+            }).flat().filter(record => {
+              if (emitted.has(record.recordId)) return false;
+              emitted.add(record.recordId);
+              return true;
+            });
           });
           abort(outerSignal); abort(signal);
-          if (records.length) return { done: false, value: records };
+          if (records.length) {
+            buffered = records;
+            return { done: false, value: buffered.splice(0, limit) };
+          }
         }
         closed = true; keys = null;
         return { done: true };
@@ -626,8 +676,16 @@ export function createTauriBackendFetch({ globalRef = globalThis } = {}) {
         return page.done ? page : { done: false, value: page.value[0] };
       },
       nextBatch: signal => nextPage(4, signal),
-      async return() { closed = true; keys = null; return { done: true }; },
+      async return() { closed = true; keys = null; buffered = []; emitted.clear(); return { done: true }; },
     };
   };
+  fetch.maintenance = createTtMaintenance({ globalRef, unpack, keyFor, tableFor,
+    io: task => locked(globalRef, STORAGE_NAMESPACE + ':' + NAMESPACE, task),
+    invalidate() {
+      const store = pagedStore(globalRef.__TAURITAVERN__.api.extension.store);
+      listingVersions.set(store, {});
+      trashSweep = expirySweep = null;
+    },
+  });
   return fetch;
 }

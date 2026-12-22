@@ -212,6 +212,7 @@ export function createStorageManagement({
   isBusy = () => false,
   isTrashGcForegroundBusy = () => false,
   isStudioRewriteBusy = () => false,
+  isMaintenanceBusy = () => false,
   trashGcProgressStore = null,
   isEnabled = () => true,
   logger = console,
@@ -281,7 +282,7 @@ export function createStorageManagement({
       stats: sameChat && resultState.stats ? clone(resultState.stats) : null,
       lastResult: sameChat && resultState.lastResult ? clone(resultState.lastResult) : null,
       error: sameChat ? resultState.error : null,
-      busy: workBusy(),
+      busy: workBusy() || operation?.kind === 'maintenance',
       autoEnabled: autoEnabled(),
       autoPending: sameChat && resultState.autoPending === true,
       trashGc: Object.freeze({ ...trashGcState }),
@@ -843,8 +844,23 @@ export function createStorageManagement({
     return scopedState();
   }
 
+  async function maintenance(action, options = {}) {
+    if (operation || automaticCleanupBusy() || isMaintenanceBusy() || disposed) throw new Error('请等当前任务结束后重试。');
+    const identity = capture();
+    const current = { kind: 'maintenance', identity, promise: null };
+    const check = () => {
+      assertCurrent(identity);
+      if (disposed || options.signal?.aborted || automaticCleanupBusy() || isMaintenanceBusy()) throw new Error('操作已停止。');
+    };
+    current.promise = Promise.resolve().then(() => client.maintenance(action, { ...options, current: identity, check }))
+      .finally(() => { if (operation === current) operation = null; notify(); scheduleAutomatic(); });
+    operation = current; notify();
+    return current.promise;
+  }
+
   scheduleAutomatic();
   return Object.freeze({
+    ...(typeof client.maintenance === 'function' ? { maintenance } : {}),
     scan,
     cleanup,
     collectExpiredTrash() { return collectExpiredTrash({ automatic: false }); },
@@ -854,7 +870,7 @@ export function createStorageManagement({
       : { busy: Boolean(operation), phase: operationPhase(),
         ...(operation?.automatic && operationPhase() === 'scanning' ? { background: true } : {}) },
     hasStudioBlockingActivity: () => Boolean(operation && !operation.refreshing
-      && (operation.kind === 'cleaning' || (operation.kind === 'scanning'
+      && (operation.kind === 'maintenance' || operation.kind === 'cleaning' || (operation.kind === 'scanning'
         && !(operation.automatic && operation.controller.signal.aborted)))),
     getState: scopedState,
     subscribe(listener) { if (typeof listener !== 'function') throw new TypeError('存储管理 listener 无效'); subscribers.add(listener); return () => subscribers.delete(listener); },

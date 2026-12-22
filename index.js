@@ -558,6 +558,8 @@ const studioRewriteActivity = {
   },
 };
 const storageManagement = createStorageManagement({
+  isMaintenanceBusy: () => isGenerating() || v3RecallRuntime.getActivityState().busy
+    || v3MemoryRuntime.getActivityState().busy || peopleWorkspaceRuntime.getActivityState().busy,
   trashGcProgressStore,
   isTrashGcForegroundBusy: () => Boolean(trashGcProgressStore && (session.getActivityState().busy
     || foundationRuntime.hasStudioBlockingActivity() || v3MemoryRuntime.hasForegroundStorageActivity())),

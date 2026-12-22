@@ -21,7 +21,7 @@ const nativeJson = value => Array.isArray(value) ? value.map(nativeJson) : value
 // File-backed double of TT 2.2.0's public API. No real user files or model calls.
 async function fixture(t) {
   const root = await mkdtemp(join(tmpdir(), 'qqj-tt-test-'));
-  t.after(() => rm(root, { recursive: true, force: true }));
+  t.after(() => rm(root, { recursive: true, force: true, maxRetries: 4, retryDelay: 80 }));
   let failWrite = false, failRead = false, failReadAt = null, failWriteAt = null, writeAttempts = 0, writeCount = 0, readCount = 0;
   const location = ({ namespace, table = 'main', key }) => {
     for (const value of [namespace, table, ...(key === undefined ? [] : [key])]) {
@@ -575,6 +575,34 @@ test('TT first foundation initialization and cold graph read survive actual nati
   assert.equal(read.status, 'ready');
   assert.equal(read.floors.length, 1);
   assert.equal(read.indexes.length, 1);
+});
+
+test('TT old loose foundation plus automatic writes: cold graph and every original file stay identical', async t => {
+  const f = await fixture(t);
+  const { context } = await failedInitFixture();
+  const legacy = createBackendClient({ fetchImpl: createTauriBackendFetch({ globalRef: f.globalRef, writePages: false }) });
+  const first = foundationFor(legacy, context);
+  assert.equal((await first.runtime.start()).status, 'ready');
+  const graph = await first.store.readReachable();
+  const chatId = context.chatMetadata.qianqianjie.chatId;
+  const collection = 'chat-' + chatId;
+  const namespace = 'qqj-bainiao-v1', table = nativeKey(JSON.stringify(['qianqianjie', collection]));
+  const before = new Map();
+  for (const key of await f.store.listKeys({ namespace, table })) {
+    const path = join(f.root, namespace, table, key + '.json');
+    before.set(path, await readFile(path));
+  }
+  assert.ok(before.size >= 4);
+  for (let i = 0; i < 40; i++) {
+    const id = 'v3-time-batch-' + String(i).padStart(32, '0');
+    await f.client.put(collection, id, { schemaVersion: 1, chatId, id, changes: [] }, 0);
+  }
+  assert.equal((await f.store.listKeys({ namespace, table })).filter(key => key.startsWith('w-')).length, 4);
+  for (const [path, bytes] of before) assert.deepEqual(await readFile(path), bytes);
+  const cold = createBackendClient({ fetchImpl: createTauriBackendFetch({ globalRef: {
+    ...f.globalRef, __TAURITAVERN__: { api: { extension: { store: { ...f.store } } } },
+  } }) });
+  assert.deepEqual(await foundationFor(cold, context).store.readReachable(), graph);
 });
 
 test('TT retries the genuine tt.2 failed initialization without deleting records or changing old fingerprints', async t => {

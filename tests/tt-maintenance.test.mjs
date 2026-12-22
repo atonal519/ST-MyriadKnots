@@ -1,0 +1,363 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createTauriBackendFetch } from '../src/tauri-backend.js';
+import { createBackendClient } from '../src/backend-client.js';
+import { API_BASE } from '../src/constants.js';
+import { DATA, EXPIRY } from '../src/tt-pages.js';
+
+const chat = '12345678-1234-4123-8123-123456789012';
+const other = '21345678-1234-4123-8123-123456789012';
+const orphan = '31345678-1234-4123-8123-123456789012';
+const time = '2026-12-22T00:00:00.000Z';
+const root = chatId => ({ schemaVersion: 3, recordType: 'root', id: 'root', chatId, narrativeGeneration: chatId,
+  status: 'ready', capabilities: { foundationReady: true, memoryReady: true, cseReady: true, recallReady: false },
+  headCheckpointId: chatId, sourceSnapshotFingerprint: null, stableBoundary: { assistantSeq: 0, floorId: null, canonicalFingerprint: null },
+  baselineId: null, activeRunId: null, indexManifest: { floor: [], entity: [], event: [], claim: [], knowledge: [], episode: [], thread: [], state: [], anchor: [], reverseRef: [] },
+  activeStateRefs: [], activeThreadRefs: [], createdAt: time, updatedAt: time, recordStatus: 'active', supersedes: null });
+const current = { chatId: chat, characterLocator: '甲.png', hostChatId: '现在' };
+const c = id => 'chat-' + id;
+const item = i => 'v3-time-batch-' + i.toString(16).padStart(32, '0');
+const payload = (id, i) => ({ schemaVersion: 1, chatId: id, id: item(i), text: '故事' + i });
+const addr = o => [o.namespace, o.table, o.key].join('/');
+const sorted = value => Array.isArray(value) ? value.map(sorted) : value && typeof value === 'object'
+  ? Object.fromEntries(Object.keys(value).sort().map(k => [k, sorted(value[k])])) : value;
+
+// The manual migration suite seeds the exact loose layout of studio.9.
+async function fixture(count = 40, writePages = false) {
+  const files = new Map(), names = new Map([['现在', chat], ['已经改名', other]]);
+  const groups = [];
+  const stats = { reads: 0, writes: 0, deletes: 0 };
+  const store = {
+    async listTables({ namespace }) { return [...new Set([...files.keys()].filter(k => k.startsWith(namespace + '/')).map(k => k.split('/')[1]))]; },
+    async listKeys(o) { return [...files.keys()].filter(k => k.startsWith(addr({ ...o, key: '' }))).map(k => k.split('/')[2]); },
+    async tryGetJson(o) { stats.reads++; return files.has(addr(o)) ? { found: true, value: structuredClone(files.get(addr(o))) } : { found: false }; },
+    async setJson(o) { stats.writes++; files.set(addr(o), sorted(o.value)); },
+    async deleteJson(o) { stats.deletes++; assert.ok(files.delete(addr(o))); },
+  };
+  const characters = [{ avatar: '甲.png' }];
+  const globalRef = { crypto, SillyTavern: { getContext: () => ({ characters }) },
+    fetch: async (path, init) => {
+      assert.equal(init.method, 'POST');
+      if (path === '/api/characters/all') return Response.json(characters);
+      if (path === '/api/groups/all') return Response.json(groups);
+      assert.equal(path, '/api/characters/chats');
+      assert.deepEqual(JSON.parse(init.body), { avatar_url: '甲.png', simple: true });
+      return Response.json([...names.keys()].map(file_id => ({ file_id, file_name: file_id + '.jsonl' })));
+    },
+    __TAURITAVERN__: { api: { extension: { store }, chat: { open({ characterId, fileName, kind, chatId }) {
+      if (kind === 'character') assert.equal(characterId, '甲');
+      return { metadata: { get: async () => ({ qianqianjie: { schemaVersion: 2, chatId: names.get(fileName) ?? chatId } }) } };
+    } } } } };
+  const fetchImpl = createTauriBackendFetch({ globalRef, writePages });
+  const client = createBackendClient({ fetchImpl });
+  await client.health();
+  for (const id of [chat, other, orphan]) await client.put(c(id), 'v3-root', root(id), 0);
+  for (let start = 0; start < count; start += 64) {
+    const inputs = Array.from({ length: Math.min(64, count - start) }, (_, j) => ({
+      recordId: item(start + j), expectedRevision: 0, data: payload(orphan, start + j) }));
+    await client.putMany(c(orphan), inputs);
+  }
+  const run = (action = 'scan', selected = [], extra = {}) => fetchImpl.maintenance(action, { current, selected, check() {}, ...extra });
+  return { client, store, files, names, groups, globalRef, run, stats, fetchImpl };
+}
+
+test('TT manual compaction shrinks physical entries, preserves revisions/order, restarts, CAS, trash and concurrent same-page PUTs', async t => {
+  const f = await fixture(1024), before = f.files.size;
+  const initialManifest = (await f.run()).manifest;
+  const data = await f.client.list(c(orphan));
+  assert.equal(data.length, 1025);
+  const result = await f.run('compact');
+  const report = await f.run();
+  t.diagnostic('files ' + before + ' -> ' + f.files.size + ', manifest bytes ' + initialManifest + ' -> ' + report.manifest);
+  assert.ok(report.manifest < initialManifest / 4);
+  assert.equal(result.reduced, before - f.files.size);
+  assert.ok(f.files.size < before / 3);
+  const fetchImpl = createTauriBackendFetch({ globalRef: { ...f.globalRef, __TAURITAVERN__: { api: { extension: { store: { ...f.store } } } } } });
+  const restarted = createBackendClient({ fetchImpl });
+  f.stats.reads = 0;
+  assert.deepEqual(await restarted.list(c(orphan)), data);
+  assert.equal(f.stats.reads, f.files.size - 2, 'one read per physical file in the selected table');
+  assert.equal((await f.run('compact')).reduced, 0);
+  await assert.rejects(restarted.put(c(orphan), item(0), {}, 0), e => e.status === 409);
+  const batch = Array.from({ length: 64 }, (_, i) => ({ recordId: item(i), data: { ...payload(orphan, i), edited: true }, expectedRevision: 1 }));
+  await restarted.putMany(c(orphan), batch, { negotiate: true });
+  const read = await restarted.getMany(c(orphan), batch.map(row => row.recordId));
+  assert.ok(read.every(r => r.envelope.data.edited && r.envelope.revision === 2));
+  const trash = await restarted.remove(c(orphan), item(2), 2);
+  await assert.rejects(restarted.get(c(orphan), item(2)), e => e.status === 404);
+  const restored = await fetchImpl(API_BASE + '/v1/trash/qianqianjie/' + trash.trashId + '/restore', { method: 'POST' });
+  assert.ok(restored.ok);
+  await restarted.removePermanent(c(orphan), item(2), 2);
+  await assert.rejects(restarted.get(c(orphan), item(2)), e => e.status === 404);
+  assert.equal((await restarted.get(c(orphan), item(3))).revision, 2);
+});
+
+test('TT scan is read-only, keeps current, renamed, grouped and rollback-linked chats; deletion is scoped and single use', async () => {
+  const f = await fixture(128);
+  await f.run('compact');
+  const before = new Map(f.files);
+  const report = await f.run();
+  assert.deepEqual(f.files, before);
+  assert.deepEqual(report.rows.filter(r => r.selectable).map(r => r.id), [orphan]);
+  assert.equal(report.rows.find(r => r.id === orphan).count, 129);
+  for (const id of [chat, other]) { await f.run(); await assert.rejects(f.run('delete', [id])); }
+  f.groups.push({ chats: [orphan] });
+  assert.ok(!(await f.run()).rows.some(r => r.selectable));
+  f.groups.pop();
+  await f.client.put(c(chat), 'self-use-memory-transfer-rollback-v1', { schemaVersion: 2, chatId: chat, previousChatId: orphan }, 0);
+  assert.ok(!(await f.run()).rows.some(r => r.selectable));
+  await f.client.removePermanent(c(chat), 'self-use-memory-transfer-rollback-v1', 1);
+  await f.run();
+  assert.equal((await f.run('delete', [orphan])).deleted, 1);
+  await assert.rejects(f.run('delete', [orphan]));
+  assert.equal(f.files.size, 2);
+  for (const [key, value] of f.files) assert.deepEqual(value, before.get(key));
+  assert.equal((await f.client.get(c(other), 'v3-root')).data.chatId, other);
+  assert.deepEqual(await f.client.list(c(orphan)), []);
+});
+
+test('TT identity failure, restored chat, stale data, cancelled delete and invalid metadata fail closed', async () => {
+  const f = await fixture();
+  const before = new Map(f.files);
+  await f.run();
+  f.names.set('恢复', orphan);
+  await assert.rejects(f.run('delete', [orphan]));
+  f.names.set('恢复', 'unknown');
+  const report = await f.run();
+  assert.equal(report.verified, false);
+  assert.ok(report.rows.every(r => !r.selectable));
+  f.names.delete('恢复');
+  await f.run();
+  await assert.rejects(f.run('delete', [orphan], { check() { throw new Error('cancel'); } }));
+  assert.deepEqual(f.files, before);
+  await f.run();
+  await f.client.put(c(orphan), item(0), payload(orphan, 0), 1);
+  await assert.rejects(f.run('delete', [orphan]));
+  assert.equal(f.stats.deletes, 0);
+  f.globalRef.fetch = async () => new Response(null, { status: 503 });
+  assert.equal((await f.run()).verified, false);
+});
+
+test('TT interruption after verified page write preserves data and retry can reconcile exact duplicates', async () => {
+  const f = await fixture(120);
+  const before = await f.client.list(c(orphan));
+  const remove = f.store.deleteJson;
+  f.store.deleteJson = async () => { throw new Error('suspended'); };
+  await assert.rejects(f.run('compact'));
+  assert.deepEqual(before, await f.client.list(c(orphan)));
+  assert.equal((await f.run()).verified, false);
+  f.store.deleteJson = remove;
+  await f.run('compact');
+  assert.deepEqual(before, await f.client.list(c(orphan)));
+  assert.equal((await f.run()).verified, true);
+  const page = [...f.files.keys()].find(k => k.includes('/p-'));
+  f.files.get(page).rows[0][0] = 'bad';
+  await assert.rejects(f.run());
+});
+
+for (const auto of [false, true]) test(`TT ${auto ? 'automatic' : 'manual'} expiry pointers expire safely and do not remove current generations`, async t => {
+  const f = await fixture(80, auto);
+  for (let i = 0; i < 80; i++) await f.client.remove(c(orphan), item(i), 1);
+  await f.client.put(c(orphan), item(0), payload(orphan, 0), 0);
+  if (!auto) await f.run('compact');
+  const prefix = auto ? '/w-' : '/p-';
+  assert.ok([...f.files.keys()].some(k => k.startsWith(EXPIRY) && k.includes(prefix)));
+  assert.ok([...f.files.keys()].some(k => k.startsWith(DATA) && k.includes(prefix)));
+  const now = Date.now();
+  t.mock.method(Date, 'now', () => now + 32 * 86400000);
+  let cursor = null, deleted = 0;
+  do {
+    const result = await f.fetchImpl(API_BASE + '/v1/trash/qianqianjie/collect-expired', {
+      method: 'POST', body: JSON.stringify({ scanId: 'sweep', limit: 32, cursor, expiryIndex: true }) });
+    const page = await result.json(); assert.ok(result.ok); deleted += page.deleted;
+    cursor = page.nextCursor;
+  } while (cursor);
+  assert.equal(deleted, 80);
+  assert.equal((await f.client.get(c(orphan), item(0))).revision, 1);
+});
+
+for (const auto of [false, true]) test(`TT ${auto ? 'automatic' : 'manual'} candidate deletion removes only matching expiry locators and protects a reused binding name`, async () => {
+  const f = await fixture(65, auto);
+  for (let i = 0; i < 65; i++) await f.client.remove(c(orphan), item(i), 1);
+  await f.client.put(c(chat), item(99), payload(chat, 99), 0);
+  await f.client.remove(c(chat), item(99), 1);
+  const binding = { schemaVersion: 1, chatId: orphan, kind: 'qqj-chat-identity-binding', state: 'ready',
+    sourceChatId: null, owner: { characterLocator: '甲.png', hostChatId: '已经改名', personaLocator: 'user.png' } };
+  await f.client.put('chat-identity-bindings', 'binding-' + orphan, binding, 0);
+  assert.ok(!(await f.run()).rows.some(row => row.selectable));
+  binding.owner.hostChatId = '旧档';
+  await f.client.put('chat-identity-bindings', 'binding-' + orphan, binding, 1);
+  if (!auto) await f.run('compact');
+  const live = await f.client.get(c(chat), 'v3-root');
+  assert.equal((await f.run()).rows.find(row => row.id === orphan).name, '旧档');
+  await f.run('delete', [orphan]);
+  assert.deepEqual(await openAgain(f).client.get(c(chat), 'v3-root'), live);
+  assert.equal([...f.files.keys()].filter(k => k.startsWith(EXPIRY)).length, 1);
+  const trash = await (await f.fetchImpl(API_BASE + '/v1/trash/qianqianjie')).json();
+  assert.deepEqual(trash.map(row => row.collection), [c(chat)]);
+  await assert.rejects(f.client.get('chat-identity-bindings', 'binding-' + orphan), e => e.status === 404);
+});
+
+test('TT bad page readback retains all loose originals and a conflicting duplicate blocks access', async () => {
+  const f = await fixture(90);
+  const originals = new Map(f.files);
+  const write = f.store.setJson;
+  f.store.setJson = async o => {
+    await write(o);
+    f.files.get(addr(o)).rows[0][1].serialized += ' ';
+  };
+  await assert.rejects(f.run('compact'));
+  assert.equal(f.stats.deletes, 0);
+  for (const [key, value] of originals) assert.deepEqual(f.files.get(key), value);
+  await assert.rejects(f.client.list(c(orphan)));
+  assert.equal((await f.run()).verified, false);
+});
+
+test('TT 4609-row storage and v2 plan entry size regression, no payload changes', async t => {
+  const f = await fixture(4608);
+  const before = await f.run();
+  const row = report => report.rows.find(item => item.id === orphan);
+  const saved = await f.client.get(c(orphan), item(3333));
+  await f.run('compact');
+  const after = await f.run();
+  assert.equal(row(before).count, 4609);
+  assert.equal(row(after).count, 4609);
+  assert.deepEqual(await f.client.get(c(orphan), item(3333)), saved);
+  assert.ok(row(after).entryBytes < row(before).entryBytes / 10);
+  t.diagnostic(JSON.stringify([before, after].map(report => ({ files: row(report).files, entryBytes: row(report).entryBytes }))));
+});
+
+const openAgain = f => {
+  const globalRef = { ...f.globalRef, __TAURITAVERN__: { api: { ...f.globalRef.__TAURITAVERN__.api, extension: { store: { ...f.store } } } } };
+  const fetchImpl = createTauriBackendFetch({ globalRef });
+  return { client: createBackendClient({ fetchImpl }), fetchImpl };
+};
+const inputs = (start, count) => Array.from({ length: count }, (_, n) => ({
+  recordId: item(start + n), data: payload(orphan, start + n), expectedRevision: 0,
+}));
+
+test('TT write pages leave mixed studio.9 loose files and studio.10 pages byte-identical, including trash', async () => {
+  const f = await fixture(180);
+  await f.client.remove(c(orphan), item(12), 1);
+  await f.run('compact');
+  await f.client.put(c(orphan), item(200), payload(orphan, 200), 0);
+  const existing = new Map([...f.files].map(([k, v]) => [k, JSON.stringify(v)]));
+  const old = await f.client.list(c(orphan));
+  const { client } = openAgain(f);
+  await client.health();
+  await client.put(c(orphan), item(201), payload(orphan, 201), 0);
+  for (let start = 202; start < 1226; start += 64) {
+    const rows = await client.putMany(c(orphan), inputs(start, 64));
+    assert.ok(rows.every(row => row.status === 200));
+  }
+  assert.ok([...f.files.keys()].some(k => k.includes('/w-')));
+  assert.ok([...existing.keys()].some(k => k.includes('/p-')));
+  for (const [key, content] of existing) assert.equal(JSON.stringify(f.files.get(key)), content);
+  const cold = openAgain(f);
+  const records = new Map((await cold.client.list(c(orphan))).map(row => [row.recordId, row]));
+  assert.equal(records.size, old.length + 1025);
+  for (const row of old) assert.deepEqual(records.get(row.recordId), row);
+  assert.equal((await cold.client.get(c(orphan), item(1225))).data.text, '故事1225');
+  await assert.rejects(cold.client.put(c(orphan), item(0), {}, 0), e => e.status === 409);
+  const trash = await (await cold.fetchImpl(API_BASE + '/v1/trash/qianqianjie')).json();
+  assert.deepEqual(trash.map(r => r.recordId), [item(12)]);
+});
+
+test('TT automatic append, 4609 records without a manual sweep, batch coalescing and cold resume', async t => {
+  const f = await fixture(4608, true);
+  const report = await f.run();
+  const row = report.rows.find(r => r.id === orphan);
+  assert.equal(row.count, 4609);
+  assert.ok(row.files < 461 && row.entryBytes < 111538);
+  const writes = f.stats.writes - 2;
+  t.diagnostic(JSON.stringify({ automatic: row.files, manifest: row.entryBytes, writes }));
+  assert.ok(writes < 4609);
+  const cold = openAgain(f);
+  assert.deepEqual((await cold.client.list(c(orphan))).map(r => r.data).filter(r => r.recordType !== 'root'),
+    inputs(0, 4608).map(i => i.data));
+  assert.equal((await cold.client.get(c(orphan), item(4607))).revision, 1);
+  for (const [key, page] of f.files) if (key.includes('/w-')) {
+    assert.ok(page.rows.length <= 48 && Buffer.byteLength(JSON.stringify(page)) <= 192 * 1024);
+  }
+  assert.equal((await f.run('compact')).reduced, 0);
+});
+
+test('TT continuous single writes, hot root and large-record isolation, concurrent clients and expiry', async () => {
+  const f = await fixture(0, true);
+  const rootCopy = await f.client.get(c(orphan), 'v3-root');
+  for (let i = 0; i < 280; i++) await f.client.put(c(orphan), item(i), payload(orphan, i), 0);
+  assert.ok(f.files.size <= 23);
+  assert.deepEqual(await f.client.get(c(orphan), 'v3-root'), rootCopy);
+  const client2 = createBackendClient({ fetchImpl: createTauriBackendFetch({ globalRef: f.globalRef }) });
+  await Promise.all(inputs(300, 24).map((r, i) => (i % 2 ? f.client : client2).put(c(orphan), r.recordId, r.data, 0)));
+  const huge = { ...payload(orphan, 500), text: '长'.repeat(90000) };
+  await f.client.put(c(orphan), item(500), huge, 0);
+  assert.ok([...f.files.values()].some(v => v.serialized && JSON.parse(v.serialized).recordId === item(500)));
+  for (let i = 0; i < 40; i++) await f.client.remove(c(orphan), item(i), 1);
+  assert.ok([...f.files.keys()].filter(k => k.startsWith(EXPIRY)).length <= 4);
+  const { client, fetchImpl } = openAgain(f);
+  const deleted = await (await fetchImpl(API_BASE + '/v1/trash/qianqianjie')).json();
+  assert.equal(deleted.length, 40);
+  const restored = await fetchImpl(API_BASE + '/v1/trash/qianqianjie/' + deleted[0].trashId + '/restore', { method: 'POST' });
+  assert.ok(restored.ok);
+  assert.equal((await client.list(c(orphan))).length, 267);
+  assert.deepEqual((await client.get(c(orphan), item(500))).data, huge);
+  await client.removePermanent(c(orphan), item(100), 1);
+  await assert.rejects(client.get(c(orphan), item(100)), e => e.status === 404);
+  await client.put(c(orphan), item(100), payload(orphan, 100), 0);
+  assert.equal((await client.get(c(orphan), item(100))).revision, 1);
+});
+
+test('TT failed page publish is not acknowledged, original rows remain, retry persists only misses', async () => {
+  const f = await fixture(64, true);
+  const prior = await f.client.list(c(orphan)), set = f.store.setJson;
+  let failed = false;
+  f.store.setJson = async o => {
+    if (!failed && o.key.startsWith('w-')) { failed = true; throw new Error('disk full'); }
+    return set(o);
+  };
+  const batch = inputs(64, 64);
+  const first = await f.client.putMany(c(orphan), batch);
+  assert.ok(first.some(r => r.status === 500) && first.some(r => r.status === 200));
+  const stored = new Map((await f.client.list(c(orphan))).map(row => [row.recordId, row]));
+  for (const row of prior) assert.deepEqual(stored.get(row.recordId), row);
+  for (const row of first) assert.equal(stored.has(row.recordId), row.status === 200);
+  const retry = await f.client.putMany(c(orphan), batch.filter((_, i) => first[i].status === 500));
+  assert.ok(retry.every(r => r.status === 200));
+  assert.equal((await openAgain(f).client.list(c(orphan))).length, 129);
+});
+
+test('TT interruption after native publish keeps previously acknowledged rows, retry sees the winner', async () => {
+  const f = await fixture(90, true);
+  const write = f.store.setJson;
+  f.store.setJson = async o => { await write(o); throw new Error('late acknowledgement lost'); };
+  await assert.rejects(f.client.put(c(orphan), item(91), payload(orphan, 91), 0));
+  f.store.setJson = write;
+  const cold = openAgain(f);
+  assert.equal((await cold.client.list(c(orphan))).length, 92);
+  await assert.rejects(cold.client.put(c(orphan), item(91), payload(orphan, 91), 0), e => e.status === 409);
+  const controller = new AbortController();
+  controller.abort();
+  await assert.rejects(cold.client.put(c(orphan), item(92), payload(orphan, 92), 0, { signal: controller.signal }));
+  await assert.rejects(cold.client.get(c(orphan), item(92)), e => e.status === 404);
+});
+
+test('ordinary ST and Luker keep their original HTTP write path and have no TT maintenance', async t => {
+  const requests = [];
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    requests.push([url, init.method, JSON.parse(init.body)]);
+    return Response.json({ revision: 1, data: payload(chat, 1) });
+  });
+  for (const host of ['SillyTavern', 'Luker']) {
+    const prior = globalThis[host];
+    try {
+      globalThis[host] = { getContext: () => ({}) };
+      const client = createBackendClient();
+      assert.equal(client.maintenance, undefined);
+      await client.put(c(chat), item(1), payload(chat, 1), 0);
+      assert.deepEqual(requests.at(-1), [API_BASE + '/v1/records/qianqianjie/' + c(chat) + '/' + item(1), 'PUT',
+        { expectedRevision: 0, data: payload(chat, 1) }]);
+    } finally { if (prior === undefined) delete globalThis[host]; else globalThis[host] = prior; }
+  }
+  assert.equal(requests.length, 2);
+});

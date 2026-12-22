@@ -3433,7 +3433,7 @@ test('固定目标管理刷新外层在真实root读取中清旧错误并发布�
   assert.equal(h.runtime.getState().status, 'ready'); assert.equal(h.runtime.getState().lastError, null);
 });
 
-test('只读检查切换聊天后停止旧图的慢 TT 读取，新聊天仍能完成检查', { timeout: 15000 }, async () => {
+for (const writePages of [false, true]) test(`只读检查切换聊天后停止旧图的慢 TT 读取，新聊天仍能完成检查（${writePages ? '合并页' : '散文件'}）`, { timeout: 15000 }, async () => {
   const chatA = Array.from({ length: 70 }, (_, index) => [assistant(`原聊天第${index}楼`), user(`确认${index}`)]).flat();
   const sourceA = harness(chatA, { modernAnchors: true }); await sourceA.runtime.start();
   const sourceB = harness([assistant('新聊天正文'), user('确认新聊天')], { modernAnchors: true });
@@ -3447,8 +3447,10 @@ test('只读检查切换聊天后停止旧图的慢 TT 读取，新聊天仍能�
   const nativeStore = {
     async tryGetJson({ table: name, key }) {
       const value = table(name).get(key);
-      const slot = value?.format === 'qqj-tt-json-v2' ? JSON.parse(value.serialized) : value;
-      if (slot?.collection === `chat-${CHAT}` && slot.recordId.startsWith('v3-floor-')) {
+      const rows = value?.format === 'qqj-tt-page-v1' ? value.rows : [[key, value]];
+      const slot = rows.map(([, entry]) => entry?.format === 'qqj-tt-json-v2' ? JSON.parse(entry.serialized) : entry)
+        .find(row => row?.collection === `chat-${CHAT}` && row.recordId.startsWith('v3-floor-'));
+      if (slot) {
         readFloors.push(slot.recordId);
         if (delayed && readFloors.length === 1) { firstFloorResolve(); await readGate; }
       }
@@ -3459,7 +3461,7 @@ test('只读检查切换聊天后停止旧图的慢 TT 读取，新聊天仍能�
     async listKeys({ table: name }) { return [...table(name).keys()]; },
     async listTables() { return [...tables.keys()]; },
   };
-  const client = createBackendClient({ fetchImpl: createTauriBackendFetch({ globalRef: {
+  const client = createBackendClient({ fetchImpl: createTauriBackendFetch({ writePages, globalRef: {
     crypto: globalThis.crypto, __TAURITAVERN__: { ready: Promise.resolve(), api: { extension: { store: nativeStore } } },
   } }) });
   for (const source of [sourceA, sourceB]) for (const [key, record] of source.backend.records) {
@@ -3614,7 +3616,8 @@ test('部分缓存的TT图读取仅对miss批量回源，保留命中、深校�
     async listKeys() { assert.fail('已知引用不能扫描整集合'); }, async listTables() { return []; },
   };
   const globalRef = { crypto: globalThis.crypto, __TAURITAVERN__: { ready: Promise.resolve(), api: { extension: { store: native } } } };
-  const transport = createBackendClient({ fetchImpl: createTauriBackendFetch({ globalRef }) });
+  // Seed the loose TT format so the native read spy can identify individual cache misses.
+  const transport = createBackendClient({ fetchImpl: createTauriBackendFetch({ globalRef, writePages: false }) });
   for (const [key, record] of source.backend.records) {
     const split = key.indexOf('/'); await transport.put(key.slice(0, split), key.slice(split + 1), record.data, 0);
   }

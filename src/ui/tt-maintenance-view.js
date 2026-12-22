@@ -1,0 +1,114 @@
+const mib = bytes => (bytes / 1048576).toFixed(2) + ' MiB';
+const title = '废弃聊天记忆清理';
+export function createMaintenanceView({ manager, element, confirmImpl }) {
+  if (!manager.maintenance) return null;
+  const section = element('section', 'qqj-maintenance');
+  const actions = element('div', 'settings-actions');
+  const output = element('div', 'qqj-maintenance-list');
+  const status = element('p', 'settings-result');
+  status.setAttribute('role', 'status');
+  let task, report, busy = false, chatId, pending = false;
+  const selection = new Set();
+  function button(label, handler, danger = false) {
+    const b = element('button', danger ? 'danger-action' : 'secondary-action', label);
+    b.type = 'button'; b.addEventListener('click', handler);
+    return b;
+  }
+  const scan = button('核对聊天与占用', () => start('scan'));
+  const pack = button('整理同步文件', () => start('compact'));
+  const erase = button('永久删除所选', () => start('delete'), true);
+  const stop = button('停止', () => task?.abort());
+  actions.append(scan, pack, stop);
+  section.append(element('strong', '', 'TT 同步文件整理与' + title),
+    element('p', 'settings-hint', '新增小记录会自动合并写入。手动整理仅处理旧散文件。同步前请将所有设备升级到兼容版本。清理只核对本机，请先备份、暂停同步并确认其他设备没有独有聊天。'),
+    actions, status, output, erase);
+  function controls() {
+    scan.disabled = pack.disabled = busy || !!task || pending;
+    stop.hidden = !task;
+    erase.hidden = !report?.rows.some(row => row.selectable);
+    erase.disabled = scan.disabled || !selection.size;
+    erase.textContent = '永久删除所选（' + selection.size + '）';
+  }
+  function clear() {
+    report = null; selection.clear(); output.replaceChildren(); status.textContent = '';
+  }
+  function render() {
+    const rows = report.rows.slice().sort((a, b) => Number(b.selectable) - Number(a.selectable) || b.bytes - a.bytes);
+    status.textContent = '千千结记录及到期索引的清单估计占 ' + mib(report.manifest) + '（不含可选哈希）。共 '
+      + report.files + ' 个文件，含到期索引 ' + report.expiryFiles + ' 个，合并文件 ' + report.pages
+      + ' 个。' + (report.verified ? '可选 ' + rows.filter(row => row.selectable).length + ' 个未匹配存档。' : '身份或记录未核对完整，禁止删除。')
+      + '容量按记录估算，不代表整个 TT 同步清单大小。';
+    let offset = 0;
+    function next() {
+      for (const row of rows.slice(offset, offset + 30)) {
+        const label = element('label', 'qqj-maintenance-item');
+        const info = element('span');
+        info.append(element('strong', '', row.name || '未登记聊天名'),
+          element('small', '', row.id),
+          element('small', '', (row.reason || '本机未匹配') + ' · ' + row.count + ' 条 · ' + row.files + ' 文件 · 约 ' + mib(row.bytes)
+            + ' · 清单约 ' + (row.entryBytes / 1024).toFixed(1) + ' KiB' + (row.updated ? ' · ' + row.updated.slice(0, 10) : '')));
+        const box = element('input'); box.type = 'checkbox'; box.checked = false; box.disabled = !row.selectable;
+        box.addEventListener('change', () => {
+          if (!row.selectable || pending || task) { box.checked = selection.has(row.id); return; }
+          if (box.checked) selection.add(row.id); else selection.delete(row.id);
+          controls();
+        });
+        label.append(box, info); output.append(label);
+      }
+      offset += 30;
+      if (offset < rows.length) {
+        const more = button('继续显示', () => { more.remove(); next(); });
+        output.append(more);
+      }
+    }
+    next();
+  }
+  async function start(action) {
+    if (task || pending || busy) return;
+    const selected = [...selection];
+    if (action === 'delete' && !selected.length) return;
+    const controller = new AbortController();
+    task = controller;
+    const live = () => task === controller && !controller.signal.aborted;
+    try {
+      if (action !== 'scan') {
+        pending = true; controls();
+        const items = report?.rows.filter(row => selection.has(row.id)) ?? [];
+        const ok = await confirmImpl(action === 'compact' ? {
+          title: '整理 TT 同步文件',
+          body: '将本机各聊天的小记录和到期索引合并，读回一致后移除散文件。请先备份，暂停同步，并把所有设备升级到本版或兼容版本。旧版无法读取合并记录。',
+          confirmText: '已备份，开始整理', cancelText: '取消',
+        } : {
+          title: '永久删除所选记忆',
+          body: items.map(row => (row.name || '未登记') + ' · ' + row.id).join('\n') + '\n共 ' + items.length
+            + ' 个存档，约 ' + mib(items.reduce((sum, row) => sum + row.bytes, 0))
+            + '。含这些存档的回收站版本，无法恢复。不会删除聊天正文。请确认其他设备不再需要这些记忆。',
+          confirmText: '确认永久删除', cancelText: '取消',
+        });
+        if (!ok || !live()) return;
+      }
+      pending = false;
+      clear(); controls();
+      const phase = { scan: '正在核对聊天', compact: '正在整理文件', delete: '正在复核并删除' }[action];
+      status.textContent = phase + '…';
+      const result = await manager.maintenance(action, { selected, signal: controller.signal,
+        onProgress: count => { if (live()) status.textContent = phase + ' · 已处理 ' + count + ' 项'; } });
+      if (live()) {
+        if (action === 'scan') { report = result; render(); }
+        else status.textContent = (action === 'compact' ? '整理完成，减少 ' + result.reduced + ' 个同步文件。'
+          : '已永久删除 ' + result.deleted + ' 个存档的记忆。') + '请重新核对占用。';
+      }
+    } catch {
+      if (task === controller) status.textContent = '操作已停止。请确认聊天未变化、后台任务已结束且存储可读，再重新核对。'
+        + (action === 'scan' ? '' : '已完成的部分会保留。');
+    } finally {
+      if (task === controller) { task = null; pending = false; controls(); }
+    }
+  }
+  function reset() { task?.abort(); task = null; pending = false; clear(); controls(); }
+  return { reset, mount(page, state, blocked) {
+    if (chatId !== state.chatId) { reset(); chatId = state.chatId; }
+    busy = blocked || state.busy;
+    controls(); page.append(section);
+  } };
+}

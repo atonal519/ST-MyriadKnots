@@ -4,10 +4,30 @@ TauriTavern 2.2.0 exposes `extension.store` but does not run the ST-BaiNiaoData 
 
 The API contract was checked against [TauriTavern v2.2.0 extension.store](https://github.com/Darkatse/TauriTavern/blob/v2.2.0/docs/API/Extension.md) and the compatible [v2.4.0 API](https://github.com/Darkatse/TauriTavern/blob/v2.4.0/docs/API/Extension.md). The Windows 2.4.0 JSON bridge was also checked against its [implementation](https://github.com/Darkatse/TauriTavern/blob/v2.4.0/src/tauri/main/api/extension-store.js): it transfers bytes in chunks but still serializes each complete JSON value. The manifest includes the original author's name because the TT installer requires an author field.
 
+## TT 2.5.1 · 同步清单与存储维护
+
+[TT 的 LAN Sync 与远端 TT-Sync](https://github.com/Darkatse/TauriTavern/blob/v2.5.1/docs/CurrentState/Sync.md)共用 v2 计划和传输机制。[2.6.0 的计划路由](https://github.com/Darkatse/TT-Sync/blob/v2.6.0/crates/ttsync-http/src/server.rs)对推送和拉取的计划请求都设置了 32 MiB 限制。大批小文件会让清单本身超限。
+
+- 估算按[扩展存储相对路径](https://github.com/Darkatse/TauriTavern/blob/v2.5.1/docs/API/Extension.md)和[清单条目](https://github.com/Darkatse/TT-Sync/blob/v2.6.0/crates/ttsync-contract/src/manifest.rs)计算，包含路径、JSON 字节数的位数、13 位修改时间和分隔符。到期索引按典型大小估算。没有计入可选内容哈希、计划外层、其他命名空间或其他数据集。插件未修改 TT 服务器限制。
+- studio.11 在确认记录不存在后，将符合条件的新增小记录写入本聊天表的 `w-` 页，按键哈希每两位二进制前缀分组。新回收站到期索引在单独的表中合并。每页追加上限为 48 条、192 KiB，放不下的记录进入下一级，满页不拆分，超过 12 层退回独立文件。根记录、工作区、部分活动索引、大记录和旧格式记录继续单独保存。
+- 自动写入不会把已有散文件或 studio.10 的 `p-` 页搬入新页。已有记录按原位置更新，正常聊天仍会发布根记录和更新版本。仅手动选择「整理同步文件」才会把旧散文件合并到 `p-` 页。首次写入前应备份、暂停同步并将全部 TT 设备升级到 studio.11 或更高兼容版本。避免双端独立写入同一页后再同步，旧版无法读取 `w-` 页。
+- 保留每条记录的原始序列化文本、修订号、生成身份及删除历史。写完逐行读回比对，再逐个复核散文件并移除。中断可能留下两份内容相同的记录，重试可以归并。两份内容不同时停止并检查备份，别强行覆盖。顺序枚举按物理文件分批读取，批写同一页时串行更新。
+- 身份核对使用角色的完整文件名列表、群聊目录和 [TT ChatHandle 元数据接口](https://github.com/Darkatse/TauriTavern/blob/v2.5.1/docs/API/Chat.md)。若当前聊天无法在磁盘上互证、元数据读取失败、身份损坏或检测到冲突，则禁止删除。现存 UUID、同名绑定、已识别的分支源、迁移源、撤销依赖、未就绪存档保留。勾选项仅在本次预览有效，确认后重新核验目录、内容指纹和选中项，并在移除每个文件前复查。不会删除聊天文件或整张共享表。
+- 清理依据仅限本机可枚举的目录，无法证明其他设备、外部文件和备份不再需要这些记忆。TT 没有向扩展提供跨进程事务。避免同时同步、改名、导入或用别的实例修改存档。删除不能回滚，停止后需要再次核对。旧版和新版本混用、两端各自独立整理再无删除地叠加同步都可能留下冲突副本。
+- 入口只在默认 TT 原生存储中启用。普通 SillyTavern、Luker 与自定义 HTTP 接口沿用原流程。
+
+### 本地验证记录
+
+模拟从旧版升级时，打开已有 24 楼的存档，未写入任何文件。手动编辑一条摘要后，原文件中仅 `v3-root` 改变。重新打开可见新摘要，旧楼层和人物状态内容保持一致，人物状态的新版本指向原版本。此结果仅覆盖该编辑场景，正常聊天、回收和手动整理仍可能更新其他记录。
+
+studio.11 自动写入测试中，4,608 条小记录和一份根记录共生成 273 个文件，未运行手动整理。混合旧档测试在散文件、手动合并页和回收站记录基础上新增 1,025 条，原文件内容逐字节一致。单独的磁盘测试追加 40 条独立记录后冷启动，旧记忆图读取结果一致。这些追加测试没有编辑旧记忆或发布新的聊天根记录。
+
+使用 Node 24、Vite 8.2.2 与合成 TT 存储夹具。单聊天 4,609 个小文件整理后保留 257 个文件，清单估算由 1,115,379 降至 46,789 字节。另一组 1,027 个文件降至 252 个，顺序列举每个物理文件读取一次。验证了重启、冲突、中断、未到期恢复、到期回收、身份复核、误选和重复提交保护。无头 Edge 以 360 px 触屏和 1280 px 键盘环境检查界面。未在 Android 或 Windows TT 真机上写入数据或实测同步，结果不能预测特定存档的清单大小。
+
 ## Storage and compatibility
 
 - Namespace: `qqj-bainiao-v1`; tables and record keys are hashes, not user-supplied paths.
-- A single stored value holds the current record envelope and its deletion history. Get, put, list, delete, restore and permanent removal follow the backend client's expected responses and revision checks.
+- One logical slot holds a record envelope and its deletion history. Slots may be loose or grouped in a page. Get, put, list, delete, restore and permanent removal follow the backend client's expected responses and revision checks.
 - JSON is serialized inside a versioned wrapper before crossing the native boundary. Rust JSON key sorting must not change JavaScript fingerprints. Older object-format records remain readable; legacy index field order is repaired only if the original fingerprint matches exactly.
 - The namespace and format preserve records from the existing TT adaptation. Synthetic migration fixtures contain fictional data, not exported user chats.
 - Concurrent clients share a write queue and use Web Locks where available. The public store API provides no native compare-and-swap across independent app processes or external writers.

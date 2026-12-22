@@ -218,6 +218,7 @@ export function createBackendClient({ fetchImpl, headers = () => ({}), baseUrl =
     const error = safeError(item.status); error.status = item.status; throw error;
   };
   const client = {
+    ...(useTauri ? { maintenance: fetchImpl.maintenance } : {}),
     async health({ signal } = {}) {
       const result = await request('/v1/health', { signal });
       if (!result?.ok || result.api?.current !== 1 || !result.api?.supported?.includes(1) || result.capabilities?.records !== true || result.capabilities?.optimisticRevision !== true) throw new Error('后端能力不兼容');

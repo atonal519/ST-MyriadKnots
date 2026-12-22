@@ -1,4 +1,5 @@
 import { publicErrorMessage } from '../public-error.js';
+import { createMaintenanceView } from './tt-maintenance-view.js';
 
 const mib = bytes => `${(Math.max(0, Number(bytes) || 0) / (1024 * 1024)).toFixed(2)} MiB`;
 const countAndSize = value => `${value?.count ?? 0} 条 · 约 ${mib(value?.bytes)}`;
@@ -19,6 +20,7 @@ export function createStorageManagementView({
     if (value !== '') node.textContent = value;
     return node;
   };
+  const maintenance = createMaintenanceView({ manager, element, confirmImpl });
   const metric = (label, value) => {
     const row = element('div', 'qqj-storage-row');
     row.append(element('span', '', label), element('strong', '', value));
@@ -142,6 +144,8 @@ export function createStorageManagementView({
     actions.append(refresh, clean, trashClean); page.append(actions);
     const result = element('p', `settings-result${state.error ? ' error' : feedback && feedbackTone ? ` ${feedbackTone}` : ''}`, feedback);
     result.setAttribute?.('role', 'status'); page.append(result);
+    if (state.status === 'maintenance') input.disabled = refresh.disabled = true;
+    maintenance?.mount(page, state, refresh.disabled);
     container.replaceChildren(page);
   }
   function mount(target) { container = target; render(manager.getState()); return target; }
@@ -154,6 +158,6 @@ export function createStorageManagementView({
     if (active && mine === epoch) render(manager.getState());
     return manager.getState();
   }
-  function deactivate() { active = false; epoch += 1; unsubscribe?.(); unsubscribe = null; }
+  function deactivate() { active = false; epoch += 1; maintenance?.reset(); unsubscribe?.(); unsubscribe = null; }
   return Object.freeze({ mount, activate, deactivate });
 }

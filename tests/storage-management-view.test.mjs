@@ -37,6 +37,41 @@ function fixture() {
   return { manager, calls, setState(patch) { state = { ...state, ...patch }; publish(); } };
 }
 
+test('TT 废弃聊天默认不选，现存聊天禁选，取消与离开面板都不删除，确认只传所选身份', async () => {
+  const f = fixture(), container = new Node('div'), calls = [];
+  const active = { id: 'a', name: '现存', count: 8, bytes: 4096, files: 3, entryBytes: 800, reason: '现存聊天', selectable: false };
+  f.manager.maintenance = async (action, options) => {
+    calls.push([action, options.selected]);
+    if (action === 'scan') return { files: 6, pages: 2, expiryFiles: 1, verified: true, manifest: 2048,
+      rows: [active, { ...active, id: 'b', name: '旧档', reason: '', selectable: true }] };
+    return { deleted: 1 };
+  };
+  let answer = false;
+  const view = createStorageManagementView({ manager: f.manager, documentRef, confirmImpl: options => {
+    assert.match(options.body, /旧档/); assert.doesNotMatch(options.body, /现存/); return answer;
+  } });
+  const button = title => flatten(container).find(node => node.tag === 'button' && node.textContent.startsWith(title));
+  const choose = async () => {
+    await button('核对聊天与占用').fire('click');
+    const [candidate, live] = flatten(container).filter(n => n.className === 'qqj-maintenance-item').map(n => n.children[0]);
+    assert.equal(live.disabled, true); assert.equal(candidate.checked, false); assert.equal(button('永久删除所选').disabled, true);
+    candidate.checked = true; candidate.fire('change');
+  };
+  view.mount(container); await view.activate();
+  assert.deepEqual(calls, []);
+  await choose(); await button('永久删除所选').fire('click');
+  assert.deepEqual(calls, [['scan', []]]);
+  let finish;
+  answer = new Promise(resolve => { finish = resolve; });
+  const pending = button('永久删除所选').fire('click');
+  view.deactivate(); finish(true); await pending;
+  assert.equal(calls.length, 1);
+  await view.activate(); answer = true; await choose(); await button('永久删除所选').fire('click');
+  assert.deepEqual(calls.at(-1), ['delete', ['b']]);
+  assert.match(container.textContent, /已永久删除 1/);
+  view.deactivate();
+});
+
 test('存储面板渲染约数、刷新、自动开关和危险清理确认；忙碌时按钮禁用', async () => {
   const f = fixture(); let confirm = false, confirmOptions = null;
   const container = new Node('div');

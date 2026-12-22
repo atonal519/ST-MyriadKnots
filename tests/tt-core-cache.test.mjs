@@ -20,13 +20,13 @@ const nativeJson = value => Array.isArray(value) ? value.map(nativeJson) : value
   ? Object.fromEntries(Object.keys(value).sort().map(key => [key, nativeJson(value[key])])) : value;
 const tick = () => new Promise(resolve => setImmediate(resolve));
 
-async function fixture() {
+async function fixture(writePages = true) {
   const slots = new Map(), nativeReads = [];
   const slotKey = ({ namespace, table = 'main', key }) => `${namespace}/${table}/${key}`;
   const native = {
     async tryGetJson(options) {
       const value = slots.get(slotKey(options));
-      nativeReads.push(value?.serialized ? JSON.parse(value.serialized).current?.data?.recordType ?? 'aux' : 'missing');
+      nativeReads.push(value?.rows ? 'page' : value?.serialized ? JSON.parse(value.serialized).current?.data?.recordType ?? 'aux' : 'missing');
       return value ? { found: true, value: structuredClone(value) } : { found: false };
     },
     async setJson(options) { slots.set(slotKey(options), nativeJson(options.value)); },
@@ -35,7 +35,7 @@ async function fixture() {
     async listTables({ namespace }) { return [...new Set([...slots.keys()].filter(key => key.startsWith(`${namespace}/`)).map(key => key.split('/')[1]))]; },
   };
   const globalRef = { crypto: globalThis.crypto, __TAURITAVERN__: { ready: Promise.resolve(), api: { extension: { store: native } } } };
-  const makeClient = () => createBackendClient({ fetchImpl: createTauriBackendFetch({ globalRef }) });
+  const makeClient = () => createBackendClient({ fetchImpl: createTauriBackendFetch({ globalRef, writePages }) });
   const client = makeClient(), idb = localForageHarness();
   // TT v2.2.0 src/scripts/user.js supplies this default itself, even before /api/users/me.
   const getCurrentUserHandle = () => 'default-user';
@@ -84,11 +84,65 @@ async function fixture() {
     for (let count = 0; count < 200; count++) { if (await currentCache.readManifest(scope, witness)) return; await tick(); }
     assert.fail('正式图读取后未发布缓存manifest');
   };
-  return { client, idb, nativeReads, context, identity, host, memory, makeCache, makeRuntime, cache, settleCache };
+  const reopen = () => makeRuntime(null, createBackendClient({ fetchImpl: createTauriBackendFetch({
+    globalRef: { ...globalRef, __TAURITAVERN__: { api: { extension: { store: { ...native } } } } },
+  }) }));
+  return { client, idb, nativeReads, context, identity, host, memory, makeCache, makeRuntime, cache, settleCache, reopen, slots };
 }
 
-test('TT正式client/store/runtime冷读后，新实例热读五类core省去原生IO；关闭和不可用仍正式回源', async t => {
+test('TT 旧散文件升级后编辑一条摘要，重新打开保留原楼层、其他记忆和人物状态', async () => {
+  const f = await fixture(false);
+  const before = structuredClone(f.slots);
+  const next = f.reopen();
+  await next.foundation.inspect('upgrade');
+  const previous = next.foundation.getReachable();
+  assert.equal(previous.floors.length, 24);
+  assert.deepEqual(f.slots, before);
+  const memory = createV3MemoryRuntime({ foundationRuntime: next.foundation, store: next.store, hostAdapter: f.host,
+    generateAnalysisTask: async () => assert.fail('手动编辑不能调用模型'),
+    generateUtilityTask: async () => assert.fail('手动编辑不能调用模型'),
+    automationSettings: () => ({ enabled: false }), newUuid: () => crypto.randomUUID(), logger: { warn() {} } });
+  await memory.start();
+  const floorId = memory.getState().floors[0].floorId;
+  await memory.editSummary(floorId, '升级后补记：钥匙在木盒里。');
+  const cold = f.reopen();
+  await cold.foundation.inspect('edited');
+  const edited = cold.foundation.getReachable();
+  assert.equal(edited.status, 'ready');
+  assert.deepEqual(edited.floors, previous.floors);
+  const stateContent = ({ id, createdAt, updatedAt, supersedes, ...content }) => content;
+  assert.deepEqual(edited.currentStates.map(stateContent), previous.currentStates.map(stateContent));
+  assert.equal(edited.currentStates[0].supersedes, previous.currentStates[0].id);
+  assert.deepEqual(edited.floorMemories.filter(m => m.floorId !== floorId), previous.floorMemories.filter(m => m.floorId !== floorId));
+  assert.equal(edited.floorMemories.find(m => m.floorId === floorId).summary.userText, '升级后补记：钥匙在木盒里。');
+  assert.ok([...f.slots.keys()].some(key => key.includes('/w-')));
+  const changed = [...before].filter(([key, value]) => JSON.stringify(f.slots.get(key)) !== JSON.stringify(value));
+  assert.deepEqual(changed.map(([, v]) => JSON.parse(v.serialized).recordId), ['v3-root']);
+});
+
+test('TT 自动合并页的冷热读取与关闭缓存时的完整记忆图一致', async t => {
   const f = await fixture();
+  f.nativeReads.length = 0;
+  const cold = f.makeRuntime(f.cache); await cold.foundation.inspect('cold');
+  const graph = cold.foundation.getReachable(), coldReads = f.nativeReads.length;
+  assert.equal(graph.status, 'ready'); assert.equal(graph.floors.length, 24);
+  assert.ok(f.nativeReads.includes('page'));
+  await f.settleCache(graph);
+  f.nativeReads.length = 0;
+  const cache = f.makeCache(), hot = f.makeRuntime(cache);
+  await hot.foundation.inspect('restart');
+  assert.deepEqual(hot.foundation.getReachable(), graph);
+  assert.ok(cache.getStats().hits >= 24);
+  t.diagnostic(`合并页 24 楼图，冷读 ${coldReads} 次，热读 ${f.nativeReads.length} 次`);
+  assert.ok(f.nativeReads.length < coldReads);
+  f.nativeReads.length = 0;
+  const uncached = f.makeRuntime(null); await uncached.foundation.inspect('formal');
+  assert.deepEqual(uncached.foundation.getReachable(), graph);
+  assert.ok(f.nativeReads.includes('page'));
+});
+
+test('TT正式client/store/runtime冷读后，新实例热读五类core省去原生IO；关闭和不可用仍正式回源', async t => {
+  const f = await fixture(false); // Old loose layout exposes one record type per native read.
   f.nativeReads.length = 0;
   const cold = f.makeRuntime(f.cache); await cold.foundation.inspect('cold');
   const graph = cold.foundation.getReachable(), coldReads = [...f.nativeReads];
