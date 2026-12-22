@@ -274,12 +274,23 @@ export function createStorageManagement({
   };
   const automaticCleanupBusy = () => workBusy() || foregroundStorageBusy() || studioRewriteBusy();
   const operationPhase = () => operation?.refreshing ? 'scanning' : operation?.kind ?? null;
+  // Only TT's table-wide tools work on the home screen. Never create a
+  // placeholder chat identity or authorize deletion without a live chat.
+  function ttHome() {
+    if (typeof client.maintenance !== 'function') return false;
+    try {
+      const host = hostAdapter.snapshot();
+      return !!host.context && !host.context.groupId && host.chatId === '';
+    } catch { return false; }
+  }
   const scopedState = () => {
     let identity = null;
-    try { identity = currentIdentity(); } catch { /* current chat may still be preparing */ }
+    const home = ttHome();
+    if (!home) try { identity = currentIdentity(); } catch { /* current chat may still be preparing */ }
     const sameChat = identity?.chatId && resultState.chatId === identity.chatId;
     return Object.freeze({
-      status: operation && inCurrentHost(operation.identity) ? operationPhase() : sameChat ? resultState.status : 'idle',
+      ...(home ? { ttHome: true } : {}),
+      status: operation && (operation.home ? home : inCurrentHost(operation.identity)) ? operationPhase() : sameChat ? resultState.status : 'idle',
       chatId: sameChat ? resultState.chatId : identity?.chatId ?? null,
       stats: sameChat && resultState.stats ? clone(resultState.stats) : null,
       lastResult: sameChat && resultState.lastResult ? clone(resultState.lastResult) : null,
@@ -902,12 +913,22 @@ export function createStorageManagement({
   }
 
   async function maintenance(action, options = {}) {
-    if (operation || automaticCleanupBusy() || isMaintenanceBusy() || disposed) throw new Error('请等当前任务结束后重试。');
-    const identity = capture();
-    const current = { kind: 'maintenance', identity, promise: null };
+    const home = ttHome();
+    if (!['compact', 'scan', 'delete'].includes(action) || (home && action === 'delete')) {
+      throw errorWith('QQJ_STORAGE_CHAT_REQUIRED', '请先打开已有记忆的单人聊天并重新核对。');
+    }
+    const checkAvailable = () => {
+      if (disposed || options.signal?.aborted || !isEnabled()) throw errorWith('QQJ_STORAGE_STOPPED', '操作已停止。');
+      if (automaticCleanupBusy() || isMaintenanceBusy()) throw errorWith('QQJ_STORAGE_BUSY', '请等当前任务结束后重试。');
+    };
+    if (operation) throw errorWith('QQJ_STORAGE_BUSY', '请等当前任务结束后重试。');
+    checkAvailable();
+    const identity = home ? null : capture();
+    const current = { kind: 'maintenance', identity, home, promise: null };
     const check = () => {
-      assertCurrent(identity);
-      if (disposed || options.signal?.aborted || automaticCleanupBusy() || isMaintenanceBusy()) throw new Error('操作已停止。');
+      checkAvailable();
+      if (!home) assertCurrent(identity);
+      else if (!ttHome()) throw errorWith('QQJ_STORAGE_CHAT_CHANGED', '已离开首页，操作停止。');
     };
     current.promise = Promise.resolve().then(() => client.maintenance(action, { ...options, current: identity, check }))
       .finally(() => { if (operation === current) operation = null; notify(); scheduleAutomatic(); });

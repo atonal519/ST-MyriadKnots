@@ -239,6 +239,36 @@ test('Studio 排队时推迟自动清理；重写结束后仍先等千千结前�
   assert.equal(f.manager.getState().lastResult?.deletedCount, 100);
 });
 
+test('TT 首页整理和查看占用不创建聊天，离开首页、忙碌、停用和删除请求均停止', async () => {
+  const calls = [];
+  let open = false;
+  const f = fixture({ maintenance: async (action, { current, check }) => {
+    check();
+    assert.equal(current, null);
+    calls.push(action);
+    if (calls.length === 3) open = true;
+    check();
+    return { reduced: 3 };
+  } });
+  f.hostAdapter.snapshot = () => ({ chatId: open ? 'new' : '', context: { groupId: null } });
+  f.session.identity = () => { throw new Error('no chat'); };
+  assert.equal(f.manager.getState().ttHome, true);
+  assert.equal((await f.manager.maintenance('compact')).reduced, 3);
+  await f.manager.maintenance('scan');
+  await assert.rejects(f.manager.maintenance('delete', { selected: [CHAT] }), { code: 'QQJ_STORAGE_CHAT_REQUIRED' });
+  f.setStudioRewriteBusy(true);
+  await assert.rejects(f.manager.maintenance('compact'), { code: 'QQJ_STORAGE_BUSY' });
+  f.setStudioRewriteBusy(false);
+  f.setPluginEnabled(false);
+  await assert.rejects(f.manager.maintenance('compact'), { code: 'QQJ_STORAGE_STOPPED' });
+  f.setPluginEnabled(true);
+  await assert.rejects(f.manager.maintenance('compact'), { code: 'QQJ_STORAGE_CHAT_CHANGED' });
+  assert.deepEqual(calls, ['compact', 'scan', 'compact']);
+  assert.equal(f.manager.getState().busy, false);
+  assert.deepEqual(f.sessionCalls, []);
+  f.manager.dispose();
+});
+
 test('TT 重复副本检查无需聊天，合并唤醒，让行推敲，退后台及卸载即停', async t => {
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1234567 });
   const doc = new EventTarget();

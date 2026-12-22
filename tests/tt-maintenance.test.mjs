@@ -116,6 +116,32 @@ test('TT scan is read-only, keeps current, renamed, grouped and rollback-linked 
   assert.deepEqual(await f.client.list(c(orphan)), []);
 });
 
+test('TT 首页真实整理与冷读全部记忆，仅统计占用且不能沿用旧聊天的删除预览', async () => {
+  const f = await fixture(320);
+  const before = await f.client.list(c(orphan));
+  const live = await f.client.get(c(chat), 'v3-root');
+  const home = { current: null };
+  assert.equal((await f.run()).rows.find(row => row.id === orphan).selectable, true);
+  const request = f.globalRef.fetch;
+  f.globalRef.fetch = () => assert.fail('home scan should not open the chat directory');
+  const preview = await f.run('scan', [], home);
+  assert.equal(preview.usageOnly, true);
+  assert.equal(preview.verified, false);
+  assert.ok(preview.rows.every(row => !row.selectable));
+  assert.equal(f.stats.deletes, 0);
+  await assert.rejects(f.run('delete', [orphan], home));
+  await assert.rejects(f.run('delete', [orphan]));
+  const packed = await f.run('compact', [], home);
+  assert.ok(packed.reduced > 0);
+  const after = await f.run('scan', [], home);
+  assert.equal(preview.files - after.files, packed.reduced);
+  const cold = openAgain(f).client;
+  assert.deepEqual(await cold.list(c(orphan)), before);
+  assert.deepEqual(await cold.get(c(chat), 'v3-root'), live);
+  f.globalRef.fetch = request;
+  assert.equal((await f.run()).rows.find(row => row.id === chat).selectable, false);
+});
+
 test('TT identity failure, restored chat, stale data, cancelled delete and invalid metadata fail closed', async () => {
   const f = await fixture();
   const before = new Map(f.files);

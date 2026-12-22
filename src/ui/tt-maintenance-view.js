@@ -8,7 +8,7 @@ export function createMaintenanceView({ manager, element, confirmImpl }) {
   const duplicates = element('p', 'settings-hint');
   const status = element('p', 'settings-result');
   status.setAttribute('role', 'status');
-  let task, report, busy = false, chatId, pending = false;
+  let task, report, busy = false, chatId, home = false, pending = false;
   const selection = new Set();
   function button(label, handler, danger = false) {
     const b = element('button', danger ? 'danger-action' : 'secondary-action', label);
@@ -26,7 +26,7 @@ export function createMaintenanceView({ manager, element, confirmImpl }) {
   function controls() {
     scan.disabled = pack.disabled = busy || !!task || pending;
     stop.hidden = !task;
-    erase.hidden = !report?.rows.some(row => row.selectable);
+    erase.hidden = home || !report?.rows.some(row => row.selectable);
     erase.disabled = scan.disabled || !selection.size;
     erase.textContent = '永久删除所选（' + selection.size + '）';
   }
@@ -37,7 +37,8 @@ export function createMaintenanceView({ manager, element, confirmImpl }) {
     const rows = report.rows.slice().sort((a, b) => Number(b.selectable) - Number(a.selectable) || b.bytes - a.bytes);
     status.textContent = '千千结记录及到期索引的清单估计占 ' + mib(report.manifest) + '（不含可选哈希）。共 '
       + report.files + ' 个文件，含到期索引 ' + report.expiryFiles + ' 个，合并文件 ' + report.pages
-      + ' 个。' + (report.verified ? '可选 ' + rows.filter(row => row.selectable).length + ' 个未匹配存档。' : '身份或记录未核对完整，禁止删除。')
+      + ' 个。' + (report.usageOnly ? '首页仅统计占用，不判定废弃聊天。'
+        : report.verified ? '可选 ' + rows.filter(row => row.selectable).length + ' 个未匹配存档。' : '身份或记录未核对完整，禁止删除。')
       + '容量按记录估算，不代表整个 TT 同步清单大小。';
     let offset = 0;
     function next() {
@@ -67,7 +68,7 @@ export function createMaintenanceView({ manager, element, confirmImpl }) {
   async function start(action) {
     if (task || pending || busy) return;
     const selected = [...selection];
-    if (action === 'delete' && !selected.length) return;
+    if (action === 'delete' && (home || !selected.length)) return;
     const controller = new AbortController();
     task = controller;
     const live = () => task === controller && !controller.signal.aborted;
@@ -90,7 +91,7 @@ export function createMaintenanceView({ manager, element, confirmImpl }) {
       }
       pending = false;
       clear(); controls();
-      const phase = { scan: '正在核对聊天', compact: '正在整理文件', delete: '正在复核并删除' }[action];
+      const phase = { scan: home ? '正在统计本机占用' : '正在核对聊天', compact: '正在整理文件', delete: '正在复核并删除' }[action];
       status.textContent = phase + '…';
       const result = await manager.maintenance(action, { selected, signal: controller.signal,
         onProgress: count => { if (live()) status.textContent = phase + ' · 已处理 ' + count + ' 项'; } });
@@ -99,16 +100,25 @@ export function createMaintenanceView({ manager, element, confirmImpl }) {
         else status.textContent = (action === 'compact' ? '整理完成，减少 ' + result.reduced + ' 个同步文件。'
           : '已永久删除 ' + result.deleted + ' 个存档的记忆。') + '请重新核对占用。';
       }
-    } catch {
-      if (task === controller) status.textContent = '操作已停止。请确认聊天未变化、后台任务已结束且存储可读，再重新核对。'
-        + (action === 'scan' ? '' : '已完成的部分会保留。');
+    } catch (error) {
+      const reason = controller.signal.aborted ? '已停止。'
+        : error?.code === 'QQJ_STORAGE_BUSY' ? '有其他任务正在运行，请等它结束后重试。'
+        : error?.code === 'QQJ_STORAGE_CHAT_CHANGED' ? '已切换聊天或离开首页，请重新操作。'
+        : error?.code === 'QQJ_STORAGE_STOPPED' ? '已停止。'
+        : error?.code === 'QQJ_STORAGE_CHAT_REQUIRED' || error?.code?.startsWith?.('CHAT_SESSION_')
+          ? '当前聊天身份未就绪，请返回首页整理或等待聊天加载完成。'
+          : '文件读取或校验未通过，请暂停同步、核对备份后重试。';
+      if (task === controller) status.textContent = reason + (action === 'scan' ? '' : '已完成的部分会保留。');
     } finally {
       if (task === controller) { task = null; pending = false; controls(); }
     }
   }
   function reset() { task?.abort(); task = null; pending = false; clear(); controls(); }
   return { reset, mount(page, state, blocked) {
-    if (chatId !== state.chatId) { reset(); chatId = state.chatId; }
+    if (chatId !== state.chatId || home !== !!state.ttHome) {
+      reset(); chatId = state.chatId; home = !!state.ttHome;
+    }
+    scan.textContent = home ? '查看本机占用' : '核对聊天与占用';
     const result = state.duplicateReport;
     duplicates.textContent = !result ? '重新加载或返回前台后，空闲时自动核对重复散文件。'
       : result.failed ? '自动去重未完成，请在同步结束后重新加载。'

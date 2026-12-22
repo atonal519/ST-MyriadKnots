@@ -272,12 +272,12 @@ export function createTtMaintenance({ globalRef, io, unpack, keyFor, tableFor, i
       for (const key of expiryKeys) manifest += manifestBytes(expiry, key, isPage(key) ? 10000 : 150);
       const snapshot = await digest(signs);
       let host;
-      try { host = await hostInventory(globalRef, current, guard, signal); }
+      try { if (current) host = await hostInventory(globalRef, current, guard, signal); }
       catch { guard(); }
       const result = rows.map(row => {
         const id = row.id.toLowerCase(), binding = bindings.get(row.id), owner = binding?.data.owner;
         const named = owner && host?.files.has(JSON.stringify([owner.characterLocator, owner.hostChatId]));
-        const reason = id === current.chatId.toLowerCase() ? '当前聊天'
+        const reason = !current ? '仅统计占用' : id === current.chatId.toLowerCase() ? '当前聊天'
           : !host ? '身份核对不完整' : host.ids.has(id) || named ? '现存聊天'
             : refs.has(id) ? '分支、搬家或撤销引用' : unsafe || !row.ready || (binding && !binding.safe) ? '需保留核查' : '';
         return { ...row, binding, reason, name: host?.names.get(id) ?? owner?.hostChatId ?? '', selectable: !reason };
@@ -288,13 +288,15 @@ export function createTtMaintenance({ globalRef, io, unpack, keyFor, tableFor, i
     if (action === 'scan') {
       const report = await survey(read);
       guard();
-      preview = { native, current: current.chatId, snapshot: report.snapshot, inventory: report.inventory,
-        allowed: new Set(report.rows.filter(row => row.selectable).map(row => row.id)) };
-      return { ...report, snapshot: undefined, inventory: undefined,
+      if (current && report.verified) {
+        preview = { native, current: current.chatId, snapshot: report.snapshot, inventory: report.inventory,
+          allowed: new Set(report.rows.filter(row => row.selectable).map(row => row.id)) };
+      }
+      return { ...report, usageOnly: !current, snapshot: undefined, inventory: undefined,
         rows: report.rows.map(({ id, name, reason, selectable, bytes, files, count, updated, entryBytes }) =>
           ({ id, name, reason, selectable, bytes, files, count, updated, entryBytes })) };
     }
-    ensure(action === 'delete' && old?.native === native && old.current === current.chatId && Array.isArray(selected)
+    ensure(action === 'delete' && current && old?.native === native && old.current === current.chatId && Array.isArray(selected)
       && selected.length && selected.every(id => old.allowed.has(id)) && new Set(selected).size === selected.length);
     // Recheck on confirmation under the same namespace lock as every QQJ write.
     return read(async () => {

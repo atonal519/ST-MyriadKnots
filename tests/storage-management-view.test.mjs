@@ -37,6 +37,35 @@ function fixture() {
   return { manager, calls, setState(patch) { state = { ...state, ...patch }; publish(); } };
 }
 
+test('TT 首页不启动聊天统计，支持整理、查看本机占用并区分忙碌提示', async () => {
+  const f = fixture(), container = new Node('div');
+  f.setState({ ttHome: true, chatId: null });
+  const calls = [];
+  f.manager.maintenance = async action => {
+    calls.push(action);
+    if (calls.length === 1) throw Object.assign(new Error(), { code: 'QQJ_STORAGE_BUSY' });
+    if (action === 'compact') return { reduced: 123 };
+    return { files: 6, pages: 2, expiryFiles: 1, usageOnly: true, verified: false, manifest: 2048, rows: [] };
+  };
+  const view = createStorageManagementView({ manager: f.manager, documentRef, confirmImpl: async () => true });
+  view.mount(container); await view.activate();
+  const button = label => flatten(container).find(node => node.tag === 'button' && node.textContent.startsWith(label));
+  assert.deepEqual(f.calls, []);
+  assert.equal(button('清理旧版本'), undefined);
+  await button('整理同步文件').fire('click');
+  assert.match(container.textContent, /其他任务正在运行/);
+  await button('整理同步文件').fire('click');
+  assert.match(container.textContent, /减少 123/);
+  await button('查看本机占用').fire('click');
+  assert.match(container.textContent, /首页仅统计/);
+  assert.equal(button('永久删除所选').hidden, true);
+  f.setState({ ttHome: false, chatId: 'chat-a' });
+  assert.ok(button('核对聊天与占用'));
+  assert.doesNotMatch(container.textContent, /首页仅统计/);
+  assert.deepEqual(calls, ['compact', 'compact', 'scan']);
+  view.deactivate();
+});
+
 test('TT 废弃聊天默认不选，现存聊天禁选，取消与离开面板都不删除，确认只传所选身份', async () => {
   const f = fixture(), container = new Node('div'), calls = [];
   const active = { id: 'a', name: '现存', count: 8, bytes: 4096, files: 3, entryBytes: 800, reason: '现存聊天', selectable: false };

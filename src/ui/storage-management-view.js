@@ -38,6 +38,12 @@ export function createStorageManagementView({
   function render(state = manager.getState()) {
     if (!active || !container) return;
     const page = element('div', 'qqj-storage-management');
+    if (maintenance && state.ttHome) {
+      page.append(element('p', 'settings-hint', '首页可查看本机占用、整理同步文件。若要永久删除废弃记忆，请打开已有记忆的单人聊天并重新核对。'));
+      maintenance.mount(page, state, ['checking', 'running'].includes(state.trashGc?.status));
+      container.replaceChildren(page);
+      return;
+    }
     page.append(element('p', 'settings-hint', '旧版本清理仅针对本聊天；回收站记录保留 30 天，到期后在空闲时自动分批清理，完整检查后 24 小时内不重扫。'));
     const trashGc = state.trashGc ?? {};
     const trashActive = state.status === 'trashGc' || ['checking', 'running'].includes(trashGc.status);
@@ -153,7 +159,7 @@ export function createStorageManagementView({
     active = true; const mine = ++epoch;
     unsubscribe?.(); unsubscribe = manager.subscribe(state => render(state));
     render(manager.getState());
-    try { await manager.scan(); }
+    try { if (!manager.getState().ttHome) await manager.scan(); }
     catch { /* manager state contains the public failure */ }
     if (active && mine === epoch) {
       manager.requestDuplicateCheck?.();
