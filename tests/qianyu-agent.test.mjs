@@ -328,28 +328,182 @@ test('千语楼号0、最近未登记AI、排除楼和历史召回定位保持�
 
 });
 
-test('千语长工具链完整保留本轮用户任务、来源和工具ID，历史不丢前一轮自然语言委托',async()=>{
-  const h=fixture();
-  h.adapter.queryEvidence=(_snapshot,_name,args)=>({text:args.messageIndexes[0]===0?'首个来源':'长来源'.repeat(24000)});
-  let i=0;
-  const requests=[];
-  const agent=createQianyuAgent({adapter:h.adapter,complete:async req=>{
-    requests.push(req.messages);
-    i++;
-    if(i===1)return{tool_calls:[toolCall('old','read_floor',{messageIndexes:[1]})]};
-    if(i===2)return{content:'前一次回复'};
-    if(i===3)return{tool_calls:[toolCall('source','read_floor',{messageIndexes:[0]})]};
-    if(i===4)return{tool_calls:[toolCall('big','read_floor',{messageIndexes:[1]})]};
-    return{content:'已查证'};
+test('千语真实runtime连续41轮工具、超十万字符首份资料与追问完整传到模型，刷新仍只保存可见历史',async()=>{
+  const {createQianyuRuntime}=await import('../src/v3/qianyu/runtime.js');
+  const {createCompactApiClient}=await import('../src/compact-api-client.js');
+  const {createApiResolver,createTaskRouter}=await import('../src/api-routing.js');
+  const {createSettingsStore}=await import('../src/settings.js');
+  const h=fixture(), longSource='首份完整原文：'+'长来源'.repeat(40000)+'。末尾证据';
+  h.adapter.queryEvidence=(_snapshot,_name,args)=>({text:args.messageIndexes[0]===0?longSource:`第${args.messageIndexes[0]}份回包`});
+  const requests=[],toolTurns=41,reasoning='模型当时的推理仅本页使用',answer='已查证全部资料。'+ '完整答复。'.repeat(1500)+'尾声';
+  const responses=[
+    ...Array.from({length:toolTurns},(_,index)=>({tool_calls:[toolCall(`read-${index}`,'read_floor',{messageIndexes:[index]})]})),
+    {content:answer,reasoning_content:reasoning},
+    {tool_calls:[toolCall('read-0','read_floor',{messageIndexes:[100]})]},
+    {content:'追加查证完成。'},
+    {content:'刷新后继续查证。'},
+    {httpStatus:503},
+    {content:'手动重试已收到答复。'},
+  ];
+  const settings=createSettingsStore({extensionSettings:{qianqianjie:{apiUrl:'https://offline.invalid/v1',apiKey:'fixture-key',apiModel:'fixture',apiStream:false,apiQianqianjieRetryCount:0}},save(){}});
+  const compactClient=createCompactApiClient({processingPrompt:()=>'',fetchImpl:async(_url,options)=>{
+    requests.push(JSON.parse(options.body).messages);
+    const message=responses.shift();
+    assert.ok(message);
+    if(message.httpStatus)return Response.json({error:'fixture unavailable'},{status:message.httpStatus});
+    return Response.json({choices:[{message:{role:'assistant',...message},finish_reason:message.tool_calls?'tool_calls':'stop'}]});
   }});
-  await agent.send('先前自然语言委托');await agent.send('当前任务');
-  const last=requests.at(-1);
-  assert.ok(last.some(m=>m.content==='先前自然语言委托'));
-  assert.ok(last.some(m=>m.content==='当前任务'));
-  assert.ok(last.some(m=>m.tool_call_id==='source'&&m.content.includes('首个来源')));
-  assert.ok(last.some(m=>m.tool_call_id==='big'));
-  assert.ok(JSON.stringify(last.slice(1)).length < 100000);
-  assert.ok(!last.some(m=>m.tool_call_id==='old'));
+  const router=createTaskRouter({resolver:createApiResolver({settings}),compactClient});
+  let saved=null;
+  const conversationStore={async getItem(){return structuredClone(saved);},async setItem(_key,value){saved=structuredClone(value);},async removeItem(){saved=null;}};
+  const create=()=>createQianyuRuntime({identity:()=>({chatId:'chat',hostChatId:'chat'}),adapterFactory:()=>h.adapter,conversationStore,generateQianyuTask:router.generateQianyuTask});
+  const runtime=create();
+  await runtime.send('调查整档，逐步查证');
+  assert.equal(runtime.getState().error,'');
+  assert.equal(requests.length,42);
+  assert.equal(runtime.getState().messages.at(-1).content,answer);
+  const firstResult=JSON.stringify({text:longSource});
+  for(let index=1;index<=toolTurns;index++){
+    const history=requests[index],results=history.filter(message=>message.role==='tool');
+    assert.equal(results.length,index);
+    assert.equal(results[0].content,firstResult);
+    assert.equal(results.at(-1).tool_call_id,`read-${index-1}`);
+    assert.deepEqual(history.flatMap(message=>message.tool_calls?.map(call=>call.id)??[]),results.map(message=>message.tool_call_id));
+  }
+  assert.ok(JSON.stringify(requests[toolTurns]).length>100000);
+
+  await runtime.send('追加追问，不重做此前调查');
+  assert.equal(requests.length,44);
+  assert.equal(runtime.getState().messages.at(-1).content,'追加查证完成。');
+  const followup=requests.at(-1);
+  assert.ok(followup.some(message=>message.content==='调查整档，逐步查证'));
+  assert.ok(followup.some(message=>message.content==='追加追问，不重做此前调查'));
+  assert.ok(followup.some(message=>message.content===answer&&message.reasoning_content===reasoning));
+  assert.equal(followup.find(message=>message.tool_call_id==='read-0').content,firstResult);
+  assert.ok(followup.some(message=>message.tool_call_id==='read-0_1'));
+  assert.equal(h.reads(),2);
+  assert.equal(h.writes(),0);
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(saved.messages.length,4);
+  assert.ok(!JSON.stringify(saved).includes(longSource));
+  assert.ok(!JSON.stringify(saved).includes(reasoning));
+  const reloaded=create();reloaded.refresh();
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(reloaded.getState().messages.length,4);
+  assert.equal(requests.length,44);
+  await reloaded.send('刷新后追问');
+  assert.equal(requests.length,45);
+  assert.ok(requests.at(-1).some(message=>message.content===answer));
+  assert.ok(!requests.at(-1).some(message=>message.role==='tool'||message.reasoning_content));
+  await reloaded.send('这次请求失败');
+  assert.equal(requests.length,46);
+  assert.equal(reloaded.getState().busy,false);
+  assert.match(reloaded.getState().error,/API 服务暂时异常/u);
+  await reloaded.send('手动重试');
+  assert.equal(requests.length,47);
+  assert.equal(reloaded.getState().messages.at(-1).content,'手动重试已收到答复。');
+  assert.equal(responses.length,0);
+});
+
+test('千语中途停止原生多工具调用并可续问，后续工具不执行，已有结果仍完整配对',async()=>{
+  const {createQianyuRuntime}=await import('../src/v3/qianyu/runtime.js');
+  const h=fixture(),reads=[],requests=[];
+  let markStarted;
+  const started=new Promise(resolve=>{markStarted=resolve;});
+  h.adapter.queryEcho=async(_snapshot,_name,args,signal)=>{
+    reads.push(args.messageIndexes[0]);
+    if(reads.length===1)return {evidence:'第一份已查证'};
+    markStarted();
+    return new Promise((_resolve,reject)=>signal.addEventListener('abort',()=>reject(signal.reason),{once:true}));
+  };
+  const runtime=createQianyuRuntime({identity:()=>({chatId:'chat',hostChatId:'chat'}),adapterFactory:()=>h.adapter,complete:async request=>{
+    requests.push(request.messages);
+    if(requests.length===1)return{tool_calls:[0,1,2].map(index=>toolCall(`echo-${index}`,'echo_links',{messageIndexes:[index]}))};
+    return{content:'已从前一份证据继续。'};
+  }});
+  const work=runtime.send('调查');
+  await started;
+  runtime.stop();
+  await work;
+  assert.equal(requests.length,1);
+  assert.deepEqual(reads,[0,1]);
+  assert.equal(runtime.getState().busy,false);
+  assert.match(runtime.getState().messages.at(-1).content,/已停止/u);
+  assert.equal(h.writes(),0);
+
+  await runtime.send('继续查证');
+  const results=requests[1].filter(message=>message.role==='tool');
+  assert.deepEqual(results.map(message=>[message.tool_call_id,JSON.parse(message.content)]),[
+    ['echo-0',{evidence:'第一份已查证'}],['echo-1',{error:'调用已停止'}],['echo-2',{error:'调用已停止'}],
+  ]);
+  assert.equal(runtime.getState().messages.at(-1).content,'已从前一份证据继续。');
+});
+
+test('千语模型请求失败、工具读取故障均结束任务，下一条消息继续用已有回包且聊天间隔离',async()=>{
+  const {createQianyuRuntime}=await import('../src/v3/qianyu/runtime.js');
+  const h=fixture(),requests=[];
+  let chatId='A',attempt=0,readFails=false,markStarted;
+  const started=new Promise(resolve=>{markStarted=resolve;});
+  h.adapter.queryEvidence=()=>{
+    if(readFails)throw Object.assign(Error('后端断网'),{code:'BACKEND_NETWORK'});
+    return {evidence:'已经成功取得的资料'};
+  };
+  const runtime=createQianyuRuntime({identity:()=>({chatId,hostChatId:chatId}),adapterFactory:()=>h.adapter,complete:async request=>{
+    requests.push({chatId,messages:request.messages});
+    attempt++;
+    if(attempt===1)return{tool_calls:[toolCall('first','read_floor',{messageIndexes:[0]})]};
+    if(attempt===2)throw Object.assign(Error('网络故障'),{code:'QQJ_NETWORK'});
+    if(attempt===3)return{tool_calls:[toolCall('failed-read','read_floor',{messageIndexes:[0]}),toolCall('unattempted','read_floor',{messageIndexes:[1]})]};
+    if(attempt===4){markStarted();return new Promise((_resolve,reject)=>request.signal.addEventListener('abort',()=>reject(request.signal.reason),{once:true}));}
+    return{content:'其他聊天的独立回复。'};
+  }});
+  await runtime.send('A 的委托');
+  assert.equal(attempt,2);
+  assert.equal(runtime.getState().busy,false);
+  assert.match(runtime.getState().error,/无法连接 API/u);
+  readFails=true;
+  await runtime.send('继续核对');
+  assert.equal(attempt,3);
+  assert.equal(runtime.getState().busy,false);
+  assert.match(runtime.getState().error,/记忆存储连接失败/u);
+  assert.ok(requests[2].messages.some(message=>message.tool_call_id==='first'&&message.content.includes('已经成功取得的资料')));
+
+  const old=runtime.send('再次继续');
+  await started;
+  const previous=requests[3].messages.filter(message=>message.role==='tool');
+  assert.deepEqual(previous.slice(-2).map(message=>[message.tool_call_id,JSON.parse(message.content)]),[
+    ['failed-read',{error:'记忆存储连接失败，请稍后重试。'}],['unattempted',{error:'本轮后续调用未执行。'}],
+  ]);
+  chatId='B';
+  runtime.invalidate();
+  await old;
+  assert.equal(attempt,4);
+  assert.deepEqual(runtime.getState().messages,[]);
+  await runtime.send('B 的委托');
+  assert.equal(attempt,5);
+  assert.ok(!requests.at(-1).messages.some(message=>message.role==='tool'||message.content==='A 的委托'));
+  chatId='A';runtime.refresh();
+  assert.equal(runtime.getState().busy,false);
+  assert.ok(runtime.getState().messages.some(message=>message.content==='A 的委托'));
+  assert.equal(h.writes(),0);
+});
+
+test('千语runtime取消与成功确认均按用户操作，不额外发模型请求',async()=>{
+  const {createQianyuRuntime}=await import('../src/v3/qianyu/runtime.js');
+  const h=fixture();let calls=0;
+  const runtime=createQianyuRuntime({identity:()=>({chatId:'chat',hostChatId:'chat'}),adapterFactory:()=>h.adapter,complete:async()=>{
+    calls++;
+    return calls%2?{tool_calls:[toolCall('draft','propose_edit',{kind:'summary',ref:'M1',from:'甲要求',to:'乙要求',reason:'核对',locationEffect:'preserve'})]}:{content:'一项待确认。'};
+  }});
+  await runtime.send('先提草案');
+  await runtime.cancel();
+  assert.equal(calls,2);assert.equal(h.writes(),0);assert.equal(runtime.getState().plan,null);
+  await runtime.send('重新提出');
+  const plan=runtime.getState().plan;
+  assert.equal(h.writes(),0);
+  await runtime.confirm(plan.token,plan.ready);
+  assert.equal(h.writes(),1);assert.equal(calls,4);
+  assert.equal(runtime.getState().result.readback[0].exact,true);
 });
 
 test('千语明确确认旧过滤后的收件关系可用原名单生效，清空时预览原始与生效名单', async()=>{
@@ -460,8 +614,8 @@ test('千语确认后原样失败不再展示可写卡，刷新保留原因且�
   assert.equal(i,4);assert.equal(restored.state().plan,null);
   assert.equal(restored.state().proposals[0].status,'deferred');
   const seen=[];const next=createQianyuAgent({adapter:h.adapter,restored:restored.exportConversation(),complete:async req=>{
-    seen.push(req.messages);return seen.length===1?{tool_calls:[toolCall('history','current_proposals',{ids:['P1']})]}:{tool_calls:[toolCall('revise','propose_edit',{kind:'summary',ref:'M1',from:'甲要求',to:'丙要求',locationEffect:'preserve',revise:'P1',reason:'用户新指正'})]};
-  },maxModelTurns:2});
+    seen.push(req.messages);return seen.length===1?{tool_calls:[toolCall('history','current_proposals',{ids:['P1']})]}:seen.length===2?{tool_calls:[toolCall('revise','propose_edit',{kind:'summary',ref:'M1',from:'甲要求',to:'丙要求',locationEffect:'preserve',revise:'P1',reason:'用户新指正'})]}:{content:'已提出丙的修改草案。'};
+  }});
   await next.send('我确认是丙提出，请继续');
   assert.match(seen[0].find(m=>m.content.includes('界面确认事件')).content,/V3_MEMORY_REPLACEMENT_STALE/);
   assert.ok(seen[0].some(m=>m.role==='assistant'&&m.content==='目前没有可确认的新差异。'));

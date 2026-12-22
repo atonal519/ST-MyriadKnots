@@ -490,7 +490,7 @@ let qianyuConversationStore;
 const qianyuStorage = () => qianyuConversationStore ??= localforage.createInstance({ name: 'qqj-qianyu', storeName: 'conversations' });
 const qianyuRuntime = createQianyuRuntime({ identity: () => session.identity(), prepareSession: () => session.prepare({ entryPoint: 'memoryManagement' }),
   isEnabled: settings.isEnabled, store: foundationStore, memoryRuntime: v3MemoryRuntime, peopleRuntime: peopleWorkspaceRuntime,
-  peopleStore: peopleWorkspaceStore, placeStore: placeWorkspaceStore, timeRuntime, recallRuntime: v3RecallRuntime, settings, echoStore:echoWorkspaceStore, hostSnapshot: () => hostAdapter.snapshot(), sanitizerOptions, generateQianyuTask: taskRouter.generateQianyuTask,
+  peopleStore: peopleWorkspaceStore, placeStore: placeWorkspaceStore, timeRuntime, recallRuntime: v3RecallRuntime, settings, contextProvider: hostContext, echoStore:echoWorkspaceStore, hostSnapshot: () => hostAdapter.snapshot(), sanitizerOptions, generateQianyuTask: taskRouter.generateQianyuTask,
   conversationStore: { getItem: key => qianyuStorage().getItem(key), setItem: (key,value) => qianyuStorage().setItem(key,value), removeItem: key => qianyuStorage().removeItem(key) }, accountHandle: getCurrentUserHandle, tokenFactory: newUuid });
 let previousPeopleTimeState = peopleWorkspaceRuntime.getState?.() ?? null;
 peopleWorkspaceRuntime.subscribe?.(state => {

@@ -16,8 +16,9 @@ test('manifest 唯一登记主入口，生产分包依赖完整、内容哈希�
   const cacheDate = new Date(Date.UTC(Number(year), Number(month) - 1, Number(day)));
   assert.equal(cacheDate.toISOString().slice(0, 10), `${year}-${month}-${day}`, 'cache key 必须包含合法日期');
   assert.equal(manifest.generate_interceptor, 'qqj_v3_recall_interceptor');
-  assert.equal(manifest.version, '1.3.10');
+  assert.match(manifest.version, /^\d+\.\d+\.\d+$/u);
   const notice = await readFile(resolve(dirname(manifestPath), manifest.update_notice), 'utf8');
+  assert.equal(/^## (\d+\.\d+\.\d+)\b/mu.exec(notice)?.[1], manifest.version, '更新说明首个版本与 manifest 一致');
   assert.equal(typeof manifest.author, 'string', 'TT 2.2.0 installer requires author');
   assert.ok(manifest.author.length > 0);
   const bundlePath = resolve(process.env.QQJ_TEST_BUNDLE ?? resolve(root, manifest.js.split('?')[0]));
@@ -184,7 +185,7 @@ test('分包构建逐文件保mtime、素材先于入口且失败不提前替换
   assert.equal(await readFile(resolve(directory, material.fileName), 'utf8'), 'static-original');
 });
 
-test('分包原构建重复执行保素材属性，仅提示词变化只写核心且素材名和完整SHA稳定', async t => {
+test('慢速：分包原构建重复执行保素材属性，仅提示词变化只写核心且素材名和完整SHA稳定', async t => {
   const { buildPlugin, writeBuildOutputs } = await import('../tools/build.mjs');
   const entryPath = resolve(process.env.QQJ_TEST_BUNDLE ?? resolve(root, 'dist/qqj-app.js'));
   const modules = await readProductionModules(entryPath);

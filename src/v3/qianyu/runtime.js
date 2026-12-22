@@ -1,13 +1,20 @@
 import { createMemoryAdapter } from './memory-adapter.js';
 import { createQianyuAgent, createQianyuToolModel } from './agent.js';
+import { replaceCseSourceMacros } from '../../cse-source-selection.js';
 
 const empty = () => ({ messages: [], proposals: [], plan: null, busy: false, saving: false, error: '', result: null });
 const keyOf = value => value?.chatId ? [value.chatId, value.hostChatId, value.characterLocator, value.personaLocator].map(v=>String(v??'')).join('\u0000') : null;
 const validConversation = value => value?.version===1 && Array.isArray(value.messages) && value.messages.every(m=>['user','assistant'].includes(m.role)&&typeof m.content==='string') && Array.isArray(value.proposals) && Array.isArray(value.selected);
 
 /** One conversation per account and chat. Loading and restoring a draft never invokes the model. */
-export function createQianyuRuntime({ identity, prepareSession, isEnabled = () => true, store, memoryRuntime, peopleRuntime, peopleStore, placeStore, timeRuntime, recallRuntime, settings, echoStore, hostSnapshot, sanitizerOptions, generateQianyuTask, complete = null, conversationStore = null, accountHandle = ()=>'local', adapterFactory = createMemoryAdapter, tokenFactory = undefined } = {}) {
+export function createQianyuRuntime({ identity, prepareSession, isEnabled = () => true, store, memoryRuntime, peopleRuntime, peopleStore, placeStore, timeRuntime, recallRuntime, settings, contextProvider, echoStore, hostSnapshot, sanitizerOptions, generateQianyuTask, complete = null, conversationStore = null, accountHandle = ()=>'local', adapterFactory = createMemoryAdapter, tokenFactory = undefined } = {}) {
   const model = complete ?? createQianyuToolModel(generateQianyuTask);
+  const personaPrompt = () => {
+    const persona = settings?.qianyuPersona?.().trim();
+    if (!persona) return '';
+    const context = contextProvider?.() ?? {};
+    return replaceCseSourceMacros(persona, { user: context.name1 || '用户', char: context.name2 || '角色' });
+  };
   const conversations = new Map(), pending = new Map(), writes = new Map(), queuedWrites=new Map(), lastSaved = new Map(), storageErrors = new Map(), clearing = new Set(), listeners = new Set();
   const currentIdentity = () => { try { return isEnabled() ? identity() : null; } catch { return null; } };
   const currentKey=()=>{const key=keyOf(currentIdentity());return key?JSON.stringify([String(accountHandle()??''),key]):null;};
@@ -63,7 +70,7 @@ export function createQianyuRuntime({ identity, prepareSession, isEnabled = () =
       }
       if(currentKey()!==key)return null;
       const adapter=adapterFactory({store,memoryRuntime,peopleRuntime,peopleStore,placeStore,timeRuntime,recallRuntime,settings,echoStore,hostSnapshot,identity:()=>target,sanitizerOptions,isCurrent:()=>currentKey()===key});
-      const agent=createQianyuAgent({adapter,complete:model,isCurrent:()=>currentKey()===key,restored,tokenFactory});
+      const agent=createQianyuAgent({adapter,complete:model,personaPrompt,isCurrent:()=>currentKey()===key,restored,tokenFactory});
       conversations.set(key,agent);
       agent.subscribe(()=>{persist(key,agent);notify();});
       if(restored?.proposals.some(p=>['active','stale'].includes(p.status)))await agent.restorePreview();

@@ -26,6 +26,7 @@ export function createPromptsSettings({ settings, documentRef = globalThis.docum
   const { drawer: summaryDrawer, body: summaryBody } = subDrawer({ title: '摘要内容指导', id: 'qqj-settings-summary-prompt' });
   const { drawer: cseDrawer, body: cseBody } = subDrawer({ title: 'CSE 内容指导', id: 'qqj-settings-cse-prompt' });
   const { drawer: profileDrawer, body: profileBody } = subDrawer({ title: '人物资料内容指导', id: 'qqj-settings-profile-prompt' });
+  const { drawer: qianyuDrawer, body: qianyuBody } = subDrawer({ title: '千语', id: 'qqj-settings-qianyu-persona' });
   const { drawer: avatarDrawer, body: avatarBody } = subDrawer({ title: '头像生图提示词', id: 'qqj-settings-avatar-prompt' });
 
   keepTags.addEventListener('change', () => settings.updateWrappers({ keepTags: keepTags.value }));
@@ -46,17 +47,23 @@ export function createPromptsSettings({ settings, documentRef = globalThis.docum
   storyClockReferenceTags.addEventListener('change', () => settings.update({ storyClockReferenceTags: storyClockReferenceTags.value }));
   const promptDialog = (title, value, defaultText, onSave) => {
     if (typeof customImpl !== 'function') return;
-    const panel = element('section', 'qqj-editor-dialog');
+    const panel = element('section', 'qqj-editor-dialog qqj-prompt-editor');
     panel.append(element('p', 'qqj-editor-intro', '修改内容仅在保存后生效，取消不会更改当前提示词。'));
-    const group = element('section', 'qqj-editor-group'); group.append(element('h3', '', title));
-    const input = element('textarea', 'settings-input qqj-editor-textarea'); input.value = value; input.placeholder = '留空使用内置默认'; input.rows = 12;
-    const actions = element('div', 'qqj-editor-inline-actions');
-    actions.append(button('载入内置默认', 'secondary-action', () => { input.value = defaultText; }), button('恢复默认', 'secondary-action', () => { input.value = ''; }));
-    group.append(input, actions); panel.append(group);
-    void customImpl({ title: `编辑${title}`, content: panel, confirmText: '保存', cancelText: '取消', submit: async () => { await onSave(input.value); return true; } });
+    const group = element('section', 'qqj-editor-group');
+    const heading = element('h3', '', title);
+    const input = element('textarea', 'settings-input qqj-editor-textarea');
+    input.setAttribute('aria-label', title);
+    input.value = value; input.placeholder = '留空使用内置默认'; input.rows = 12;
+    if (defaultText) heading.append(button('载入内置默认', 'qqj-prompt-load-default', () => { input.value = defaultText; }));
+    group.append(heading, input); panel.append(group);
+    void customImpl({
+      title: `编辑${title}`, content: panel, confirmText: '保存', cancelText: '取消',
+      leadingAction: { label: '恢复默认', onClick: () => { input.value = ''; } },
+      submit: async () => { await onSave(input.value); return true; },
+    });
   };
-  const promptButton = (bodyNode, title, key, defaultText, onSave) => {
-    bodyNode.append(button(`编辑${title}`, 'secondary-action', () => promptDialog(title, key === 'processingPrompt' ? settings.processingPrompt() : settings.get()[key] ?? '', defaultText, onSave)));
+  const promptButton = (bodyNode, title, readValue, defaultText, onSave) => {
+    bodyNode.append(button(`编辑${title}`, 'secondary-action', () => promptDialog(title, readValue(), defaultText, onSave)));
   };
   const clockToggle = element('label', 'setting-switch'); clockToggle.append(storyClockEnabled, element('span', '', '启用正文时间戳'));
   storyClockBody.append(
@@ -69,14 +76,15 @@ export function createPromptsSettings({ settings, documentRef = globalThis.docum
     button('编辑时间戳提示词', 'secondary-action', () => promptDialog('时间戳提示词', settings.get().storyClockPrompt ?? '', DEFAULT_MYKNOTS_STORY_CLOCK_PROMPT, async value => { settings.update({ storyClockPrompt: value }); refreshClock(); })),
   );
 
-  const promptEditor = ({ body: editorBody, key, defaultText, label, hint = '这里只改内容要求；输出结构、人物绑定和信息范围由程序维护。恢复默认会使用内置文本。' }) => {
+  const promptEditor = ({ body: editorBody, key, defaultText, label, readValue = () => settings.get()[key] ?? '', hint = '这里只改内容要求；输出结构、人物绑定和信息范围由程序维护。恢复默认会使用内置文本。' }) => {
     editorBody.append(element('p', 'settings-hint', hint));
-    promptButton(editorBody, label, key, defaultText, async text => settings.update({ [key]: text }));
+    promptButton(editorBody, label, readValue, defaultText, async text => settings.update({ [key]: text }));
   };
-  promptEditor({ body: processingBody, key: 'processingPrompt', defaultText: BASE_PROCESSING_PROMPT, label: '破限提示词', hint: '白鳥系列文字模型请求共用，保存后供下一次请求使用；留空使用内置默认；恢复默认清空草稿，保存后生效。' });
+  promptEditor({ body: processingBody, key: 'processingPrompt', readValue: settings.processingPrompt, defaultText: BASE_PROCESSING_PROMPT, label: '破限提示词', hint: '白鳥系列文字模型请求共用，保存后供下一次请求使用；留空使用内置默认；恢复默认清空草稿，保存后生效。' });
   promptEditor({ body: summaryBody, key: 'summaryPrompt', defaultText: DEFAULT_EXTRACTOR_GUIDANCE, label: '摘要内容指导' });
   promptEditor({ body: cseBody, key: 'csePrompt', defaultText: DEFAULT_CSE_GUIDANCE, label: 'CSE 内容指导' });
   promptEditor({ body: profileBody, key: 'profilePrompt', defaultText: DEFAULT_PROFILE_GUIDANCE, label: '人物资料内容指导' });
+  promptEditor({ body: qianyuBody, key: 'qianyuPersona', readValue: settings.qianyuPersona, defaultText: '', label: '千语人格', hint: '与构画「间」共用自定义人格文本，保存会同步修改两边的自定义内容，供后续千语请求使用。构画角色模式沿用自身设置；千语始终读取此处文本。留空各自使用默认语气，支持 {{user}}、{{char}}。' });
   promptEditor({ body: avatarBody, key: 'avatarPrompt', defaultText: DEFAULT_AVATAR_PROMPT, label: '头像生图提示词', hint: '单人头像构图，人物外貌来自柏宝绘角色库。保存后供后续生成使用；留空使用默认。' });
 
   wrapperBody.append(element('p', 'settings-hint', '白鳥系列插件全部共享'), field('保留包裹符', keepTags), field('清洗包裹符', extraTags));
@@ -87,6 +95,7 @@ export function createPromptsSettings({ settings, documentRef = globalThis.docum
     summaryDrawer,
     cseDrawer,
     profileDrawer,
+    qianyuDrawer,
     avatarDrawer,
   );
   return { node: drawer, dispose: () => releaseSettings?.() };

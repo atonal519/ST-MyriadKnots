@@ -4,6 +4,9 @@ import { createChatMemoryManagement } from '../src/chat-memory-management.js';
 import { createChatSession } from '../src/chat-session.js';
 import { readCurrentHost, readHostSnapshotState } from '../src/host-context.js';
 import { createSettingsStore } from '../src/settings.js';
+import { createApiResolver, createTaskRouter } from '../src/api-routing.js';
+import { createCompactApiClient } from '../src/compact-api-client.js';
+import { createQianyuRuntime } from '../src/v3/qianyu/runtime.js';
 import { createHostAdapter } from '../src/v3/host-adapter.js';
 import { createFoundationStore } from '../src/v3/foundation-store.js';
 import { assessMemoryCoverageFromHost } from '../src/v3/memory-coverage.js';
@@ -15,6 +18,49 @@ import { captureHistoricalRebuildSources } from '../src/v3/historical-rebuild-so
 import { readyFoundationRecords } from './helpers/production-entry-fixture.mjs';
 
 const chatId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+
+async function checkRuntimeTools({ session, store, memoryRuntime, settings, echoStore, hostSnapshot, sanitizerOptions, recent }) {
+  const requests = [];
+  const results = new Map();
+  const toolCall = (id, name, args) => ({ id, type: 'function', function: { name, arguments: JSON.stringify(args) } });
+  const answer = message => Response.json({ choices: [{ message: { role: 'assistant', ...message }, finish_reason: message.tool_calls ? 'tool_calls' : 'stop' }] });
+  const compactClient = createCompactApiClient({ processingPrompt: () => '', async fetchImpl(url, options) {
+    assert.equal(url, '/api/backends/chat-completions/generate');
+    assert.equal(options.method, 'POST');
+    const body = JSON.parse(options.body);
+    requests.push(body);
+    assert.equal(body.tool_choice, 'auto');
+    for (const name of ['echo_scan', 'read_floor']) assert.ok(body.tools.some(tool => tool.function.name === name));
+    for (const message of body.messages.filter(item => item.role === 'tool')) results.set(message.tool_call_id, JSON.parse(message.content));
+    if (requests.length === 1) return answer({ content: null, tool_calls: [toolCall('scan-1', 'echo_scan', { limit: 3 })] });
+    if (requests.length === 2) {
+      const first = results.get('scan-1');
+      assert.deepEqual(first.entries.map(row => row.messageIndex), [0, 2, 4]);
+      assert.equal(first.covered, 3);
+      assert.equal(first.total, 5);
+      assert.equal(first.next, 3);
+      return answer({ content: null, tool_calls: [toolCall('scan-2', 'echo_scan', { cursor: first.next, limit: 3 })] });
+    }
+    if (requests.length === 3) {
+      const second = results.get('scan-2');
+      assert.deepEqual(second.entries.map(row => row.messageIndex), [6, 8]);
+      assert.equal(second.covered, 5);
+      assert.equal(second.next, null);
+      return answer({ content: null, tool_calls: [toolCall('floor-8', 'read_floor', { messageIndexes: [8] })] });
+    }
+    assert.equal(requests.length, 4);
+    assert.ok(JSON.stringify(results.get('floor-8')).includes(recent));
+    return answer({ content: '守门人已经归还缺角铜钥匙。' });
+  } });
+  const router = createTaskRouter({ resolver: createApiResolver({ settings }), compactClient });
+  const runtime = createQianyuRuntime({ identity: session.identity, store, memoryRuntime, settings, echoStore, hostSnapshot, sanitizerOptions, generateQianyuTask: router.generateQianyuTask });
+  const state = await runtime.send('查完所有回声目录，核对最后一楼的原文。');
+  assert.equal(state.error, '', JSON.stringify([...results]));
+  assert.equal(requests.length, 4);
+  assert.equal(results.size, 3);
+  assert.match(state.messages.at(-1).content, /守门人已经归还缺角铜钥匙。.*5\/5/su);
+  assert.equal(state.proposals.length, 0);
+}
 
 test('三宿主千语复用主会话的当前头像，回声、原文和包裹符按实际宿主身份查证', async () => {
   const old = '使者把那枚缺角铜钥匙交给守门人，约好来年归还。';
@@ -63,7 +109,7 @@ test('三宿主千语复用主会话的当前头像，回声、原文和包裹�
     const memoryRuntime = { getQianshiSnapshot: () => ({}), getState: () => ({ rootRevision: reachable.rootRevision }),
       getManualReachable: () => reachable,
       getStorySourceSnapshot: () => ({ reachable, coverage, identityProjection, sanitizerOptions: sanitizerOptions() }) };
-    const settings = createSettingsStore({ extensionSettings: { 'schedule-planner': { bodyWrappers: { keepTags: 'content', extraTags: 'sidebar' } } }, save() {} });
+    const settings = createSettingsStore({ extensionSettings: { qianqianjie: { apiUrl: 'https://offline.invalid/v1', apiKey: 'fixture-key', apiModel: 'fixture-model', apiStream: false, apiQianqianjieRetryCount: 0 }, 'schedule-planner': { bodyWrappers: { keepTags: 'content', extraTags: 'sidebar' } } }, save() {} });
     const echoStore = createEchoWorkspaceStore({ client });
     const adapter = createMemoryAdapter({ store, memoryRuntime, settings, echoStore, identity, hostSnapshot: hostAdapter.snapshot, sanitizerOptions });
     const snapshot = await adapter.read();
@@ -81,6 +127,8 @@ test('三宿主千语复用主会话的当前头像，回声、原文和包裹�
     await adapter.loadOptional(snapshot, 'wrappers', [8]);
     assert.equal(snapshot.wrappers.available, true);
     assert.ok(JSON.stringify(wrapperSamples(snapshot, { messageIndexes: [8], excerpt: true })).includes(recent));
+
+    await checkRuntimeTools({ session, store, memoryRuntime, settings, echoStore, hostSnapshot: hostAdapter.snapshot, sanitizerOptions, recent });
 
     // Real changes to file, UUID, character or current avatar must still reject
     // the previously captured target, even when the semantic persona ID differs.

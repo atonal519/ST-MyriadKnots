@@ -21,7 +21,7 @@ import { localForageHarness } from './helpers/indexeddb-harness.mjs';
 const hash = async text => `sha256:${await sha256(text)}`;
 const flush = () => new Promise(resolve => setImmediate(resolve));
 const config = { url: 'https://vector.invalid/v1', model: 'mock-embedding', key: 'test-key', dimensions: null };
-test('向量分支逐包保存768维分片、保留四片源读取且最后发布manifest', async () => {
+test('慢速：向量分支逐包保存768维分片、保留四片源读取且最后发布manifest', async () => {
   const count = 12000, graph = await branchVectorFixture('batch-vector-source', 'batch-vector-generation', count);
   const projection = await projectVectorSources(selectRecallMemories(graph).activeMemories, graph.floors, { includeSummaries: false });
   const source = { status: 'ready', chatId: graph.root.chatId, narrativeGeneration: graph.root.narrativeGeneration, rawSources: projection.rawSources };
@@ -2719,7 +2719,7 @@ test('首次索引冷读最多四个分片并发、按manifest顺序拼接且保
   assert.equal(gets, 0); assert.equal(embeds, 0);
 });
 
-test('冷读58个16行1024维分片在受限并发内完整解码928行', async () => {
+test('慢速：冷读58个16行1024维分片在受限并发内完整解码928行', async () => {
   const shardCount = 58, rowsPerShard = 16, dimensions = 1024;
   const scaleConfig = { ...config, dimensions };
   const modelKey = await hash(JSON.stringify([scaleConfig.url, scaleConfig.model, scaleConfig.dimensions]));

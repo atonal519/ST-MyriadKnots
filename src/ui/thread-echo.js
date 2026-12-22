@@ -7,11 +7,54 @@ const MARK = '[data-qqj-echo-word]';
 const OMIT = 'script,style,button,input,textarea,select,a,code,pre,[hidden],[aria-hidden="true"],.qqj-inline-host,[data-qqj-inline-host],[data-qqj-echo-host]';
 const WORD_STYLE = `[data-qqj-echo-word]{font:inherit;color:inherit;text-decoration-line:underline;text-decoration-style:solid;text-decoration-thickness:1px;text-underline-offset:3px;text-decoration-color:color-mix(in srgb,var(--qqj-echo-knot,currentColor) 72%,currentColor);cursor:pointer;background:none;border:0;padding:0;box-shadow:none}[data-qqj-echo-word][aria-expanded="true"]{text-decoration-color:var(--qqj-echo-knot,currentColor);text-decoration-thickness:1.5px}[data-qqj-echo-word][data-removed="true"]{text-decoration-style:dotted;opacity:.85}[data-qqj-echo-word]:focus-visible{outline:1px solid var(--qqj-echo-knot,currentColor);outline-offset:2px}`;
 const CARD_STYLE = `${sharedUiCss}
-:host{display:block;position:fixed;top:0;left:0;z-index:3990;box-sizing:border-box;color:inherit;font:inherit;text-shadow:none;visibility:hidden;pointer-events:auto;--qqj-echo-anchor-x:10px}
-*,*::before,*::after{box-sizing:border-box}.pointer{position:absolute;top:-4px;left:var(--qqj-echo-anchor-x);width:8px;height:8px;transform:translateX(-50%) rotate(45deg);background:var(--qqj-color-surface);border-top:1px solid var(--qqj-color-line);border-left:1px solid var(--qqj-color-line);pointer-events:none}:host([data-up]) .pointer{top:auto;bottom:-4px;border:0;border-right:1px solid var(--qqj-color-line);border-bottom:1px solid var(--qqj-color-line)}
-.card{border:1px solid var(--qqj-color-line);border-left:2px solid var(--qqj-color-accent);border-radius:var(--qqj-radius-card);padding:5px 9px 4px;background:var(--qqj-color-surface);color:inherit;box-shadow:0 5px 18px rgba(20,28,40,.15);max-height:inherit;overflow:auto;overscroll-behavior:contain;scrollbar-width:thin}.head{display:flex;align-items:center;gap:5px;color:var(--qqj-color-muted);font-size:max(10px,.73em);line-height:1.45;min-width:0}.kind{color:var(--qqj-color-accent);font-weight:600}.head .spacer{flex:1}.quote{white-space:pre-wrap;overflow-wrap:anywhere;font-size:.9em;line-height:1.65;margin:3px 0 5px;color:inherit}.context{color:var(--qqj-color-muted);font-size:max(11px,.8em);white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.55;margin:4px 0}.context[hidden]{display:none}
-.actions{display:flex;align-items:center;flex-wrap:wrap;gap:0 12px;border-top:1px solid var(--qqj-color-line);min-width:0}.action,.close{appearance:none;border:0;background:transparent;box-shadow:none;color:var(--qqj-color-muted);font:inherit;font-size:max(11px,.75em);font-weight:400;padding:2px 0;min-height:28px;cursor:pointer;display:inline-flex;align-items:center;gap:3px}.action.primary{color:var(--qqj-color-accent);font-weight:500}.close{width:26px;min-height:26px;justify-content:center;flex:none;padding:0;font-size:16px;line-height:1}.action:focus-visible,.close:focus-visible{outline:2px solid var(--qqj-color-accent);outline-offset:1px;border-radius:var(--qqj-radius-control)}.action:hover,.close:hover{color:var(--qqj-color-accent)}.action[hidden]{display:none}.actions .spacer{flex:1}
-@media(pointer:coarse){.action{min-height:36px}.close{width:36px;min-height:36px}.card{padding-top:2px}.actions{gap:0 7px}}
+:host{display:block;position:fixed;top:0;left:0;z-index:3990;color:inherit;font:inherit;visibility:hidden;pointer-events:auto}
+*,*::before,*::after{box-sizing:border-box}
+.pointer{position:absolute;top:-5px;left:var(--qqj-echo-anchor-x);width:10px;height:10px;transform:translateX(-50%) rotate(45deg);background:var(--qqj-color-surface);border:1px solid var(--qqj-color-line);border-width:1px 0 0 1px;pointer-events:none}
+:host([data-up]){translate:0 -100%}
+:host([data-up]) .pointer{top:auto;bottom:-5px;border-width:0 1px 1px 0}
+.card{
+  --accent:var(--qqj-color-accent);--muted:var(--qqj-color-muted);--small:max(12px,.79em,var(--qqj-font-caption));
+  display:flex;flex-direction:column;max-height:inherit;
+  background:var(--qqj-color-surface);border:1px solid var(--qqj-color-line);border-radius:var(--qqj-radius-panel);
+  box-shadow:0 2px 5px rgba(20,28,40,.06),0 10px 28px rgba(20,28,40,.14);
+  font-family:var(--qqj-custom-font,inherit);line-height:1.5;text-shadow:none;text-align:left;
+}
+.head,.actions{display:flex;flex:none;align-items:center;gap:8px;padding:5px 5px 1px 16px}
+.term{font-size:max(14px,min(.92em,19px),var(--qqj-font-body));font-weight:600;color:var(--accent);overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+.floor{color:var(--muted);font-size:var(--small);white-space:nowrap;font-variant-numeric:tabular-nums}
+.heading{display:flex;flex:1;min-width:0;align-items:center;flex-wrap:wrap;gap:0 8px}
+.heading .floor{overflow:hidden;text-overflow:ellipsis}
+.content{min-height:0;overflow:auto;overscroll-behavior:contain;scrollbar-width:thin;padding:2px 16px 14px;overflow-wrap:anywhere}
+.content:focus-visible{outline:1px solid var(--accent);outline-offset:-2px}
+.quote,.context{font-size:max(14px,.96em,var(--qqj-font-subheading));white-space:pre-wrap;line-height:1.8}
+.context{color:var(--muted);font-size:max(13px,.88em,var(--qqj-font-body))}
+.quote+.context,.context+.quote{margin-top:4px}
+.match{color:var(--accent);font-weight:500;word-break:keep-all}
+.node .match{color:color-mix(in srgb,var(--accent) 38%,currentColor)}
+.node{position:relative;padding-left:22px}
+.node:not(:last-child){padding-bottom:14px}
+.node:not(:last-child)::before{content:"";position:absolute;left:7px;top:.75em;height:100%;width:1px;background:color-mix(in srgb,var(--accent) 25%,var(--qqj-color-surface))}
+.node .floor{display:flex;align-items:center;min-height:1.5em;margin-bottom:3px}
+.node .floor::before{content:"";position:absolute;left:3px;width:9px;height:9px;border:1.5px solid var(--accent);border-radius:50%;background:var(--qqj-color-surface)}
+.node:last-child .floor{color:var(--accent);font-weight:500}
+.node:last-child .floor::before{background:currentColor}
+.actions{padding:0 12px 5px;flex-wrap:wrap;gap:0 8px}
+.actions:empty{display:none}
+.content:has(+.actions:not(:empty)){padding-bottom:3px}
+button{appearance:none;border:0;background:none;border-radius:var(--qqj-radius-control);font:inherit;font-size:var(--small);font-weight:500;cursor:pointer;color:var(--muted);display:inline-flex;align-items:center;justify-content:center;gap:7px;min-height:36px;padding:0 4px;flex:none}
+.actions button+button{margin-left:auto}
+[data-action=older],[data-action=forward],[data-action=restore],button[aria-expanded=true]{color:var(--accent)}
+[data-action=context]::after,[data-action=forward]::after,[data-action=older]::before{content:"";width:7px;height:7px;border-right:1.5px solid;border-bottom:1.5px solid;transform:translateY(-2px) rotate(45deg)}
+[aria-expanded=true]::after{transform:translateY(2px) rotate(225deg)}
+[data-action=forward]::after{transform:rotate(-45deg)}
+[data-action=older]::before{transform:rotate(135deg)}
+.close{width:36px;position:relative}
+.close::before,.close::after{content:"";position:absolute;width:16px;height:1.2px;border-radius:1px;background:currentColor;transform:rotate(45deg)}
+.close::after{transform:rotate(-45deg)}
+button:focus-visible{outline:2px solid var(--accent);outline-offset:-2px}
+@media(hover:hover){button:hover{color:var(--accent);background:var(--qqj-hover-background)}}
+@media(pointer:coarse){button{min-height:40px}.close{width:40px}}
+:host([data-short]) .card{display:block;overflow:auto;overscroll-behavior:contain;scrollbar-width:thin}
 `;
 
 const clean = value => String(value ?? '').replace(/[\s*_`#~<>\[\]{}“”‘’"「」]/gu, '');
@@ -117,24 +160,26 @@ export function createThreadEchoRenderer({memoryRuntime,echoStore,documentRef,wi
     // Keep every visible line of a wrapped word clear; the clicked fragment still locates the pointer horizontally.
     const wordTop = Math.max(bounds.top, anchorBounds.top, Math.min(...rects.map(value => value.top)));
     const wordBottom = Math.min(bounds.bottom, anchorBounds.bottom, Math.max(...rects.map(value => value.bottom)));
-    const margin = 8, gap = 8;
-    const width = Math.min(330,Math.max(0,bounds.right-bounds.left-margin*2));
+    const margin = 8, inset = 16, gap = 10;
+    const width = Math.min(390,Math.max(0,bounds.right-bounds.left-inset*2));
     const center = rect.left + rect.width/2;
-    const x = Math.min(bounds.right-width-margin,Math.max(bounds.left+margin,center-width/2));
+    const x = Math.min(bounds.right-width-inset,Math.max(bounds.left+inset,center-width/2));
     Object.assign(host.style,{ left:'0px',top:'0px',width:`${width}px`,maxHeight:'none',visibility:'hidden',fontSize:win.getComputedStyle(entry.body).fontSize });
+    host.removeAttribute('data-up');
     const natural = host.getBoundingClientRect();
     const below = bounds.bottom-wordBottom-gap-margin, above = wordTop-bounds.top-gap-margin;
     const up = natural.height > below && above > below;
     const available = up ? above : below;
     if (width < 120 || available < 55) { close(); return; }
+    host.toggleAttribute('data-short',available<170);
     host.style.maxHeight = `${available}px`;
-    const height = Math.min(natural.height,available);
-    const y = up ? wordTop-gap-height : wordBottom+gap;
+    // Align the bottom edge via CSS so late font loads cannot push the card over the word.
+    const y = up ? wordTop-gap : wordBottom+gap;
     // The transformed html of some host themes changes the origin of fixed descendants.
     host.style.left = `${x-natural.left}px`;
     host.style.top = `${y-natural.top}px`;
-    host.style.setProperty('--qqj-echo-anchor-x',`${Math.max(8,Math.min(width-8,center-x))}px`);
-    if (up) host.setAttribute('data-up',''); else host.removeAttribute('data-up');
+    host.style.setProperty('--qqj-echo-anchor-x',`${Math.max(18,Math.min(width-18,center-x))}px`);
+    if (up) host.setAttribute('data-up','');
     host.style.visibility = 'visible';
   }
   function close(refocus=false){
@@ -201,37 +246,75 @@ export function createThreadEchoRenderer({memoryRuntime,echoStore,documentRef,wi
     for (const entry of entries.values()) for (const mark of entry.markers) mark.style.setProperty('--qqj-echo-knot',palette.knot ?? 'currentColor');
     if (open) { applyPalette(open.host); open.host.style.color=palette.ink??win.getComputedStyle(open.entry.body).color; positionPopup(); }
   }
-  function button(label,cmd,primary=false){const b=element(doc,'button',`action${primary?' primary':''}`,label);b.type='button';b.dataset.action=cmd;return b;}
-  function updateCard(){
-    if(!open)return;
-    const {link,index,root,mark}=open, witness=link.sources[index];
-    const content=root.querySelector('.content'), actions=root.querySelector('.actions');
-    const isRemoved=removed.has(witness.id);
-    content.replaceChildren();actions.replaceChildren();
+  function button(label,cmd){
+    const b=element(doc,'button',cmd==='close'?'close':'action',label);
+    b.type='button';
+    b.dataset.action=cmd;
+    return b;
+  }
+  function appendExcerpt(parent,source){
+    const {before,quote,after,term}=source;
+    if(open.context&&before)parent.append(element(doc,'div','context',before));
+    const passage=element(doc,'div','quote');
+    const start=term?quote.indexOf(term):-1;
+    if(start<0||start!==quote.lastIndexOf(term))passage.textContent=quote;
+    else passage.append(quote.slice(0,start),element(doc,'span','match',term),quote.slice(start+term.length));
+    parent.append(passage);
+    if(open.context&&after)parent.append(element(doc,'div','context',after));
+  }
+  // Keep the first visible floor in place when the preceding excerpts grow or shrink.
+  function readingPosition(content){
+    if(!content.scrollTop)return null;
+    const top=content.getBoundingClientRect().top;
+    const nodes=[...content.querySelectorAll('.node')];
+    const index=nodes.findIndex(node=>node.getBoundingClientRect().bottom>top);
+    if(index<0)return null;
+    const offset=nodes[index].getBoundingClientRect().top-top;
+    return {index,offset};
+  }
+  function updateCard(keepPosition=false){
+    const {link,index,root,mark,context}=open, witness=link.sources[index];
+    const head=root.querySelector('.head'),content=root.querySelector('.content'),actions=root.querySelector('.actions');
+    const position=keepPosition&&readingPosition(content);
+    const heading=element(doc,'div','heading');
+    heading.append(element(doc,'span','term',link.term));
+    head.replaceChildren(heading);
+    content.replaceChildren();
+    actions.replaceChildren();
     const confirmed=link.kind==='confirmed';
-    const head=element(doc,'div','head');head.append(element(doc,'span','kind','回声'),element(doc,'span','',confirmed?'完整脉络':`${witness.archived?'原档':'第 '}${witness.floor} 楼`),element(doc,'span','spacer'));
-    const closeButton=element(doc,'button','close','×');closeButton.type='button';closeButton.setAttribute('aria-label','收起回声');closeButton.dataset.action='close';head.append(closeButton);
-    content.append(head);
+    const isRemoved=!confirmed&&removed.has(witness.id);
+    const floorLabel=source=>`${source.archived?'原档 ':'第 '}${source.floor} 楼`;
     if(confirmed){
       for(const source of link.sources){
-        content.append(element(doc,'div','head',`${source.archived?'原档':'第 '}${source.floor} 楼${source===link.sources.at(-1)?' · 本楼':''}`));
-        if(open.context&&source.before)content.append(element(doc,'div','context',source.before));
-        content.append(element(doc,'div','quote',source.quote));
-        if(open.context&&source.after)content.append(element(doc,'div','context',source.after));
+        const node=element(doc,'div','node');
+        node.append(element(doc,'div','floor',floorLabel(source)+(source===link.sources.at(-1)?' · 本楼':'')));
+        appendExcerpt(node,source);
+        content.append(node);
       }
-      actions.append(element(doc,'span','spacer'),button(open.context?'收起上下文':'看上下文','context'));
-      mark.dataset.removed='false';
-      return;
+    }else{
+      heading.append(element(doc,'span','floor',floorLabel(witness)));
+      if(isRemoved)content.append(element(doc,'div','quote','此条回声已解除。'));
+      else appendExcerpt(content,witness);
+      if(index+1<link.sources.length)actions.append(button(`更早 #${link.sources[index+1].floor}`,'older'));
+      if(index>0)actions.append(button(`回到 #${link.sources[index-1].floor}`,'forward'));
     }
-    if(open.context&&!isRemoved&&witness.before)content.append(element(doc,'div','context',witness.before));
-    content.append(element(doc,'div','quote',isRemoved?'此条回声已解除。':witness.quote));
-    if(open.context&&!isRemoved&&witness.after)content.append(element(doc,'div','context',witness.after));
-    if(index>0)actions.append(button(`回到 #${link.sources[index-1].floor}`,'forward',true));
-    if(index+1<link.sources.length)actions.append(button(`更早 #${link.sources[index+1].floor}`,'older',true));
-    actions.append(element(doc,'span','spacer'));
-    if(isRemoved)actions.append(button('恢复','restore'));
-    else actions.append(button(open.context?'收起上下文':'看上下文','context'));
-    mark.dataset.removed=String(link.sources.every(item=>removed.has(item.id)));
+    const controls=actions.childElementCount?actions:head;
+    if(isRemoved)controls.append(button('恢复','restore'));
+    else if((confirmed?link.sources:[witness]).some(source=>source.before||source.after)){
+      const toggle=button('上下文','context');
+      toggle.setAttribute('aria-label',context?'收起上下文':'看上下文');
+      toggle.setAttribute('aria-expanded',String(context));
+      controls.append(toggle);
+    }
+    const closeButton=button('','close');
+    closeButton.setAttribute('aria-label','收起回声');
+    head.append(closeButton);
+    mark.dataset.removed=String(!confirmed&&link.sources.every(item=>removed.has(item.id)));
+    positionPopup();
+    if(position){
+      const node=content.children[position.index];
+      content.scrollTop=node.getBoundingClientRect().top-content.getBoundingClientRect().top-position.offset;
+    }
   }
   function display(entry,mark,link,point=null,keyboard=false){
     if(open?.mark===mark){close();return;}
@@ -240,7 +323,7 @@ export function createThreadEchoRenderer({memoryRuntime,echoStore,documentRef,wi
     const root=host.attachShadow({mode:'open'});const css=element(doc,'style','');css.textContent=CARD_STYLE;
     const pointer=element(doc,'div','pointer'), card=element(doc,'section','card');card.setAttribute('aria-label','回声原文');
     card.setAttribute('role','dialog'); card.setAttribute('aria-modal','false');
-    card.append(element(doc,'div','content'),element(doc,'div','actions'));root.append(css,pointer,card);
+    card.append(element(doc,'div','head'),element(doc,'div','content'),element(doc,'div','actions'));root.append(css,pointer,card);
     Object.assign(host.style,{position:'fixed',zIndex:'3990'});
     (doc.documentElement ?? doc.body).append(host);
     applyPalette(host); host.style.color=palette.ink??win.getComputedStyle(entry.body).color;
@@ -258,18 +341,16 @@ export function createThreadEchoRenderer({memoryRuntime,echoStore,documentRef,wi
         if (removed.delete(open.link.sources[open.index].id)) save();
         open.context=false;
       }
-      updateCard();
-      positionPopup();
-      if(event.detail===0)(root.querySelector(`[data-action="${action}"]`)??root.querySelector('.actions button')??root.querySelector('.close'))?.focus();
+      updateCard(action==='context');
+      if(event.detail===0)(root.querySelector(`[data-action="${action}"]`)??root.querySelector('.action')??root.querySelector('.close'))?.focus();
     });
     root.addEventListener('keydown',event=>{if(event.key==='Escape'){event.stopPropagation();close(true);}});
     updateCard();
-    positionPopup();
     if (open && win.ResizeObserver) {
       open.resizeObserver = new win.ResizeObserver(() => { if(open?.host===host)positionPopup(); });
       open.resizeObserver.observe(entry.body);
     }
-    if (keyboard && open) root.querySelector('.actions button')?.focus({preventScroll:true});
+    if (keyboard && open) (root.querySelector('.action')??root.querySelector('.close')).focus({preventScroll:true});
   }
   function markWord(entry,link){
     const range=locateEchoWord(entry.body,link); if(!range)return;

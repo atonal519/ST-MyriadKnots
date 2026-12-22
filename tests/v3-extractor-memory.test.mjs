@@ -769,7 +769,7 @@ test('人物刷新复用等价身份映射，真实合并与删除仍更新CSE�
   assert.ok(h.runtime.getQianshiSnapshotVersion().projectionRevision > beforeClearVersion, '清空映射仍更新千事投影');
 });
 
-test('1000楼 production store 含完整摘要/CSE与五类core，缓存重载和正式回源按实际GET逐类核验', async t => {
+test('慢速：1000楼 production store 含完整摘要/CSE与五类core，缓存重载和正式回源按实际GET逐类核验', async t => {
   const idb = localForageHarness();
   const cache = createIndexedDbCoreRecordCache({ localForage: idb.localForage, indexedDBProvider: () => idb.indexedDB,
     keyRangeProvider: () => idb.keyRange, accountHandleProvider: () => 'neutral-test-account', originProvider: () => 'https://tavern.invalid', ioTimeoutMs: 100, logger: { debug() {} } });
@@ -17289,7 +17289,7 @@ test('普通临时事项同次摘要停追保事实与原时间，冷读和后�
 });
 
 
-test('千事整理101楼293记录按真实材料批处理，预览次数等于实际且逐楼保真', async t => {
+test('慢速：千事整理101楼293记录按真实材料批处理，预览次数等于实际且逐楼保真', async t => {
   let rejudging = false;
   const requests = [], actualTokenCounts = [], initialChat = [user('开始中性记录')];
   let extractedFloors = 0;
@@ -17435,7 +17435,7 @@ test('千事整理批响应按已知楼局部保存，无法解析保旧待续�
   }
 });
 
-test('千事整理容量边界不漏楼，人工状态跟进和已删事件在批次新图与冷读保留', async () => {
+test('慢速：千事整理容量边界不漏楼，人工状态跟进和已删事件在批次新图与冷读保留', async () => {
   let rejudging = false;
   const h = harness({ initialChat: [user('开始'), assistant('归还旧书与原始杂项。'), user('继续'), assistant('继续归还旧书。'), user('稳定')], utility: options => {
     const request = JSON.parse(options.taskMessages[0].content);

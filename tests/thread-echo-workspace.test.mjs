@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createQianyuAgent } from '../src/v3/qianyu/agent.js';
-import { createEchoFixture } from './helpers/thread-echo-fixture.mjs';
+import { createEchoFixture, syntheticRows, uuid } from './helpers/thread-echo-fixture.mjs';
+import { readEchoLinks } from '../src/v3/qianyu/echo-tools.js';
 const call=(id,name,args)=>({id,type:'function',function:{name,arguments:JSON.stringify(args)}});
 const node=row=>({ref:row.ref,term:'星燧',quote:row.text});
 
@@ -39,7 +40,45 @@ test('同一条误配对排除在刷新后仍生效，修改链移除旧配对�
   const final=await h.store.read(h.identity,{fresh:true});assert.equal(final.data.chains.length,0);assert.equal(final.data.rejectedPairs.length,3);
 });
 
-test('目录已查完但工具轮数耗尽时如实报告未形成草案',async()=>{
-  const h=createEchoFixture(),agent=createQianyuAgent({adapter:h.adapter,maxModelTurns:1,complete:async()=>({tool_calls:[call('limit','echo_scan',{limit:40})]})});
-  await agent.send('梳理全档');assert.equal(h.writes(),0);assert.match(agent.state().messages.at(-1).content,/尚未形成待确认草案.*7\/7/s);
+test('目录已查完后继续交给模型判断，模型明确答复无草案才结束',async()=>{
+  const h=createEchoFixture();let calls=0;
+  const agent=createQianyuAgent({adapter:h.adapter,complete:async({messages})=>{
+    calls++;
+    if(calls===1)return{tool_calls:[call('scan','echo_scan',{limit:40})]};
+    assert.equal(JSON.parse(messages.find(message=>message.tool_call_id==='scan').content).covered,7);
+    return{content:'已查完目录，尚未发现值得确认的伏笔线。'};
+  }});
+  await agent.send('梳理全档');
+  assert.equal(calls,2);assert.equal(h.writes(),0);assert.equal(agent.state().plan,null);
+  assert.match(agent.state().messages.at(-1).content,/尚未发现值得确认的伏笔线。.*7\/7/s);
+});
+
+test('回声目录保留长摘要和九项完整标题，显式九楼全部查询且重复楼仅查一次',async()=>{
+  const original=syntheticRows(),[source,...others]=original;
+  const longSummary='旧记录。'.repeat(180)+'末尾的关键线索。';
+  const matters=Array.from({length:9},(_,index)=>`第${index+1}项：`+'长事件标题'.repeat(35)+'。完整尾部');
+  const filler=(order,text)=>({id:uuid(order),floorId:uuid(order),order,ref:`M${order}`,floor:order*2,messageIndex:order*2,
+    fingerprint:`body-${order}`,text,summary:text,matters:[],entities:[],evidence:{summary:text,signals:[],matters:[]}});
+  const clue={...others[4],id:uuid(9),floorId:uuid(9),order:9,ref:'M9',floor:18,messageIndex:18,fingerprint:'body-9'};
+  const rows=[{...source,summary:longSummary,matters},...others.slice(0,4),filler(6,'看见河畔盛开的花。'),filler(7,'他们正商量下一程。'),filler(8,'旅人向路边摊贩问路。'),clue];
+  const h=createEchoFixture(rows),snapshot=await h.adapter.read();
+  const first=await h.adapter.queryEcho(snapshot,'echo_scan',{limit:5});
+  const second=await h.adapter.queryEcho(snapshot,'echo_scan',{cursor:first.next,limit:5});
+  assert.equal(first.entries[0].summary,longSummary);
+  assert.deepEqual(first.entries[0].matters,matters);
+  assert.equal(second.covered,9);assert.equal(second.next,null);
+
+  const visited=[],session=h.session(snapshot.echo.data),stopAfter=4;
+  const tracked={async linksAt(index,isCurrent){
+    visited.push(index);
+    return session.linksAt(index,isCurrent);
+  }};
+  const result=await readEchoLinks(snapshot,{refs:rows.map(row=>row.ref),messageIndexes:[rows[0].messageIndex]},tracked);
+  assert.deepEqual(visited,rows.map(row=>row.messageIndex));
+  assert.ok(result.automatic.some(link=>link.messageIndex===rows.at(-1).messageIndex&&link.term==='星燧'),JSON.stringify(result.automatic));
+
+  visited.length=0;
+  await assert.rejects(readEchoLinks(snapshot,{messageIndexes:rows.map(row=>row.messageIndex)},tracked,()=>visited.length<stopAfter),{name:'AbortError'});
+  assert.deepEqual(visited,rows.slice(0,stopAfter).map(row=>row.messageIndex));
+  assert.equal(h.writes(),0);
 });

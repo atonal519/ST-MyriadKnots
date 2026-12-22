@@ -172,7 +172,6 @@ test('自动清理新建及旧缺字段默认开启，已保存关闭在重载�
     const expected = extensionSettings.qianqianjie?.storageAutoCleanupEnabled !== false;
     const { settings, saves } = setup(extensionSettings);
     assert.equal(settings.get().storageAutoCleanupEnabled, expected);
-    assert.equal(settings.get().storageAutoCleanupEnabled, expected);
     assert.equal(saves(), 0, '补缺默认值和读取不会额外保存');
   }
   const extensionSettings = {}, { settings, saves } = setup(extensionSettings);

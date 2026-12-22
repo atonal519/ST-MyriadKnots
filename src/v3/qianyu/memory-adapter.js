@@ -273,9 +273,11 @@ export function createMemoryAdapter({ store, memoryRuntime, peopleRuntime = null
     }
     check();return snapshot;
   }
-  async function queryEcho(snapshot,name,args) {
+  async function queryEcho(snapshot,name,args,signal) {
     await loadOptional(snapshot,'echo');check();
-    return name==='echo_scan'?scanEchoStory(snapshot,args,echoCoverage.get(snapshot)):readEchoLinks(snapshot,args,echoSessions.get(snapshot));
+    if(signal?.aborted)throw signal.reason;
+    if(name==='echo_scan')return scanEchoStory(snapshot,args,echoCoverage.get(snapshot));
+    return readEchoLinks(snapshot,args,echoSessions.get(snapshot),()=>isCurrent()&&!signal?.aborted);
   }
   async function writeEchoBatch(snapshot,entries) {
     check();

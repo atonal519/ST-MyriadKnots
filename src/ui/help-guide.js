@@ -60,9 +60,10 @@ const GUIDE_SECTIONS = [
   {
     title: '千语与回声',
     paragraphs: [
-      '回声默认关闭，在「设置 → 记忆设置」开启。正文少量下划线可点开浮窗看旧楼原句、上下文或已确认伏笔线的经过。自动回声无需额外模型请求。',
+      '回声默认关闭，在「设置 → 记忆设置」开启。正文少量下划线可点开浮窗看旧楼原句、上下文或已确认伏笔线的经过。开启后新楼完成摘要会自动匹配旧线索，有合适旧句才标记，不必逐楼让千语整理。人工确认的线索与自动配对分别管理。自动回声无需额外模型请求。',
       '千语支持自然语言查档与纠错。例如「梳理目前的关键伏笔，找到起点和后续进展」或「这两楼并非同一把钥匙，请纠正回声」。长档会分批调查，实际覆盖范围以报告为准，可继续追问。',
       '展开千语草案核对楼号、原文与修改内容，再一次确认保存。人工确认的回声链优先，误关联可由千语排除。确认前只形成草案；清空千语对话或关闭回声会保留已确认链。千语调查和工具调用会使用配置的模型。',
+      '在「设置 → 通用设置 → 提示词与包裹符 → 千语」编辑自定义人格。与构画「间」共用文本，即使未安装构画也可保存。千语始终读取自定义文本，留空使用默认语气；{{user}}、{{char}} 会替换成当前显示名称。保存后供后续请求使用。',
     ],
   },
   {
@@ -104,20 +105,92 @@ function element(documentRef, tag, className = '', copy = '') {
 
 export function createHelpGuideContent(documentRef = globalThis.document) {
   const guide = element(documentRef, 'div', 'qqj-help-guide');
-  guide.append(element(documentRef, 'p', 'qqj-help-guide-intro', '第一次使用可先看“快速上手”，其余内容按需展开。'));
+  const search = element(documentRef, 'div', 'qqj-help-search');
+  const input = element(documentRef, 'input', 'sp-dialog-input');
+  input.type = 'search'; input.placeholder = '搜索全部教程'; input.setAttribute('aria-label', '搜索全部教程');
+  const clear = element(documentRef, 'button', 'sp-dialog-button sp-dialog-button-secondary', '清空');
+  clear.type = 'button'; clear.hidden = true;
+  search.append(input, clear);
+  const results = element(documentRef, 'div', 'qqj-help-results');
+  results.hidden = true;
+  const browse = element(documentRef, 'div', 'qqj-help-sections');
+  browse.append(element(documentRef, 'p', 'qqj-help-guide-intro', '第一次使用可先看“快速上手”，其余内容按需展开。'));
+  guide.append(search, results, browse);
+
+  const sections = [], entries = [];
   GUIDE_SECTIONS.forEach(section => {
     const details = element(documentRef, 'details', 'qqj-help-section');
     details.open = section.open === true;
-    details.append(element(documentRef, 'summary', 'qqj-help-section-summary', section.title));
+    const summary = element(documentRef, 'summary', 'qqj-help-section-summary', section.title);
+    details.append(summary); sections.push(details);
+    const addEntry = (target, text) => entries.push({ details, summary, title: section.title, target, text });
+    addEntry(summary, section.title);
     const body = element(documentRef, 'div', 'qqj-help-section-body');
-    section.paragraphs.forEach(copy => body.append(element(documentRef, 'p', '', copy)));
+    const addParagraph = (parent, tag, copy) => {
+      const node = element(documentRef, tag, '', copy);
+      node.setAttribute('tabindex', '-1');
+      parent.append(node); addEntry(node, copy);
+    };
+    section.paragraphs.forEach(copy => addParagraph(body, 'p', copy));
     if (section.items?.length) {
       const list = element(documentRef, 'ul', 'qqj-help-list');
-      section.items.forEach(copy => list.append(element(documentRef, 'li', '', copy)));
+      section.items.forEach(copy => addParagraph(list, 'li', copy));
       body.append(list);
     }
-    details.append(body); guide.append(details);
+    details.append(body); browse.append(details);
   });
+
+  let original = null, activeTarget = null;
+  const scroller = () => guide.closest?.('.sp-dialog-custom');
+  const clearTarget = () => {
+    activeTarget?.classList.toggle('qqj-help-target', false);
+    activeTarget = null;
+  };
+  function jumpTo(entry) {
+    clearTarget();
+    browse.hidden = false;
+    entry.details.open = true;
+    activeTarget = entry.target;
+    activeTarget.classList.toggle('qqj-help-target', true);
+    activeTarget.focus?.({ preventScroll: true });
+    const scroll = scroller();
+    if (scroll) scroll.scrollTop += activeTarget.getBoundingClientRect().top - scroll.getBoundingClientRect().top - search.getBoundingClientRect().height;
+    else activeTarget.scrollIntoView?.({ block: 'start', inline: 'nearest' });
+  }
+  function renderSearch() {
+    const query = input.value.trim().toLocaleLowerCase();
+    clearTarget();
+    clear.hidden = !query;
+    if (!query) {
+      results.replaceChildren();
+      results.hidden = true; browse.hidden = false;
+      if (original) {
+        sections.forEach((section, index) => { section.open = original.open[index]; });
+        const scroll = scroller();
+        if (scroll) scroll.scrollTop = original.scrollTop;
+        original = null;
+      }
+      return;
+    }
+    if (!original) original = { open: sections.map(section => section.open), scrollTop: scroller()?.scrollTop ?? 0 };
+    const matches = entries.filter(entry => entry.text.toLocaleLowerCase().includes(query));
+    results.hidden = false; browse.hidden = true;
+    const status = element(documentRef, 'p', 'qqj-help-search-status', matches.length ? `找到 ${matches.length} 处` : '未找到相关内容');
+    status.setAttribute('role', 'status');
+    results.replaceChildren(status);
+    for (const entry of matches) {
+      const button = element(documentRef, 'button', 'qqj-help-search-result');
+      button.type = 'button';
+      button.append(element(documentRef, 'strong', '', entry.title));
+      if (entry.target !== entry.summary) button.append(element(documentRef, 'span', '', entry.text));
+      button.addEventListener('click', () => jumpTo(entry));
+      results.append(button);
+    }
+    const scroll = scroller();
+    if (scroll) scroll.scrollTop = 0;
+  }
+  input.addEventListener('input', renderSearch);
+  clear.addEventListener('click', () => { input.value = ''; renderSearch(); input.focus?.({ preventScroll: true }); });
   return guide;
 }
 

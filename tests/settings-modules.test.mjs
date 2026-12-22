@@ -11,6 +11,8 @@ import { createVectorAutoUpdater } from '../src/v3/vector-auto-update.js';
 import { sha256 } from '../src/identity.js';
 import { createSettingsStore } from '../src/settings.js';
 import { createApiResolver, createTaskRouter } from '../src/api-routing.js';
+import { createCompactApiClient } from '../src/compact-api-client.js';
+import { createQianyuRuntime } from '../src/v3/qianyu/runtime.js';
 import { DEFAULT_EXTRACTOR_GUIDANCE } from '../src/v3/extractor.js';
 import { DEFAULT_CSE_GUIDANCE } from '../src/v3/cse-engine.js';
 import { DEFAULT_PROFILE_GUIDANCE } from '../src/v3/people-workspace.js';
@@ -101,6 +103,22 @@ test('包裹面板只保存编辑字段，宿主保存回显保留正在输入�
   view.dispose(); assert.equal(listeners.size, 0);
 });
 
+function resetPromptDraft(dialog) {
+  assert.equal(dialog.content.find(n => n.textContent === '恢复默认'), undefined);
+  assert.deepEqual([dialog.leadingAction.label, dialog.cancelText, dialog.confirmText], ['恢复默认', '取消', '保存']);
+  dialog.leadingAction.onClick();
+  assert.equal(dialog.content.find(n => n.tagName === 'textarea').value, '');
+}
+
+async function loadPromptDefault(dialog) {
+  const load = dialog.content.find(n => n.tagName === 'button' && n.textContent === '载入内置默认');
+  assert.equal(load.parentNode.tagName, 'h3');
+  const input = dialog.content.find(n => n.tagName === 'textarea');
+  input.value = '';
+  await load.fire('click');
+  assert.ok(input.value.length > 0);
+}
+
 test('长提示词从编辑入口打开草稿弹窗，取消不写设置', async () => {
   const current = { sourceKeepTags: 'content', sourceExtraTags: '', processingPrompt: '原文本' };
   const patches = [], opened = [];
@@ -126,7 +144,7 @@ test('共享破限草稿：取消与恢复不写，保存纯空白后实际使�
   const open = () => drawer.find(n => n.tagName === 'button' && n.textContent === '编辑破限提示词').fire('click');
   const before = saves;
   await open();
-  await active.content.find(n => n.tagName === 'button' && n.textContent === '恢复默认').fire('click');
+  resetPromptDraft(active);
   assert.equal(active.content.find(n => n.tagName === 'textarea').value, '');
   await active.onClose?.(); assert.equal(saves, before); assert.equal(settings.processingPrompt(), '  自定义\n');
   await open(); active.content.find(n => n.tagName === 'textarea').value = ' \n\t ';
@@ -135,6 +153,91 @@ test('共享破限草稿：取消与恢复不写，保存纯空白后实际使�
   await open();
   assert.equal(active.content.find(n => n.tagName === 'textarea').value, ' \n\t ', '重开保留已保存空白草稿，实际默认仍由消费者解析');
   assert.equal(drawer.children[1].children.length, 2, '抽屉只保留说明和编辑按钮');
+});
+
+test('千语人格弹窗共读写构画间自定义文本，保存后只进入千语请求并按当前姓名替换宏', async () => {
+  const ext = {
+    qianqianjie: { apiUrl: 'https://offline.invalid/v1', apiKey: 'fixture-key', apiModel: 'fixture-model' },
+    'schedule-planner': { spacePersona: '  构画已有的人格\n', spaceUseCharacterPersona: true, otherSetting: 17 },
+  };
+  let saves = 0, active;
+  const settings = createSettingsStore({ extensionSettings: ext, save() { saves++; } });
+  const { node } = createPromptsSettings({ settings, documentRef, customImpl: options => { active = options; return Promise.resolve(true); } });
+  const drawer = node.find(n => n.id === 'qqj-settings-qianyu-persona');
+  assert.equal(drawer.children[0].textContent, '千语');
+  assert.match(drawer.textContent, /构画「间」共用自定义人格文本/u);
+  const open = () => drawer.find(n => n.tagName === 'button' && n.textContent === '编辑千语人格').fire('click');
+  const input = () => active.content.find(n => n.tagName === 'textarea');
+  const before = saves;
+  await open();
+  assert.equal(input().value, ext['schedule-planner'].spacePersona);
+  assert.equal(active.confirmText, '保存'); assert.equal(active.cancelText, '取消');
+  assert.equal(active.content.find(n => n.tagName === 'button' && n.textContent === '载入内置默认'), undefined);
+  resetPromptDraft(active);
+  assert.equal(input().value, '');
+  await active.onClose?.();
+  assert.equal(saves, before);
+  assert.equal(settings.qianyuPersona(), '  构画已有的人格\n');
+
+  ext['schedule-planner'].spacePersona = '间中后来编辑的文本';
+  await open();
+  assert.equal(input().value, '间中后来编辑的文本');
+  const edited = '  你好 {{user}}，以{{ CHAR }}的称呼交流，保留{{other}}。\n';
+  input().value = edited;
+  assert.equal(saves, before);
+  await active.submit();
+  assert.equal(saves, before + 1);
+  assert.equal(ext['schedule-planner'].spacePersona, edited);
+  assert.equal(settings.qianyuPersona(), edited);
+  assert.equal(ext['schedule-planner'].spaceUseCharacterPersona, true);
+  assert.equal(ext['schedule-planner'].otherSetting, 17);
+  assert.equal(Object.hasOwn(ext.qianqianjie, 'qianyuPersona'), false);
+
+  const bodies = [];
+  const client = createCompactApiClient({ processingPrompt: () => '', fetchImpl: async (_url, options) => {
+    const body = JSON.parse(options.body); bodies.push(body);
+    return Response.json({ choices: [{ message: { role: 'assistant', content: body.tools ? '查证答复。' : '{"ok":true}' }, finish_reason: 'stop' }] });
+  } });
+  const router = createTaskRouter({ resolver: createApiResolver({ settings }), compactClient: client });
+  const context = { name1: '作者甲', name2: '角色乙', get characters() { assert.fail('千语人格不读取角色卡'); } };
+  const runtime = createQianyuRuntime({ identity: () => ({ chatId: 'persona-fixture', hostChatId: 'persona-fixture' }),
+    settings, contextProvider: () => context, adapterFactory: () => ({ read: async () => assert.fail('无工具时不读取记忆') }), generateQianyuTask: router.generateQianyuTask });
+  await runtime.send('核对资料');
+  assert.equal(runtime.getState().error, '');
+  const firstPrompt = bodies.at(-1).messages[0].content;
+  assert.ok(firstPrompt.includes('你好 作者甲，以角色乙的称呼交流，保留{{other}}。'));
+  assert.match(firstPrompt, /千语记忆助手.*用户界面确认才会写入/su);
+  assert.equal(bodies.at(-1).tool_choice, 'auto');
+
+  context.name1 = '作者丙'; context.name2 = '角色丁';
+  ext['schedule-planner'].spacePersona = '间实时更新 {{user}} / {{char}}';
+  await runtime.send('继续核对');
+  assert.ok(bodies.at(-1).messages[0].content.includes('间实时更新 作者丙 / 角色丁'));
+  assert.ok(!bodies.at(-1).messages[0].content.includes('你好 作者甲'));
+  await router.generateAnalysisTask({ systemPrompt: '分析专用', taskMessages: [{ role: 'user', content: '资料' }] });
+  await router.generateUtilityTask({ systemPrompt: '摘要专用', taskMessages: [{ role: 'user', content: '资料' }] });
+  await router.generateRecallTask({ systemPrompt: '召回专用', taskMessages: [{ role: 'user', content: '资料' }] });
+  for (const body of bodies.slice(-3)) assert.ok(!body.messages[0].content.includes('间实时更新'), '其他任务不带千语人格');
+
+  await open(); resetPromptDraft(active);
+  await active.submit();
+  assert.equal(settings.qianyuPersona(), '');
+  assert.equal(ext['schedule-planner'].spaceUseCharacterPersona, true);
+  await runtime.send('默认语气');
+  assert.ok(!bodies.at(-1).messages[0].content.includes('千语自定义人格'));
+  assert.match(bodies.at(-1).messages[0].content, /千语记忆助手.*用户界面确认才会写入/su);
+});
+
+test('千语独立安装也能编辑共享人格，清空后重新创建设置不回填', () => {
+  const ext = {};
+  const settings = createSettingsStore({ extensionSettings: ext });
+  assert.equal(settings.qianyuPersona(), '');
+  assert.equal(Object.hasOwn(ext['schedule-planner'], 'spacePersona'), false);
+  settings.update({ qianyuPersona: '  独立设置\n' });
+  assert.equal(ext['schedule-planner'].spacePersona, '  独立设置\n');
+  assert.equal(Object.hasOwn(ext['schedule-planner'], 'spaceUseCharacterPersona'), false);
+  settings.update({ qianyuPersona: '' });
+  assert.equal(createSettingsStore({ extensionSettings: ext }).qianyuPersona(), '');
 });
 
 test('提示词模块提供时间戳开关、独立参考标签与保存后生效的时间戳编辑弹窗', async () => {
@@ -165,9 +268,9 @@ test('提示词模块提供时间戳开关、独立参考标签与保存后生�
   assert.equal(current.storyClockPrompt, '  自定义\n', '取消不回滚已保存内容');
   await node.find(n => n.tagName === 'button' && n.textContent === '编辑时间戳提示词').fire('click');
   textarea = active.content.find(n => n.tagName === 'textarea');
-  await active.content.find(n => n.tagName === 'button' && n.textContent === '载入内置默认').fire('click');
+  await loadPromptDefault(active);
   assert.match(textarea.value, /<!-- QQJ-start/); assert.doesNotMatch(textarea.value, /myknots-start/);
-  await active.content.find(n => n.tagName === 'button' && n.textContent === '恢复默认').fire('click');
+  resetPromptDraft(active);
   assert.equal(textarea.value, ''); assert.equal(current.storyClockPrompt, '  自定义\n', '恢复默认按钮也只改草稿');
   await active.submit(); active = null;
   assert.deepEqual(patches.at(-1), { storyClockPrompt: '' }); assert.equal(textarea.value, '');
@@ -206,8 +309,8 @@ test('破限、摘要、CSE、人物资料与头像提示词在弹窗保存后�
   for (const [drawer, labelText, key] of prompts) {
     await drawer.find(n => n.tagName === 'button' && n.textContent === `编辑${labelText}`).fire('click');
     const textarea = active.content.find(n => n.tagName === 'textarea'); assert.equal(textarea.value, current[key], '重开读取已保存值');
-    await active.content.find(n => n.tagName === 'button' && n.textContent === '载入内置默认').fire('click');
-    await active.content.find(n => n.tagName === 'button' && n.textContent === '恢复默认').fire('click');
+    await loadPromptDefault(active);
+    resetPromptDraft(active);
     assert.equal(current[key], prompts.find(item => item[2] === key)[3], '默认操作未提交前保持原值');
     await active.submit(); active = null;
   }

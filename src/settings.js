@@ -290,6 +290,7 @@ export function createSettingsStore({ extensionSettings, save = () => {}, now, r
     if (own(patch, 'sourceKeepTags')) updateSharedBodyWrappers(extensionSettings, { keepTags: patch.sourceKeepTags });
     if (own(patch, 'sourceExtraTags')) updateSharedBodyWrappers(extensionSettings, { extraTags: patch.sourceExtraTags });
     if (own(patch, 'processingPrompt')) updateSharedProcessingPrompt(extensionSettings, patch.processingPrompt);
+    if (own(patch, 'qianyuPersona')) ensureSevenDaysSettings().spacePersona = text(patch.qianyuPersona);
     if (own(patch, 'summaryPrompt')) settings.summaryPrompt = text(patch.summaryPrompt);
     if (own(patch, 'csePrompt')) settings.csePrompt = text(patch.csePrompt);
     if (own(patch, 'profilePrompt')) settings.profilePrompt = text(patch.profilePrompt);
@@ -579,6 +580,7 @@ export function createSettingsStore({ extensionSettings, save = () => {}, now, r
     get,
     update,
     processingPrompt: () => getSharedProcessingPrompt(extensionSettings),
+    qianyuPersona: () => text(sevenDaysSettings()?.spacePersona),
     wrappers: () => getSharedBodyWrappers(extensionSettings),
     updateWrappers: (patch, options = {}) => {
       const current=getSharedBodyWrappers(extensionSettings),before={...current};

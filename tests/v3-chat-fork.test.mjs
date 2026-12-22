@@ -30,7 +30,7 @@ import { persistMessageFloorAnchors, readTargetChatFile } from '../src/v3/messag
 
 const SOURCE = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
 const NOW = '2026-09-05T00:00:00.000Z';
-test('批写普通分支经实际能力协商逐包保存完整floor与memory并更新活动数量', async () => {
+test('慢速：批写普通分支经实际能力协商逐包保存完整floor与memory并更新活动数量', async () => {
   const count = 3963, backend = backendHarness(), chat = [];
   for (let index = 0; index < count; index++) chat.push(assistant(`第${index + 1}份中性资料。`), user(`继续${index + 1}`));
   const sourceContext = context('batch-source', SOURCE, chat), sourceIdentity = identity('batch-source', SOURCE);
@@ -691,7 +691,7 @@ test('一键搬家为B独立复制完整冻结图，保留A字节并让B正常fo
   assert.deepEqual(rebuilt.stateDeltas.filter(delta => frozenIds.has(delta.floorId)), frozenDeltasBefore, '冻结历史CSE记录及引用不变');
 });
 
-test('1000楼正式foundation图搬家保留完整冻结前缀并按B身份独立读取', async () => {
+test('慢速：1000楼正式foundation图搬家保留完整冻结前缀并按B身份独立读取', async () => {
   const backend = backendHarness();
   const chat = [];
   for (let index = 0; index < 1000; index += 1) {
@@ -1318,7 +1318,7 @@ test('native/Luker普通分支从冻结历史接续，只继承实际C前缀并�
   }
 });
 
-test('260楼旧 preparing 在第248楼时间倒退场景下经 native/Luker 正式初始化、保存并继续宿主写入', async () => {
+test('慢速：260楼旧 preparing 在第248楼时间倒退场景下经 native/Luker 正式初始化、保存并继续宿主写入', async () => {
   const NEW_TIME = '2026-10-10T12:00:00.000Z';
   const OLD_TIME = '2026-10-09T19:00:00.000Z';
   for (const hostKind of ['SillyTavern', 'Luker']) {

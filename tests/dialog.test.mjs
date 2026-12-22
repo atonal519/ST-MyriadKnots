@@ -161,6 +161,30 @@ test('自定义内容沿用同一关闭生命周期，提交失败留窗可重�
   h.find('.sp-dialog-submit').trigger('click'); assert.equal(await guide, true);
 });
 
+test('自定义弹窗可在取消和保存前放置独立操作，点击后保留弹窗且不提交', async () => {
+  const h = fakeDom();
+  const content = h.documentRef.createElement('textarea');
+  content.value = '待编辑';
+  let saves = 0;
+  const pending = h.manager.custom({
+    content, confirmText: '保存', submit: () => { saves++; },
+    leadingAction: { label: '恢复默认', onClick: () => { content.value = ''; } },
+  });
+  const actions = h.find('.sp-dialog-button').elements;
+  assert.deepEqual(actions, ['.sp-dialog-leading', '.sp-dialog-cancel', '.sp-dialog-submit'].map(selector => h.find(selector)[0]));
+  assert.ok(actions[0].classes.has('sp-dialog-button-secondary'));
+  h.find('.sp-dialog-leading').trigger('click');
+  assert.equal(content.value, '');
+  assert.equal(h.manager.hasActive(), true);
+  h.find('.sp-dialog-cancel').trigger('click');
+  assert.equal(await pending, null);
+  assert.equal(saves, 0);
+  const next = h.manager.custom({ content, submit: () => true });
+  assert.equal(h.find('.sp-dialog-leading').length, 0);
+  h.find('.sp-dialog-submit').trigger('click');
+  assert.equal(await next, true);
+});
+
 test('自定义表单Enter复用弹窗提交入口，失败保留窗口且只执行一次保存', async () => {
   const h = fakeDom(); let attempts = 0;
   const content = h.documentRef.createElement('form');
@@ -196,7 +220,8 @@ test('复制构画实际结构/CSS闭包并映射 QQJ 实色主题', async () =>
   const h = fakeDom();
   const css = h.shadow.innerHTML;
   for (const marker of ['.sp-dialog-overlay', 'background:rgba(0,0,0,.55)', 'align-items:center', '.sp-dialog-sheet', 'box-shadow:var(--sp-shadow)', '.sp-dialog-note', '.sp-dialog-actions', '.sp-dialog-button-secondary', '.sp-dialog-input-error', '.qqj-merge-dialog{display:grid', '.qqj-merge-dialog .qqj-inline-select-trigger', '.qqj-merge-dialog .qqj-inline-select-options[hidden]', 'max-height:min(220px,36dvh)', 'overflow-wrap:anywhere', 'var(--sp-sheet-bg)', 'var(--sp-on-surface)', '--sp-on-primary:var(--qqj-dialog-on-primary,#fff)', 'width:100dvw', 'height:100dvh', '@keyframes sp-wi-fullview-in', 'prefers-reduced-motion:reduce']) assert.match(css, new RegExp(marker.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
-  assert.doesNotMatch(css, /position:sticky/);
+  const sticky = [...css.matchAll(/([^{}]+)\{[^{}]*position:sticky/gu)].map(([, selector]) => selector.trim());
+  assert.deepEqual(sticky, ['.qqj-help-search'], '仅教程搜索框吸顶，弹窗底栏与标题仍由布局固定');
   const mobileRoot = css.indexOf('@media(max-width:640px){.sp-root{');
   const clickableOverlay = css.indexOf('.sp-dialog-overlay{');
   assert.ok(mobileRoot >= 0 && mobileRoot < clickableOverlay, '须保持构画原顺序：mobile root none 在前，overlay auto 在后');

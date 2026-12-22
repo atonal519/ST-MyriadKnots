@@ -561,6 +561,52 @@ test('召回卡片与记忆卡片可独立隐藏和恢复，隐藏不改变记�
   h.renderer.destroy();
 });
 
+test('万楼聊天仅投影当前十二个已记忆楼，共享一次楼索引且不读未显示原文', async () => {
+  const count = 10000, visible = 12;
+  const visibleIndices = Array.from({ length: visible }, (_, index) => count - visible + index);
+  const rawReads = new Set();
+  const chat = Array.from({ length: count }, (_, index) => ({
+    is_user: false,
+    get mes() { rawReads.add(index); return `正文${index}`; },
+  }));
+  const rows = chat.map((_, index) => ({ floorId: `floor-${index}`, messageIndex: index,
+    assistantSeq: index + 1, status: 'ready', summary: `摘要${index}` }));
+  let floorReads = 0;
+  const floors = new Proxy(rows, {
+    get(target, key, receiver) {
+      if (typeof key === 'string' && /^\d+$/u.test(key)) floorReads++;
+      return Reflect.get(target, key, receiver);
+    },
+  });
+  const memoryState = { chatId: 'chat-a', floors, memoryEntities: [] };
+  const h = createHarness({ chat, memoryState });
+  for (const index of visibleIndices) h.chatRoot.append(messageElement(index));
+
+  function assertVisibleProjection() {
+    const cards = h.chatRoot.querySelectorAll('[data-qqj-inline-host="true"]');
+    assert.deepEqual(cards.map(node => node.__qqjInlineCard.summary.textContent), visibleIndices.map(index => `摘要${index}`));
+    assert.deepEqual([...rawReads].sort((a,b) => a-b), visibleIndices, '已登记楼只查当前显示消息');
+    assert.ok(floorReads <= count + visible, `楼层索引应由整屏共享，实际访问 ${floorReads} 项`);
+  }
+  try {
+    h.renderer.start();
+    await h.flushMicrotasks();
+    assert.equal(h.memoryStateReads, 1);
+    assertVisibleProjection();
+    const last = rows.at(-1);
+    last.summary = '人工修订末楼';
+    rawReads.clear(); floorReads = 0;
+    h.memorySubscribers.values().next().value();
+    await h.flushMicrotasks();
+    assert.equal(h.memoryStateReads, 2);
+    assert.equal(h.chatRoot.querySelectorAll('[data-qqj-inline-host="true"]').at(-1).__qqjInlineCard.summary.textContent, last.summary);
+    assert.deepEqual([...rawReads].sort((a,b) => a-b), visibleIndices);
+    assert.ok(floorReads <= count + visible);
+  } finally {
+    h.renderer.destroy();
+  }
+});
+
 test('回声默认不查询来源，可独立于两类楼层卡片启停', async () => {
   const h = createHarness({ chat: [{is_user:true,mes:'继续'}, {is_user:false,mes:'正文'}], memoryState:readyState() });
   let reads = 0;

@@ -163,7 +163,6 @@ test('没有 CHAT_RENAMED 时，宿主列表确认旧文件消失后直接沿用
 
   assert.equal(h.session.getState().identity.chatId, OLD);
   assert.equal(h.context.chatMetadata.qianqianjie.chatId, OLD);
-  assert.equal(h.context.chatMetadata.qianqianjie.chatId, OLD);
   assert.equal(h.context.chatMetadata.qianqianjie.file.hostChatId, '服务端清洗后的新名字');
   assert.equal([...h.backend.records.values()].filter(row => row.data?.sourceChatId === OLD).length, 0, '不得建立 TEMP binding');
   assert.equal(listCalls.length, 1);
@@ -228,7 +227,6 @@ test('关闭千千结期间改名，重新启用时由宿主列表沿用原 UUID
   const result = await h.lifecycle.setEnabled(true);
   assert.ok(['ready', 'ignored'].includes(result.status));
   assert.equal(h.session.identity().chatId, OLD);
-  assert.equal(h.context.chatMetadata.qianqianjie.chatId, OLD);
   assert.equal(h.context.chatMetadata.qianqianjie.chatId, OLD);
   assert.equal([...h.backend.records.values()].filter(row => row.data?.sourceChatId === OLD).length, 0);
 });

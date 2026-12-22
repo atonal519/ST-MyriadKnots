@@ -100,7 +100,7 @@ export function recheckEchoInput(snapshot,old) {
 export function scanEchoStory(snapshot,args,coverage) {
   const echo=echoFor(snapshot),result=page(echo.rows,{...args,limit:args.limit??40});
   for(const row of result.entries)coverage.add(row.floorId);
-  return {...result,entries:result.entries.map(row=>({ref:row.ref,messageIndex:row.messageIndex,summary:row.summary.slice(0,540),matters:row.matters.slice(0,8).map(title=>title.slice(0,120))})),covered:coverage.size};
+  return {...result,entries:result.entries.map(row=>({ref:row.ref,messageIndex:row.messageIndex,summary:row.summary,matters:[...row.matters]})),covered:coverage.size};
 }
 
 function registerPair(echo,pair) {
@@ -117,8 +117,9 @@ export function echoOverlap(left,right) {
   return (left.data.next?.nodes??[]).some(a=>(right.data.next?.nodes??[]).some(b=>a.floorId===b.floorId&&a.fingerprint===b.fingerprint&&a.start<b.start+b.term.length&&b.start<a.start+a.term.length));
 }
 
-export async function readEchoLinks(snapshot,args,session) {
-  const echo=echoFor(snapshot),rows=[...(args.refs?.map(ref=>rowByRef(echo,ref))??[]),...(args.messageIndexes??[]).map(index=>echo.rows.find(row=>row.messageIndex===index)??fail('酒馆楼没有有效回声来源。'))],selected=new Set(rows.map(row=>row.floorId));
+export async function readEchoLinks(snapshot,args,session,isCurrent=()=>true) {
+  const echo=echoFor(snapshot),requested=[...(args.refs?.map(ref=>rowByRef(echo,ref))??[]),...(args.messageIndexes??[]).map(index=>echo.rows.find(row=>row.messageIndex===index)??fail('酒馆楼没有有效回声来源。'))];
+  const selected=new Map(requested.map(row=>[row.floorId,row]));
   const chains=echo.data.chains.filter(chain=>!selected.size||chain.nodes.some(node=>selected.has(node.floorId)));
   const result=page(chains,args,20),automatic=[];
   const excluded=page(echo.data.rejectedPairs.filter(pair=>!selected.size||selected.has(pair.target.floorId)||selected.has(pair.source.floorId)),args,40);
@@ -126,8 +127,11 @@ export async function readEchoLinks(snapshot,args,session) {
     const target=rowById(echo,pair.target.floorId),source=rowById(echo,pair.source.floorId);
     return {targetRef:target?.ref??null,targetMessageIndex:target?.messageIndex??null,term:pair.target.term,sourceRef:source?.ref??null,sourceMessageIndex:source?.messageIndex??null,valid:target?.fingerprint===pair.target.fingerprint&&source?.fingerprint===pair.source.fingerprint};
   });
-  for(const row of rows.slice(0,8)) {
-    for(const link of await session.linksAt(row.messageIndex))if(link.kind!=='confirmed')for(const witness of link.sources){
+  for(const row of selected.values()) {
+    if(!isCurrent())throw new DOMException('已停止','AbortError');
+    const links=await session.linksAt(row.messageIndex,isCurrent);
+    if(!isCurrent())throw new DOMException('已停止','AbortError');
+    for(const link of links)if(link.kind!=='confirmed')for(const witness of link.sources){
       const source=rowById(echo,witness.sourceId);if(!source)continue;
       const pair={target:{floorId:row.floorId,fingerprint:row.fingerprint,start:link.start,term:link.term},source:{floorId:source.floorId,fingerprint:source.fingerprint}};
       automatic.push({ref:row.ref,messageIndex:row.messageIndex,term:link.term,context:`${link.beforeText}${link.term}${link.afterText}`,sourceRef:source.ref,sourceMessageIndex:source.messageIndex,quote:witness.quote,pairRef:registerPair(echo,pair)});

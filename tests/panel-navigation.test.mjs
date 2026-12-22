@@ -413,6 +413,48 @@ test('真实面板入口按千人/千结/千事/千窗/双丝网/千语/设置�
   assert.match(flatten(helpDialog.content).map(node => node.textContent).join('|'), /近期事项.*关键词只概括事项类型与宽泛主题，推测状态另列/u);
   assert.match(flatten(helpDialog.content).map(node => node.textContent).join('|'), /千事.*涉及物品.*搜索/u);
   assert.match(flatten(helpDialog.content).map(node => node.textContent).join('|'), /摘要每页最多50楼.*上一页.*下一页.*输入页码跳转.*搜索命中会定位到原摘要页/u);
+  assert.match(flatten(helpDialog.content).map(node => node.textContent).join('|'), /新楼完成摘要会自动匹配旧线索.*不必逐楼让千语整理/u);
+
+  const guide = helpDialog.content;
+  const searchRow = flatten(guide).find(node => node.className === 'qqj-help-search');
+  const searchInput = searchRow.children[0], clearSearch = searchRow.children[1];
+  const results = flatten(guide).find(node => node.className === 'qqj-help-results');
+  const browse = flatten(guide).find(node => node.className === 'qqj-help-sections');
+  const guideScroll = { scrollTop: 137, getBoundingClientRect: () => ({ top: 100 }) };
+  guide.closest = selector => selector === '.sp-dialog-custom' ? guideScroll : null;
+  searchRow.getBoundingClientRect = () => ({ height: 40 });
+  helpSections[2].open = true;
+  searchInput.value = '排障手册'; searchInput.fire('input');
+  assert.equal(browse.hidden, true); assert.equal(results.hidden, false); assert.equal(guideScroll.scrollTop, 0);
+  assert.equal(results.children[0].textContent, '找到 1 处');
+  const troubleshooting = helpSections.at(-1).children[0];
+  troubleshooting.getBoundingClientRect = () => ({ top: 420 });
+  results.children[1].fire('click');
+  assert.equal(browse.hidden, false); assert.equal(helpSections.at(-1).open, true);
+  assert.equal(troubleshooting.focused, true); assert.equal(troubleshooting.dataset['class_qqj-help-target'], true);
+  assert.equal(guideScroll.scrollTop, 280);
+
+  searchInput.value = '添加子地点'; searchInput.fire('input');
+  assert.equal(guideScroll.scrollTop, 0);
+  assert.equal(results.children[1].children[0].textContent, '千窗：地点与地图');
+  const paragraph = flatten(placeGuide).find(node => node.tag === 'p' && node.textContent.includes('添加子地点'));
+  paragraph.getBoundingClientRect = () => ({ top: 370 });
+  results.children[1].fire('click');
+  assert.equal(placeGuide.open, true); assert.equal(paragraph.focused, true);
+  assert.equal(guideScroll.scrollTop, 230);
+  assert.equal(troubleshooting.dataset['class_qqj-help-target'], false);
+
+  searchInput.value = 'tauritavern'; searchInput.fire('input');
+  assert.ok(results.children.slice(1).some(node => node.children[0].textContent === '快速上手'));
+  assert.equal(guideScroll.scrollTop, 0);
+  searchInput.value = '没有这样的主题zz'; searchInput.fire('input');
+  assert.equal(results.children[0].textContent, '未找到相关内容');
+  assert.equal(clearSearch.hidden, false);
+  clearSearch.fire('click');
+  assert.equal(results.hidden, true); assert.equal(browse.hidden, false); assert.equal(guideScroll.scrollTop, 137);
+  assert.deepEqual(helpSections.map(node => node.open), [true, false, true, ...Array(8).fill(false)]);
+  assert.equal(paragraph.dataset['class_qqj-help-target'], false);
+  assert.equal(clearSearch.hidden, true);
   dialogActive = false;
   const copyExample = flatten(documentation).find(node => node.tag === 'button' && node.textContent === '复制接口示例');
   copyExample.fire('click'); await new Promise(resolve => setImmediate(resolve));

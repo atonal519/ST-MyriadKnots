@@ -150,7 +150,7 @@ export function createGouhuaDialogCore({ $, mount, getRootClass = () => '', subs
         });
     }
 
-    function custom({ title = '', content, confirmText = '确定', cancelText = '取消', submit, onClose } = {}) {
+    function custom({ title = '', content, confirmText = '确定', cancelText = '取消', leadingAction, submit, onClose } = {}) {
         if (!content || typeof submit !== 'function') throw new TypeError('自定义弹窗内容无效');
         return new Promise(resolve => {
             prepareDialog();
@@ -162,6 +162,7 @@ export function createGouhuaDialogCore({ $, mount, getRootClass = () => '', subs
                     <div class="sp-dialog-custom"></div>
                     <div class="sp-dialog-input-error" aria-live="polite"></div>
                     <div class="sp-dialog-actions">
+                        ${leadingAction ? `<button class="sp-dialog-button sp-dialog-button-secondary sp-dialog-leading" type="button">${escapeHtml(leadingAction.label)}</button>` : ''}
                         ${cancelButton}
                         <button class="sp-dialog-button sp-dialog-button-primary sp-dialog-submit" type="button">${escapeHtml(confirmText)}</button>
                     </div>
@@ -185,6 +186,7 @@ export function createGouhuaDialogCore({ $, mount, getRootClass = () => '', subs
                     $overlay.find('.sp-dialog-input-error').html(`<i class="fa-solid fa-triangle-exclamation" aria-hidden="true"></i> ${escapeHtml(publicErrorMessage(error, { fallback: '操作失败，请重试。' }))}`);
                 } finally { showSubmitting(false); }
             };
+            if (leadingAction) $overlay.find('.sp-dialog-leading').on('click', leadingAction.onClick);
             $overlay.find('.sp-dialog-submit').on('click', runSubmit);
             $overlay.find('.sp-dialog-cancel').on('click', session.close);
             if (String(content.tagName ?? content.tag ?? '').toLowerCase() === 'form') {

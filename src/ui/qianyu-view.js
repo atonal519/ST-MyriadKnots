@@ -167,6 +167,8 @@ ${describe(entry.after)}`));
     input.style.overflowY = wanted > 120 ? 'auto' : 'hidden';
   }
   function mount(view) {
+    // 切回千语时是新建的对话节点，需要重新渲染已保留的历史。
+    lastContentKey=null;lastPlanKey=null;lastMessages=0;
     root=node('section','qqj-qianyu-page');transcript=node('div','qqj-qianyu-transcript');transcript.setAttribute('role','log');transcript.setAttribute('aria-live','polite');
     composer=node('div','qqj-qianyu-composer');status=node('div','qqj-qianyu-status');status.setAttribute('role','status');
     actions=node('div','qqj-history-search qqj-qianyu-actions');
