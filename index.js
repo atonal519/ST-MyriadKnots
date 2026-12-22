@@ -827,6 +827,7 @@ void (async () => {
     inlineRenderer.setEnabled(settings.isEnabled());
     const start = async () => {
       try {
+        storageManagement.requestDuplicateCheck?.();
         await lifecycle.start();
         clearPluginLifecycleFailureIfUnchanged(diagnosticRevisionAtStart);
       } catch (error) {

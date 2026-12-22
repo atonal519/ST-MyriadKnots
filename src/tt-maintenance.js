@@ -1,7 +1,7 @@
 import { isUuid, sha256 } from './identity.js';
 import { NAMESPACE } from './constants.js';
 import { hostInventory } from './tt-inventory.js';
-import { DATA, EXPIRY, compactTable, entriesOf, isPage, layout, pagedStore, physical, sizeOf } from './tt-pages.js';
+import { DATA, EXPIRY, compactTable, duplicateCandidates, entriesOf, isPage, layout, pagedStore, physical, sizeOf } from './tt-pages.js';
 import { validateFoundationRoot } from './v3/foundation-schema.js';
 import { validateMigrationDescriptor } from './v3/migration-prefix.js';
 
@@ -59,7 +59,7 @@ export function createTtMaintenance({ globalRef, io, unpack, keyFor, tableFor, i
   let preview = null;
   return async function run(action, { current, selected, check, signal, onProgress = () => {} }) {
     const old = preview;
-    preview = null;
+    if (action !== 'dedupe') preview = null;
     const native = globalRef.__TAURITAVERN__.api.extension.store;
     const store = pagedStore(native);
     const bindingTable = await tableFor(NAMESPACE, BINDINGS);
@@ -81,6 +81,86 @@ export function createTtMaintenance({ globalRef, io, unpack, keyFor, tableFor, i
       ensure(key === await keyFor(slot.recordId) && (collection || table === await tableFor(NAMESPACE, slot.collection)));
       return slot;
     };
+    if (action === 'dedupe') {
+      // Only remove an extra physical copy. No orphan decisions, repacking,
+      // writes to pages, or changes to logical record versions in this pass.
+      const rootKey = await keyFor('v3-root');
+      const result = { removed: 0, conflicts: 0, skipped: 0 };
+      const hashed = key => /^r-[a-f0-9]{64}$/.test(key);
+      const list = await read(async () => {
+        store.invalidate();
+        invalidate();
+        return tables();
+      });
+      for (const table of [...list, null]) {
+        guard();
+        if (table !== null && (!hashed(table) || table === bindingTable)) continue;
+        const target = table === null ? expiry : { namespace: DATA, table };
+        try {
+          const keys = await read(() => native.listKeys(target));
+          const candidates = await duplicateCandidates(native, target, keys, rootKey, read, async () => {
+            await tick();
+            guard();
+          });
+          if (!candidates.size) continue;
+          let collection, root;
+          const marker = { ...target, key: rootKey };
+          if (table !== null) {
+            root = await read(() => physical(native, marker));
+            const owner = await verifiedSlot(table, rootKey, root);
+            collection = owner.collection;
+            const id = idOf(collection);
+            ensure(id && owner.recordId === 'v3-root');
+            const data = validateFoundationRoot(owner.current?.data, { expectedChatId: id });
+            ensure(data.status === 'ready' && !data.activeRunId);
+          }
+          let count = 0;
+          for (const [key, name] of candidates) {
+            if (++count % 8 === 0) await tick();
+            guard();
+            if (!name) { result.conflicts++; continue; }
+            await read(async () => {
+              const loose = { ...target, key }, page = { ...target, key: name };
+              const readCopy = async () => entriesOf(page, await physical(native, page))
+                .find(([logical]) => logical === key)?.[1];
+              const value = await physical(native, loose);
+              const original = JSON.stringify(value);
+              if (!original || original !== JSON.stringify(await readCopy())) {
+                result.conflicts++;
+                return;
+              }
+              if (table === null) {
+                ensure(hashed(value?.table) && hashed(value?.key) && Object.keys(value).length === 2
+                  && key.slice(17) === await keyFor(value.table + ':' + value.key));
+              } else {
+                ensure(value?.format === 'qqj-tt-json-v2' && Object.keys(value).length === 2);
+                const slot = await verifiedSlot(table, key, value, collection);
+                ensure((slot.current || slot.trash.length) && packableChatSlot(slot));
+                ensure(JSON.stringify(root) === JSON.stringify(await physical(native, marker)));
+              }
+              // The TT store exposes no compare-and-delete. Re-read both
+              // sides under the shared QQJ lock immediately before unlink.
+              guard();
+              ensure(original === JSON.stringify(await physical(native, loose)));
+              ensure(original === JSON.stringify(await readCopy()));
+              guard();
+              try {
+                await native.deleteJson(loose);
+                result.removed++;
+              } finally {
+                preview = null;
+                store.invalidate();
+                invalidate();
+              }
+            });
+          }
+        } catch {
+          guard(); // cancellation must stop the entire pass
+          result.skipped++;
+        }
+      }
+      return result;
+    }
     if (action === 'compact') {
       let reduced = 0;
       const tableList = await read(tables);

@@ -236,6 +236,121 @@ const inputs = (start, count) => Array.from({ length: count }, (_, n) => ({
   recordId: item(start + n), data: payload(orphan, start + n), expectedRevision: 0,
 }));
 
+function replayCopies(f, namespace = DATA) {
+  const copies = [];
+  for (const [page, data] of [...f.files]) {
+    if (!page.startsWith(namespace + '/') || !data.rows) continue;
+    for (const [key, value] of data.rows) {
+      const path = page.slice(0, page.lastIndexOf('/') + 1) + key;
+      f.files.set(path, structuredClone(value));
+      copies.push({ page, path, key });
+    }
+  }
+  return copies;
+}
+
+for (const auto of [false, true]) test('TT duplicate replay preserves every live record, trash and page ' + auto, async t => {
+  const f = await fixture(256, auto);
+  for (let i = 0; i < 64; i++) await f.client.put(c(chat), item(i), payload(chat, i), 0);
+  for (let i = 0; i < 32; i++) await f.client.remove(c(chat), item(i), 1);
+  if (!auto) await f.run('compact');
+  const saved = structuredClone(f.files), before = await f.client.list(c(chat));
+  const copies = replayCopies(f), locators = replayCopies(f, EXPIRY);
+  assert.ok(copies.length > 250 && locators.length > 0);
+  const writes = f.stats.writes, reads = f.stats.reads;
+  const report = await f.run('dedupe', [], { current: null });
+  assert.deepEqual(report, { removed: copies.length + locators.length, conflicts: 0, skipped: 0 });
+  t.diagnostic(JSON.stringify({ removed: report.removed, reads: f.stats.reads - reads, writes: f.stats.writes - writes }));
+  assert.equal(f.stats.writes, writes);
+  assert.deepEqual(f.files, saved);
+  const rescan = f.stats.reads;
+  assert.equal((await f.run('dedupe')).removed, 0);
+  assert.ok(f.stats.reads - rescan < 15);
+  const cold = openAgain(f);
+  assert.deepEqual(await cold.client.list(c(chat)), before);
+  const trash = await (await cold.fetchImpl(API_BASE + '/v1/trash/qianqianjie')).json();
+  assert.equal(trash.length, 32);
+});
+
+test('TT duplicate pass leaves vector manifest standalone and the exact shard readable after restart', async () => {
+  const f = await fixture(0, true);
+  const id = 'qqj-vector-shard-' + 'a'.repeat(40);
+  const row = { schemaVersion: 1, recordType: 'vectorCache', chatId: chat, narrativeGeneration: chat, modelKey: 'mock' };
+  const shard = await f.client.put(c(chat), id, { ...row, rows: [[0.1, 0.2]] }, 0);
+  const manifest = await f.client.put(c(chat), 'qqj-vector-index', { ...row, shards: [id] }, 0);
+  const before = structuredClone(f.files);
+  assert.equal(replayCopies(f).length, 1);
+  assert.equal((await f.run('dedupe')).removed, 1);
+  assert.deepEqual(f.files, before);
+  const cold = openAgain(f).client;
+  assert.deepEqual(await cold.get(c(chat), id), shard);
+  assert.deepEqual(await cold.get(c(chat), 'qqj-vector-index'), manifest);
+});
+
+test('TT duplicate conflicts preserve newer, older, mismatched identity and trash copies', async () => {
+  const f = await fixture(12, true);
+  const copies = replayCopies(f);
+  const changes = [s => s.current.revision++, s => s.current.data.text += '改动',
+    s => s.current.generationId = crypto.randomUUID(), s => s.collection = c(chat),
+    s => s.trash.push({ changed: true }), s => s.current.revision--];
+  for (const [i, change] of changes.entries()) {
+    const value = f.files.get(copies[i].path);
+    const slot = JSON.parse(value.serialized); change(slot); value.serialized = JSON.stringify(slot);
+  }
+  const before = structuredClone(f.files);
+  const report = await f.run('dedupe');
+  assert.equal(report.conflicts, changes.length);
+  for (const { path, page } of copies.slice(0, changes.length)) {
+    assert.deepEqual(f.files.get(path), before.get(path));
+    assert.deepEqual(f.files.get(page), before.get(page));
+  }
+  await assert.rejects(openAgain(f).client.list(c(orphan)));
+});
+
+test('TT duplicate verification refuses ambiguous, forged, damaged or concurrently changed copies', async () => {
+  for (const fault of ['ambiguous', 'foreign', 'damaged', 'loose changed', 'page changed', 'missing root', 'changed store']) {
+    const f = await fixture(1, true);
+    const [{ page, path, key }] = replayCopies(f);
+    const value = f.files.get(page);
+    if (fault === 'ambiguous') {
+      const name = 'p-' + key[2];
+      f.files.set(page.slice(0, page.lastIndexOf('/') + 1) + name, { ...value, key: name });
+    }
+    if (fault === 'foreign') {
+      const slot = JSON.parse(value.rows[0][1].serialized); slot.collection = c(chat);
+      value.rows[0][1].serialized = f.files.get(path).serialized = JSON.stringify(slot);
+    }
+    if (fault === 'damaged') value.table = 'broken';
+    if (fault === 'missing root') for (const [k, v] of f.files) {
+      if (v.serialized && JSON.parse(v.serialized).recordId === 'v3-root') f.files.delete(k);
+    }
+    const read = f.store.tryGetJson;
+    let singles = 0, pages = 0;
+    f.store.tryGetJson = async o => {
+      if (addr(o) === path && ++singles === 2) {
+        if (fault === 'loose changed') f.files.get(path).serialized += ' ';
+        if (fault === 'changed store') f.globalRef.__TAURITAVERN__.api.extension.store = { ...f.store };
+      }
+      if (addr(o) === page && ++pages === 3 && fault === 'page changed') value.rows[0][1].serialized += ' ';
+      return read(o);
+    };
+    if (fault === 'changed store') await assert.rejects(f.run('dedupe'));
+    else assert.equal((await f.run('dedupe')).removed, 0, fault);
+    assert.equal(f.stats.deletes, 0, fault);
+    assert.ok(f.files.has(page) && f.files.has(path));
+  }
+});
+
+test('TT duplicate pass yields to user work, retry only drops remaining exact copies', async () => {
+  const f = await fixture(32, true);
+  const original = structuredClone(f.files);
+  replayCopies(f);
+  await assert.rejects(f.run('dedupe', [], { check() { if (f.stats.deletes > 0) throw Error('pause'); } }), /pause/);
+  assert.equal(f.stats.deletes, 1);
+  assert.equal((await f.run('dedupe')).removed, 31);
+  assert.deepEqual(f.files, original);
+});
+
 test('TT write pages leave mixed studio.9 loose files and studio.10 pages byte-identical, including trash', async () => {
   const f = await fixture(180);
   await f.client.remove(c(orphan), item(12), 1);

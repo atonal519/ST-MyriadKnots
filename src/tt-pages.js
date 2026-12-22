@@ -277,6 +277,38 @@ export function pagedStore(native) {
   return adapter;
 }
 
+// A sync may bring back a loose key already present in a page. Only read
+// pages with a matching prefix. Never use the cached directory for deletion.
+export async function duplicateCandidates(native, target, keys, rootKey, read, yieldTurn) {
+  const names = layout(keys);
+  const candidates = new Map();
+  if (!names.size) return candidates;
+  const loose = new Set(), pages = new Set();
+  let examined = 0;
+  for (const key of keys) {
+    if (++examined % 1024 === 0) await yieldTurn();
+    if (key === rootKey || !eligible(target.namespace, key)) continue;
+    loose.add(key);
+    const legacy = pageFor(names, key);
+    if (legacy) pages.add(legacy);
+    const path = lane(key);
+    for (let i = 1; i <= path.length; i++) {
+      const name = 'w-' + path.slice(0, i);
+      if (names.has(name)) pages.add(name);
+    }
+  }
+  let processed = 0;
+  for (const name of pages) {
+    const o = address(target, name);
+    const rows = entriesOf(o, await read(() => physical(native, o)));
+    for (const [key] of rows) {
+      if (loose.has(key)) candidates.set(key, candidates.has(key) ? null : name);
+    }
+    if (++processed % 16 === 0) await yieldTurn();
+  }
+  return candidates;
+}
+
 // Partition by hash prefix, never split an existing page. Loose records may
 // coexist with a page after cancellation. A retry reconciles identical copies.
 export async function compactTable({ native, target, keys, check, accept, progress }) {

@@ -213,6 +213,7 @@ export function createStorageManagement({
   isTrashGcForegroundBusy = () => false,
   isStudioRewriteBusy = () => false,
   isMaintenanceBusy = () => false,
+  documentRef = globalThis.document,
   trashGcProgressStore = null,
   isEnabled = () => true,
   logger = console,
@@ -235,6 +236,7 @@ export function createStorageManagement({
   let trashGcState = { status: 'idle', scanned: 0, deleted: 0, failed: 0, error: null, automatic: false };
   const automaticAttempts = new Map();
   let reusableAutomaticSnapshot = null;
+  let duplicateReport = null;
   let disposed = false;
   const subscribers = new Set();
 
@@ -283,6 +285,7 @@ export function createStorageManagement({
       lastResult: sameChat && resultState.lastResult ? clone(resultState.lastResult) : null,
       error: sameChat ? resultState.error : null,
       busy: workBusy() || operation?.kind === 'maintenance',
+      ...(duplicateReport ? { duplicateReport } : {}),
       autoEnabled: autoEnabled(),
       autoPending: sameChat && resultState.autoPending === true,
       trashGc: Object.freeze({ ...trashGcState }),
@@ -844,6 +847,60 @@ export function createStorageManagement({
     return scopedState();
   }
 
+  // TT 2.5.1 has no public sync-complete hook. Use lifecycle signals only;
+  // no polling or chat identity is needed to verify two physical copies.
+  const canCheckCopies = typeof client.maintenance === 'function' && !!documentRef?.addEventListener;
+  let duplicateTimer, running = false, queued = false, paused = false, retry = 0, lastRun = null;
+  const stopCheck = () => {
+    clearTimeout(duplicateTimer);
+    duplicateTimer = undefined;
+    if (running) paused = true;
+  };
+  const requestDuplicateCheck = () => {
+    if (!canCheckCopies || disposed || documentRef.hidden || duplicateTimer !== undefined) return;
+    if (running) { queued = true; return; }
+    const cooldown = lastRun === null ? 0 : Math.min(60000, lastRun + 60000 - Date.now());
+    duplicateTimer = setTimeout(checkCopies, Math.max(6000, cooldown, retry));
+  };
+  const visibility = () => documentRef.hidden ? stopCheck() : requestDuplicateCheck();
+  if (canCheckCopies) documentRef.addEventListener('visibilitychange', visibility);
+  async function checkCopies() {
+    duplicateTimer = undefined;
+    if (disposed || documentRef.hidden || running) return;
+    const interrupted = new Error('TT 重复文件检查已暂停');
+    const check = () => {
+      if (disposed || paused || documentRef.hidden || !isEnabled() || operation || automaticCheck
+        || automaticCleanupBusy() || isMaintenanceBusy()) throw interrupted;
+    };
+    running = true;
+    paused = queued = false;
+    try {
+      if (!isEnabled()) return;
+      check();
+      const result = await client.maintenance('dedupe', { check });
+      if (disposed) return;
+      lastRun = Date.now();
+      retry = 0;
+      duplicateReport = Object.freeze(result);
+      if (result.conflicts || result.skipped) logger?.warn?.('[qianqianjie] TT 重复文件存在差异或未能核验，已保留', result);
+      notify();
+    } catch (cause) {
+      if (cause === interrupted) {
+        if (!disposed && !documentRef.hidden && isEnabled() && retry < 48000) {
+          retry = retry ? retry * 2 : 6000;
+          queued = true;
+        }
+      } else if (!disposed) {
+        duplicateReport = Object.freeze({ failed: true });
+        logger?.warn?.('[qianqianjie] TT 重复文件检查未完成');
+        notify();
+      }
+    } finally {
+      running = false;
+      if (queued && !disposed) requestDuplicateCheck();
+    }
+  }
+
   async function maintenance(action, options = {}) {
     if (operation || automaticCleanupBusy() || isMaintenanceBusy() || disposed) throw new Error('请等当前任务结束后重试。');
     const identity = capture();
@@ -861,6 +918,7 @@ export function createStorageManagement({
   scheduleAutomatic();
   return Object.freeze({
     ...(typeof client.maintenance === 'function' ? { maintenance } : {}),
+    ...(canCheckCopies ? { requestDuplicateCheck } : {}),
     scan,
     cleanup,
     collectExpiredTrash() { return collectExpiredTrash({ automatic: false }); },
@@ -874,6 +932,12 @@ export function createStorageManagement({
         && !(operation.automatic && operation.controller.signal.aborted)))),
     getState: scopedState,
     subscribe(listener) { if (typeof listener !== 'function') throw new TypeError('存储管理 listener 无效'); subscribers.add(listener); return () => subscribers.delete(listener); },
-    dispose() { disposed = true; for (const unsubscribe of unsubscribers) unsubscribe(); subscribers.clear(); },
+    dispose() {
+      disposed = true;
+      stopCheck();
+      if (canCheckCopies) documentRef.removeEventListener?.('visibilitychange', visibility);
+      for (const unsubscribe of unsubscribers) unsubscribe();
+      subscribers.clear();
+    },
   });
 }

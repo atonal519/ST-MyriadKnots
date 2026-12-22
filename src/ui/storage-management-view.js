@@ -155,7 +155,10 @@ export function createStorageManagementView({
     render(manager.getState());
     try { await manager.scan(); }
     catch { /* manager state contains the public failure */ }
-    if (active && mine === epoch) render(manager.getState());
+    if (active && mine === epoch) {
+      manager.requestDuplicateCheck?.();
+      render(manager.getState());
+    }
     return manager.getState();
   }
   function deactivate() { active = false; epoch += 1; maintenance?.reset(); unsubscribe?.(); unsubscribe = null; }

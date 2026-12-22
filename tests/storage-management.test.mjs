@@ -92,7 +92,8 @@ function fixture({ oldCount = 3, busy = false, rootChanged = false, rootChatId =
   cacheRootChanged = false, scanFailure = null, stableCount = 10, autoEnabled = false, vectorRuntime = null,
   trashGcSupport = undefined, pluginEnabled = true, trashGcCompletedAt = '', trashGcPages = null, streamRecords = false,
   extraRecords = [], reachableOverride = null, rootHeadCheckpointId = null, settingsStore = null, memoryRuntimeOverride = null,
-  trashGcProgressStore = null, foregroundBusy = false, studioRewriteBusy = false, tuiqiao = null } = {}) {
+  trashGcProgressStore = null, foregroundBusy = false, studioRewriteBusy = false, tuiqiao = null,
+  documentRef, maintenance } = {}) {
   let items = [...recordsWithOld(oldCount), ...extraRecords], memoryState = { chatId: CHAT, stableCount, memorySnapshotStatus: 'ready', memorySyncStatus: 'idle' }, isBusy = busy;
   const removes = [], ordinaryRemoves = [], listeners = new Set(), sessionCalls = [];
   const trashGcRequests = [], foregroundListeners = new Set();
@@ -181,7 +182,8 @@ function fixture({ oldCount = 3, busy = false, rootChanged = false, rootChatId =
   let enabled = pluginEnabled;
   const hostAdapter = { snapshot: () => ({ chatId: HOST, context: { chatMetadata: { qianqianjie: { chatId: CHAT } } } }) };
   const manager = createStorageManagement({
-    client, store, settings, memoryRuntime: memoryRuntimeOverride ?? memoryRuntime, foundationRuntime: { getReachable: () => warmCache ? reachable() : null },
+    client: maintenance ? { ...client, maintenance } : client, documentRef,
+    store, settings, memoryRuntime: memoryRuntimeOverride ?? memoryRuntime, foundationRuntime: { getReachable: () => warmCache ? reachable() : null },
     vectorRuntime,
     session,
     hostAdapter,
@@ -235,6 +237,33 @@ test('Studio 排队时推迟自动清理；重写结束后仍先等千千结前�
   f.setForegroundBusy(false);
   assert.equal(await settled, true);
   assert.equal(f.manager.getState().lastResult?.deletedCount, 100);
+});
+
+test('TT 重复副本检查无需聊天，合并唤醒，让行推敲，退后台及卸载即停', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1234567 });
+  const doc = new EventTarget();
+  let calls = 0, stop;
+  const f = fixture({ documentRef: doc, studioRewriteBusy: true, maintenance: async (action, { check }) => {
+    check(); calls++; stop = check; assert.equal(action, 'dedupe');
+    return { removed: 12, conflicts: 1, skipped: 0 };
+  } });
+  f.session.identity = () => { throw Error('no chat'); };
+  const wake = () => doc.dispatchEvent(new Event('visibilitychange'));
+  for (let i = 0; i < 20; i++) f.manager.requestDuplicateCheck();
+  t.mock.timers.tick(6000);
+  assert.equal(calls, 0);
+  f.setStudioRewriteBusy(false);
+  t.mock.timers.tick(6000); await Promise.resolve();
+  assert.equal(calls, 1);
+  assert.equal(f.manager.getState().duplicateReport.conflicts, 1);
+  doc.hidden = true; wake(); assert.throws(stop);
+  doc.hidden = false; wake(); wake();
+  t.mock.timers.tick(59999); assert.equal(calls, 1);
+  t.mock.timers.tick(1); await Promise.resolve(); assert.equal(calls, 2);
+  f.manager.dispose(); wake(); t.mock.timers.tick(120000); assert.equal(calls, 2);
+  assert.throws(stop);
+  const st = fixture({ documentRef: doc });
+  assert.equal(st.manager.requestDuplicateCheck, undefined); st.manager.dispose();
 });
 
 for (const linked of [false, true]) test('记忆完成后自动扫描转清理，推敲让行接入=' + linked, async t => {

@@ -5,6 +5,7 @@ export function createMaintenanceView({ manager, element, confirmImpl }) {
   const section = element('section', 'qqj-maintenance');
   const actions = element('div', 'settings-actions');
   const output = element('div', 'qqj-maintenance-list');
+  const duplicates = element('p', 'settings-hint');
   const status = element('p', 'settings-result');
   status.setAttribute('role', 'status');
   let task, report, busy = false, chatId, pending = false;
@@ -21,7 +22,7 @@ export function createMaintenanceView({ manager, element, confirmImpl }) {
   actions.append(scan, pack, stop);
   section.append(element('strong', '', 'TT 同步文件整理与' + title),
     element('p', 'settings-hint', '新增小记录会自动合并写入。手动整理仅处理旧散文件。同步前请将所有设备升级到兼容版本。清理只核对本机，请先备份、暂停同步并确认其他设备没有独有聊天。'),
-    actions, status, output, erase);
+    duplicates, actions, status, output, erase);
   function controls() {
     scan.disabled = pack.disabled = busy || !!task || pending;
     stop.hidden = !task;
@@ -108,6 +109,12 @@ export function createMaintenanceView({ manager, element, confirmImpl }) {
   function reset() { task?.abort(); task = null; pending = false; clear(); controls(); }
   return { reset, mount(page, state, blocked) {
     if (chatId !== state.chatId) { reset(); chatId = state.chatId; }
+    const result = state.duplicateReport;
+    duplicates.textContent = !result ? '重新加载或返回前台后，空闲时自动核对重复散文件。'
+      : result.failed ? '自动去重未完成，请在同步结束后重新加载。'
+        : '最近一次自动去重移除 ' + result.removed + ' 个相同副本。'
+          + (result.conflicts || result.skipped ? '有 ' + result.conflicts + ' 个冲突，' + result.skipped
+            + ' 张表未完成核验。已保留疑似冲突的文件，请暂停同步并核对备份。' : '');
     busy = blocked || state.busy;
     controls(); page.append(section);
   } };
