@@ -69,13 +69,14 @@ test('TT 首页重置要求两次确认，输入不匹配、取消、离开和�
   let first = false, answer = '重置', prompts = 0, deleted = 0, leave = false;
   f.manager.maintenance = async (action, { confirmReset }) => {
     assert.equal(action, 'reset');
-    for (const step of [1, 2]) if (!await confirmReset({ step, chats: 2, files: 123 })) return { cancelled: true };
+    for (const step of [1, 2]) if (!await confirmReset({ step, chats: 2, files: 123, preserved: 2 })) return { cancelled: true };
     deleted++;
-    return { cleared: 123 };
+    return { cleared: 123, preserved: 2 };
   };
   const view = createStorageManagementView({ manager: f.manager, documentRef,
     confirmImpl: ({ body }) => {
       assert.match(body, /2 个聊天存档，共 123 个文件/);
+      assert.match(body, /另有 2 个非聊天文件将保留/);
       assert.match(body, /同步配对/);
       return first;
     },
@@ -101,7 +102,7 @@ test('TT 首页重置要求两次确认，输入不匹配、取消、离开和�
   leave = false;
   await view.activate();
   await button.fire('click');
-  assert.match(container.textContent, /重置完成，已清除 123/);
+  assert.match(container.textContent, /重置完成，已清除 123 个文件。已保留 2 个非聊天文件/);
   f.setState({ ttHome: false, chatId: 'chat-a' });
   assert.equal(button.hidden, true);
   await button.fire('click');

@@ -5,8 +5,8 @@ import { NAMESPACE } from './constants.js';
 export const TRASH_GC_CHECKPOINT = Object.freeze({ namespace: 'qqj-trash-gc-maintenance-v1', table: 'maintenance', key: 'trash-gc' });
 const hashed = /^r-[a-f0-9]{64}$/;
 const expiryKey = /^(?:complete|\d{16}-r-[a-f0-9]{64})$/;
-const fail = code => { throw Object.assign(new Error(code), { code }); };
-const requireSafe = ok => { if (!ok) fail('QQJ_TT_RESET_UNVERIFIED'); };
+const fail = (code, detail) => { throw Object.assign(new Error(code), { code, detail }); };
+const requireSafe = (ok, detail) => { if (!ok) fail('QQJ_TT_RESET_UNVERIFIED', detail); };
 async function stage(code, task) {
   try { return await task(); }
   catch { fail('QQJ_TT_RESET_' + code); }
@@ -18,7 +18,7 @@ async function keySignature(keys, pattern, guard) {
   for (let start = 0; start < keys.length; start += 2048) {
     const block = keys.slice(start, start + 2048);
     for (const [offset, key] of block.entries()) {
-      requireSafe(typeof key === 'string' && (pattern.test(key) || isPage(key)) && key !== keys[start + offset - 1]);
+      requireSafe(typeof key === 'string' && (pattern.test(key) || isPage(key)) && key !== keys[start + offset - 1], 'keys');
     }
     chunks.push(await stage('HASH', () => sha256(block.join('\n'))));
     if (chunks.length % 4 === 0) await new Promise(resolve => setTimeout(resolve, 0));
@@ -47,16 +47,22 @@ export async function resetTtStorage({ native, tables, expiry, bindingTable, roo
       try { value = await physical(native, address); }
       catch { failed.push([key, null]); continue; }
       const fingerprint = await stage('HASH', () => sha256(JSON.stringify(value)));
-      const [logical, raw] = await stage('UNVERIFIED', () => entriesOf(address, value)[0]);
+      let entry;
+      try { entry = entriesOf(address, value)[0]; }
+      catch { fail('QQJ_TT_RESET_UNVERIFIED', 'page'); }
+      const [logical, raw] = entry;
       let slot;
       try { slot = decodeSlot(raw).slot; }
       catch { failed.push([key, fingerprint]); continue; }
-      // A reset needs the record's identity, not a readable memory or trash payload.
-      requireSafe(slot?.format === 'qqj-tt-record-v1' && slot.namespace === NAMESPACE
-        && typeof slot.collection === 'string' && idOf(slot.collection)
-        && typeof slot.recordId === 'string' && slot.recordId.length > 0);
+      // The outer TT directory can contain other BaiNiao clients' tables.
+      // Authenticate both addresses before classifying a table. Only a
+      // QQJ chat can become a deletion target through this discovery path.
+      requireSafe(slot?.format === 'qqj-tt-record-v1'
+        && [slot.namespace, slot.collection, slot.recordId].every(id => typeof id === 'string' && id.length), 'record');
       requireSafe(logical === await stage('HASH', () => keyFor(slot.recordId))
-        && target.table === await stage('HASH', () => tableFor(NAMESPACE, slot.collection)));
+        && target.table === await stage('HASH', () => tableFor(slot.namespace, slot.collection)), 'address');
+      if (slot.namespace !== NAMESPACE || !slot.collection.startsWith('chat-')) return { preserve: true };
+      requireSafe(idOf(slot.collection), 'identity');
       return { key, fingerprint, failed };
     }
     // A single truncated root may be all that remains on the receiver.
@@ -77,14 +83,14 @@ export async function resetTtStorage({ native, tables, expiry, bindingTable, roo
       }
       return known;
     }
-    let files = 0, chats = 0, recovered = 0;
+    let files = 0, chats = 0, recovered = 0, preserved = 0;
     const names = await stage('TABLES', tables);
     for (const name of [...names, null]) {
       guard();
       const target = name === null ? expiry : { namespace: DATA, table: name };
-      requireSafe(typeof target.table === 'string' && hashed.test(target.table));
+      requireSafe(typeof target.table === 'string' && hashed.test(target.table), 'table');
       const blobs = await stage('BLOBS', () => native.listBlobKeys(target));
-      requireSafe(Array.isArray(blobs) && !blobs.length);
+      requireSafe(Array.isArray(blobs) && !blobs.length, 'blob');
       const keys = await stage('KEYS', () => native.listKeys(target));
       requireSafe(Array.isArray(keys));
       if (!keys.length) continue;
@@ -92,6 +98,10 @@ export async function resetTtStorage({ native, tables, expiry, bindingTable, roo
       const signature = await keySignature(sorted, name === null ? expiryKey : hashed, guard);
       // Both fixed tables are computed from QQJ constants, not a discovered chat.
       const witness = name !== null && name !== bindingTable ? await owner(target, sorted, knownTables) : null;
+      if (witness?.preserve) {
+        preserved += keys.length;
+        continue;
+      }
       if (witness) {
         chats++;
         if (witness.failed.length) recovered++;
@@ -106,16 +116,17 @@ export async function resetTtStorage({ native, tables, expiry, bindingTable, roo
     const marker = progress.includes(key);
     if (marker) files++;
     guard();
-    return { targets, marker, files, chats, recovered };
+    return { targets, marker, files, chats, recovered, preserved };
   }
 
   const before = await read(inventory);
-  const { files, chats, recovered } = before;
-  if (!files) return { cleared: 0 };
+  const { files, chats, recovered, preserved } = before;
+  const result = { cleared: files, ...(preserved ? { preserved } : {}) };
+  if (!files) return result;
   // Keep the manager busy, but release the storage lock during both dialogs.
   for (const step of [1, 2]) {
     guard();
-    if (await stage('DIALOG', () => confirmReset({ step, files, chats, recovered })) !== true) return { cancelled: true };
+    if (await stage('DIALOG', () => confirmReset({ step, files, chats, recovered, preserved })) !== true) return { cancelled: true };
   }
   guard();
   return read(async () => {
@@ -137,7 +148,7 @@ export async function resetTtStorage({ native, tables, expiry, bindingTable, roo
       }
       guard();
       if ((await inventory()).files) fail('QQJ_TT_RESET_INCOMPLETE');
-      return { cleared: files };
+      return result;
     } catch (error) {
       // TT has no multi-table transaction. Never report a partial reset as success.
       if (started) fail('QQJ_TT_RESET_INCOMPLETE');

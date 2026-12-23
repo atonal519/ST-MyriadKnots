@@ -1,4 +1,5 @@
 import test from 'node:test';
+import { createHash } from 'node:crypto';
 import assert from 'node:assert/strict';
 import { createTauriBackendFetch } from '../src/tauri-backend.js';
 import { createBackendClient } from '../src/backend-client.js';
@@ -103,6 +104,58 @@ test('TT 重置仅清理千千结的聊天、绑定、到期表和专属进度�
   assert.deepEqual(await f.reset(() => assert.fail()), { cleared: 0 });
   for (const [k, v] of before) f.files.set(k, v);
   assert.equal((await f.client.get(c(orphan), item(2))).data.text, '故事2');
+});
+
+// Other BaiNiao clients may legitimately share the outer TT namespace.
+async function addSharedRecord(f, namespace, collection, recordId) {
+  const hash = value => 'r-' + createHash('sha256').update(value).digest('hex');
+  const table = hash(JSON.stringify([namespace, collection]));
+  const path = addr({ namespace: DATA, table, key: hash(recordId) });
+  const slot = { format: 'qqj-tt-record-v1', namespace, collection, recordId, current: null, trash: [] };
+  f.files.set(path, { format: 'qqj-tt-json-v2', serialized: JSON.stringify(slot) });
+  return { path, table, slot };
+}
+
+test('TT 重置跳过共享目录的设置和诊断表，计数准确且再次重置不删除保留项', async () => {
+  const f = await resetFixture(48);
+  const files = f.files.size;
+  const keep = new Map();
+  for (const args of [['example-client', 'settings', 'api'], ['example-client', 'diagnostics-development', 'recent'],
+    ['example-client', c(chat), 'v3-root'], ['qianqianjie', 'private-diagnostics', 'recall-live-0']]) {
+    const { path } = await addSharedRecord(f, ...args);
+    keep.set(path, structuredClone(f.files.get(path)));
+  }
+  const before = structuredClone(f.files);
+  const calls = [];
+  const result = await f.reset(info => {
+    assert.deepEqual(f.files, before);
+    assert.equal(info.files, files);
+    assert.equal(info.chats, 3);
+    assert.equal(info.preserved, keep.size);
+    calls.push(info.step);
+    return true;
+  });
+  assert.deepEqual(calls, [1, 2]);
+  assert.deepEqual(result, { cleared: files, preserved: keep.size });
+  assert.deepEqual(f.files, keep);
+  assert.deepEqual(await f.reset(() => assert.fail()), { cleared: 0, preserved: keep.size });
+  assert.deepEqual(f.files, keep);
+});
+
+test('TT 重置拒绝伪造的跨命名空间记录、地址冲突以及无效聊天身份', async () => {
+  for (const mode of ['namespace', 'recordId', 'chat', 'moved']) {
+    const f = await resetFixture();
+    const { path, slot } = mode === 'chat'
+      ? await addSharedRecord(f, 'qianqianjie', 'chat-bad', 'v3-root')
+      : await addSharedRecord(f, 'example-client', 'settings', 'api');
+    if (mode === 'moved') f.files.set(f.files.keys().next().value, f.files.get(path));
+    if (mode === 'namespace' || mode === 'recordId') {
+      slot[mode] = 'changed';
+      f.files.get(path).serialized = JSON.stringify(slot);
+    }
+    await assert.rejects(f.reset(() => assert.fail()), { code: 'QQJ_TT_RESET_UNVERIFIED' });
+    assert.equal(f.deleted.length, 0);
+  }
 });
 
 test('TT 重置禁止聊天内调用、无确认、取消任一步、缺接口和未知文件，先核完整范围再删除', async () => {

@@ -11,8 +11,19 @@ const resetErrors = {
   QQJ_TT_RESET_DIALOG: 'R07 · 无法打开重置确认窗口',
   QQJ_TT_RESET_UNVERIFIED: 'R08 · 文件类型或记录归属不匹配',
 };
+const ownershipErrors = {
+  table: 'R08-1 · 存储表名异常',
+  blob: 'R08-2 · 表内含有二进制文件或无法确认文件类型',
+  keys: 'R08-3 · 文件名异常或重复',
+  page: 'R08-4 · 合并文件结构异常',
+  record: 'R08-5 · 无法识别记录格式',
+  address: 'R08-6 · 记录归属与存储地址不一致',
+  identity: 'R08-7 · 聊天身份格式异常',
+};
+const preservedText = count => count ? '已保留 ' + count + ' 个非聊天文件，查看占用时仍会计入。' : '';
 function resetFailure(error) {
-  const reason = resetErrors[error?.code] ?? 'R09 · 无法完成重置前检查';
+  const detail = error?.code === 'QQJ_TT_RESET_UNVERIFIED' ? ownershipErrors[error.detail] : null;
+  const reason = detail ?? resetErrors[error?.code] ?? 'R09 · 无法完成重置前检查';
   return reason + '，未删除文件。请保持暂停同步，重新加载 TT 后重试。若仍失败，请反馈提示编号。';
 }
 export function createMaintenanceView({ manager, element, confirmImpl, promptImpl }) {
@@ -87,7 +98,7 @@ export function createMaintenanceView({ manager, element, confirmImpl, promptImp
       + ' 个。' + (report.usageOnly ? '首页仅统计占用，不判定废弃聊天。'
         : report.verified ? '可选 ' + rows.filter(row => row.selectable).length + ' 个未匹配存档。' : '身份或记录未核对完整，禁止删除。')
       + (report.summaryOnly ? '按文件名估算，后台写入时数量可能变化。查看各聊天明细需读取记录，耗时较长。' : '容量按记录估算。')
-      + '不代表整个 TT 同步清单大小。';
+      + (report.summaryOnly ? '共享目录中的非聊天文件也会计入。' : '') + '不代表整个 TT 同步清单大小。';
     let offset = 0;
     function next() {
       for (const row of rows.slice(offset, offset + 30)) {
@@ -113,11 +124,12 @@ export function createMaintenanceView({ manager, element, confirmImpl, promptImp
     }
     next();
   }
-  async function confirmReset({ step, files, chats, recovered }) {
+  async function confirmReset({ step, files, chats, recovered, preserved }) {
     if (step === 1) return confirmImpl({
       title: '重置本机千千结存储（1/2）',
       body: '涉及本机 ' + chats + ' 个聊天存档，共 ' + files + ' 个文件。现存和废弃聊天的记忆、回收站、向量索引及身份绑定都会永久删除。'
         + (recovered ? '其中 ' + recovered + ' 个存档有记录无法读取，已通过其他记录或聊天元数据核实归属。' : '')
+        + (preserved ? '另有 ' + preserved + ' 个非聊天文件将保留。' : '')
         + '保留聊天正文、同步配对、插件设置和其他插件数据。请暂停同步，确认另一端或备份可用。',
       confirmText: '已暂停同步并确认有备份', cancelText: '取消',
     });
@@ -168,8 +180,9 @@ export function createMaintenanceView({ manager, element, confirmImpl, promptImp
       if (live()) {
         if (action === 'scan') { report = result; render(); }
         else if (action === 'reset') status.textContent = result.cancelled ? '已取消重置，未删除文件。'
-          : !result.cleared ? '本机没有需要重置的千千结存储文件。'
-            : '重置完成，已清除 ' + result.cleared + ' 个文件。请从有完整记忆的设备单向拉取，完成后重新加载 TT。请勿反向覆盖。';
+          : !result.cleared ? '本机没有需要重置的千千结存储文件。' + preservedText(result.preserved)
+            : '重置完成，已清除 ' + result.cleared + ' 个文件。' + preservedText(result.preserved)
+              + '请从有完整记忆的设备单向拉取，完成后重新加载 TT。请勿反向覆盖。';
         else status.textContent = (action === 'compact' ? '整理完成，减少 ' + result.reduced + ' 个同步文件。'
           : '已永久删除 ' + result.deleted + ' 个存档的记忆。') + '请重新核对占用。';
       }
