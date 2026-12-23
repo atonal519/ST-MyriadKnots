@@ -59,8 +59,13 @@ test('Android TT 记忆层数仅作建议，统计中可切换本机加速，危
   await button('加速当前聊天及新分支').fire('click');
   assert.equal(selectedChat(), id);
   assert.equal(button('加速当前聊天及新分支').disabled, true);
-  await button('关闭本机加速').fire('click');
+  await button('关闭聊天加速').fire('click');
   assert.equal(selectedChat(), null);
+  assert.deepEqual(f.calls, []);
+  f.setState({ status:'idle' });
+  for (let i=0;i<20;i++) { view.deactivate(); await view.activate(); }
+  assert.deepEqual(f.calls, []);
+  await button('刷新统计').fire('click');
   assert.deepEqual(f.calls, ['scan']);
   view.deactivate();
 });

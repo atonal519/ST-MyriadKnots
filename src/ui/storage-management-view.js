@@ -1,3 +1,4 @@
+import { refreshSoloPreference, watchSoloPreference } from '../solo-target.js';
 import { publicErrorMessage } from '../public-error.js';
 import { createMaintenanceView } from './tt-maintenance-view.js';
 
@@ -28,12 +29,13 @@ export function createStorageManagementView({
     return row;
   };
   const statusCopy = state => {
-    if (state.status === 'scanning') return '正在读取当前聊天的后端记录…';
+    if (state.status === 'scanning') return state.scanned
+      ? `正在读取当前聊天的后端记录，已处理 ${state.scanned} 条…` : '正在读取当前聊天的后端记录…';
     if (state.status === 'cleaning') return '正在安全清理旧版本，请勿切换聊天…';
     if (state.status === 'uninitialized') return '当前聊天尚未建立千千结基础数据，没有可清理的旧版本。';
     if (state.status === 'notReady') return '当前存档暂不能核对，请稍后刷新。';
     if (state.error) return publicErrorMessage(state.error, { fallback: '存储统计或清理暂时未完成，请稍后刷新。' });
-    if (!state.stats) return '展开后读取存储统计，不修改数据。';
+    if (!state.stats) return maintenance ? '需要查看当前聊天的详细统计时，请点「刷新统计」。切换加速无需读取全部记忆。' : '展开后读取存储统计，不修改数据。';
     return '统计已刷新，占用大小为估算值。';
   };
   function render(state = manager.getState()) {
@@ -101,7 +103,7 @@ export function createStorageManagementView({
     trashClean.disabled = refresh.disabled || state.busy;
     refresh.addEventListener('click', async () => {
       feedback = ''; feedbackTone = '';
-      try { await manager.scan(); }
+      try { await manager.scan({ panel:true }); }
       catch (error) { feedback = publicErrorMessage(error, { fallback: '刷新统计失败，请稍后重试。' }); feedbackTone = 'error'; }
       render(manager.getState());
     });
@@ -156,10 +158,17 @@ export function createStorageManagementView({
     container.replaceChildren(page);
   }
   function mount(target) { container = target; render(manager.getState()); return target; }
+  let stopChoice;
   async function activate() {
     active = true; const mine = ++epoch;
     unsubscribe?.(); unsubscribe = manager.subscribe(state => render(state));
     render(manager.getState());
+    if (maintenance) {
+      stopChoice?.();
+      stopChoice = watchSoloPreference(() => maintenance.refreshChoice());
+      void refreshSoloPreference();
+      return manager.getState();
+    }
     try { if (!manager.getState().ttHome) await manager.scan(); }
     catch { /* manager state contains the public failure */ }
     if (active && mine === epoch) {
@@ -168,6 +177,6 @@ export function createStorageManagementView({
     }
     return manager.getState();
   }
-  function deactivate() { active = false; epoch += 1; maintenance?.reset(); unsubscribe?.(); unsubscribe = null; }
+  function deactivate() { manager.stopPanelScan?.(); stopChoice?.(); stopChoice = null; active = false; epoch += 1; maintenance?.reset(); unsubscribe?.(); unsubscribe = null; }
   return Object.freeze({ mount, activate, deactivate });
 }

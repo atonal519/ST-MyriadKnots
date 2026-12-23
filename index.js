@@ -53,7 +53,7 @@ import { createAvatarGenerator } from './src/avatar-generation.js';
 import { createAvatarImageStore } from './src/avatar-image-store.js';
 import { createChatBranchInitializer, projectSavedBranchMetadata } from './src/v3/chat-branch-inheritance.js';
 import { createCheckpointWorker } from './src/tt-checkpoint.js';
-import { inheritChat, isSoloChat, selectedChat } from './src/solo-target.js';
+import { connectSoloPreference, inheritChat, isSoloChat, selectedChat } from './src/solo-target.js';
 import { copyLatestPeople } from './src/v3/chat-branch-inheritance.js';
 import { createChatMemoryMigration } from './src/chat-memory-migration.js';
 import { installPublicMemoryBridge } from './src/v3/public-memory-bridge.js';
@@ -843,6 +843,11 @@ void (async () => {
     inlineRenderer.setEnabled(settings.isEnabled());
     const start = async () => {
       try {
+        const preference = connectSoloPreference();
+        if (preference) {
+          globalThis.addEventListener?.('beforeunload', preference.dispose, { once:true });
+          void preference.refresh();
+        }
         storageManagement.requestDuplicateCheck?.();
         await lifecycle.start();
         clearPluginLifecycleFailureIfUnchanged(diagnosticRevisionAtStart);

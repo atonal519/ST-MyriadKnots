@@ -1,4 +1,4 @@
-import { isSoloChat, selectedChat, selectChat, soloHost } from '../solo-target.js';
+import { isSoloChat, selectedChat, selectChat, soloHost, soloSyncStatus } from '../solo-target.js';
 const mib = bytes => (bytes / 1048576).toFixed(2) + ' MiB';
 const title = '废弃聊天记忆清理';
 const resetErrors = {
@@ -53,7 +53,7 @@ export function createMaintenanceView({ manager, element, confirmImpl, promptImp
   const local = element('div', 'settings-actions');
   const hint = element('p', 'settings-hint');
   const choose = button('加速当前聊天及新分支', () => changeTarget(chatId));
-  const off = button('关闭本机加速', () => changeTarget(null));
+  const off = button('关闭聊天加速', () => changeTarget(null));
   function changeTarget(id) {
     const state = manager.getState();
     if (!chatId || home || choiceBusy || pending || task || state.ttHome || state.chatId !== chatId) return;
@@ -71,9 +71,10 @@ export function createMaintenanceView({ manager, element, confirmImpl, promptImp
     choose.disabled = blocked || active;
     off.disabled = blocked || !selected;
     const count = Number.isSafeInteger(rememberedFloors) ? '当前聊天已记忆 ' + rememberedFloors + ' 层。' : '';
-    hint.textContent = count + (selected === chatId ? '已选择当前聊天。' : active ? '已继承原聊天的本机加速。' : selected ? '已选择另一聊天，重新选择会替换原聊天及其分支。' : '未开启。')
+    hint.textContent = count + (selected === chatId ? '已选择当前聊天。' : active ? '已继承原聊天的加速选择。' : selected ? '已选择另一聊天，重新选择会替换原聊天及其分支。' : '未开启。')
       + (active ? '' : '建议记忆达到 500 层或已感到卡顿时开启。')
-      + '本机新分支和检查点继承加速，关闭时一并取消。记忆格式不变。';
+      + (soloSyncStatus() === 'error' ? '加速偏好同步读写失败，当前沿用本机选择。'
+        : '选择、继承和关闭会随 TT 扩展存储同步。同步后重新打开面板即可读取。');
     if (!local.parentNode) section.append(hint, local);
   }
   eraseActions.append(erase);
@@ -212,7 +213,7 @@ export function createMaintenanceView({ manager, element, confirmImpl, promptImp
     }
   }
   function reset() { task?.abort(); task = null; pending = false; clear(); controls(); }
-  return { reset, mount(page, state, blocked) {
+  return { reset, refreshChoice: showChoice, mount(page, state, blocked) {
     if (chatId !== state.chatId || home !== !!state.ttHome) {
       reset(); chatId = state.chatId; home = !!state.ttHome;
     }

@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
+import { mockWindowsTt } from './helpers/windows-tt-solo.mjs';
 import { createActivitySignal, createPluginActivity } from '../src/plugin-activity.js';
 import { classifyStorageRecords, createStorageManagement, createTauriTrashGcProgressStore, STORAGE_AUTO_BYTE_THRESHOLD, STORAGE_AUTO_RECORD_THRESHOLD } from '../src/storage-management.js';
 import { createFoundationStore } from '../src/v3/foundation-store.js';
@@ -341,6 +342,102 @@ test('TT 首页整理和查看占用不创建聊天，离开首页、停用和�
   f.manager.dispose();
 });
 
+for (const platform of ['Win32', 'Android']) test(platform + ' TT 1000 次活动通知在面板关闭时不重建状态，隐藏期间不扫描，返回空闲后只扫一次', async t => {
+  mockWindowsTt(t).navigator.platform = platform;
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1234567 });
+  const doc = new EventTarget();
+  let reads = 0;
+  const value = {storageAutoCleanupEnabled:true, storageAutoCleanupProgress:{[CHAT]:0}};
+  const settingsStore = { get() { reads++; return value; }, update(patch) { Object.assign(value,patch); } };
+  const f=fixture({ documentRef:doc, settingsStore, maintenance:async()=>({}), stableCount:10 });
+  t.after(()=>f.manager.dispose());
+  const before=reads;
+  let changes=0;
+  f.manager.subscribeActivity(()=>{changes++;});
+  for (let i=0;i<1000;i++) f.setForegroundBusy(i%2===0);
+  await tick();
+  assert.equal(reads,before);
+  assert.equal(changes,0);
+  doc.hidden=true;doc.dispatchEvent(new Event('visibilitychange'));
+  t.mock.timers.tick(1600); await tick();
+  assert.equal(f.counts().listCalls,0);
+  doc.hidden=false;doc.dispatchEvent(new Event('visibilitychange'));
+  t.mock.timers.tick(1200);
+  for (let i=0;i<1000;i++) f.setForegroundBusy(i%2===0);
+  t.mock.timers.tick(1499); await tick();
+  assert.equal(f.counts().listCalls,0);
+  const settled = waitForOperationSettled(f.manager);
+  t.mock.timers.tick(1);
+  assert.equal(await settled,true);
+  assert.equal(f.counts().listCalls,1);
+  assert.ok(changes>0);
+  assert.equal(f.removes.length,0);
+});
+
+for (const platform of ['Win32', 'Android']) test(platform + ' TT 隐藏时停止自动统计，返回重试，不中断独立读取', async t => {
+  mockWindowsTt(t).navigator.platform = platform;
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1234567 });
+  const doc = new EventTarget();
+  const change = hidden => { doc.hidden = hidden; doc.dispatchEvent(new Event('visibilitychange')); };
+  const f = fixture({ documentRef:doc, maintenance:async()=>({}), stableCount:10,
+    settingsStore:{ get:()=>({ storageAutoCleanupEnabled:true, storageAutoCleanupProgress:{[CHAT]:0} }), update(){} } });
+  t.after(()=>f.manager.dispose());
+  const read = f.store.readReachable;
+  const gate = Promise.withResolvers();
+  let signal;
+  f.store.readReachable = async options => { signal = options.signal; await gate.promise; return read(options); };
+  t.mock.timers.tick(1500); await tick();
+  assert.equal(signal.aborted,false);
+  change(true);
+  assert.equal(signal.aborted,true);
+  gate.resolve(); await tick();
+  assert.equal(f.counts().listCalls,0);
+  change(false);
+  const settled = waitForOperationSettled(f.manager);
+  t.mock.timers.tick(1500);
+  assert.equal(await settled,true);
+  assert.equal(f.counts().listCalls,1);
+  const independent = f.manager.scan();
+  change(true);
+  assert.equal((await independent).status,'ready');
+  assert.equal(f.removes.length,0);
+});
+
+for (const platform of ['Win32', 'Android']) test(platform + ' TT 自动清理已开始时切后台，不中断提交且仅清理已核对的旧记录', async t => {
+  mockWindowsTt(t).navigator.platform = platform;
+  const doc = new EventTarget();
+  const f = fixture({ documentRef:doc, maintenance:async()=>({}), autoEnabled:true, oldCount:100,
+    removeHook() {
+      if (doc.hidden) return;
+      doc.hidden = true;
+      doc.dispatchEvent(new Event('visibilitychange'));
+      f.manager.stopPanelScan();
+    } });
+  t.after(()=>f.manager.dispose());
+  const active = structuredClone(recordsWithOld(0));
+  assert.equal(await waitForOperationSettled(f.manager),true);
+  assert.equal(doc.hidden,true);
+  assert.equal(f.manager.getState().lastResult?.deletedCount,100);
+  assert.equal(f.removes.length,100);
+  assert.deepEqual(f.records(),active);
+});
+
+test('TT 收起面板停止手动明细读取，不会中止其他调用或执行删除', async () => {
+  const f=fixture({ maintenance:async()=>({}), streamRecords:true, oldCount:520 });
+  const progress=[];
+  const unsub=f.manager.subscribe(state=>{ if (state.scanned) progress.push(state.scanned); });
+  const scan=f.manager.scan({panel:true});
+  f.manager.stopPanelScan();
+  assert.equal((await scan).status,'cancelled');
+  assert.equal(f.counts().streamedRecords,0);
+  const other=f.manager.scan();
+  f.manager.stopPanelScan();
+  assert.equal((await other).status,'ready');
+  assert.ok(progress.includes(256) && progress.includes(512));
+  assert.equal(f.removes.length,0);
+  unsub(); f.manager.dispose();
+});
+
 test('TT 重复副本检查无需聊天，合并唤醒，让行推敲，退后台及卸载即停', async t => {
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1234567 });
   const doc = new EventTarget();
@@ -508,7 +605,7 @@ test('Studio 在删除期间等待保护释放，删除后的统计复扫并行'
 test('自动清理在原根全部确删后更新统计，不再读取整档；手动刷新仍读取真实数据', async t => {
   const f = fixture({ autoEnabled: true, oldCount: 100 });
   t.after(() => f.manager.dispose());
-  for (let i = 0; i < 200 && !f.manager.getState().lastResult; i += 1) await tick();
+  await waitForState(() => f.manager.getState().lastResult);
   const state = f.manager.getState();
   assert.equal(state.lastResult?.deletedCount, 100);
   assert.equal(state.lastResult?.remainingCount, 0);
@@ -1341,7 +1438,7 @@ test('自动清理只按已同步楼数记基线；正常十楼、确认减楼�
     assert.equal(f.counts().listCalls, 0);
     // A readable review state or a single-floor analysis failure does not invalidate the loaded floor count.
     f.setMemoryActivity({ stableCount: 523, status: 'needsReview', memorySyncStatus: 'needsReview', lastCseError: { floorId: FLOOR, code: 'SINGLE_FLOOR_FAILED' } });
-    for (let index = 0; index < 200 && f.settingsValue.storageAutoCleanupProgress[CHAT] !== 523; index += 1) await tick();
+    await waitForState(() => f.settingsValue.storageAutoCleanupProgress[CHAT] === 523);
     assert.equal(f.settingsValue.storageAutoCleanupProgress[CHAT], 523);
     assert.equal(f.counts().listCalls, 1, '513→523仅扫描一次');
     f.setMemoryActivity({ stableCount: 523 }); await tick();
