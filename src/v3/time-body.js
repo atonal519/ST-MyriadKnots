@@ -56,7 +56,7 @@ export async function readRecentBodyStoryTimes(host, { reachable = null, sanitiz
   const candidates = (await scanAssistantCandidates(chat.slice(startIndex), { sanitizerOptions, chatId: reachable?.root?.chatId ?? '', captureRawContent: true }))
     .map(candidate => ({ ...candidate, hostLocator: { ...candidate.hostLocator, messageIndex: candidate.hostLocator.messageIndex + startIndex } }));
   const binding = matchFloorCandidates(reachable?.floors ?? [], candidates);
-  const memories = storyTimes(reachable?.floorMemories ?? [], reachable?.floors ?? [], (raw, anchor) => projectTime(raw, anchor, { calendar }));
+  let memories;
   const memoryByFloor = new Map((reachable?.floorMemories ?? []).filter(memory => memory.recordStatus === 'active').map(memory => [memory.floorId, memory]));
   const provenance = floorProvenanceForReachable(reachable);
   const visibleCandidates = candidates.map((candidate, index) => ({ candidate, match: binding.candidateMatches.get(index) }))
@@ -72,6 +72,8 @@ export async function readRecentBodyStoryTimes(host, { reachable = null, sanitiz
     const messageIndex = candidate.hostLocator.messageIndex;
     const floorId = match?.floor.id;
     if (floorId && provenance[floorId]?.timeEdited === true) {
+      // 人工校准可能引用窗口外的相对时间锚点，按需回放一次完整时间线。
+      memories ??= storyTimes(reachable?.floorMemories ?? [], reachable?.floors ?? [], (raw, anchor) => projectTime(raw, anchor, { calendar }));
       const observationTime = memories.get(floorId) ?? projectTime('');
       previous = observationTime.date || Number.isInteger(observationTime.minute) ? observationTime : null;
       reliable.push({ messageIndex, floorId, observationTime, manual: true });

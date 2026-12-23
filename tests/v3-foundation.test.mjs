@@ -1,3 +1,7 @@
+import { mockWindowsTt } from './helpers/windows-tt-solo.mjs';
+import { selectChat } from '../src/solo-target.js';
+import { createMigrationDescriptor } from '../src/v3/migration-prefix.js';
+import { validateFoundationFloorContent, verifyFrozenFloorContent } from '../src/v3/foundation-schema.js';
 import test from 'node:test';
 import { reviewedCsePacket } from './helpers/reviewed-cse-packet.mjs';
 import assert from 'node:assert/strict';
@@ -4188,4 +4192,63 @@ test('弱刷新不捕获恢复目标，强意图只升级一次且不遍历任�
   assert.notEqual(strong, weak); assert.equal(duplicate, strong); assert.equal(captures, 1); assert.equal(recoveries, 0);
   release(); await strong;
   assert.equal(recoveries, 1); assert.equal(memory.getActivityState().busy, false);
+});
+
+for (const platform of ['Android', 'Windows']) test(platform + ' TT 冻结楼冷读按物理地址分组，返回顺序、逐楼校验与当前楼不变', async t => {
+  mockWindowsTt(t).navigator.userAgentData = { platform };
+  const h = harness(Array.from({ length: 129 }, (_, i) => [assistant('历史正文' + i), user('继续' + i)]).flat(), { modernAnchors: true });
+  await h.runtime.start();
+  const original = await h.store.readReachable();
+  assert.equal(original.floors.length, 129);
+  const id = 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee';
+  const descriptor = createMigrationDescriptor({ id, chatId: CHAT, createdAt: '2026-12-23T00:00:00Z',
+    source: { chatId: OTHER_CHAT, hostChatId: 'old', characterLocator: 'test.png', personaLocator: 'user.png' },
+    reachable: { ...original, floors: original.floors.slice(0, 127) } });
+  const coll = 'chat-' + CHAT;
+  await h.backend.client.put(coll, 'v3-migration-' + id, descriptor, 0);
+  await h.backend.client.put(coll, 'v3-root', { ...original.root, migrationDescriptorId: id }, original.rootRevision);
+  const reads = [];
+  const client = { ...h.backend.client, async getMany(collection, ids) {
+    assert.ok(ids.length <= 64);
+    reads.push(...ids.filter(k => k.startsWith('v3-floor-')));
+    return Promise.all(ids.map(async recordId => ({ recordId, status: 200, envelope: await h.backend.client.get(collection, recordId) })));
+  } };
+  const load = () => createFoundationStore({ client, contextProvider: () => ({ chatId: CHAT }) }).readReachable({ mode: 'projection' });
+  const off = await load();
+  const reference = reads.splice(0);
+  assert.equal(reference.length, 129);
+  assert.ok(selectChat(CHAT));
+  const digest = globalThis.crypto.subtle.digest.bind(globalThis.crypto.subtle);
+  let frozenHashes = 0, liveHashes = 0;
+  const spy = t.mock.method(globalThis.crypto.subtle, 'digest', (algorithm, data) => {
+    const raw = new TextDecoder().decode(data);
+    if (raw === '历史正文0') frozenHashes++;
+    if (raw === '历史正文128') liveHashes++;
+    return digest(algorithm, data);
+  });
+  const on = await load();
+  spy.mock.restore();
+  assert.deepEqual(on, off);
+  assert.equal(frozenHashes, 1);
+  assert.equal(liveHashes, 2);
+  assert.notDeepEqual(reads, reference);
+  const address = key => createHash('sha256').update(key).digest('hex');
+  assert.deepEqual(reads.map(address), reference.map(address).sort());
+  const saved = h.backend.records.get(coll + '/' + reference[0]);
+  saved.data.content.canonicalContent += '篡改';
+  await assert.rejects(load(), { code: 'V3_GRAPH_FLOOR_CANONICAL_FINGERPRINT_INVALID' });
+});
+
+test('冻结楼的单次校验证据不跨正文、指纹或聊天身份复用', async () => {
+  const h = harness();
+  await h.runtime.start();
+  const source = (await h.store.readReachable()).floors[0];
+  for (const key of ['canonicalContent', 'canonicalFingerprint']) {
+    const floor = structuredClone(source);
+    await verifyFrozenFloorContent(floor);
+    floor.content[key] = key === 'canonicalContent' ? '不同正文' : 'sha256:' + '0'.repeat(64);
+    await assert.rejects(validateFoundationFloorContent(floor, { expectedChatId: CHAT }), { code: 'V3_GRAPH_FLOOR_CANONICAL_FINGERPRINT_INVALID' });
+  }
+  await verifyFrozenFloorContent(source);
+  await assert.rejects(validateFoundationFloorContent(source, { expectedChatId: OTHER_CHAT }));
 });

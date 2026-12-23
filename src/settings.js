@@ -1,3 +1,4 @@
+import { ttDaily } from './tt-daily.js';
 import { getSharedBodyWrappers, updateSharedBodyWrappers } from './shared-body-wrappers.js';
 import { initializeSharedProcessingPrompt, getSharedProcessingPrompt, updateSharedProcessingPrompt } from './shared-processing-prompt.js';
 import { normalizeStoryClockReferenceTags } from './story-clock.js';
@@ -594,6 +595,11 @@ export function createSettingsStore({ extensionSettings, save = () => {}, now, r
     setSharedWorldInfoExcluded,
     sourcePermissionSnapshot,
     migrateLegacyApiSettings,
-    isEnabled: () => get().pluginEnabled !== false,
+    isEnabled: () => {
+      // The TT store checks cancellation per record. Read the live switch
+      // without rebuilding every calendar and map preference on each check.
+      const flag = ttDaily() ? extensionSettings[SETTINGS_ID]?.pluginEnabled : undefined;
+      return typeof flag === 'boolean' ? flag : get().pluginEnabled !== false;
+    },
   };
 }

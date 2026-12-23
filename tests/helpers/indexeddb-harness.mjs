@@ -47,6 +47,13 @@ export function indexedDbHarness(data) {
         },
         put(value, key) { return request(tx, () => { if (failPut && key.startsWith(failPut.prefix)) { const error = failPut.error; failPut = null; throw error; } tx.remember(key); data.set(key, clone(value)); return key; }); },
         delete(key) { return request(tx, () => { tx.remember(key); return data.delete(key); }); },
+        getAllKeys(range, count) {
+          trace.pageSize = count;
+          return request(tx, () => [...data.keys()].filter(key => key >= range.lower && key <= range.upper).sort().slice(0, count));
+        },
+        getAll(range, count) {
+          return request(tx, () => [...data.keys()].filter(key => key >= range.lower && key <= range.upper).sort().slice(0, count).map(key => clone(data.get(key))));
+        },
         openCursor(range) {
           let keys = null;
           const cursorRequest = { result: null, error: null, onsuccess: null, onerror: null };

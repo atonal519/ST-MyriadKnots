@@ -1,3 +1,4 @@
+import { ttDaily } from '../tt-daily.js';
 import { sha256 } from '../identity.js';
 import { API_BASE, NAMESPACE } from '../constants.js';
 
@@ -112,6 +113,9 @@ export function createIndexedDbCoreRecordCache({
       if (previous?.token === token) stats[key] = Object.freeze({ ...previous, lateResult, lateElapsedMs, lateAt });
     }
   };
+  // TT background transactions may complete while the WebView is busy
+  // preparing a first reply. Keep the short foreground read deadline.
+  const maintenanceTimeout = () => ttDaily() && ioTimeoutMs === IO_TIMEOUT_MS ? WRITE_TIMEOUT_MS : ioTimeoutMs;
   const boundedIo = (promise, phase, timeoutMs = ioTimeoutMs) => bounded(promise, timeoutMs, phase, recordIoFailure, updateLateResult);
   const publicFailure = value => {
     if (!value) return null;
@@ -125,7 +129,32 @@ export function createIndexedDbCoreRecordCache({
   let budgetReady = false;
   let budgetPromise = null;
   let ioUnavailable = false;
-  const disableIo = () => { ioUnavailable = true; stats.available = false; };
+  let retryAt = Infinity, retryDelay = 5000;
+  const disableIo = () => {
+    ioUnavailable = true;
+    stats.available = false;
+    retryAt = nativeDatabase && ttDaily() && stats.lastFailure?.code === 'IDB_CACHE_TIMEOUT'
+      ? Date.now() + retryDelay : Infinity;
+  };
+  // Probe only at a new manifest boundary, never once per record or via a timer.
+  async function retryTimedOutIo() {
+    if (!ioUnavailable || !nativeDatabase || !ttDaily() || Date.now() < retryAt) return;
+    retryAt = Infinity;
+    try {
+      const result = await nativeTransaction('budget-probe', (store, tx, done) => {
+        const request = store.get(BUDGET_KEY);
+        request.onsuccess = () => done(true);
+      }, 'readonly');
+      if (result === true) {
+        ioUnavailable = false;
+        stats.available = true;
+        retryDelay = 5000;
+      }
+    } catch {
+      retryDelay = Math.min(60000, retryDelay * 2);
+      retryAt = Date.now() + retryDelay;
+    }
+  }
   const publishers = new Map();
   const scopeVersions = new Map();
   const identityVersions = new Map();
@@ -350,7 +379,7 @@ export function createIndexedDbCoreRecordCache({
           };
         };
       };
-    }).then(value => {
+    }, 'readwrite', maintenanceTimeout()).then(value => {
       if (value?.unavailable) return false;
       return true;
     }).catch(error => {
@@ -385,6 +414,7 @@ export function createIndexedDbCoreRecordCache({
   }
 
   async function readManifest(scope, witness) {
+    if (ioUnavailable && scope && witness?.generationId) await retryTimedOutIo();
     const db = await ensureReady();
     if (!db || ioUnavailable || !scope || !witness?.generationId) return false;
     const key = `v:${scope}:${await sha256(witnessKey(witness))}`;
@@ -540,7 +570,80 @@ export function createIndexedDbCoreRecordCache({
     return budgetPromise;
   }
 
-  async function evictToBudget(db) {
+  // TT: never keep the store's writer lock while enumerating thousands of
+  // record sidecars. Keep the oldest 8192 candidates per pass, sorting in bounded blocks.
+  async function oldestRecords() {
+    let lower = 's:r:', rows = [];
+    for (;;) {
+      const page = await nativeTransaction('eviction-page', (store, tx, done) => {
+        if (!store.getAll || !store.getAllKeys) { done(null); return; }
+        const range = keyRangeProvider().bound(lower, 's:r:\uffff');
+        const keys = store.getAllKeys(range, 256), values = store.getAll(range, 256);
+        values.onsuccess = () => done({ keys: keys.result, values: values.result });
+      }, 'readonly', maintenanceTimeout());
+      if (!page || page.unavailable) return null;
+      for (const [i, row] of page.values.entries()) {
+        if (row?.kind === 'record' && Number.isSafeInteger(row.bytes) && row.bytes > 0
+          && page.keys[i] === 's:' + row.cacheKey) rows.push(row);
+      }
+      if (rows.length >= 16384 || page.keys.length < 256) {
+        rows.sort((a, b) => (a.createdAt ?? 0) - (b.createdAt ?? 0));
+        if (rows.length > 8192) rows.length = 8192;
+      }
+      if (page.keys.length < 256) return rows;
+      lower = page.keys.at(-1) + '\0';
+    }
+  }
+
+  function removeVictims(rows) {
+    return nativeTransaction('eviction-batch', (store, tx, done) => {
+      const budget = store.get(BUDGET_KEY);
+      const requests = rows.map(row => store.get('s:' + row.cacheKey));
+      requests.at(-1).onsuccess = () => {
+        let total = budget.result?.estimatedBytes, removed = 0;
+        if (!Number.isSafeInteger(total)) { done(null); return; }
+        for (let i = 0; i < rows.length && total > maxBytes; i++) {
+          const candidate = rows[i], current = requests[i].result;
+          // A concurrent tab can have removed/replaced the record since the scan.
+          if (current?.kind !== 'record' || current.cacheKey !== candidate.cacheKey
+            || current.bytes !== candidate.bytes || current.createdAt !== candidate.createdAt) continue;
+          store.delete(current.cacheKey);
+          store.delete('s:' + current.cacheKey);
+          total = Math.max(0, total - current.bytes);
+          removed++;
+        }
+        if (removed) store.put({ format: FORMAT, estimatedBytes: total }, BUDGET_KEY);
+        done({ total, removed });
+      };
+    }, 'readwrite', maintenanceTimeout());
+  }
+
+  let trimming = null;
+  function evictToBudget(db) {
+    if (!ttDaily()) return evictDirectoryBudget(db);
+    if (trimming) return trimming;
+    if (budgetReady && stats.estimatedBytes <= maxBytes) return;
+    trimming = (async () => {
+      await hydrateBudget(db);
+      while (stats.estimatedBytes > maxBytes && !ioUnavailable) {
+        const victims = await oldestRecords();
+        // Only directory data remains, or the WebView lacks paged reads.
+        if (!victims?.length) return evictDirectoryBudget(db);
+        const before = stats.evictedRecords;
+        for (let i = 0; i < victims.length && stats.estimatedBytes > maxBytes; i += 64) {
+          const page = await removeVictims(victims.slice(i, i + 64));
+          if (!page || page.unavailable) return;
+          stats.estimatedBytes = page.total;
+          stats.evictedRecords += page.removed;
+        }
+        if (stats.evictedRecords === before) return;
+      }
+    })().catch(error => recordIoFailure('eviction', error, 0, 0, 'rejected'))
+      .finally(() => { trimming = null; });
+    return trimming;
+  }
+
+  async function evictDirectoryBudget(db) {
     try {
       await hydrateBudget(db);
       const result = await nativeTransaction('eviction-transaction', (store, transaction, setResult) => {
@@ -779,11 +882,15 @@ export function createIndexedDbCoreRecordCache({
     if (!db || !scope || !witness?.generationId || !Array.isArray(records)) return false;
     if (!await migrateLegacyDirectories()) return false;
     if (ioUnavailable) return false;
+    if (ttDaily() && (trimming || stats.estimatedBytes > maxBytes)) {
+      await evictToBudget(db);
+      if (ioUnavailable || !publicationVersionIsCurrent(scope, expectedVersion)) return false;
+    }
     const requestedRefs = normalizeRecordRefs(recordRefs);
     let observedDirectory, observedInvalidation;
     try {
-      observedDirectory = await boundedIo(db.getItem(`d:${scope}`), 'publish-directory-read');
-      observedInvalidation = await boundedIo(db.getItem(`x:${scope}`), 'publish-invalidation-read');
+      observedDirectory = await boundedIo(db.getItem(`d:${scope}`), 'publish-directory-read', maintenanceTimeout());
+      observedInvalidation = await boundedIo(db.getItem(`x:${scope}`), 'publish-invalidation-read', maintenanceTimeout());
     } catch (error) { recordIoFailure('publish-directory-read', error, 0, 0, 'rejected'); disableIo(); return false; }
     const directoryMismatch = Boolean(observedDirectory?.generationId && observedDirectory.generationId !== witness.generationId);
     if (directoryMismatch || observedInvalidation) {
@@ -795,7 +902,7 @@ export function createIndexedDbCoreRecordCache({
     let previousManifest = null;
     try {
       const manifestKey = `v:${scope}:${await sha256(witnessKey(witness))}`;
-      previousManifest = await boundedIo(db.getItem(manifestKey), 'publish-manifest-read');
+      previousManifest = await boundedIo(db.getItem(manifestKey), 'publish-manifest-read', maintenanceTimeout());
       if (previousManifest?.format !== FORMAT || previousManifest.scope !== scope || witnessKey(previousManifest.witness) !== witnessKey(witness)) previousManifest = null;
     } catch (error) { recordIoFailure('publish-manifest-read', error, 0, 0, 'rejected'); disableIo(); return false; }
     const existingRefs = normalizeRecordRefs(previousManifest?.recordRefs);

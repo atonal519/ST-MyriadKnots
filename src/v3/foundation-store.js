@@ -1,10 +1,13 @@
 import { annotateQianshiFollowingReviews } from './qianshi-domain.js';
-import { isUuid } from '../identity.js';
+import { isUuid, sha256 } from '../identity.js';
+import { ttDaily } from '../tt-daily.js';
+import { selectedCollection } from '../solo-target.js';
 import { recordWriteBatches } from '../backend-client.js';
 import {
   validateFoundationCheckpoint,
   validateFoundationFloor,
   validateFoundationFloorContent,
+  verifyFrozenFloorContent,
   validateFoundationIndex,
   validateFoundationRoot,
   validateFoundationRun,
@@ -286,16 +289,35 @@ export function createFoundationStore({ client, contextProvider, isEnabled = tru
     if (firstError) throw firstError;
     return results;
   }
+  // TT maps adjacent address prefixes to the same physical page. Group
+  // cold reads before the 64-key split, then restore checkpoint order.
   async function readManyBatched(operation, values, recordType, identityValue, reader, { settled = false } = {}) {
     const items = Array.from(values ?? []);
     if (!items.length || typeof client.getMany !== 'function') {
       return readMany(operation, items, value => reader(value, null), { settled });
     }
     const results = new Array(items.length);
+    const groupPages = operation.frozenIds && !operation.cacheManifest && items.length > 64
+      && (recordType === 'floor' || recordType === 'floorMemory') && selectedCollection(collection(identityValue));
+    let windowStart = 0, order;
     for (let offset = 0; offset < items.length; offset += 64) {
+      if (groupPages && offset % 4096 === 0) {
+        windowStart = offset;
+        order = [];
+        const end = Math.min(items.length, offset + 4096);
+        for (let start = offset; start < end; start += 64) {
+          const state = operationState(operation);
+          if (state !== 'current') throw Object.assign(new Error(`V3_${state.toUpperCase()}`), { operationStatus: state });
+          const batch = items.slice(start, Math.min(start + 64, end));
+          const hashes = await Promise.all(batch.map(id => sha256(RECORD_PREFIX[recordType] + id)));
+          hashes.forEach((hash, i) => order.push({ hash, index: start + i }));
+        }
+        order.sort((a, b) => a.hash < b.hash ? -1 : a.hash > b.hash ? 1 : a.index - b.index);
+      }
       const before = operationState(operation);
       if (before !== 'current') throw Object.assign(new Error(`V3_${before.toUpperCase()}`), { operationStatus: before });
-      const chunk = items.slice(offset, offset + 64);
+      const indices = order?.slice(offset - windowStart, offset - windowStart + 64);
+      const chunk = indices ? indices.map(row => items[row.index]) : items.slice(offset, offset + 64);
       const keys = chunk.map(value => String(value).startsWith('v3-') ? String(value) : `${RECORD_PREFIX[recordType] ?? ''}${value}`);
       try {
         let cached = null;
@@ -336,9 +358,10 @@ export function createFoundationStore({ client, contextProvider, isEnabled = tru
         }
         for (let index = 0; index < loaded.length; index++) {
           const result = loaded[index];
-          if (settled) results[offset + index] = result;
+          const destination = indices ? indices[index].index : offset + index;
+          if (settled) results[destination] = result;
           else if (result.status === 'rejected') throw result.reason;
-          else results[offset + index] = result.value;
+          else results[destination] = result.value;
         }
       } finally { operation.cacheBatch = null; }
       const state = operationState(operation);
@@ -356,7 +379,8 @@ export function createFoundationStore({ client, contextProvider, isEnabled = tru
         if (cachedEnvelope) {
           try {
             const safe = validateEnvelope(cachedEnvelope, validator, identityValue.chatId);
-            if (validator === validateFoundationFloor) await validateFoundationFloorContent(safe.data, { expectedChatId: identityValue.chatId });
+            if (validator === validateFoundationFloor && cacheRead.operation.frozenIds?.has(safe.data.id)) await verifyFrozenFloorContent(safe.data);
+            else if (validator === validateFoundationFloor) await validateFoundationFloorContent(safe.data, { expectedChatId: identityValue.chatId });
             cacheRead.operation.cacheHits += 1;
             const result = { status: 'ready', ...safe, recordId: key };
             Object.defineProperty(result, 'rawEnvelope', { value: cachedEnvelope, enumerable: false });
@@ -386,7 +410,8 @@ export function createFoundationStore({ client, contextProvider, isEnabled = tru
       }
       const envelope = batchItem ? batchItem.envelope : await client.get(collection(identityValue), key, { signal: operation?.signal });
       const safe = validateEnvelope(envelope, validator, identityValue.chatId);
-      if (validator === validateFoundationFloor) await validateFoundationFloorContent(safe.data, { expectedChatId: identityValue.chatId });
+      if (validator === validateFoundationFloor && operation?.frozenIds?.has(safe.data.id)) await verifyFrozenFloorContent(safe.data);
+      else if (validator === validateFoundationFloor) await validateFoundationFloorContent(safe.data, { expectedChatId: identityValue.chatId });
       if (cacheRead?.operation?.cacheScope && cacheRead.witness && cacheRead.recordType && safe.rawEnvelope) {
         cacheRead.operation.cacheObserved ??= new Map();
         cacheRead.operation.cacheObserved.set(`${cacheRead.recordType}\u0000${key}`, { recordId: key, envelope: safe.rawEnvelope });
@@ -717,6 +742,9 @@ export function createFoundationStore({ client, contextProvider, isEnabled = tru
       const descriptorResult = await readConfirmed(current, `${RECORD_PREFIX.migrationDescriptor}${root.migrationDescriptorId}`, validateMigrationDescriptor, operation);
       if (descriptorResult.status !== 'ready' || descriptorResult.data.id !== root.migrationDescriptorId) fail('V3_STORE_MIGRATION_DESCRIPTOR_MISSING');
       migrationDescriptor = descriptorResult.data;
+      if (ttDaily() && mode === V3_READ_MODES.projection && migrationDescriptor.frozenFloorIds.length) {
+        operation.frozenIds = new Set(migrationDescriptor.frozenFloorIds);
+      }
     }
     if (!root.headCheckpointId) return { ...rootResult, checkpoint: null, floors: [], indexes: [], ...(migrationDescriptor ? { migrationDescriptor } : {}) };
     const checkpointResult = await readType('checkpoint', root.headCheckpointId);

@@ -2854,3 +2854,35 @@ test('328时间提交状态暂不明保原数据，原强制刷新可从耐久he
  await h.runtime.organize(await h.runtime.prepareHistoryPlan());assert.equal(h.runtime.getState().status,'failed');assert.equal(h.runtime.getState().last.persisted,false);blocked=false;
  await h.runtime.refreshStatus({force:true});assert.equal(h.runtime.getState().status,'completed');assert.equal((await h.runtime.prepareHistoryPlan()).apiCalls,0);assert.equal(h.calls(),2);
 });
+
+test('最近正文仅在选中人工校准楼时回查历史时间锚点', async () => {
+  const h = await harness({ count: 3 });
+  h.chat[4].mes = '<StatusBar>2026-01-02 10:20</StatusBar>继续前进。';
+  await h.seal();
+  const firstId = h.source.floors[0].id, lastId = h.source.floors.at(-1).id;
+  let reads = 0;
+  const reachable = { ...h.source, floorMemories: [
+    { floorId: firstId, recordStatus: 'active', get chronology() {
+      reads++;
+      return [{ time: { kind: 'absolute', sourceText: '2026-01-03 08:00' } }];
+    } },
+    { floorId: lastId, recordStatus: 'active', chronology: [
+      { time: { kind: 'relative', relativeToFloorId: firstId, sourceText: '次日 10:12' } },
+    ] },
+  ] };
+  const read = () => readRecentBodyStoryTimes(h.hostAdapter.snapshot(), { reachable, limit: 1 });
+  assert.equal((await read()).at(-1).observationTime.clock, '10:20');
+  assert.equal(reads, 0);
+  reachable.run = { diagnostics: { floorProvenance: { [lastId]: { timeEdited: true } } } };
+  const manual = (await read()).at(-1);
+  assert.equal(reads, 1);
+  assert.equal(manual.manual, true);
+  assert.equal(manual.observationTime.date, '2026-01-04');
+  assert.equal(manual.observationTime.clock, '10:12');
+});
+
+test('无锚点的空时间保留完整字段且每次返回独立对象', () => {
+  assert.deepEqual(projectTime(''), { raw: '时间未知', date: null, day: null, year: null, month: null,
+    monthDay: null, minute: null, clock: null });
+  assert.notEqual(projectTime(''), projectTime(''));
+});

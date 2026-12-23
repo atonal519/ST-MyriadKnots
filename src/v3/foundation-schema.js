@@ -160,8 +160,24 @@ export function validateFoundationFloor(input, { expectedChatId } = {}) {
   return Object.freeze(value);
 }
 
+// The store has already validated the envelope and shape. Only the exact
+// content object can carry its digest into the following graph check.
+const checkedFrozenContent = new WeakMap();
+export async function verifyFrozenFloorContent(floor) {
+  const { content } = floor;
+  const { canonicalContent, canonicalFingerprint } = content;
+  if (canonicalFingerprint !== 'sha256:' + await sha256(canonicalContent)) fail('V3_GRAPH_FLOOR_CANONICAL_FINGERPRINT_INVALID');
+  checkedFrozenContent.set(content, { canonicalContent, canonicalFingerprint });
+}
+
 export async function validateFoundationFloorContent(input, { expectedChatId } = {}) {
   const floor = validateFoundationFloor(input, { expectedChatId });
+  const checked = checkedFrozenContent.get(input.content);
+  if (checked) {
+    checkedFrozenContent.delete(input.content);
+    if (checked.canonicalContent === floor.content.canonicalContent
+      && checked.canonicalFingerprint === floor.content.canonicalFingerprint) return floor;
+  }
   const canonicalFingerprint = `sha256:${await sha256(floor.content.canonicalContent)}`;
   if (floor.content.canonicalFingerprint !== canonicalFingerprint) fail('V3_GRAPH_FLOOR_CANONICAL_FINGERPRINT_INVALID');
   return floor;
