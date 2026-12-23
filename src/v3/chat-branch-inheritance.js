@@ -170,7 +170,7 @@ async function branchInputSnapshot(candidates, stableCount, partitioned, descrip
   });
 }
 
-function projectSavedBranchMetadata(raw, hostAdapter, hostChatId, capturedChat, savedFile, targetChatId) {
+export function projectSavedBranchMetadata(raw, hostAdapter, hostChatId, capturedChat, savedFile, targetChatId) {
   let live;
   try { live = hostAdapter.snapshot(); } catch { return; }
   if (live.chatId !== hostChatId || live.chat !== raw?.chat || live.context?.chatMetadata !== raw?.chatMetadata) return;
@@ -272,7 +272,7 @@ export function createChatBranchInitializer({
   fetchImpl = globalThis.fetch,
 } = {}) {
   if (!client?.get || !client?.put || !hostAdapter?.snapshot) throw new TypeError('聊天分支初始化依赖无效');
-  return async function initializeBranch({ raw, host, sourceChatId, targetChatId, createdAt: initializationTime, signal, taskInputs = null, onProgress = null } = {}) {
+  return async function initializeBranch({ raw, host, sourceChatId, targetChatId, createdAt: initializationTime, signal, taskInputs = null, onProgress = null, checkCheckpoint } = {}) {
     if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
     const report = value => { try { onProgress?.(value); } catch { /* Display callbacks do not own saving. */ } };
     report({ phase: 'readingBranch' });
@@ -428,7 +428,7 @@ export function createChatBranchInitializer({
     if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
     if (sourceCalendar) await persistCalendar(targetChatId, sourceCalendar);
     report({ phase: 'savingBranchChat' });
-    const savedMessages = await persistBranchedMessageMetadata({ target: fixedTarget, chat: snapshot.chat, chatMetadata: snapshot.chatMetadata, sourceChatId, targetChatId, bindings, retainedFloorIds, signal, fetchImpl });
+    const savedMessages = await persistBranchedMessageMetadata({ target: fixedTarget, chat: snapshot.chat, chatMetadata: snapshot.chatMetadata, sourceChatId, targetChatId, bindings, retainedFloorIds, signal, fetchImpl, checkCheckpoint });
     projectSavedBranchMetadata(raw, hostAdapter, host.hostChatId, snapshot.chat, savedMessages, targetChatId);
     if (retainedFloorIds.length && target.status === 'ready') {
       try {

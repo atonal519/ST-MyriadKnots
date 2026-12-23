@@ -11,9 +11,11 @@ const NOW = '2026-09-07T03:00:00.000Z';
 const bindingKey = id => `${CHAT_IDENTITY_COLLECTION}/binding-${id}`;
 const failure = status => Object.assign(new Error(`HTTP ${status}`), { status });
 async function waitFor(predicate, message) {
-  for (let attempt = 0; attempt < 200; attempt += 1) {
+  // Digest completion depends on worker scheduling, not a fixed number of event loop turns.
+  const deadline = performance.now() + 3000;
+  while (performance.now() < deadline) {
     if (predicate()) return;
-    await new Promise(resolve => setImmediate(resolve));
+    await new Promise(resolve => setTimeout(resolve, 5));
   }
   assert.fail(message);
 }
@@ -276,7 +278,7 @@ test('列表确认普通复制后先调用分支初始化器，再把独立 bind
   });
   h.context.chatId = '普通复制';
   h.events.handlers.get('changed')[0]();
-  await waitFor(() => h.context.chatMetadata.qianqianjie.chatId !== OLD, '复制身份未建立');
+  await waitFor(() => h.context.chatMetadata.qianqianjie.chatId !== OLD && h.session.getState().status === 'ready', '复制身份未建立');
   const cloneId = h.context.chatMetadata.qianqianjie.chatId;
   assert.equal(h.backend.records.get(bindingKey(cloneId)).data.sourceChatId, OLD);
   assert.equal(h.backend.records.get(bindingKey(cloneId)).data.state, 'ready');

@@ -1,7 +1,7 @@
 import { isUuid, sha256 } from './identity.js';
 import { NAMESPACE } from './constants.js';
 import { resetTtStorage } from './tt-reset.js';
-import { selectedChat } from './solo-target.js';
+import { selectedChats } from './solo-target.js';
 import { hostInventory, resetHostIds } from './tt-inventory.js';
 import { DATA, EXPIRY, compactTable, duplicateCandidates, entriesOf, isPage, layout, pagedStore, physical, sizeOf } from './tt-pages.js';
 import { validateFoundationRoot } from './v3/foundation-schema.js';
@@ -194,8 +194,8 @@ export function createTtMaintenance({ globalRef, io, unpack, decodeSlot, keyFor,
       }
       return result;
     }
-    const chosen = action === 'scan' || action === 'compact' ? selectedChat() : null;
-    const fastTable = chosen ? await tableFor(NAMESPACE, 'chat-' + chosen) : null;
+    const chosen = action === 'scan' || action === 'compact' ? selectedChats() : [];
+    const fastTables = new Set(await Promise.all(chosen.map(id => tableFor(NAMESPACE, 'chat-' + id))));
     if (action === 'compact') {
       let reduced = 0;
       const tableList = await read(tables);
@@ -211,7 +211,7 @@ export function createTtMaintenance({ globalRef, io, unpack, decodeSlot, keyFor,
           reduced += await read(async () => {
             let collection;
             try {
-              return await compactTable({ native, target, parallelRead: !!chosen && table === fastTable, keys: subset, check: guard, progress, accept: async (key, value) => {
+              return await compactTable({ native, target, parallelRead: fastTables.has(table), keys: subset, check: guard, progress, accept: async (key, value) => {
                 if (table === null) return /^r-[a-f0-9]{64}$/.test(value?.table) && /^r-[a-f0-9]{64}$/.test(value?.key)
                   && key.slice(17) === await keyFor(value.table + ':' + value.key);
                 const slot = await verifiedSlot(table, key, value, collection);
@@ -257,7 +257,7 @@ export function createTtMaintenance({ globalRef, io, unpack, decodeSlot, keyFor,
             const entries = entriesOf({ ...target, key }, value);
             let checked;
             for (const [row, [logical, payload]] of entries.entries()) {
-              if (table === fastTable && row % 8 === 0) {
+              if (fastTables.has(table) && row % 8 === 0) {
                 guard();
                 checked = await Promise.all(entries.slice(row, row + 8).map(([id, data]) =>
                   verifiedSlot(table, id, data, 'chat-' + chosen)));

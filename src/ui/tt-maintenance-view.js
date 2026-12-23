@@ -1,4 +1,4 @@
-import { selectedChat, selectChat, soloHost } from '../solo-target.js';
+import { isSoloChat, selectedChat, selectChat, soloHost } from '../solo-target.js';
 const mib = bytes => (bytes / 1048576).toFixed(2) + ' MiB';
 const title = '废弃聊天记忆清理';
 const resetErrors = {
@@ -52,7 +52,7 @@ export function createMaintenanceView({ manager, element, confirmImpl, promptImp
   const warning = element('p', 'settings-hint', '仅用于从备份或另一台设备重新拉取。重置会清空本机所有聊天的千千结记忆，包括现存聊天。');
   const local = element('div', 'settings-actions');
   const hint = element('p', 'settings-hint');
-  const choose = button('仅加速当前聊天', () => changeTarget(chatId));
+  const choose = button('加速当前聊天及新分支', () => changeTarget(chatId));
   const off = button('关闭本机加速', () => changeTarget(null));
   function changeTarget(id) {
     const state = manager.getState();
@@ -67,12 +67,13 @@ export function createMaintenanceView({ manager, element, confirmImpl, promptImp
     }
     const selected = selectedChat();
     const blocked = choiceBusy || !!task || pending;
-    choose.disabled = blocked || selected === chatId;
+    const active = isSoloChat(chatId);
+    choose.disabled = blocked || active;
     off.disabled = blocked || !selected;
     const count = Number.isSafeInteger(rememberedFloors) ? '当前聊天已记忆 ' + rememberedFloors + ' 层。' : '';
-    hint.textContent = count + (selected === chatId ? '已选择当前聊天。' : selected ? '已选择另一聊天，重新选择会替换它。' : '未开启。')
-      + (selected === chatId ? '' : '建议记忆达到 500 层或已感到卡顿时开启。')
-      + '仅加速本机所选聊天的读取、导出、预览和整理，记忆格式不变。';
+    hint.textContent = count + (selected === chatId ? '已选择当前聊天。' : active ? '已继承原聊天的本机加速。' : selected ? '已选择另一聊天，重新选择会替换原聊天及其分支。' : '未开启。')
+      + (active ? '' : '建议记忆达到 500 层或已感到卡顿时开启。')
+      + '本机新分支和检查点继承加速，关闭时一并取消。记忆格式不变。';
     if (!local.parentNode) section.append(hint, local);
   }
   eraseActions.append(erase);

@@ -518,6 +518,13 @@ async function isolateBundle(hostGlobalName, { enabled = false, manualAliases = 
     ? await projectHistoricalRecallReceipt(hostChat[1], { chatId: host.chatMetadata.qianqianjie.chatId, userMessageIndex: 1 }) : null;
   if (metadataProxy) host.chatMetadata = new Proxy(host.chatMetadata, {});
   let hostFile = { header: { chat_metadata: metadataWithUncloneableField ? JSON.parse(JSON.stringify(host.chatMetadata)) : structuredClone(host.chatMetadata) }, chat: structuredClone(firstIdentityChat?.saved ?? host.chat) };
+  const background = nativeBranch === 'background';
+  let click, observe, checkpointNotice;
+  const local = new Map();
+  if (background) {
+    host.chatId = 'source-chat';
+    local.set('qqj.local.single-chat.android.v1', branchSource.chatId);
+  }
   if (messagesWithUncloneableField) { host.chat[0].extra ??= {}; host.chat[0].extra.transient = () => 'live only'; }
   const initialAi0BodyReads = ai0BodyReads;
   if ((initializeWithoutSubtle || locationReferenceChat || legacyReceiptUi) && !withoutQqjIdentity) backendRecords.set('/api/plugins/st-bainiaodata/v1/records/qianqianjie/chat-identity-bindings/binding-aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', {
@@ -609,12 +616,15 @@ async function isolateBundle(hostGlobalName, { enabled = false, manualAliases = 
       }
       if (nativeBranch && String(url) === '/api/characters/chats') return { ok: true, status: 200,
         async json() { return [{ file_id: 'source-chat' }, { file_id: 'host-chat' }]; } };
+      if (background && String(url) === '/api/chats/get' && JSON.parse(options.body).file_name === 'source-chat')
+        return { ok: true, async json() { return [{ chat_metadata: structuredClone(host.chatMetadata) }, ...structuredClone(host.chat)]; } };
       if (String(url) === '/api/chats/get') { chatReadCalls++; return hostFile
         ? { ok: true, status: 200, async json() { return [structuredClone(hostFile.header), ...structuredClone(hostFile.chat)]; } }
         : { ok: true, status: 200, async json() { return { new_chat: true }; } }; }
       if (String(url) === '/api/chats/save') {
         chatSaveCalls += 1;
         const body = JSON.parse(options.body), [header, ...chat] = body.chat;
+        if (background) { assert.equal(body.file_name, 'host-chat'); assert.equal(body.force, false); }
         header.chat_metadata.integrity = 'host-integrity';
         hostFile = { header, chat };
         return { ok: true, status: 200, async json() { return { ok: true, integrity: 'host-integrity' }; } };
@@ -658,6 +668,17 @@ async function isolateBundle(hostGlobalName, { enabled = false, manualAliases = 
       throw new Error('disabled isolation must not fetch');
     },
     ...(documentRef ? { document: documentRef, MutationObserver: class { constructor() { observerInstances += 1; } observe() {} disconnect() {} } } : {}),
+    ...(background ? {
+      navigator: { userAgentData: { platform: 'Android' } },
+      localStorage: { getItem: key => local.get(key) ?? null, setItem: (key, value) => local.set(key, value) },
+      document: { ...documentRef, addEventListener(type, handler, capture) { if (type === 'click' && capture) click = handler; } },
+      MutationObserver: class {
+        constructor(fn) { this.fn = fn; }
+        observe(row, config) { if (config.attributeFilter?.[0] === 'bookmark_link') observe = this.fn; }
+        disconnect() {}
+      },
+      toastr: { info(text) { if (text.startsWith('检查点记忆')) checkpointNotice = text; } },
+    } : {}),
     [hostGlobalName]: {
       getContext: () => host,
       ...(initializeWithoutSubtle ? { libs: { sha256(bytes) { hostShaCalls += 1; hostShaInputs.push(new Uint8Array(bytes)); return createHash('sha256').update(bytes).digest('hex'); } } } : {}),
@@ -721,6 +742,28 @@ async function isolateBundle(hostGlobalName, { enabled = false, manualAliases = 
       backendDataRequestPaths }));
     assert.equal(snapshot?.identity?.qqjChatId, host.chatMetadata.qianqianjie.chatId);
     if (!nativeBranch) assert.equal(snapshot.memory.syncStatus, 'idle', JSON.stringify({ snapshot, startupWarnings: startupWarnings.map(args => args.map(value => value?.code ?? String(value))) }));
+  }
+  if (background) {
+    const row = { getAttribute: name => name === 'mesid' ? '1' : 'host-chat' };
+    const button = { classList: { contains: () => false }, closest: () => row };
+    click({ target: { closest: () => button } });
+    assert.equal(chatSaveCalls, 0);
+    hostFile.chat = structuredClone(hostChat.slice(0, 2));
+    Object.assign(hostFile.header.chat_metadata, { main_chat: 'source-chat', integrity: 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee' });
+    hostChat[1].extra = { bookmark_link: 'host-chat' };
+    observe();
+    const until = performance.now() + 4000;
+    while (!checkpointNotice && performance.now() < until) await new Promise(resolve => setTimeout(resolve, 5));
+    assert.equal(checkpointNotice, '检查点记忆已复制完成。');
+    assert.equal(host.chatId, 'source-chat');
+    assert.equal(host.chatMetadata.qianqianjie.chatId, branchSource.chatId);
+    assert.equal(hostChat[0].extra.qianqianjie_floor.chatId, branchSource.chatId);
+    const child = hostFile.header.chat_metadata.qianqianjie.chatId;
+    assert.notEqual(child, branchSource.chatId);
+    assert.equal(hostFile.chat[0].extra.qianqianjie_floor.chatId, child);
+    assert.equal(hostFile.chat[0].extra.otherPlugin.kept, 1);
+    assert.deepEqual(JSON.parse(local.get('qqj.local.single-chat.android.v1.branches')).ids, [child]);
+    assert.deepEqual(ttRootChecks, [child]);
   }
   if (probeTtTrashStudio) {
     try {
@@ -1064,6 +1107,11 @@ test('最终TT bundle召回SSE中断通过宿主abort阻止正文派发', async 
   }
 });
 
+test('TT 创建检查点后留在原聊天，后台完成独立记忆、楼标记和本机加速继承', async () => {
+  const result = await isolateBundle('SillyTavern', { enabled: true, tauri: true, nativeBranch: 'background', coreCacheEnabled: false, withExistingPanel: true });
+  assert.equal(result.chatSaveCalls, 1);
+});
+
 for (const nativeBranch of ['full3', 'checkpoint1']) test('TT 分支与检查点自动合并新记录 ' + nativeBranch, async t => {
   const result = await isolateBundle('SillyTavern', { enabled: true, tauri: true, nativeBranch, coreCacheEnabled: false });
   const target = result.finalQqjMetadata.chatId;
@@ -1212,9 +1260,9 @@ test('manifest 唯一登记主入口，生产分包依赖完整、内容哈希�
   const cacheDate = new Date(Date.UTC(Number(year), Number(month) - 1, Number(day)));
   assert.equal(cacheDate.toISOString().slice(0, 10), `${year}-${month}-${day}`, 'cache key 必须包含合法日期');
   assert.equal(manifest.generate_interceptor, 'qqj_v3_recall_interceptor');
-  assert.equal(manifest.version, '1.3.10-tt-studio.19');
+  assert.equal(manifest.version, '1.3.10-tt-studio.20');
   const notice = await readFile(resolve(dirname(manifestPath), manifest.update_notice), 'utf8');
-  assert.deepEqual([...notice.matchAll(/^## (\S+?)（\d{4}-\d{2}-\d{2}）$/gm)].map(m => m[1]), [manifest.version, '1.3.10-tt-studio.18']);
+  assert.deepEqual([...notice.matchAll(/^## (\S+?)（\d{4}-\d{2}-\d{2}）$/gm)].map(m => m[1]), [manifest.version, '1.3.10-tt-studio.19']);
   assert.equal(typeof manifest.author, 'string', 'TT 2.2.0 installer requires author');
   assert.ok(manifest.author.length > 0);
   const bundlePath = resolve(process.env.QQJ_TEST_BUNDLE ?? resolve(root, manifest.js.split('?')[0]));
@@ -1527,7 +1575,9 @@ test('生产入口行为接线：V3 memory 区分分析与摘要 API，session/l
     isIdentityDeleted: (entityId, projection = {}) => (projection.deletedEntityIds ?? []).includes(entityId),
   });
   const branchInitializer = async () => ({ status: 'inherited' });
-  define('./src/v3/chat-branch-inheritance.js', { createChatBranchInitializer: options => { branchInitializerOptions = options; return branchInitializer; }, copyLatestPeople: async () => null });
+  define('./src/tt-checkpoint.js', { createCheckpointWorker: () => assert.fail('非 TT 不绑定检查点监听') });
+  define('./src/solo-target.js', { inheritChat: () => false, isSoloChat: () => false, selectedChat: () => null });
+  define('./src/v3/chat-branch-inheritance.js', { projectSavedBranchMetadata: () => {}, createChatBranchInitializer: options => { branchInitializerOptions = options; return branchInitializer; }, copyLatestPeople: async () => null });
   let timeOptions, timeBindOptions, currentStoryContextReads = 0;
   let failStartupLifecycleStart = true;
   const startupBindingError = new TypeError('PRIVATE source startup binding detail');
@@ -2422,6 +2472,7 @@ test('可选时间戳：实际refresh封装失败仍启动核心，所有停止�
     const stop = name => () => { calls.push(name); if (name === 'time' && failure === 'sync-stop') throw new Error('stop failed'); if (name === 'time' && failure === 'pending-stop') return new Promise(resolve => { release = resolve; }); return name; };
     const ctx = createContext({ console: { warn() {} }, globalThis: {}, pluginLifecycleFailureRevision: 0,
       projectStoryClockStatus() { calls.push('clock'); if (failure === 'clock') throw new Error('clock failed'); }, announceStoryClockChange() {},
+      checkpoints: { dispose: stop('checkpoints') },
       inlineRenderer: { setEnabled: stop('inline') }, autoHideController: { stop: stop('hide') }, timeRuntime: { stop: stop('time') },
       peopleWorkspaceRuntime: { setEnabled: stop('people') }, v3RecallRuntime: { setEnabled: stop('recall') }, v3MemoryRuntime: { setEnabled: stop('memory') },
       lifecycle: { setEnabled: stop('lifecycle') }, clearPluginLifecycleFailureIfUnchanged() {},
@@ -2433,7 +2484,7 @@ test('可选时间戳：实际refresh封装失败仍启动核心，所有停止�
     const beforeRelease = [...calls];
     if (failure === 'pending-stop') release?.();
     await observed;
-    assert.deepEqual(beforeRelease.filter(name => name !== 'clock'), ['inline', 'hide', 'time', 'people', 'recall', 'memory', 'lifecycle']);
+    assert.deepEqual(beforeRelease.filter(name => name !== 'clock'), ['checkpoints', 'inline', 'hide', 'time', 'people', 'recall', 'memory', 'lifecycle']);
     assert.equal(await task, 'memory');
   });
 });

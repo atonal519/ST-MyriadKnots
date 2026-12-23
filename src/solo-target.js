@@ -26,17 +26,46 @@ export function selectChat(id) {
   const key = deviceKey();
   if (!key || (id !== null && !isUuid(id))) return false;
   try {
+    if (id !== selectedChat()) globalThis.localStorage.removeItem(key + '.branches');
     if (id === null) globalThis.localStorage.removeItem(key);
     else globalThis.localStorage.setItem(key, id);
     return (globalThis.localStorage.getItem(key) ?? null) === id;
   } catch { return false; }
 }
+// Keep the .19 root preference. Cache only the last device-local list, never chat data.
+let cachedList, members;
+function family(root) {
+  const stored = globalThis.localStorage.getItem(deviceKey() + '.branches');
+  if (stored !== cachedList || members?.root !== root) {
+    const list = stored && JSON.parse(stored);
+    const ids = list?.root === root && Array.isArray(list.ids) ? list.ids.filter(isUuid) : [];
+    members = { root, ids: new Set([root, ...ids]) };
+    cachedList = stored;
+  }
+  return members.ids;
+}
+export function selectedChats() {
+  const root = selectedChat();
+  if (!root) return [];
+  try { return [...family(root)]; } catch { return [root]; }
+}
+export function inheritChat(source, target) {
+  if (!isUuid(target) || !isSoloChat(source) || isSoloChat(target)) return false;
+  try {
+    const [root, ...ids] = selectedChats();
+    ids.push(target);
+    globalThis.localStorage.setItem(deviceKey() + '.branches', JSON.stringify({ root, ids: ids.slice(-256) }));
+    return true;
+  } catch { return false; }
+}
 export function selectedCollection(collection) {
-  const id = selectedChat();
-  return !!id && collection === 'chat-' + id;
+  return typeof collection === 'string' && collection.startsWith('chat-') && isSoloChat(collection.slice(5));
 }
 export function isSoloChat(id) {
-  return !!id && selectedChat() === id;
+  const root = selectedChat();
+  if (!root || !id) return false;
+  if (root === id) return true;
+  try { return family(root).has(id); } catch { return false; }
 }
 
 // Only independent calculations on an already cloned export snapshot.

@@ -51,7 +51,9 @@ import { createAutoHideController } from './src/v3/auto-hide.js';
 import { createPeopleWorkspaceStore, createPeopleWorkspaceRuntime, projectAnnualPeople } from './src/v3/people-workspace.js';
 import { createAvatarGenerator } from './src/avatar-generation.js';
 import { createAvatarImageStore } from './src/avatar-image-store.js';
-import { createChatBranchInitializer } from './src/v3/chat-branch-inheritance.js';
+import { createChatBranchInitializer, projectSavedBranchMetadata } from './src/v3/chat-branch-inheritance.js';
+import { createCheckpointWorker } from './src/tt-checkpoint.js';
+import { inheritChat, isSoloChat, selectedChat } from './src/solo-target.js';
 import { copyLatestPeople } from './src/v3/chat-branch-inheritance.js';
 import { createChatMemoryMigration } from './src/chat-memory-migration.js';
 import { installPublicMemoryBridge } from './src/v3/public-memory-bridge.js';
@@ -159,6 +161,11 @@ const initializeChatBranch = createChatBranchInitializer({ client: backendClient
   persistCalendar: (chatId, calendar) => persistStoryCalendar(chatId, calendar),
 });
 const identityCoordinator = createChatIdentityCoordinator({ client: backendClient, freshUuid: newUuid, listHostChats, initializeBranch: initializeChatBranch,
+  branchHooks: backendClient.maintenance ? {
+    inherit: inheritChat,
+    needsParent: id => !!selectedChat() && !isSoloChat(id),
+    project: (raw, host, captured, file, id) => projectSavedBranchMetadata(raw, hostAdapter, host.hostChatId, captured, file, id),
+  } : null,
   readTargetFile: (raw, host, { signal }) => readTargetChatFile(captureTargetChatCoordinates({ context: raw, chatId: host.hostChatId }, {
     hostChatId: host.hostChatId, characterLocator: host.characterAvatar,
   }), { signal, readPhase: 'identityBeforeSave' }),
@@ -557,6 +564,12 @@ const studioRewriteActivity = {
     return () => globalThis.removeEventListener?.(event, listener);
   },
 };
+const checkpoints = backendClient.maintenance ? createCheckpointWorker({
+  context: contextProvider, session, coordinator: identityCoordinator, enabled: settings.isEnabled,
+  blocked: () => storageManagement.getActivityState().busy || session.getActivityState().busy
+    || isGenerating() || v3MemoryRuntime.hasForegroundStorageActivity() || foundationRuntime.hasStudioBlockingActivity()
+    || globalThis[Symbol.for('st.auto-rewrite-studio.runtime')]?.hasRewriteWork?.(contextProvider().chat) || tuiqiaoActivity.probe(),
+}) : null;
 const storageManagement = createStorageManagement({
   isMaintenanceBusy: () => isGenerating() || v3RecallRuntime.getActivityState().busy
     || v3MemoryRuntime.getActivityState().busy || peopleWorkspaceRuntime.getActivityState().busy,
@@ -573,11 +586,11 @@ const storageManagement = createStorageManagement({
   memoryRuntime: v3MemoryRuntime,
   foundationRuntime,
   vectorRuntime: vectorIndex,
-  activitySources: [session, vectorIndex, foundationRuntime, v3RecallRuntime, peopleWorkspaceRuntime, timeRuntime, chatMemoryManagement, studioRewriteActivity, tuiqiaoActivity],
+  activitySources: [checkpoints, session, vectorIndex, foundationRuntime, v3RecallRuntime, peopleWorkspaceRuntime, timeRuntime, chatMemoryManagement, studioRewriteActivity, tuiqiaoActivity],
   isEnabled: () => settings.isEnabled(),
   isBusy: () => {
     const memory = v3MemoryRuntime.getActivityState(), management = chatMemoryManagement.getState();
-    return Boolean(memoryTransfer?.getState().active || vectorIndex.getState().active || management.workBusy || management.status === 'deleting' || timeRuntime.getActivityState().active || memory.qianshiHistoryActive);
+    return Boolean(checkpoints?.busy() || memoryTransfer?.getState().active || vectorIndex.getState().active || management.workBusy || management.status === 'deleting' || timeRuntime.getActivityState().active || memory.qianshiHistoryActive);
   },
 });
 memoryTransfer = createMemoryTransfer({
@@ -672,6 +685,7 @@ const setAllEnabled = async enabled => {
   const diagnosticRevisionAtStart = pluginLifecycleFailureRevision;
   refreshStoryClock({ announce: true });
   if (!enabled) {
+    checkpoints?.dispose();
     const stopped = await Promise.allSettled([
       () => inlineRenderer.setEnabled(false), () => autoHideController.stop(), () => timeRuntime.stop(),
       () => peopleWorkspaceRuntime.setEnabled(false), () => v3RecallRuntime.setEnabled(false),
@@ -682,6 +696,7 @@ const setAllEnabled = async enabled => {
     return stopped[5].value ?? stopped[6].value;
   }
   startQianchuangMaps();
+  checkpoints?.bind();
   inlineRenderer.setEnabled(true);
   if (globalThis.location?.origin) void privateRecallDiagnostics.start();
   const lifecycleResult = await lifecycle?.setEnabled(enabled);
@@ -812,6 +827,7 @@ void (async () => {
       }));
     }
     lifecycle.bind({ eventSource: host?.eventSource, eventTypes: host?.eventTypes });
+    if (settings.isEnabled()) checkpoints?.bind();
     v3MemoryRuntime.bind({ eventSource: host?.eventSource, eventTypes: host?.eventTypes });
     v3RecallRuntime.bind({ eventSource: host?.eventSource, eventTypes: host?.eventTypes });
     timeRuntime.bind({ eventSource: host?.eventSource, eventTypes: host?.eventTypes, foundationRuntime });

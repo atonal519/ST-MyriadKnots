@@ -53,12 +53,12 @@ test('Android TT 记忆层数仅作建议，统计中可切换本机加速，危
   f.setState({ status: 'scanning', rememberedFloors: 120 });
   assert.match(container.textContent, /当前聊天已记忆 120 层/);
   assert.equal(button('整理同步文件').disabled, true);
-  assert.equal(button('仅加速当前聊天').disabled, false);
-  assert.equal(button('仅加速当前聊天').className, button('刷新统计').className);
+  assert.equal(button('加速当前聊天及新分支').disabled, false);
+  assert.equal(button('加速当前聊天及新分支').className, button('刷新统计').className);
   assert.equal(button('永久删除所选').className, button('清理旧版本').className);
-  await button('仅加速当前聊天').fire('click');
+  await button('加速当前聊天及新分支').fire('click');
   assert.equal(selectedChat(), id);
-  assert.equal(button('仅加速当前聊天').disabled, true);
+  assert.equal(button('加速当前聊天及新分支').disabled, true);
   await button('关闭本机加速').fire('click');
   assert.equal(selectedChat(), null);
   assert.deepEqual(f.calls, ['scan']);
