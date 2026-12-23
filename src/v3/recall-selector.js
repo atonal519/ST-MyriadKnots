@@ -116,6 +116,7 @@ export function buildRecallQueryContext({ coreChat = [], currentUserInput = null
   const parts = [...beforeLatest, ...frame.messages.filter(message => message.index === frame.latestUserCoreIndex)].map(message => `${message.role === 'user' ? '用户' : 'AI'}：${message.text}`).filter(value => value.length > 3);
   const previousUser = [...beforeLatest].reverse().find(message => message.role === 'user' && message.text);
   const recentAssistant = [...beforeLatest].reverse().find(message => message.role === 'assistant');
+  const latestBody = recentAssistant?.text.length === 4000 && canonicalAssistantByCoreIndex?.get(recentAssistant.index);
   const fullText = clean(parts.join('\n'), Number.MAX_SAFE_INTEGER);
   const latestPart = frame.latestUserText ? clean(`用户：${frame.latestUserText}`, MAX_QUERY_CHARACTERS) : '';
   const text = fullText.length <= MAX_QUERY_CHARACTERS || !latestPart ? fullText.slice(0, MAX_QUERY_CHARACTERS)
@@ -125,6 +126,9 @@ export function buildRecallQueryContext({ coreChat = [], currentUserInput = null
     latestUserText: frame.latestUserText,
     requestedFloorIndexes: Object.freeze(requestedFloorIndexes(currentUserInput ?? coreChat?.[frame.latestUserCoreIndex]?.mes)),
     recentAssistantText: clean(recentAssistant?.text, 4000),
+    // 长楼的履行结果常在结尾，仅供同次选材核对，不扩展检索词或另读聊天。
+    ...(latestBody?.length > 4000 ? { deadlineBody: clean(latestBody.length > MAX_QUERY_CHARACTERS
+      ? latestBody.slice(0, 4000) + '…' + latestBody.slice(-3999) : latestBody, MAX_QUERY_CHARACTERS) } : {}),
     previousUserText: clean(previousUser?.text, 4000),
     backgroundText: clean(beforeLatest.map(message => `${message.role === 'user' ? '用户' : 'AI'}：${message.text}`).join('\n'), MAX_QUERY_CHARACTERS),
     latestUserCoreIndex: frame.latestUserCoreIndex,
@@ -753,6 +757,7 @@ function scoreCandidates(candidates, queries, { summaryAssist = false, keepUnmat
 }
 
 const timeUrgencyBoost = value => value?.alwaysRemind === true ? 0.12
+  : value?.withinWeek ? 0.015
   : ['cycle', 'deadline', 'annual'].includes(value?.type) && Number.isFinite(value.distance) && Math.abs(value.distance) <= 7
     ? 0.12 * (1 - Math.abs(value.distance) / 8) : 0;
 
@@ -782,9 +787,9 @@ export function buildRecallAnnualCandidatePool({ source, queryContext, historyCo
   return candidates;
 }
 
-export function buildRecallOverdueCandidates({ source, queryContext, historyContext } = {}) {
-  if (!historyContext) return [];
-  return rankedTimeReminders(source, queryContext, historyContext.query, historyContext.entityById)
+export function buildRecallDeadlineCandidates({ source, queryContext, historyContext, budget, planned } = {}) {
+  const ranked = historyContext ? rankedTimeReminders(source, queryContext, historyContext.query, historyContext.entityById) : [];
+  const overdueCandidates = ranked
     .filter(value => value.reviewOverdue && value.score > 0).slice(0, 8)
     .map((value, index) => {
       const fact = value.dueTime && !value.linkedDeadline
@@ -792,6 +797,24 @@ export function buildRecallOverdueCandidates({ source, queryContext, historyCont
         : clean(value.text, value.linkedDeadline ? 1200 : 220);
       return { key: `D${index + 1}`, itemId: value.itemId, fact };
     });
+  // 优先核对已能装入的提醒，再用本轮可用容量覆盖选材后可能递补的项。
+  const offered = new Set(planned.timeDependencies.reminders.map(row => row.itemId));
+  const deadlines = ranked.filter(value => value.type === 'deadline' && !value.reviewOverdue && !value.alwaysRemind && value.score > 0)
+    .sort((a, b) => Number(offered.has(b.itemId)) - Number(offered.has(a.itemId)));
+  const deadlineCandidates = [];
+  let { characterLimit, tokenLimit } = budget;
+  for (const value of deadlines) {
+    const size = estimateRecallTokens(value.text);
+    if (value.text.length > characterLimit || size > tokenLimit) continue;
+    characterLimit -= value.text.length;
+    tokenLimit -= size;
+    let fact = clean(value.text, 500);
+    for (const detail of [clean(value.observation, 160), clean(value.label, 80)]) {
+      if (detail && !fact.includes(detail)) fact += `；${detail}`;
+    }
+    deadlineCandidates.push({ key: `L${deadlineCandidates.length + 1}`, itemId: value.itemId, fact });
+  }
+  return { overdueCandidates, deadlineCandidates };
 }
 
 const stateSourceKey = value => {
@@ -2018,7 +2041,7 @@ export function buildRecallCseCandidatePool({ source, queryContext, cseContext =
   });
 }
 
-export function selectRecall({ source, queryContext, historyContext: providedHistoryContext = null, cseContext: providedCseContext = null, contextSize = 8192, recallTokenLimit = 8000, maxFloors = null, maxItems = null, selectedHistoryCandidates, selectedCseCandidates, selectedAnnualReminderIds, selectedOverdueReminderIds, excludedHistoryCandidates = [], excludedCseCandidates = [], priorityCandidates = [], preferSummaryOverUnprioritizedRaw = false, reservedTokens = 0, reservedCharacters = 0 } = {}) {
+export function selectRecall({ source, queryContext, historyContext: providedHistoryContext = null, cseContext: providedCseContext = null, contextSize = 8192, recallTokenLimit = 8000, maxFloors = null, maxItems = null, selectedHistoryCandidates, selectedCseCandidates, selectedAnnualReminderIds, selectedOverdueReminderIds, excludedDeadlineIds = [], excludedHistoryCandidates = [], excludedCseCandidates = [], priorityCandidates = [], preferSummaryOverUnprioritizedRaw = false, reservedTokens = 0, reservedCharacters = 0 } = {}) {
   const emptyStages = input => Object.freeze({ input, candidates: 0, dropRecent: 0, dropPersistent: 0, dropVisibility: 0, selected: 0, recentSummaryCount: 0, distantHistoryItemCount: 0, linkedHistoryItemCount: 0, stateCount: 0, currentStateCount: 0, cseChangeCount: 0, linkedCseChangeCount: 0, budgetDroppedCount: 0, finalInjectionItemCount: 0 });
   if (source?.status !== 'ready') return Object.freeze({ status: 'empty', injectionText: '', floors: Object.freeze([]), states: Object.freeze([]), cseChanges: Object.freeze([]), timeDependencies: Object.freeze({ mode: 'selected', corrections: Object.freeze([]), reminders: Object.freeze([]) }), stages: emptyStages(0), skipReasons: Object.freeze(['sourceUnavailable']) });
   const query = clean(queryContext?.text, MAX_QUERY_CHARACTERS);
@@ -2258,6 +2281,7 @@ export function selectRecall({ source, queryContext, historyContext: providedHis
   const annualSelection = Array.isArray(selectedAnnualReminderIds) ? new Set(selectedAnnualReminderIds) : null;
   const overdueSelection = Array.isArray(selectedOverdueReminderIds) ? new Set(selectedOverdueReminderIds) : null;
   const timeRanked = rankedTimeReminders(source, queryContext, query, entityById)
+    .filter(value => !excludedDeadlineIds.includes(value.itemId))
     .filter(value => value.type !== 'annual' || timeUrgencyBoost(value) > 0 || annualSelection === null || annualSelection.has(value.itemId))
     .filter(value => !value.reviewOverdue || (overdueSelection ? overdueSelection.has(value.itemId) : value.distance >= -7));
   evidenceFiltered += timeRanked.filter(value => value.score <= 0).length;

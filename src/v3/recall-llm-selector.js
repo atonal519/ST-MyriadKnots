@@ -4,8 +4,9 @@ import { RECALL_KNOWLEDGE_GUIDANCE } from './recall-text.js';
 import { withBaseProcessingPrompt } from '../internal-processing-prompt.js';
 import { prepareRequestedFragments, addSemanticHistory, mergeSemanticHistoryPool, semanticHistoryCharacters, groupRecallPlaces, placeRecallText } from './recall-selector.js';
 import { MODEL_FIELD_CONFLICT, readModelTaskPacket } from './model-output.js';
-import { buildRecallAnnualCandidatePool, buildRecallOverdueCandidates, buildRecallCseCandidatePool, buildRecallHistoryCandidatePool, cseSelectionContext, estimateRecallTokens, historySelectionContext, recallBudget, selectRecall } from './recall-selector.js';
+import { buildRecallAnnualCandidatePool, buildRecallDeadlineCandidates, buildRecallCseCandidatePool, buildRecallHistoryCandidatePool, cseSelectionContext, estimateRecallTokens, historySelectionContext, recallBudget, selectRecall } from './recall-selector.js';
 import { formatChronologyAnchor, readRecallSelectionUserEvidence } from './recall-source.js';
+import { formatStoryTime } from './time-engine.js';
 import { sanitizeTaskMetadata } from './safe-metadata.js';
 import { projectQianshiCandidateSelection, qianshiRecallPendingHeader } from './qianshi-domain.js';
 
@@ -14,7 +15,7 @@ const RECALL_OUTPUT_FIELDS = [
   ['history_retain_keys', 'historyRetainKeys'], ['state_retain_keys', 'stateRetainKeys'],
   ['artifact_select_keys', 'artifactSelectKeys'], ['qianshi_retain_keys', 'qianshiRetainKeys'], ['qianshi_exclude_keys', 'qianshiExcludeKeys'],
   ['background_select_keys', 'backgroundSelectKeys'], ['background_exclude_keys', 'backgroundExcludeKeys'],
-  ['annual_retain_keys', 'annualRetainKeys'], ['overdue_retain_keys', 'overdueRetainKeys'],
+  ['annual_retain_keys', 'annualRetainKeys'], ['overdue_retain_keys', 'overdueRetainKeys'], ['deadline_exclude_keys', 'deadlineExcludeKeys'],
   ['history_omit_spans', 'historyOmitSpans'], ['scene_checks', 'sceneChecks'], ['fact_scopes', 'factScopes'],
 ];
 
@@ -326,7 +327,9 @@ export async function selectRecallWithLlm({
   const recentContinuation = [...recentByKey.values()];
   const backgroundCandidates = buildRecallBackgroundCandidates({ source, historyContext,
     historyCandidates: historyPool.candidates, qianshiCandidates, recentContinuation });
-  const overdueCandidates = buildRecallOverdueCandidates({ source, queryContext, historyContext });
+  const { overdueCandidates, deadlineCandidates } = buildRecallDeadlineCandidates({ source, queryContext, historyContext, planned,
+    budget: recallBudget(contextSize, { reservedTokens: externalReservedTokens, reservedCharacters: externalReservedCharacters }, recallTokenLimit) });
+  if (deadlineCandidates.length) systemPrompt += '\n\ndeadlineCandidates 是上次登记的期限，可能落后于最近正文。逐项核对 query.recentAssistant、本轮已发生的事实、P/Q/R 和故事时点。输出 deadline_exclude_keys 数组，只列有证据已履行、明确取消或已被改期替代的旧提醒 L 键。正文可通过结果、转场回顾等交代履行。仅时间已过、正在办理、后文没提或只有未来要求时保留。核对各自的目标和期限，不连带排除同一事项其他安排；Q 中同一过时待办也不再选。没有要排除的给 []。';
   if (backgroundCandidates.length) systemPrompt += '\n\nbackgroundCandidates 是精简的跨线旧事候选。可选输出 background_select_keys，按重要性只列确实能解释本轮选择、反应或后果的 B 键，且 P/R/C/Q 没有充分提供。仅同人、同地点或预算有空余无需添加。R/Q 未保留的同份事实不得从 B 回填。省略或空数组不补。';
   if (overdueCandidates.length) systemPrompt += '\n\noverdueCandidates 记录已经过期的约定，履行情况待剧情确认。可选输出 overdue_retain_keys，只列本轮要接续或查询的 D 键。结合最近正文、P/Q/R 判断约定是否已经履行、取消或改期；有这些证据或与本轮无关时省略该键。缺少履行记录不能视为违约。';
   const times = new Map();
@@ -339,9 +342,10 @@ export async function selectRecallWithLlm({
   const payload = {
     query: {
       latestUser: String(queryContext?.latestUserText ?? ''),
-      recentAssistant: String(queryContext?.recentAssistantText ?? ''),
+      recentAssistant: String(deadlineCandidates.length && queryContext?.deadlineBody || queryContext?.recentAssistantText || ''),
       previousUser: String(queryContext?.previousUserText ?? ''),
-      currentStoryTime: typeof source?.qianshiCurrentStoryTime === 'string' ? source.qianshiCurrentStoryTime : null,
+      currentStoryTime: typeof source?.qianshiCurrentStoryTime === 'string' ? source.qianshiCurrentStoryTime
+        : deadlineCandidates.length && source.timeProjection?.currentTime?.date ? formatStoryTime(source.timeProjection.currentTime) : null,
     },
     cseContextGroups: csePool.groups.map(group => ({ ...group, items: group.items.map(item => {
       const candidate = cseByKeyForPayload.get(item.key);
@@ -376,6 +380,7 @@ export async function selectRecallWithLlm({
     }),
     ...(annualCandidates.length ? { annualCandidates: annualCandidates.map(({ key, fact }) => ({ key, fact })) } : {}),
     ...(backgroundCandidates.length ? { backgroundCandidates: backgroundCandidates.map(({ line, ...candidate }) => candidate) } : {}),
+    ...(deadlineCandidates.length ? { deadlineCandidates: deadlineCandidates.map(({ key, fact }) => ({ key, fact })) } : {}),
     ...(overdueCandidates.length ? { overdueCandidates: overdueCandidates.map(({ key, fact }) => ({ key, fact })) } : {}),
     qianshiCandidates: qianshiCandidates.map(candidate => {
       const { currentStatusLine, ...fields } = candidate.fact;
@@ -503,6 +508,7 @@ export async function selectRecallWithLlm({
     const excludedBackground = new Set([...qianshiKeys, ...backgroundExcludedKeys]);
     const backgroundKeys = validateExcludedKeys(parsed, 'background_select_keys', new Set(backgroundByKey.keys()), true)
       .filter(key => !backgroundExcludedKeys.has(key));
+    const excludedDeadlines = optionalExcludedKeys(parsed, 'deadline_exclude_keys', new Set(deadlineCandidates.map(candidate => candidate.key)));
     const overdueKeys = validateExcludedKeys(parsed, 'overdue_retain_keys', new Set(overdueCandidates.map(candidate => candidate.key)), true);
     const historyByKey = new Map(historyPool.candidates.map(candidate => [candidate.key, candidate]));
     const cseByKey = new Map(csePool.candidates.map(candidate => [candidate.key, candidate]));
@@ -531,6 +537,7 @@ export async function selectRecallWithLlm({
         selectedCseCandidates: retainedCse,
         priorityCandidates: parsedPriority.candidates,
         selectedAnnualReminderIds: annualCandidates.filter(candidate => annualKeys.includes(candidate.key)).map(candidate => candidate.itemId),
+        excludedDeadlineIds: deadlineCandidates.filter(candidate => excludedDeadlines.includes(candidate.key)).map(candidate => candidate.itemId),
         selectedOverdueReminderIds: overdueCandidates.filter(candidate => overdueKeys.includes(candidate.key)).map(candidate => candidate.itemId),
         excludedHistoryCandidates: excludedHistory,
         excludedCseCandidates: excludedCse,

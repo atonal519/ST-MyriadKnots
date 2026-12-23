@@ -10,7 +10,7 @@ export function normalizeFinishReason(value) {
   return ['stop', 'length', 'max_tokens', 'content_filter', 'tool_calls', 'function_call'].includes(reason) ? reason : 'other';
 }
 
-function scanner(source, { trailingCommasOnly = false, requireOperations = true } = {}) {
+function scanner(source, { trailingCommasOnly = false, requireOperations = true, allowExtraArrayObjectClose = false } = {}) {
   let index = 0;
   let output = '';
   const operations = [];
@@ -220,6 +220,7 @@ function scanner(source, { trailingCommasOnly = false, requireOperations = true 
 
   function parseObject() {
     const keys = new Set();
+    let ambiguousClose = false;
     output += '{';
     index += 1;
     whitespace();
@@ -237,7 +238,9 @@ function scanner(source, { trailingCommasOnly = false, requireOperations = true 
       const value = parseValue('}');
       if (!value) return null;
       const gap = whitespace();
-      if (source[index] === '}') { output += '}'; index += 1; return { kind: 'object' }; }
+      // 嵌套对象后还有同级字段时，删掉较早的闭括号可能改变字段归属。
+      if (allowExtraArrayObjectClose && value.kind === 'object' && (value.ambiguousClose || source[index] === ',')) ambiguousClose = true;
+      if (source[index] === '}') { output += '}'; index += 1; return { kind: 'object', ambiguousClose }; }
       if (source[index] === ',') {
         const commaAt = index;
         index += 1;
@@ -273,6 +276,12 @@ function scanner(source, { trailingCommasOnly = false, requireOperations = true 
       const value = parseValue(']');
       if (!value) return null;
       whitespace();
+      if (allowExtraArrayObjectClose && source[index] === '}' && value.kind === 'object' && !value.ambiguousClose) {
+        if (operations.length || !/^\}\s*(?:\]|,\s*\{)/u.test(source.slice(index))) return null;
+        addOperation('remove-extra-array-object-close', index);
+        index += 1;
+        whitespace();
+      }
       if (source[index] === ']') { output += ']'; index += 1; return { kind: 'array' }; }
       if (source[index] === ',') {
         const commaAt = index;
@@ -304,19 +313,20 @@ function scanner(source, { trailingCommasOnly = false, requireOperations = true 
     if (!parsedRoot) return null;
     whitespace();
     if (index !== source.length || requireOperations && !operations.length || duplicateKey) return null;
+    if (operations[0]?.type === 'remove-extra-array-object-close' && operations.length !== 1) return null;
     let value;
     try { value = JSON.parse(output); } catch { return null; }
     return Object.freeze({ value, text: output, repaired: true, operations: Object.freeze(operations) });
   } catch { return null; }
 }
 
-export function parseJsonWithSymbolRepair(value, { finishReason } = {}) {
+export function parseJsonWithSymbolRepair(value, { finishReason, allowExtraArrayObjectClose = false } = {}) {
   const text = String(value ?? '').trim();
   try {
     return Object.freeze({ value: JSON.parse(text), text, repaired: false, operations: Object.freeze([]) });
   } catch { /* only a true stop may enter the symbol-only repair */ }
   if (normalizeFinishReason(finishReason) !== 'stop') return null;
-  const scanned = scanner(text);
+  const scanned = scanner(text, { allowExtraArrayObjectClose });
   if (scanned) return scanned;
   // A quoted source excerpt may end with \" while its outer string quote is
   // missing. Insert only that quote, leaving the excerpt and all other bytes.

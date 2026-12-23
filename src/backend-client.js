@@ -291,7 +291,7 @@ export function createBackendClient({ fetchImpl, headers = () => ({}), baseUrl =
       }
     },
     async put(collection, recordId, data, expectedRevision, { signal } = {}) { return request(key(collection, recordId), { method: 'PUT', body: JSON.stringify({ data, expectedRevision }), signal }, { method: 'PUT', recordType: recordTypeFromId(recordId) }); },
-    async putMany(collection, records, { signal, negotiate = false } = {}) {
+    async putMany(collection, records, { signal, negotiate = false, serialBudget = false } = {}) {
       if (!Array.isArray(records) || records.length < 1 || records.length > BATCH_WRITE_LIMIT
         || records.some(item => !item || typeof item.recordId !== 'string' || !Object.hasOwn(item, 'data') || !Number.isSafeInteger(item.expectedRevision) || item.expectedRevision < 0)
         || new Set(records.map(item => item.recordId)).size !== records.length) throw new TypeError('批量保存参数无效');
@@ -305,7 +305,9 @@ export function createBackendClient({ fetchImpl, headers = () => ({}), baseUrl =
       }
       if (signal?.aborted) throw signal.reason ?? new DOMException('Aborted', 'AbortError');
       if (capabilities?.recordBatchWrite !== true) return null;
-      const result = await request(recordBatchKey(collection), { method: 'PUT', body, signal }, { method: 'PUT', recordType: 'collection' });
+      // 合并原本串行的两笔封存写入时，为同样的上传量保留原总时限。
+      const writeTimeout = serialBudget && records.length === 2 ? timeoutMs * 2 : timeoutMs;
+      const result = await request(recordBatchKey(collection), { method: 'PUT', body, signal }, { method: 'PUT', recordType: 'collection' }, writeTimeout);
       if (!Array.isArray(result) || result.length !== records.length) throw new Error('后端批量保存结果无效');
       for (let index = 0; index < result.length; index++) {
         const item = result[index];

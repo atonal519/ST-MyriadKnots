@@ -49,6 +49,14 @@ test('术后继续观察时可结清旧排期，新日期按改期楼锚定，�
   await advance(5, '2030-04-22 14:00', '已新约复诊', { scheduleChange: 'replaced', scheduledTime: '明天15:00' });
   const replaced = await advance(6, '2030-04-23 09:00', '仍依新约准备复诊');
   assert.equal(linkedDeadline(deadline, replaced).due.date, '2030-04-23');
+  for (const matter of [cleared, later, replaced]) {
+    for (const dueTime of ['2030-04-21 09:30', '2030-04-22 07:00', '明天七点会合，后天检查']) {
+      assert.equal(linkedDeadline({ ...deadline, dueTime: projectTime(dueTime) }, matter).due.raw, dueTime);
+    }
+    const newer = { ...deadline, sourceRefs: [{ floorId: id(6) }] };
+    assert.equal(linkedDeadline(newer, matter, null, new Map([[id(6), 6]])).due.date, original.date);
+    assert.equal(linkedDeadline({ ...deadline, observationTime: projectTime('2030-04-23') }, matter).due.date, original.date);
+  }
   assert.match(projectQianshiRecall(source, { selectedMatterIds: [replaced.matterId] }).text, /明天15:00.*2030-04-22/u);
   start.manualEventOverrides = [{ eventId: start.events[0].id, scheduledTime: '2030-04-24 16:00' }];
   const manual = projectQianshiGraph(source).matters[0];
@@ -320,7 +328,7 @@ test('单事项接续独立保留场景与进展，热冷候选、同批后楼�
   const separateDate=await compile(2,[{...raw,scheduledTime:'2030-04-10',links:[{...progress,scheduledTime:'2030-04-12'}]}],bindings);
   assert.deepEqual(separateDate.events.map(event=>event.scheduledTime),['2030-04-10','2030-04-12']);
   const rescheduled=await compile(2,[{...raw,matter:true,scheduledTime:'2030-04-11'}],bindings);
-  assert.equal(rescheduled.events[1].scheduledTime,'2030-04-11');
+  assert.deepEqual(rescheduled.events.map(event=>event.scheduledTime),['2030-04-11',prior.events[1].scheduledTime],'分开的场景排期不覆盖整线');
   for (const time of ['2030-04-15',null]) {
     const edited=structuredClone(prior);
     edited.manualEventOverrides=[{eventId:prior.events[1].id,scheduledTime:time}];
@@ -339,4 +347,39 @@ test('单事项接续独立保留场景与进展，热冷候选、同批后楼�
   assert.deepEqual(shared.events.map(event=>event.object),['车票',null,'烤箱']);
   assert.deepEqual(shared.events[1].people,prior.events[1].people);
   assert.deepEqual(shared.events.map(event=>event.scheduledTime),['2030-04-12',prior.events[1].scheduledTime,'2030-04-13']);
+});
+
+test('同场意向和局部坏值保留有效进展，场景的计划时点不套给整线', async () => {
+  const { prior, bindings, reachable } = await fixture();
+  bindings[1].latestScheduledTime = '月底';
+  const plan = { key: 'plan', title: '约看样车', description: '两人约明早看车。', matter: true,
+    scheduledTime: '明早', status: 'planned', actionStatus: 'intended', following: true };
+  const progress = { candidateKey: bindings[1].key, kind: 'progress', status: 'inProgress',
+    actionStatus: 'intended', following: true, description: '开始张罗车辆，尚需运走家具。' };
+  const context = { candidateKey: bindings[2].key, kind: 'context' };
+  const result = await compile(2, [{ ...plan, links: [context, progress] }], bindings);
+  assert.equal(result.status, 'ready');
+  assert.deepEqual(result.events.map(e => [e.status, e.actionStatus, e.scheduledTime]), [
+    ['planned', 'planned', '明早'], ['inProgress', 'planned', '月底']]);
+  const source = reachable(result);
+  const next = prepareQianshiCandidates(source, { canonicalContent: '搬家' });
+  const candidate = next.request.find(row => row.origin.title === '搬家');
+  assert.equal(candidate.origin.status, 'planned');
+  assert.equal(candidate.latestProgress.description, progress.description.normalize('NFKC'));
+  assert.equal(candidate.latestProgress.scheduledTime, '月底');
+  const multi = await compile(2, [{ ...plan, actionStatus: 'attempted', links: [
+    { ...progress, actionStatus: 'interrupted' },
+    { candidateKey: bindings[0].key, kind: 'progress', status: 'completed', actionStatus: 'completed' },
+    { candidateKey: bindings[2].key, kind: 'progress', status: 'maybe', following: false },
+  ] }], bindings);
+  assert.equal(multi.status, 'partial');
+  assert.deepEqual(multi.events.map(e => [e.matterId, e.status, e.actionStatus]), [
+    [null, 'planned', 'unknown'], [prior.events[1].matterId, 'inProgress', 'unknown'],
+    [prior.events[0].matterId, 'completed', 'completed']]);
+  assert.equal(multi.relations.length, 2);
+  assert.equal(projectQianshiGraph(reachable(multi)).matters.find(m => m.matterId === prior.events[2].matterId).status, 'planned');
+  const priorEvent = { ...prior.events[0], actionStatus: 'planned' };
+  const rejudged = await compile(2, [{ ...plan, key: 'record-1', actionStatus: 'invalid' }], bindings,
+    { recordBindings: [{ key: 'record-1', event: priorEvent }] });
+  assert.equal(rejudged.events[0].actionStatus, 'planned');
 });

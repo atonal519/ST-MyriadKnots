@@ -561,7 +561,7 @@ test('召回卡片与记忆卡片可独立隐藏和恢复，隐藏不改变记�
   h.renderer.destroy();
 });
 
-test('万楼聊天仅投影当前十二个已记忆楼，共享一次楼索引且不读未显示原文', async () => {
+test('万楼聊天仅投影当前十二楼，末楼未登记时也不读未显示原文', async () => {
   const count = 10000, visible = 12;
   const visibleIndices = Array.from({ length: visible }, (_, index) => count - visible + index);
   const rawReads = new Set();
@@ -601,6 +601,17 @@ test('万楼聊天仅投影当前十二个已记忆楼，共享一次楼索引�
     assert.equal(h.memoryStateReads, 2);
     assert.equal(h.chatRoot.querySelectorAll('[data-qqj-inline-host="true"]').at(-1).__qqjInlineCard.summary.textContent, last.summary);
     assert.deepEqual([...rawReads].sort((a,b) => a-b), visibleIndices);
+    assert.ok(floorReads <= count + visible);
+    rows.pop();
+    memoryState.pending = { messageIndex: last.messageIndex };
+    rawReads.clear(); floorReads = 0;
+    h.memorySubscribers.values().next().value();
+    await h.flushMicrotasks();
+    const pending = h.chatRoot.querySelectorAll('[data-qqj-inline-host="true"]').at(-1).__qqjInlineCard;
+    assert.equal(pending.title.textContent, `第 ${last.messageIndex} 个结`);
+    assert.equal(pending.status.textContent, '等待下一条用户消息');
+    assert.equal(pending.extract.disabled, true);
+    assert.equal(rawReads.size, visible, '等待登记的末楼不得触发整档回扫');
     assert.ok(floorReads <= count + visible);
   } finally {
     h.renderer.destroy();

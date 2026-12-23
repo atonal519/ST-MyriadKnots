@@ -121,6 +121,41 @@ function staleError() {
   return error;
 }
 
+// 只识别明确的动态事件调度、外部条目加载和 MVU 写入协议。普通脚本、条件及人物文字原样留给模型。
+function cseWorldInfoMaterial(entry, content) {
+  if (/^\s*\[mvu_update\]/iu.test(entry.comment || entry.title)) {
+    const rules = /^(?:---\s*)?变量更新规则\s*[:：][ \t]*\r?\n/u.exec(content);
+    if (rules && content.slice(rules[0].length).split('\n').every(line => !line.trim() || /^[ \t]/u.test(line))) return null;
+    if (/^(?:【变量输出格式】[^<]*?)?<UpdateVariable>\s*(?:<Analysis>[^<]*<\/Analysis>\s*)?<JSONPatch>\s*\[\s*\]\s*<\/JSONPatch>\s*<\/UpdateVariable>$/iu.test(content)) return null;
+  }
+  if (!content.includes('<%')) return { content };
+  const hasMaterial = part => part.replace(/<%_?\s*(?:\}?\s*(?:else\s+)?if\s*\([^%]*?\)\s*\{|\})\s*_?%>/gu, '').trim();
+  const fragments = [];
+  let cursor = 0;
+  for (const block of content.matchAll(/<%[\s\S]*?%>/gu)) {
+    const script = block[0];
+    if (!/\bawait\b/u.test(script) || !/\bgetwi\s*\(/u.test(script)) continue;
+    // 纯调度器独占条目。若同条还有其他正文或脚本，整个调度块留在原位。
+    const code = script.replace(/\s+/gu, '');
+    const dispatcher = code.includes('getvar(') && /\.(?:reduce|map|forEach)\(/u.test(code)
+      && /print\((['"])<event_trigger>\1\)/u.test(code) && /print\((['"])<\/event_trigger>\1\)/u.test(code)
+      && /\bgetwi\(\w+\)/u.test(code) && code.includes('Promise.resolve(');
+    if (dispatcher && !hasMaterial(content.slice(0, block.index)) && !hasMaterial(content.slice(block.index + script.length))) return null;
+    // 只去掉直接转发加载结果的脚本。拼接了人物描述或直接输出文字时保留。
+    const forwarded = [...code.matchAll(/\bprint\(String\((\w+)\)(?:\.split\([^()]*\)\.join\([^()]*\))?\)/gu)];
+    if (!forwarded.length || forwarded.length !== code.match(/\bprint\(/gu)?.length
+      || forwarded.some(([, name]) => !code.includes(`.then(${name}=>`) && !code.includes(`.then((${name})=>`))) continue;
+    fragments.push(content.slice(cursor, block.index));
+    cursor = block.index + script.length;
+  }
+  if (!cursor) return { content };
+  fragments.push(content.slice(cursor));
+  const retained = fragments.filter(part => part.trim());
+  // 去掉调度代码后，只有开闭分支的条目不再提供正文。
+  if (!retained.some(hasMaterial)) return null;
+  return { content: retained.join('\n【此处省略动态脚本】\n'), evidenceContents: Object.freeze(retained) };
+}
+
 export async function captureCseRequestSources({ hostAdapter, baseline, floor, expectedChatId, filterWorldInfoSources = sources => sources, sanitizerOptions = {}, sourceSnapshot = null } = {}) {
   const before = hostAdapter.snapshot();
   const beforeChatId = clean(before.context?.chatMetadata?.qianqianjie?.chatId, 200);
@@ -156,9 +191,11 @@ export async function captureCseRequestSources({ hostAdapter, baseline, floor, e
     if (!decision.selected) continue;
     const content = clean(replaceCseSourceMacros(entry.content, macros));
     if (!content) continue;
+    const material = cseWorldInfoMaterial(entry, content);
+    if (!material) continue;
     prepared.push(Object.freeze({
       sourceKind: 'worldbook', sourceName: entry.source, scope: entry.scope || 'unknown', locator: `${entry.source}:${entry.uid}`,
-      enabled: true, activated: true, triggerReason: decision.reason, content,
+      enabled: true, activated: true, triggerReason: decision.reason, ...material,
       fingerprint: `sha256:${await sha256(content)}`, visibility: 'authorial',
     }));
   }

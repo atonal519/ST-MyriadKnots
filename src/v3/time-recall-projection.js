@@ -1,9 +1,10 @@
 import { resolveIdentityEntityId } from './entity-identity.js';
 import { projectAnnualSettings } from './time-annual-setting.js';
-import { effectiveTime, formatStoryTime, linkedDeadline, linkedTimeFollowing, nextCycleTime, timeDistance, timeHours, timeHoursRange, validTimeProjection } from './time-engine.js';
+import { deadlineReference, effectiveTime, formatStoryTime, linkedDeadline, linkedTimeFollowing, nextCycleTime, timeDistance, timeHours, timeHoursRange, validTimeProjection } from './time-engine.js';
 
 export function timeRecallProjection(items, source, currentTime, annualRecords = [], qianshiProjection = null, edits = new Map()) {
   const names = new Map(source.entities.map(entity => [entity.entityId, entity.displayName]));
+  const floorSequences = new Map((source.floors ?? []).map(floor => [floor.id, floor.assistantSeq]));
   const qianshiMatters = new Map((qianshiProjection?.matters ?? []).map(matter => [matter.matterId, matter]));
   const deletedQianshiEvents = new Map((qianshiProjection?.deletedEvents ?? []).map(event => [event.eventId, event.matterId]));
   const states = source.currentState.flatMap(subject => ['core', 'adaptive', 'situational'].flatMap(layer => subject[layer].filter(state => state.origin !== 'manual').map(state => ({ ...state, subjectEntityId: subject.subjectEntityId }))));
@@ -43,7 +44,7 @@ export function timeRecallProjection(items, source, currentTime, annualRecords =
       if (match) { corrections[`${ref.stateId}|${item.subjectEntityId}|${ref.sourceFloorId}`] = { itemId: item.id, text: corrected, sourceSignature }; }
     }
     if (item.type === 'body' && validProjection) reminders.push({ itemId: item.id, type: item.type, subjectEntityId: item.subjectEntityId, rankText: `${item.observation} ${item.mergeDescription ?? ''} ${item.projection.text}`, distance: 0, text: `时间状态参考 / ${personName} / ${corrected}`, sourceSignature });
-    const deadline = linkedDeadline(item, linkedMatter, edits.get(item.id));
+    const deadline = linkedDeadline(item, linkedMatter, edits.get(item.id), floorSequences);
     const due = item.type === 'deadline' ? deadline.due : nextCycleTime(item, currentTime);
     if (deadline.manual && linkedMatter) {
       qianshiSchedules[linkedMatter.matterId] = { matterId: linkedMatter.matterId, itemId: item.id, eventId: linkedMatter.scheduleEventId ?? linkedMatter.currentEventId,
@@ -51,25 +52,32 @@ export function timeRecallProjection(items, source, currentTime, annualRecords =
         ...(deadline.conflict ? { conflict: true } : {}) };
     }
     const distance = timeDistance(currentTime, due);
+    const anchor = due?.raw === item.dueTime?.raw
+      ? source.deadlineObservations?.get(item.id)?.observationTime ?? item.observationTime
+      : linkedMatter?.scheduleAnchor ?? linkedMatter?.parsedStoryTime;
+    const reference = item.type === 'deadline' && distance === null ? deadlineReference(due, anchor, currentTime) : null;
     if (item.type === 'deadline' && linkedMatter && !qianshiFollowing) {
-      if (distance !== null && distance <= 7) pausedQianshiReminderIds.push(item.id);
+      if (reference || distance !== null && distance <= 7) pausedQianshiReminderIds.push(item.id);
       continue;
     }
-    if (['cycle', 'deadline'].includes(item.type) && distance !== null && distance <= 7) {
+    if (reference || ['cycle', 'deadline'].includes(item.type) && distance !== null && distance <= 7) {
       const overdue = item.type === 'deadline' && distance < 0;
-      const alwaysRemind = overdue && (linkedMatter?.trackingOverride === true || item.manualFields?.includes('status'));
+      const alwaysRemind = item.type === 'deadline' && (linkedMatter?.trackingOverride === true || item.manualFields?.includes('status'));
       const advanced = linkedMatter?.title && linkedMatter.title !== linkedMatter.origin.title;
       const qianshiContext = linkedMatter ? `${linkedMatter.title || linkedMatter.origin.title}${linkedMatter.object ? `（${linkedMatter.object}）` : ''}${advanced ? `；起始记录：${linkedMatter.origin.title}` : ''}` : null;
       const manualLabel = item.manualFields?.includes('label') || Object.hasOwn(edits.get(item.id)?.fields ?? {}, 'label');
-      const deadlineLabel = advanced && !manualLabel && !deadline.alternateSchedule ? item.mergeDescription : sourceState;
+      const deadlineLabel = advanced && !manualLabel && !deadline.independent && !deadline.alternateSchedule ? item.mergeDescription : sourceState;
       const schedule = deadline.alternateSchedule;
       const reminderTime = schedule
         ? `刻度记录期限 ${timeText(due)}；千事计划时间 ${schedule}。按各自对应的安排和后续剧情判断。`
+        : reference ? `约定期限 ${reference.text}。`
         : `${item.type === 'cycle' ? '预计周期日' : '约定期限'} ${timeText(due)}${item.type === 'cycle' && due.date !== item.dueTime.date ? `（上次预计 ${timeText(item.dueTime)} 尚未确认）` : ''}，${distance > 0 ? `还有${distance}天` : distance === 0 ? '已到本日' : `已过${-distance}天`}。${item.type === 'deadline' && distance < 0 ? '是否履行以之后的剧情为准。' : ''}`;
       reminders.push({ itemId: item.id, type: item.type, subjectEntityId: item.subjectEntityId, label: item.label, observation: item.observation, dueTime: due,
-        rankText: `${item.observation} ${item.mergeDescription ?? ''} ${validProjection ? item.projection.text : ''} ${qianshiContext ?? ''}`, distance, sourceSignature,
+        rankText: [...new Set([...(item.type === 'deadline' ? [item.label, due.raw] : []), item.observation,
+          item.mergeDescription, validProjection && item.projection.text, qianshiContext].filter(Boolean))].join(' '), distance, sourceSignature,
         ...(linkedMatter && item.type === 'deadline' ? { qianshiRef: { ...item.qianshiRef }, linkedDeadline: true, linkedSchedule: schedule || timeText(due) } : {}),
-        ...(overdue ? { ...(alwaysRemind ? { alwaysRemind } : { reviewOverdue: true }) } : {}),
+        ...(reference?.withinWeek ? { withinWeek: true } : {}),
+        ...(alwaysRemind ? { alwaysRemind } : overdue ? { reviewOverdue: true } : {}),
         text: `${qianshiContext ? `千事事项 / ${qianshiContext}；刻度 / ` : ''}${personName}${deadlineLabel ? ` / ${deadlineLabel}` : ''}：${timing}；${reminderTime}` });
     }
   }

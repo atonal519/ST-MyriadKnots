@@ -258,6 +258,23 @@ function equalList(left, right) {
   return left.length === right.length && left.every((value, index) => value === right[index]);
 }
 
+// 基线可独立于检查点提交，旧档还可能沿用检查点切换索引布局。
+export function matchesFoundationVersion(value, current, revision) {
+  const previous = value?.root;
+  if (!current || !previous || revision !== value.rootRevision) return false;
+  if (current === previous) return true;
+  if (current.chatId !== previous.chatId || current.narrativeGeneration !== previous.narrativeGeneration
+    || current.headCheckpointId !== previous.headCheckpointId || current.baselineId !== previous.baselineId
+    || current.sourceSnapshotFingerprint !== previous.sourceSnapshotFingerprint) return false;
+  if (current.indexManifest === previous.indexManifest) return true;
+  return Boolean(current.indexManifest && previous.indexManifest
+    && Object.keys(current.indexManifest).every(kind => equalList(current.indexManifest[kind], previous.indexManifest[kind])));
+}
+
+export function sameReachableRoot(value, rootResult) {
+  return rootResult?.status === 'ready' && matchesFoundationVersion(value, rootResult.data, rootResult.revision);
+}
+
 const indexContentFingerprint = async record => `sha256:${await sha256(JSON.stringify([record.kind, record.shard, record.entries]))}`;
 const indexRecordKey = record => `v3-index-${record.kind}-${record.shard}-${record.id}`;
 const shardParts = shard => {

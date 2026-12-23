@@ -20,11 +20,12 @@ import {
   validateFoundationRoot,
   validateFoundationRun,
   sameFoundationRecordContent,
+  sameReachableRoot,
   V3_INDEX_LAYOUT_FLOOR_ORDER,
 } from './foundation-schema.js';
 import { publicErrorMessage } from '../public-error.js';
 import { collectFloorMemoryEntityIds, collectStateDeltaEntityIds, memorySourceFloorIds, projectEntityFloorBounds, validateMemoryGraph } from './memory-schema.js';
-import { filterReachableDeltas, replayCurrentState } from './cse-engine.js';
+import { filterReachableDeltas, replayCurrentState, reusableCurrentState } from './cse-engine.js';
 import { validateCseGraph } from './cse-schema.js';
 import { diagnosticsWithRealtimeOrigin, realtimeOriginFromReachable, pendingMemoryTailFloorId } from './memory-coverage.js';
 import { matchFloorCandidates, unregisteredTailCandidates } from './floor-binding.js';
@@ -175,6 +176,19 @@ export async function projectFoundationPrefix({ source, floors, excludedFloorIds
   const capabilities = { ...FOUNDATION_CAPABILITIES, memoryReady, cseReady };
   const currentState = baseline ? await replayCurrentState({ chatId, narrativeGeneration, baselineId: baseline.id, floors, floorMemories, stateDeltas, now, id: currentStateId, previousId: previousCurrentStateId }) : null;
   return Object.freeze({ floorMemories, stateDeltas, entities, baseline, currentState, capabilities });
+}
+
+// 两条封存记录共享一次批写。根仍在逐项确认、回读校验后单独提交。
+export async function persistRunCheckpoint(store, run, checkpoint, signal) {
+  if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+  const records = [run, checkpoint];
+  const results = store.putRecords ? await store.putRecords(records, { signal, serialBudget: true }) : null;
+  for (const [index, record] of records.entries()) {
+    if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+    const result = store.putRecords ? results?.[index] : await store.putRecord(record, { signal });
+    if (!['saved', 'reused'].includes(result?.status)) return { recordType: record.recordType, status: result?.status ?? results?.status ?? 'failed' };
+  }
+  return null;
 }
 
 export async function buildFoundationIndexes({ chatId, narrativeGeneration, checkpointId, floors, candidates = [], existingIndexes = [], now }) {
@@ -440,18 +454,12 @@ export function createFoundationRuntime({
     store.invalidate();
     publish(enabled() ? 'idle' : 'disabled');
   }
-  const sameCachedRoot = rootResult => rootResult?.status === 'ready'
-    && rootResult.revision === cache?.rootRevision
-    && rootResult.data?.chatId === cache?.root?.chatId
-    && rootResult.data?.headCheckpointId === cache?.root?.headCheckpointId
-    && rootResult.data?.narrativeGeneration === cache?.root?.narrativeGeneration
-    && rootResult.data?.sourceSnapshotFingerprint === cache?.root?.sourceSnapshotFingerprint;
   async function load(operation, { verifyRoot = false } = {}) {
     if (cache && !verifyRoot) return cache;
     if (cache && cache.status !== 'needsReseal' && !lastError && cache.root && typeof store.readRoot === 'function') {
       const rootResult = await store.readRoot();
       if (current(operation) !== 'current') return null;
-      if (sameCachedRoot(rootResult)) return cache;
+      if (sameReachableRoot(cache, rootResult)) return cache;
     }
     let loaded = await store.readReachable({ mode: 'runtime' });
     if (current(operation) !== 'current') return null;
@@ -692,7 +700,7 @@ export function createFoundationRuntime({
         && typeof store.readRoot === 'function') {
         const rootResult = await store.readRoot();
         if (inspectEpoch !== sessionEpoch) return publicState;
-        if (sameCachedRoot(rootResult)) {
+        if (sameReachableRoot(cache, rootResult)) {
           inspectedStableCount = stableCountFor(candidates, cache.floors);
           updateCandidateProjection(candidates, cache.floors, inspectedStableCount);
           reviewReason = graphReviewReason(cache, candidates);
@@ -1357,7 +1365,7 @@ export function createFoundationRuntime({
     }
     operation.targetMessageIndex = newFloors.length === 1 ? newFloors[0].hostLocator.messageIndex : null;
     const excludedFloorIds = new Set(floorCandidates.flatMap((candidate, index) => candidate?.memoryExcluded === true && floors[index] ? [floors[index].id] : []));
-    const { floorMemories, stateDeltas, entities, baseline, currentState, capabilities } = await projectFoundationPrefix({
+    const { floorMemories, stateDeltas, entities, baseline, currentState: replayed, capabilities } = await projectFoundationPrefix({
       source: cache,
       floors,
       excludedFloorIds,
@@ -1367,6 +1375,8 @@ export function createFoundationRuntime({
       currentStateId: await deterministicUuid(['v3-cse-current-state', checkpointId]),
       previousCurrentStateId: cache.currentStates?.at(-1)?.id ?? null,
     });
+    const reusedState = reusableCurrentState(cache, replayed);
+    const currentState = reusedState ?? replayed;
     // Reuse unchanged floorOrder shards only when the cached graph proves the
     // same layout, a complete index set, and the same chat generation.
     const existingIndexes = !cache.indexesMissing && cache.checkpoint?.indexLayout === V3_INDEX_LAYOUT_FLOOR_ORDER ? cache.indexes ?? [] : [];
@@ -1409,7 +1419,7 @@ export function createFoundationRuntime({
       validation: { ...actualValidation, stateFingerprint },
     }, { expectedChatId: operation.chatId });
     run = await persistRunPhase(operation, 'sealing');
-    await persistPreparedRecords(operation, [...newFloors, ...newStateDeltas, ...(currentState ? [currentState] : []), ...newIndexes]);
+    await persistPreparedRecords(operation, [...newFloors, ...newStateDeltas, ...(currentState && !reusedState ? [currentState] : []), ...newIndexes]);
     const checkpointResult = await persistPreparedRecord(operation, checkpoint);
     if (checkpointResult.status === 'conflict') throw Object.assign(new Error('待提交的记忆快照发生冲突。'), { code: 'V3_STAGED_CONFLICT' });
     if (!['saved', 'reused'].includes(checkpointResult.status)) throw statusError(checkpointResult.status, '保存聊天记忆失败。请到“记忆管理”页点击“复制状态诊断”反馈。');

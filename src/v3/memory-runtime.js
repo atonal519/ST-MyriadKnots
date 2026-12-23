@@ -21,21 +21,21 @@ import { resolveSharedProcessingPrompt } from '../shared-processing-prompt.js';
 import { describePrefixDifference, safePrefixDifference } from './memory-prefix-diagnostic.js';
 import { newIdentityUuid, sha256 } from '../identity.js';
 import { projectCseSubjectDiagnostic } from './cse-failure-diagnostic.js';
-import { buildFoundationIndexes } from './foundation-runtime.js';
+import { buildFoundationIndexes, persistRunCheckpoint } from './foundation-runtime.js';
 import { createCheckpointInputFingerprints, deterministicUuid, scanAssistantCandidates } from './foundation-domain.js';
-import { validateFoundationCheckpoint, validateFoundationRoot, validateFoundationRun, V3_INDEX_LAYOUT_FLOOR_ORDER } from './foundation-schema.js';
+import { matchesFoundationVersion, sameReachableRoot, validateFoundationCheckpoint, validateFoundationRoot, validateFoundationRun, V3_INDEX_LAYOUT_FLOOR_ORDER } from './foundation-schema.js';
 import { validateQianshiDelta } from './qianshi-schema.js';
 import { editedAnchorRelations, preserveEditedAnchors } from './exact-anchor.js';
 import { historyPersonAliasMatcher, manualChronologyTime, planHistoryReplacement } from './history-replace.js';
 import { planSelectedHistoryReplacement } from './qianyu/selected-planner.js';
 import { applyFactProposal } from './qianyu/fact-plans.js';
 import { FACT_TYPES, compactFactWitness, mergeManualFactFields, preserveManualFacts } from './fact-provenance.js';
-import { buildExtractorSystemPrompt, buildHighFloorExtractorSystemPrompt, runExtractorRequest, createExtractorEnvelope, inferCanonicalCurrentTime, EXTRACTOR_PROMPT_VERSION, EXTRACTOR_VERSION, QIANSHI_LIFECYCLE_GUIDANCE, QIANSHI_OUTPUT_CAPACITY_GUIDANCE, QIANSHI_LINK_GUIDANCE } from './extractor.js';
+import { buildExtractorSystemPrompt, buildHighFloorExtractorSystemPrompt, runExtractorRequest, createExtractorEnvelope, inferCanonicalCurrentTime, EXTRACTOR_PROMPT_VERSION, EXTRACTOR_VERSION, QIANSHI_GOAL_GUIDANCE, QIANSHI_LIFECYCLE_GUIDANCE, QIANSHI_OUTPUT_CAPACITY_GUIDANCE, QIANSHI_LINK_GUIDANCE } from './extractor.js';
 import { collectFloorMemoryEntityIds, collectStateDeltaEntityIds, memorySourceFloorIds, validateEntityRecord, validateFloorMemory } from './memory-schema.js';
 import { recordPersistenceDiagnostic, sanitizeDiagnosticValue, sanitizeSensitiveText, sanitizeTaskMetadata } from './safe-metadata.js';
 import { createCseRuntime } from './cse-runtime.js';
 import { studioInputBoundary } from './studio-rewrite-blocker.js';
-import { filterReachableDeltas, replayCurrentState } from './cse-engine.js';
+import { filterReachableDeltas, replayCurrentState, reusableCurrentState } from './cse-engine.js';
 import { validateCseGraph } from './cse-schema.js';
 import { assessMemoryCoverageFromHost, diagnosticsWithRealtimeOrigin, realtimeOriginFromReachable } from './memory-coverage.js';
 import { vectorScheduleSourceKey } from './vector-source-reader.js';
@@ -49,7 +49,7 @@ import { inspectMessageFloorAnchor, messageFloorAnchorCandidateSnapshot } from '
 import { captureFloorVariableReference } from './floor-variable-reference.js';
 import { readLocationReference } from './location-reference.js';
 import { publicErrorMessage } from '../public-error.js';
-import { annotateQianshiFollowingReviews, compileQianshiDelta, preserveManualQianshiEvents, preserveQianshiFollowingReviews, createQianshiCandidateIndex, hasUnfinishedQianshiHistory, normalizeQianshiEventLinks, pendingQianshiDelta, prepareQianshiCandidates, prepareQianshiRecallCandidates, projectQianshiCandidateSelection, projectQianshiGraph, projectQianshiRecall, publicQianshiSnapshot, qianshiDeletedEvents, qianshiFrozenRecallWitness, QIANSHI_HISTORY_INPUT_TOKENS, QIANSHI_HISTORY_OUTPUT_TOKENS, qianshiRecallPendingHeader, QIANSHI_RECALL_PENDING_HEADER, QIANSHI_RECALL_PROJECTION_VERSION } from './qianshi-domain.js';
+import { annotateQianshiFollowingReviews, compileQianshiDelta, preserveManualQianshiEvents, preserveQianshiFollowingReviews, createQianshiCandidateIndex, hasUnfinishedQianshiHistory, normalizeQianshiEventLinks, normalizeQianshiModelStatus, pendingQianshiDelta, prepareQianshiCandidates, prepareQianshiRecallCandidates, projectQianshiCandidateSelection, projectQianshiGraph, projectQianshiRecall, publicQianshiSnapshot, qianshiDeletedEvents, qianshiFrozenRecallWitness, QIANSHI_HISTORY_INPUT_TOKENS, QIANSHI_HISTORY_OUTPUT_TOKENS, qianshiRecallPendingHeader, QIANSHI_RECALL_PENDING_HEADER, QIANSHI_RECALL_PROJECTION_VERSION } from './qianshi-domain.js';
 import { estimateRecallTokens } from './recall-selector.js';
 import { markPreparationFailure, preparationFailureDiagnostic, preparationStepFor, storedPreparationDiagnostic } from './preparation-diagnostic.js';
 import { floorProvenanceForReachable, migrationPartition, partitionScannedCandidates, MIGRATION_ALIAS_KEY } from './migration-prefix.js';
@@ -73,7 +73,7 @@ order 必须使用对象数组，例如 [{"before":"record-1","after":"event-1",
 人工修订是权威材料，保留人工保护；不得输出或创建人工覆盖标记。不要输出摘要、CSE、人物资料或非千事字段。`;
 // 历史补齐和已存重判都明确要求规范状态；共用编译器另行兼容模型的等价表达。
 const QIANSHI_STATUS_GUIDANCE = `status 和 actionStatus 只能返回这些规范值：planned（计划/待办）、inProgress（进行中）、completed（已完成）、cancelled（已取消）、occurred（已发生的一次性事件）、unknown（未知）。${QIANSHI_LIFECYCLE_GUIDANCE}${QIANSHI_OUTPUT_CAPACITY_GUIDANCE}`;
-const QIANSHI_FOLLOWUP_SYSTEM_PROMPT = `你是千千结的当前跟进复核器。本任务已经完成历史记录整理，现在站在全部材料的最新截止楼，逐项判断当前持续事项的事实状态与后续跟进价值。只输出JSON，例如 {"decisions":[{"key":"matter-1","status":"planned","following":false,"reason":"临时场景已结束，后文无承接或独立未决后果；只停止跟进，未认定事实完成。","evidenceFloorKeys":["floor-3"]}]}。requiredMatterKeys每个键必须恰好返回一次，无变化也返回原判断。status只用planned、inProgress、completed、cancelled、occurred、unknown，following必须为布尔值。只用输入给定key，不创建、拆分、合并事项，不补漏记事件，不重写事实或时间。matters.records是该事项既有完整线，isCurrent标当前状态来源。timeline是按楼序提供的全局有效摘要，users是对应USER材料，USER写作要求、假设、未来意图不冒充已发生事实。逐字核对材料支持的结果与剩余目标，不能仅因条数多或时间久关闭事项。普通过场、临时安排的场景已过去且后文无承接或独立未决后果时following=false，无需等逐字宣布完成；事实完成证据不足则保留planned/inProgress。债务、交付、长期承诺、关键伏笔及未来约定仍有独立未决目标时继续following=true。材料有据才能改completed/cancelled。manualStatus=true保当前status，tracking=following保following=true。reason只写本次跟进判断及依据，最多240字，evidenceFloorKeys最多8个实际材料楼键。分窗口时previousDecisions是此前已扫描材料的累计判断，结合本窗口完整承接，finalWindow=false只作累计评估，不当作全局终态；最后窗口才综合全部已扫描材料作最终判断。无变化的事项不生成新剧情事件，程序只在截止楼记录确有变化的跟进复核。`;
+const QIANSHI_FOLLOWUP_SYSTEM_PROMPT = `你是千千结的当前跟进复核器。本任务已经完成历史记录整理，现在站在全部材料的最新截止楼，逐项判断当前持续事项的事实状态与后续跟进价值。只输出JSON，例如 {"decisions":[{"key":"matter-1","status":"planned","following":false,"reason":"临时场景已结束，后文无承接或独立未决后果；只停止跟进，未认定事实完成。","evidenceFloorKeys":["floor-3"]}]}。requiredMatterKeys每个键必须恰好返回一次，无变化也返回原判断。status只用planned、inProgress、completed、cancelled、occurred、unknown，following必须为布尔值。只用输入给定key，不创建、拆分、合并事项，不补漏记事件，不重写事实或时间。matters.records是该事项既有完整线，isOrigin标起点 origin，isCurrent标当前进展 latestProgress。${QIANSHI_GOAL_GUIDANCE}timeline是按楼序提供的全局有效摘要，users是对应USER材料，USER写作要求、假设、未来意图不冒充已发生事实。逐字核对材料支持的结果与剩余目标，不能仅因条数多或时间久关闭事项。普通过场、临时安排的场景已过去且后文无承接或独立未决后果时following=false，无需等逐字宣布完成；事实完成证据不足则保留planned/inProgress。债务、交付、长期承诺、关键伏笔及未来约定仍有独立未决目标时继续following=true。材料有据才能改completed/cancelled。manualStatus=true保当前status，tracking=following保following=true。reason只写本次跟进判断及依据，最多240字，evidenceFloorKeys最多8个实际材料楼键。分窗口时previousDecisions是此前已扫描材料的累计判断，结合本窗口完整承接，finalWindow=false只作累计评估，不当作全局终态；最后窗口才综合全部已扫描材料作最终判断。无变化的事项不生成新剧情事件，程序只在截止楼记录确有变化的跟进复核。`;
 const QIANSHI_FLOOR_FIELDS = [['floorKey', 'floor_key'], ['events'], ['order'], ['recordDecisions', 'record_decisions'], ['newEvents', 'new_events']];
 const normalizeQianshiFloorPacket = row => normalizeModelFields(row, QIANSHI_FLOOR_FIELDS, ['qianshi']);
 const qianshiHistoryInputTokens = request => estimateRecallTokens(`${QIANSHI_HISTORY_SYSTEM_PROMPT}\n\n${QIANSHI_STATUS_GUIDANCE}${JSON.stringify(request)}`);
@@ -788,7 +788,7 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
       }
       assertPlaceChangeCurrent(context,current.revision);
       if(working!==original){
-        if(typeof store.readRoot==='function'&&!samePreparedRoot(source,await store.readRoot()))throw errorWith('QQJ_PLACE_STALE','地点来源记忆已变化，请重新核对。');
+        if(typeof store.readRoot==='function'&&!sameReachableRoot(source,await store.readRoot()))throw errorWith('QQJ_PLACE_STALE','地点来源记忆已变化，请重新核对。');
         assertPlaceChangeCurrent(context,current.revision);
         try{await persistPlaceWorkspace(owner,working,current.revision);}
         catch(error){if([error?.status,error?.httpStatus].includes(409))throw errorWith('QQJ_PLACE_STALE','地点工作区已变化，请重新核对。');throw error;}
@@ -2043,10 +2043,10 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
     if (candidates.length && typeof store.readRoot === 'function') {
       try {
         const rootResult = await store.readRoot();
-        const matching = candidates.find(candidate => samePreparedRoot(candidate, rootResult));
+        const matching = candidates.find(candidate => sameReachableRoot(candidate, rootResult));
         if (matching) {
           const foundationFloors = foundationRuntime.getReachable?.();
-          const reusable = foundationFloors?.status === 'ready' && samePreparedRoot(foundationFloors, rootResult)
+          const reusable = foundationFloors?.status === 'ready' && sameReachableRoot(foundationFloors, rootResult)
             ? { ...matching, floors: foundationFloors.floors } : matching;
           return load(expectedEpoch, reusable);
         }
@@ -2054,7 +2054,7 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
     }
     const stored = await store.readReachable({ mode: 'projection' });
     const foundationCurrent = foundationRuntime.getReachable?.() ?? null;
-    const merged = stored.status === 'ready' && foundationCurrent?.rootRevision === stored.rootRevision && foundationCurrent?.root?.headCheckpointId === stored.root.headCheckpointId
+    const merged = stored.status === 'ready' && matchesFoundationVersion(foundationCurrent, stored.root, stored.rootRevision)
       ? { ...stored, floors: foundationCurrent.floors }
       : stored;
     return load(expectedEpoch, merged);
@@ -2180,7 +2180,7 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
       if (!enabled()) return Object.freeze({ status: 'disabled', reachable: null, memorySyncStatus });
       const pending = refreshInFlight;
       const matchingReachable = [foundationRuntime.getReachable?.(), reachable].find(value => value?.status === 'ready'
-        && value.checkpoint?.id === rootResult?.data?.headCheckpointId && samePreparedRoot(value, rootResult));
+        && value.checkpoint?.id === rootResult?.data?.headCheckpointId && sameReachableRoot(value, rootResult));
       if (matchingReachable) {
         // 提交核验只借用与当前根精确匹配的已校验图，不等待后台维护。
         return Object.freeze({ status: 'ready', reachable: matchingReachable, memorySyncStatus });
@@ -2190,7 +2190,7 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
         const refreshed = foundationRuntime.getReachable?.() ?? null;
         if (refreshed?.status === 'ready'
           && refreshed.checkpoint?.id === rootResult?.data?.headCheckpointId
-          && samePreparedRoot(refreshed, rootResult)) {
+          && sameReachableRoot(refreshed, rootResult)) {
           return Object.freeze({ status: 'ready', reachable: refreshed, memorySyncStatus });
         }
       }
@@ -2198,9 +2198,7 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
     }
     const hostChatId = currentHostChatId();
     const foundation = foundationRuntime.getState();
-    const matchesRoot = value => rootResult?.status === 'ready' && value?.status === 'ready' && value.root?.chatId === hostChatId
-      && rootResult.data?.chatId === hostChatId && value.rootRevision === rootResult.revision
-      && value.root.narrativeGeneration === rootResult.data.narrativeGeneration && value.root.headCheckpointId === rootResult.data.headCheckpointId;
+    const matchesRoot = value => value?.status === 'ready' && value.root?.chatId === hostChatId && sameReachableRoot(value, rootResult);
     if (enabled() && hostChatId && memorySnapshotStatus === 'ready' && foundation?.status === 'ready' && foundation.chatId === hostChatId
       && matchesRoot(reachable) && matchesRoot(foundationRuntime.getReachable?.())) {
       await readIdentityProjection(null, reachable);
@@ -2274,7 +2272,16 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
     if (foundation.lastError) throw errorWith('V3_EXCLUDED_FLOOR_RECOVERY_FAILED', foundation.lastError);
     return notify();
   }
-  async function persistRecords(records, signal, { concurrency = PREPARED_WRITE_CONCURRENCY, targetStore = store, capturedLibraryPlaceIds = null } = {}) {
+  function persistenceError(record, status) {
+    const detail = recordPersistenceDiagnostic({ failureSource: 'backend', recordType: record.recordType, entityType: record.entityType });
+    const label = detail.recordType === 'entity'
+      ? ({ place: '地点记录', person: '人物记录' }[detail.entityType] ?? '实体记录')
+      : { floorMemory: '楼层摘要', currentState: '人物当前状态', index: '记忆索引', run: '任务记录', checkpoint: '记忆检查点' }[detail.recordType];
+    const conflict = status === 'conflict';
+    return Object.assign(errorWith('V3_MEMORY_PERSIST_FAILED', conflict
+      ? `${label}与已存记录冲突。` : `记忆记录写入失败：${status}`), { ...detail, ...(conflict ? { httpStatus: 409 } : {}) });
+  }
+  async function persistRecords(records, signal, { targetStore = store, capturedLibraryPlaceIds = null } = {}) {
     let cursor = 0;
     let firstError = null;
     async function worker() {
@@ -2287,21 +2294,13 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
           const record = records[index];
           const result = await targetStore.putRecord(record, { signal,
             ...(record.recordType === 'entity' && capturedLibraryPlaceIds?.has(record.id) ? { reuseLibraryPlace: true } : {}) });
-          if (!['saved', 'reused'].includes(result.status)) {
-            const detail = recordPersistenceDiagnostic({ failureSource: 'backend', recordType: record.recordType, entityType: record.entityType });
-            const label = detail.recordType === 'entity'
-              ? ({ place: '地点记录', person: '人物记录' }[detail.entityType] ?? '实体记录')
-              : { floorMemory: '楼层摘要', currentState: '人物当前状态', index: '记忆索引', run: '任务记录', checkpoint: '记忆检查点' }[detail.recordType];
-            const conflict = result.status === 'conflict';
-            throw Object.assign(errorWith('V3_MEMORY_PERSIST_FAILED', conflict
-              ? `${label}与已存记录冲突。` : `记忆记录写入失败：${result.status}`), { ...detail, ...(conflict ? { httpStatus: 409 } : {}) });
-          }
+          if (!['saved', 'reused'].includes(result.status)) throw persistenceError(record, result.status);
         } catch (error) {
           firstError ??= error;
         }
       }
     }
-    await Promise.all(Array.from({ length: Math.min(concurrency, records.length) }, () => worker()));
+    await Promise.all(Array.from({ length: Math.min(PREPARED_WRITE_CONCURRENCY, records.length) }, () => worker()));
     if (firstError) throw firstError;
   }
 
@@ -2409,11 +2408,11 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
     let current = null;
     if (preparedReachable?.root && typeof operationStore.readRoot === 'function') {
       const rootResult = await operationStore.readRoot();
-      if (samePreparedRoot(preparedReachable, rootResult)) current = preparedReachable;
+      if (sameReachableRoot(preparedReachable, rootResult)) current = preparedReachable;
       // CSE hands back the complete graph validated by commitRoot, not a UI projection.
       else if (operation.dependencySnapshot && !operation.extractionTarget && !operation.pinnedTarget
         && operationStore === store && lastCseCommit?.root.chatId === preparedReachable.root.chatId
-        && samePreparedRoot(lastCseCommit, rootResult)) current = lastCseCommit;
+        && sameReachableRoot(lastCseCommit, rootResult)) current = lastCseCommit;
     }
     current ??= await operationStore.readReachable({ mode: 'runtime' });
     if (current.status !== 'ready') throw errorWith('V3_MEMORY_PREFIX_CHANGED', '记忆尚未完成核对，请刷新状态后重试。');
@@ -3011,9 +3010,10 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
       if(Object.keys(liveFactFields).length)provenance[value.floorId].manualFactFields=liveFactFields;
       else delete provenance[value.floorId].manualFactFields;
     }
-    const reusedState = qianshiOnly && current.baseline ? cseRuntime.getVerifiedCurrentState(current, provisionalDeltas) : null;
-    let currentState = reusedState;
-    if (current.baseline && !currentState) currentState = await replayCurrentState({ chatId: current.root.chatId, narrativeGeneration: current.root.narrativeGeneration, baselineId: current.baseline.id, floors: current.floors, floorMemories, stateDeltas: provisionalDeltas, now: nowValue, id: await deterministicUuid(['v3-cse-current-state', checkpointId]), previousId: current.currentStates?.at(-1)?.id ?? null });
+    const verifiedState = current.baseline ? cseRuntime.getVerifiedCurrentState(current, provisionalDeltas) : null;
+    const replayed = current.baseline && !verifiedState ? await replayCurrentState({ chatId: current.root.chatId, narrativeGeneration: current.root.narrativeGeneration, baselineId: current.baseline.id, floors: current.floors, floorMemories, stateDeltas: provisionalDeltas, now: nowValue, id: await deterministicUuid(['v3-cse-current-state', checkpointId]), previousId: current.currentStates?.at(-1)?.id ?? null }) : null;
+    const reusedState = verifiedState ?? reusableCurrentState(current, replayed);
+    const currentState = reusedState ?? replayed;
     const preparedStateRefs = [...provisionalDeltas.map(delta => operationStore.recordKey(delta)), ...(currentState ? [operationStore.recordKey(currentState)] : [])];
     const runFloorIds = operation.floorIds?.length ? operation.floorIds : [revisionReplacement.floorId];
     const run = validateFoundationRun({ schemaVersion: 3, recordType: 'run', id: runId, chatId: current.root.chatId, narrativeGeneration: current.root.narrativeGeneration, parentCheckpointId: current.root.headCheckpointId, inputSnapshotFingerprint: current.root.sourceSnapshotFingerprint, mode: 'localReextract', sessionEpoch: operation.epoch, inputFloorIds: runFloorIds, phase: 'completed', completedFloorIds: runFloorIds, failedItems: [], preparedRecordRefs: [...revisionReplacements.map(value => operationStore.recordKey(value)), ...newEntities.map(entity => operationStore.recordKey(entity)), ...preparedStateRefs, ...newIndexKeys, `v3-checkpoint-${checkpointId}`], diagnostics: { ...diagnosticsWithRealtimeOrigin(null, realtimeOriginFromReachable(current)), kind: 'extractor', promptVersion: EXTRACTOR_PROMPT_VERSION, extractorVersion: EXTRACTOR_VERSION, floorProvenance: provenance, validationErrors: validationErrors.slice(-20) }, startedAt: operation.startedAt, createdAt: nowValue, updatedAt: nowValue, recordStatus: 'active', supersedes: null }, { expectedChatId: current.root.chatId });
@@ -3028,7 +3028,8 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
     await validateCseGraph({ root, checkpoint, run, floors: current.floors, floorMemories, entities, indexes, indexKeys, baseline: current.baseline, stateDeltas: provisionalDeltas, currentStates: currentState ? [currentState] : [] });
     if (operation.qianshiRejudge) operation.qianshiRejudgeCommittedReplacements = revisionReplacements;
     await persistRecords([...newEntities, ...revisionReplacements, ...(currentState && !reusedState ? [currentState] : []), ...newIndexes], operation.controller.signal, { targetStore: operationStore, capturedLibraryPlaceIds: operation.capturedLibraryPlaceIds });
-    await persistRecords([run, checkpoint], operation.controller.signal, { concurrency: 1, targetStore: operationStore });
+    const failure = await persistRunCheckpoint(operationStore, run, checkpoint, operation.controller.signal);
+    if (failure) throw persistenceError(failure, failure.status);
     if ((!operation.pinnedTarget && operation.epoch !== epoch) || operation.controller.signal.aborted) throw errorWith('V3_MEMORY_CANCELLED', '操作已取消。');
     if (operation.bulkText) assertReplacementTarget(operation.bulkText, current);
     if(operation.qianshiCreate){
@@ -3146,25 +3147,11 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
   }
 
   const extractionIntentCurrent = intent => intent.epoch === epoch && intent.chatId && currentHostChatId() === intent.chatId;
-  const samePreparedRoot = (source, rootResult) => rootResult?.status === 'ready'
-    && rootResult.revision === source?.rootRevision
-    && rootResult.data?.chatId === source?.root?.chatId
-    && rootResult.data?.headCheckpointId === source?.root?.headCheckpointId
-    && rootResult.data?.narrativeGeneration === source?.root?.narrativeGeneration
-    && rootResult.data?.sourceSnapshotFingerprint === source?.root?.sourceSnapshotFingerprint;
-
-  const sameReachableVersion = (left, right) => Boolean(left?.root && right?.root
-    && left.rootRevision === right.rootRevision
-    && left.root.chatId === right.root.chatId
-    && left.root.headCheckpointId === right.root.headCheckpointId
-    && left.root.narrativeGeneration === right.root.narrativeGeneration
-    && left.root.sourceSnapshotFingerprint === right.root.sourceSnapshotFingerprint);
-
   async function canReuseSynchronizedReachable(expectedEpoch, value) {
     const settlement = backgroundSync;
     if (settlement) await settlement;
     return expectedEpoch === epoch
-      && sameReachableVersion(reachable, value)
+      && matchesFoundationVersion(reachable, value?.root, value?.rootRevision)
       && memorySnapshotStatus === 'ready'
       && memorySyncStatus === 'idle'
       && coverage.status !== 'unknown'
@@ -3372,7 +3359,7 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
         const rootResult = await store.readRoot();
         rootChecks += 1;
         if (!extractionIntentCurrent(intent)) throw errorWith('V3_MEMORY_STALE', '聊天在版本核对期间已经变化，本次请求未发送。');
-        if (!samePreparedRoot(source, rootResult)) {
+        if (!sameReachableRoot(source, rootResult)) {
           if (attempt + 1 >= 2) throw errorWith('V3_MEMORY_STALE', '后端入口记录在提取准备期间连续变化，本次请求未发送。');
           const latest = await store.readReachable({ mode: 'runtime' });
           if (latest.status !== 'ready') throw errorWith('V3_MEMORY_FOUNDATION_NOT_READY', '最新记忆图尚未收敛，本次请求未发送。');
@@ -3761,8 +3748,8 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
   const replacementTargetVisible = plan => enabled() && plan.epoch === epoch && currentHostChatId() === plan.source.root.chatId
     && (!plan.identity || sameTargetIdentity(captureTargetIdentity(), plan.identity));
   function assertReplacementTarget(plan, source) {
-    if (!plan || !replacementTargetVisible(plan) || !samePreparedRoot(plan.source,
-      { status: source?.status, revision: source?.rootRevision, data: source?.root })) throw replacementStale();
+    if (!plan || !replacementTargetVisible(plan) || source?.status !== 'ready'
+      || !matchesFoundationVersion(plan.source, source.root, source.rootRevision)) throw replacementStale();
     if(plan.strictIdentity&&plan.identityProjection!==identityProjection)throw replacementStale();
     if (plan.boundAliases?.length && plan.identityProjection !== identityProjection) {
       const matches = historyPersonAliasMatcher(projectMemoryPersonEntities(source.entities, identityProjection));
@@ -6592,7 +6579,8 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
               const accepted = [];
               for (const matter of batch.group) {
                 const rows = responseRows.filter(row => row?.key === matter.key), row = rows[0];
-                if (rows.length !== 1 || !['planned', 'inProgress', 'completed', 'cancelled', 'occurred', 'unknown'].includes(row?.status)
+                const status = matter.manualStatus ? matter.status : normalizeQianshiModelStatus(row?.status);
+                if (rows.length !== 1 || !status
                   || typeof row.following !== 'boolean' || typeof row.reason !== 'string' || !row.reason.trim()
                   || !Array.isArray(row.evidenceFloorKeys) || row.evidenceFloorKeys.length > 8
                   || row.evidenceFloorKeys.some(key => !scanned.has(key))) {
@@ -6600,7 +6588,7 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
                   decisionProblems.add(rows.length === 0 ? '模型未返回对应事项的判断' : rows.length > 1 ? '同一事项返回了重复判断' : '判断字段或证据楼号无效');
                   continue;
                 }
-                const decision = { key: matter.key, status: matter.manualStatus ? matter.status : row.status,
+                const decision = { key: matter.key, status,
                   following: matter.tracking === 'following' ? true : row.following,
                   reason: qianshiText(row.reason, 240), evidenceFloorKeys: row.evidenceFloorKeys };
                 accepted.push(decision);

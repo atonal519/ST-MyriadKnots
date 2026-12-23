@@ -12391,3 +12391,63 @@ test('显式短名人物缺席时仅在原字符预算的空余补候选，显�
   assert.equal(ordinary.candidates.length, 24);
   assert.ok(!ordinary.candidates.some(row => row.value.stateId === 'npc-self'));
 });
+
+test('本次选材对照最近可见的篇末，逐项撤下已履行期限，不改人工关注、其他安排或存档', async () => {
+  const source = wideCandidateSource({ direct: 8 });
+  const body = '他检查文件。'.repeat(750) + '办完交接，收据放在桌上。';
+  const queryContext = buildRecallQueryContext({ coreChat: [
+    { is_user: false, mes: '原文含其他材料' }, { is_user: false, is_hidden: true, mes: '隐藏楼' }, { is_user: true, mes: '钟楼钥匙接下来怎么办' }],
+    canonicalAssistantByCoreIndex: new Map([[0, body], [1, '隐藏楼']]) });
+  const current = projectTime('2032-02-20 10:00');
+  const deadline = (id, due, fields = {}) => ({ id, type: 'deadline', status: 'active', subjectEntityId: PERSON,
+    label: id, observation: id, observationTime: projectTime('2032-02-19'), dueTime: projectTime(due), ...fields });
+  source.timeProjection = timeRecallProjection([
+    deadline('交接文件', '2032-02-20 08:00'), deadline('另约签字', '2032-02-20 09:30'),
+    deadline('发走收据', '2032-02-20 11:00'), deadline('人工关注', '2032-02-20 08:30', { manualFields: ['status'] }),
+  ], source, current);
+  const before = structuredClone(source.timeProjection);
+  let calls = 0;
+  for (const exclude of [true, false]) {
+    const result = await selectRecallWithLlm({ source, queryContext, generateUtilityTask: async task => {
+      calls++;
+      const payload = JSON.parse(task.taskMessages[0].content);
+      assert.match(payload.query.recentAssistant, /办完交接/u);
+      assert.doesNotMatch(payload.query.recentAssistant, /隐藏楼|其他材料/u);
+      assert.match(payload.query.currentStoryTime, /10:00/u);
+      assert.equal(payload.deadlineCandidates.length, 3);
+      assert.ok(payload.deadlineCandidates.every(row => !row.itemId && !row.fact.includes('人工关注')));
+      const key = payload.deadlineCandidates.find(row => row.fact.includes('交接文件')).key;
+      return { jsonData: { history_retain_keys: [], state_retain_keys: [], ...(exclude ? { deadline_exclude_keys: [key, 'L99', null] } : {}) } };
+    } });
+    assert.equal(result.timeDependencies.reminders.length, exclude ? 3 : 4);
+    assert.equal(result.injectionText.includes('交接文件'), !exclude);
+    assert.match(result.injectionText, /人工关注/u);
+    assert.match(result.injectionText, /另约签字/u);
+    assert.match(result.injectionText, /发走收据/u);
+    assert.deepEqual(source.timeProjection, before);
+  }
+  assert.equal(calls, 2);
+});
+
+test('未知月长下的跨月期限按人工标题和原期限检索，普通闲聊不强行提醒', async () => {
+  const source = wideCandidateSource({ direct: 8 });
+  const observed = projectTime('雨历15年3月1日');
+  source.timeProjection = timeRecallProjection([{ id: 'load', status: 'active', type: 'deadline', subjectEntityId: PERSON,
+    label: '河岸装车', manualFields: ['label'], observation: '货物从仓库运走', observationTime: observed,
+    dueTime: projectTime('雨历15年4月2日日落前') }], source, observed);
+  const reminder = source.timeProjection.reminders[0];
+  assert.equal(reminder.distance, null);
+  for (const [query, expected] of [['装车', true], ['日落前', true], ['散步', false]]) {
+    const queryContext = buildRecallQueryContext({ coreChat: [{ is_user: true, mes: '钟楼钥匙。' + query }] });
+    let calls = 0;
+    const result = await selectRecallWithLlm({ source, queryContext, generateUtilityTask: async task => {
+      calls++;
+      const { deadlineCandidates } = JSON.parse(task.taskMessages[0].content);
+      assert.equal(Boolean(deadlineCandidates?.length), expected);
+      return { jsonData: { history_retain_keys: [], state_retain_keys: [], deadline_exclude_keys: [] } };
+    } });
+    assert.equal(calls, 1);
+    assert.equal(result.injectionText.includes('河岸装车'), expected);
+    assert.doesNotMatch(result.injectionText, /还有\d+天/u);
+  }
+});

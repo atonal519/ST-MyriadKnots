@@ -316,7 +316,12 @@ export function createPrivateRecallDiagnostics({ client, recallRuntime, vectorRu
     const data = projectPrivateRecallDiagnostic(recallRuntime.getState(), vectorRuntime?.getState?.(), { visibilityState: documentRef?.visibilityState, sessionState: session?.getState?.(), memoryState: memoryRuntime?.getDiagnosticState?.(), backendState: backendDiagnosticProvider?.() });
     data.startup = startupDiagnostic(performanceRef, documentRef?.location?.origin ?? globalThis.location?.origin);
     rememberFailure(data, new Date(now()).toISOString());
-    const signature = JSON.stringify(data);
+    // 轮询只推进计时时无需重传整组快照。实际事件仍保留完整计时。
+    const signature = JSON.stringify(data, (key, value) => {
+      if ((key !== 'extractorRequest' && key !== 'cseRequest') || value?.outcome !== 'running') return value;
+      const { elapsedMs, phaseElapsedMs, attemptElapsedMs, ...request } = value;
+      return request;
+    });
     if (signature === previous) return;
     previous = signature;
     events.push({ sequence: ++sequence, capturedAt: new Date(now()).toISOString(), data });

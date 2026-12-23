@@ -44,6 +44,30 @@ test('1024条缓存发布仅用16个串行记录事务，回读及持久预算�
   assert.ok(transactions.every(row => row.gets.filter(key => key === 'b:core-cache').length === 1), '同批预算仅读一次');
 });
 
+test('同一份已核验清单跨批和单读只遍历一次楼目录，普通引用仍以本次内容为准', async () => {
+  const { h, cache, scope, records } = await publishedBatch(130);
+  const persisted = [...h.data].find(([key]) => key.startsWith('v:'))[1];
+  let visits = 0;
+  persisted.recordRefs.floor = new Proxy(persisted.recordRefs.floor, {
+    get(target, key, receiver) {
+      if (typeof key === 'string' && /^\d+$/u.test(key)) visits++;
+      return Reflect.get(target, key, receiver);
+    },
+  });
+  const manifest = await cache.readManifest(scope, witness);
+  for (let offset = 0; offset < records.length; offset += 64) {
+    const batch = records.slice(offset, offset + 64);
+    assert.deepEqual(await cache.readRecords(scope, witness, 'floor', batch.map(row => row.recordId), manifest), batch.map(row => row.envelope));
+  }
+  const last = records.at(-1);
+  assert.deepEqual(await cache.readRecord(scope, witness, 'floor', last.recordId, manifest), last.envelope);
+  assert.equal(visits, records.length);
+  const refs = { floor: [last.recordId] };
+  assert.deepEqual(await cache.readRecord(scope, witness, 'floor', last.recordId, refs), last.envelope);
+  refs.floor.length = 0;
+  assert.equal(await cache.readRecord(scope, witness, 'floor', last.recordId, refs), null);
+});
+
 test('跨批重发不增加记录数或预算，缺损元数据在批内补齐', async () => {
   const { h, cache, scope, records, publishTransactions } = await publishedBatch(65);
   const bytes = sidecarBytes(h);

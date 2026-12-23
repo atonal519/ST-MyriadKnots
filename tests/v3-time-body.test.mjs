@@ -3200,3 +3200,33 @@ async function qianyuTimeBatchFixture(t,mode){
 test('千语30项近期事项新增和修订一次原生时间批次',t=>qianyuTimeBatchFixture(t,'batch'));
 test('千语30项近期事项单项失效后其余29项一次原生时间批次',t=>qianyuTimeBatchFixture(t,'failure'));
 test('千语30项近期事项存量分组保存对照',t=>qianyuTimeBatchFixture(t,'baseline'));
+
+test('文字期限以原观察日和本历法为准，不给时段加钟点或给未知月长加倒计时', () => {
+  const source = { entities: [], currentState: [], floors: [{ id: '1' }] };
+  const currentTime = projectTime('星历24年4月25日 13:00');
+  const raw = ['天黑前', '星历24年4月25日日落前', '三天内', '星历24年5月2日傍晚',
+    '星历24年5月3日08:00', '到港后三天之内', '其他历24年5月2日', '时间未知', '星历24年7月1日'];
+  const changes = raw.map(id => ({ id, status: 'active', type: 'deadline', subjectName: '甲',
+    label: '交货', observation: '交货', observationTime: currentTime, dueTime: projectTime(id), observationKey: id }));
+  const batches = [{ cutoffFloorId: '1', changes }];
+  const before = structuredClone(batches);
+  const items = replayTimeBatches(batches, source);
+  const { reminders } = timeRecallProjection(items, source, currentTime);
+  assert.deepEqual(reminders.map(row => row.itemId), raw.slice(0, 5));
+  assert.deepEqual(reminders.map(row => row.distance), [0, 0, null, null, null]);
+  assert.equal(reminders[0].dueTime.minute, null);
+  assert.equal(reminders[1].dueTime.minute, null);
+  assert.match(reminders[2].text, /三天内（星历24年4月25日记录）/u);
+  assert.doesNotMatch(reminders[2].text, /13:00起/u);
+  assert.equal(reminders[3].dueTime.date, '星历24年5月2日');
+  assert.equal(reminders[4].dueTime.minute, 480);
+  for (const row of reminders) {
+    assert.ok(row.text.replaceAll(' ', '').includes(row.itemId));
+    assert.doesNotMatch(row.text, /还有\d+天|已过\d+天|NaN/u);
+  }
+  assert.deepEqual(batches, before);
+  for (const prompt of [TIME_SYSTEM_PROMPT, TIME_CURRENT_REVIEW_PROMPT]) {
+    assert.match(prompt, /保留明确否定.*不评论作者/u);
+    assert.match(prompt, /触发条件完整保留/u);
+  }
+});

@@ -376,6 +376,14 @@ export function createIndexedDbCoreRecordCache({
     return !token || token.version === (identityVersions.get(token.key) ?? 0);
   }
 
+  // 只复用已校验的不可变清单，索引随本次读取释放。外部传入的普通数组按当前内容查询。
+  const validatedRefs = new WeakMap();
+  function allowedRecordIds(manifest, recordType) {
+    const ids = (manifest?.recordRefs ?? manifest)?.[recordType];
+    if (!Array.isArray(ids)) return null;
+    return validatedRefs.get(ids) ?? new Set(ids);
+  }
+
   async function readManifest(scope, witness) {
     const db = await ensureReady();
     if (!db || ioUnavailable || !scope || !witness?.generationId) return false;
@@ -384,8 +392,17 @@ export function createIndexedDbCoreRecordCache({
       if (await boundedIo(db.getItem(`x:${scope}`), 'manifest-invalidation-read')) return null;
       const value = await boundedIo(db.getItem(key), 'manifest-read');
       if (value?.format !== FORMAT || value.scope !== scope || witnessKey(value.witness) !== witnessKey(witness)
-        || !value.recordRefs || typeof value.recordRefs !== 'object' || Array.isArray(value.recordRefs)
-        || [...CORE_TYPES].some(type => !Array.isArray(value.recordRefs[type]) || value.recordRefs[type].some(id => typeof id !== 'string'))) return null;
+        || !value.recordRefs || typeof value.recordRefs !== 'object' || Array.isArray(value.recordRefs)) return null;
+      for (const type of CORE_TYPES) {
+        const ids = value.recordRefs[type];
+        if (!Array.isArray(ids)) return null;
+        const allowed = new Set();
+        for (const id of ids) {
+          if (typeof id !== 'string') return null;
+          allowed.add(id);
+        }
+        validatedRefs.set(Object.freeze(ids), allowed);
+      }
       return value;
     } catch (error) { recordIoFailure('manifest-read', error, 0, 0, 'rejected'); disableIo(); return false; }
   }
@@ -417,8 +434,7 @@ export function createIndexedDbCoreRecordCache({
   async function readRecord(scope, witness, recordType, recordId, recordRefs = null) {
     const db = await ensureReady();
     if (!db || ioUnavailable || !scope || !CORE_TYPES.has(recordType) || !witness?.generationId || typeof recordId !== 'string') return null;
-    const refs = recordRefs?.recordRefs ?? recordRefs;
-    if (!Array.isArray(refs?.[recordType]) || !refs[recordType].includes(recordId)) { stats.misses += 1; return null; }
+    if (!allowedRecordIds(recordRefs, recordType)?.has(recordId)) { stats.misses += 1; return null; }
     const key = `r:${scope}:${encoded(witness.generationId)}:${recordType}:${encoded(recordId)}`;
     try { return await readCachedValue(await boundedIo(db.getItem(key), 'record-read'), scope, witness, recordType, recordId); }
     catch (error) { stats.misses += 1; recordIoFailure('record-read', error, 0, 0, 'rejected'); disableIo(); return null; }
@@ -428,11 +444,11 @@ export function createIndexedDbCoreRecordCache({
     if (!Array.isArray(recordIds) || recordIds.length > 64) throw new TypeError('缓存批次最多读取64条记录。');
     const results = new Array(recordIds.length).fill(null), db = await ensureReady();
     if (!db || ioUnavailable || !scope || !CORE_TYPES.has(recordType) || !witness?.generationId || !recordIds.length) return results;
-    const refs = recordRefs?.recordRefs ?? recordRefs, allowed = new Set(Array.isArray(refs?.[recordType]) ? refs[recordType] : []);
+    const allowed = allowedRecordIds(recordRefs, recordType);
     const selected = [];
     for (const [index, id] of recordIds.entries()) {
       if (typeof id !== 'string') continue;
-      if (!allowed.has(id)) { stats.misses += 1; continue; }
+      if (!allowed?.has(id)) { stats.misses += 1; continue; }
       selected.push({ index, id, key: `r:${scope}:${encoded(witness.generationId)}:${recordType}:${encoded(id)}` });
     }
     if (!selected.length) return results;

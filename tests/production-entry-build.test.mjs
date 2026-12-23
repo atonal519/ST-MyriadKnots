@@ -201,8 +201,9 @@ test('慢速：分包原构建重复执行保素材属性，仅提示词变化�
   const before = await stat(resolve(directory, basename(materialPath)));
   const repeated = await buildPlugin({ outDir: directory });
   assert.deepEqual(repeated.written, [], '相同输入的正常npm build底层必须不改文件');
+  const { CSE_PROMPT_VERSION } = await import('../src/v3/cse-engine.js');
   const changed = await buildPlugin({ outDir: directory, plugins: [{ name: 'offline-prompt-change', transform(code, id) {
-    if (id.endsWith('/src/v3/cse-engine.js')) return code.replace('qqj-v3-cse-prompt-64', 'qqj-v3-cse-prompt-64-offline-cache-probe');
+    if (id.endsWith('/src/v3/cse-engine.js')) return code.replace(CSE_PROMPT_VERSION, `${CSE_PROMPT_VERSION}-offline-cache-probe`);
   } }] });
   assert.deepEqual(changed.written, ['qqj-app.js']);
   const after = await stat(resolve(directory, basename(materialPath)));

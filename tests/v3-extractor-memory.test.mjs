@@ -148,12 +148,15 @@ const rejudgeBatchResponse = (request, decide) => ({ jsonData: { floors: request
     qianshiCandidates: request.qianshiCandidates.filter(candidate => floor.qianshiCandidateKeys.includes(candidate.key)) }),
 })) } });
 const assertSummaryGuidance = prompt => {
-  assert.match(prompt, /禁止.*未确认.*未决定.*未取回.*未明确/u);
-  assert.match(prompt, /猜想.*整条省略.*未证实.*openLoops.*千事/u);
+  assert.match(prompt, /甲问乙是否同行.*两人披衣准备出发.*沉默、拒绝、失约/u);
+  assert.match(prompt, /删去后若只少了对下文空白的评论/u);
+  assert.match(prompt, /自己设想.*整条省略.*openLoops.*千事/u);
   assert.match(prompt, /猜测.*来源.*甲怀疑信来自叛军/u);
   assert.doesNotMatch(prompt, /篇末尚未出发|时间未明确/u);
 };
 const assertQianshiLifecycleGuidance = prompt => {
+  assert.match(prompt, /先看 origin.*latestProgress.*原目标/u);
+  assert.match(prompt, /仅有意向用 planned/u);
   assert.match(prompt, /普通临时事项.*主动结束跟进.*following:false/u);
   assert.match(prompt, /新建 matter=true.*跨场景.*具体目标/u);
   assert.match(prompt, /逐项检查全部旧候选/u);
@@ -630,6 +633,36 @@ async function primeRealtimeTail(h) {
   await h.runtime.refreshAutomation();
   assert.equal(h.calls.length, 0, '开启新楼维护不得回头调用历史记忆 API');
 }
+
+test('首次基线提交与记忆管理同步重叠，CSE 失败后挂标仍能正常结束', async () => {
+  const baseline = Promise.withResolvers(), anchors = Promise.withResolvers();
+  let submitting = false, syncing = false;
+  const h = harness({ modernAnchors: true, initialChat: [assistant('新的开场。'), user('继续。')],
+    persistAnchors: async () => { if (submitting) { syncing = true; await anchors.promise; } },
+    utility: options => {
+      if (options.systemPrompt === EXTRACTOR_SYSTEM_PROMPT) return { jsonData: { summary: '开场摘要。' } };
+      throw Object.assign(new Error('分析失败'), { code: 'TEST_CSE_FAILURE' });
+    } });
+  await h.runtime.start();
+  const { floorId } = h.runtime.getState().floors[0];
+  await h.runtime.extractFloor(floorId, { analyzeState: false });
+  h.backend.setBeforePut(async ({ key, data }) => {
+    if (key === 'v3-root' && data.baselineId) { submitting = true; await baseline.promise; }
+  });
+  const work = h.runtime.startHistoricalRebuild();
+  try {
+    await waitFor(() => submitting, '正在保存第一份基线');
+    await h.runtime.refreshStatus({ preferCached: false });
+    await waitFor(() => syncing, '刷新时开始同步楼号');
+    baseline.resolve();
+    await work;
+    assert.equal(h.runtime.getState().lastCseError?.floorId, floorId);
+    assert.equal(h.runtime.getState().memorySyncStatus, 'syncing');
+  } finally { baseline.resolve(); anchors.resolve(); }
+  await waitFor(() => !h.runtime.getActivityState().busy, '楼号已同步，记忆状态应结束忙碌');
+  assert.equal(h.runtime.getState().memorySyncStatus, 'idle');
+  assert.equal(h.runtime.getState().rememberedCount, 1);
+});
 
 test('实时自动 CSE 提交后只核验root，不重复读取整图', async () => {
   let cseCalls = 0, readsAtCse = null;
@@ -1899,8 +1932,8 @@ test('历史同版本循环复用已同步图，每份新摘要仍各执行一�
   await waitFor(() => registeredGraphCaughtUp(h.runtime.getState()) && !h.runtime.getState().memoryWorkBusy);
   assert.equal(anchorSyncs - anchorsAfterStart, 2,
     '两份摘要提交各同步一次挂标，循环顶部和下一批准备不得重复执行相同版本后处理');
-  assert.deepEqual(h.readReachableModes.slice(fullReadsAfterStart), ['runtime'],
-    '两批历史只允许基线初始化所需的一次 runtime 整图读，循环与下一批准备不得重复读取');
+  assert.deepEqual(h.readReachableModes.slice(fullReadsAfterStart), [],
+    '基线初始化、循环顶部和下一批准备均应复用已核验的同版本图');
   assert.equal(h.calls.length, 4);
   assert.equal(h.calls.filter(call => call.systemPrompt === CSE_SYSTEM_PROMPT).length, 2);
 });
@@ -3666,8 +3699,8 @@ test('Extractor 输入只含浅层语义提示，不暴露作用域、UUID 或�
   assert.match(call.systemPrompt, /summary、承诺与千事description保留原有知情范围/u);
   assertSummaryGuidance(call.systemPrompt);
   assertSummaryGuidance(buildHighFloorExtractorSystemPrompt('用户自定义偏好'));
-  assert.equal(EXTRACTOR_PROMPT_VERSION, 'qqj-v3-extractor-prompt-81');
-  assert.equal(EXTRACTOR_VERSION, 'qqj-v3-extractor-prompt-81/schema-3/semantic-compiler-45');
+  assert.equal(EXTRACTOR_PROMPT_VERSION, 'qqj-v3-extractor-prompt-83');
+  assert.equal(EXTRACTOR_VERSION, 'qqj-v3-extractor-prompt-83/schema-3/semantic-compiler-46');
   for (const field of ['actions', 'informationTransfers', 'privateThoughts']) {
     const item = EXTRACTOR_RESPONSE_SCHEMA.properties[field].items;
     assert.equal(item.properties.exactQuote.type, 'string');
@@ -3713,7 +3746,7 @@ test('Extractor 输入只含浅层语义提示，不暴露作用域、UUID 或�
   assert.match(EXTRACTOR_FIXED_CONTRACT, /回忆、未来约定等时间仍写入对应摘要或事项字段，不混作本篇当前时间/);
   assert.match(EXTRACTOR_FIXED_CONTRACT, /插话、暂时停手或后文未提及均不证明原活动结束/u);
   assert.match(EXTRACTOR_FIXED_CONTRACT, /正文已给出的条件、可能或预计若影响后续，须保留原口径，不能写成确定事实/u);
-  assert.match(EXTRACTOR_FIXED_CONTRACT, /相关条件也要写进对应动作表述/u);
+  assert.match(EXTRACTOR_FIXED_CONTRACT, /把时间、条件和说法的来源放在对应动作里.*六点叫醒.*七点在南门集合/u);
   assert.match(EXTRACTOR_FIXED_CONTRACT, /发出命令或请求只证明指令已发，受令任务须有执行依据才记完成/u);
   assert.match(EXTRACTOR_FIXED_CONTRACT, /普通寒暄、催复、拌嘴和群聊不因是原话就保留/u);
   assert.match(EXTRACTOR_FIXED_CONTRACT, /exactQuotes 仅按第8条的选择标准填写/u);
@@ -3869,7 +3902,7 @@ test('破限、摘要与 CSE 指导按任务取最新快照，设置变化不追
   const summarySent=sent.filter(call=>call.task==='extractFloorSemantics'),cseSent=sent.filter(call=>call.task==='understandCharacterStateAfterFloor');
   assert.equal(summarySent.length, 3);
   for (const call of summarySent) assertSummaryGuidance(call.systemPrompt);
-  for (const call of cseSent) assert.doesNotMatch(call.systemPrompt, /禁止.*未确认.*未决定.*未取回.*未明确/u);
+  for (const call of cseSent) assert.doesNotMatch(call.systemPrompt, /删去后若只少了对下文空白的评论/u);
   for (const call of [summarySent[0], cseSent[0]]) {
     assert.ok(call.systemPrompt.startsWith('  破限自定义第一版\n\n\n'), '自定义破限文本必须保留首尾空白并逐字置于系统提示开头');
     assert.equal(call.systemPrompt.split('破限自定义第一版').length - 1, 1);
@@ -22018,4 +22051,32 @@ test('千语深层事实按姓名和稳定编号查错，同楼批确认、人�
   assert.deepEqual(final.commitments[0].coSpeakerEntityIds,[id('周乙')]);
   assert.equal(final.commitments[0].kind,'agreement');
   assert.equal(final.informationTransfers.find(item=>item.claimText==='独立提醒').fromEntityId,null);
+});
+
+test('摘要完整回复只修数组对象外唯一无歧义的多余右括号，字符串原样保留', async () => {
+  const floor = { id: '11111111-1111-4111-8111-111111111111', chatId: CHAT, narrativeGeneration: GENERATION,
+    assistantSeq: 1, content: { canonicalContent: '甲提交材料，乙等候回复。' } };
+  const envelope = await createExtractorEnvelope({ batchId: '34343434-3434-4434-8434-343434343434',
+    chatId: CHAT, narrativeGeneration: GENERATION, floor });
+  const summary = '纸上印着 }},{ 和“字样”。';
+  const valid = JSON.stringify({ summary, qianshi: { events: [
+    { key: 'a', title: '提交', description: '甲提交材料', status: 'occurred', links: [] },
+    { key: 'b', title: '等候', description: '乙等候回复', status: 'inProgress' },
+  ], order: [] } });
+  const bad = valid.replace('[]},{', '[]}}, {');
+  let calls = 0;
+  const recovered = await runExtractorRequest({ floor, envelope, expectedScope: envelope.scope, now: NOW, generateUtilityTask: async () => {
+    calls++;
+    return { textData: bad, taskMetadata: { finishReason: 'stop' } };
+  } });
+  assert.equal(calls, 1);
+  assert.equal(recovered.memory.summary.aiText, summary);
+  assert.deepEqual(recovered.memory.qianshiDelta.events.map(item => item.title), ['提交', '等候']);
+  for (const [response, finishReason] of [[bad, 'length'], [bad, undefined], [bad.slice(0, -1), 'stop'],
+    [bad.replace('"links":[]', '"links":[],"links":[]'), 'stop'],
+    [bad.replace('"links":[]', '"nested":{"x":1},"links":[]'), 'stop'],
+    [bad.replace('[]}},', '[]}}},'), 'stop']]) {
+    await assert.rejects(normalizeExtractorResponse({ floor, envelope, expectedScope: envelope.scope, response, finishReason, now: NOW }),
+      error => error.code === 'V3_EXTRACTOR_SUMMARY_INVALID');
+  }
 });

@@ -417,11 +417,12 @@ export function createTimeRuntime({ store, foundationStore, hostAdapter, session
     qianshiReferences = [];
     let qianshiProjection = null;
     try { qianshiProjection = projectQianshiGraph(source); } catch { /* Optional associations keep the ordinary time list available. */ }
+    const floorSequences = new Map(source.floors.map(floor => [floor.id, floor.assistantSeq]));
     const edits = replayedItems.some(item => item.qianshiRef) ? manualTimeEdits(batches) : null;
     const items = replayedItems.map(item => {
       const following = linkedTimeFollowing(item, qianshiProjection);
       const matter = following === null ? null : qianshiProjection.matters.find(row => row.matterId === item.qianshiRef.matterId);
-      const deadline = linkedDeadline(item, matter, edits?.get(item.id));
+      const deadline = linkedDeadline(item, matter, edits?.get(item.id), floorSequences);
       if (item.qianshiRef?.matterId && item.qianshiRef.originEventId) {
         qianshiReferences.push({ id: item.id, qianshiRef: { ...item.qianshiRef },
           ...(deadline.manual && !matter?.scheduleManuallyEdited && item.status === 'active' && following !== false
@@ -1218,7 +1219,7 @@ export function createTimeRuntime({ store, foundationStore, hostAdapter, session
       });
       const reachable = await bodySource({ root: cached.root, floorMemories: memories,
         floors: cached.floors, run: cached.run, entities: [] });
-      const items = replayTimeBatches(stored.batches, reachable);
+      const { items, deadlineObservations } = evaluateTimeBatches(stored.batches, reachable);
       const host = hostAdapter.snapshot();
       const visibleBodies = reachable.bodyFloors.filter(body => {
         const message = host.chat?.[body.hostLocator.messageIndex];
@@ -1230,7 +1231,7 @@ export function createTimeRuntime({ store, foundationStore, hostAdapter, session
       try { qianshiProjection = projectQianshiGraph(cached, { identityProjection: source.identityProjection, calendar: storyCalendarProvider() }); }
       catch { /* Optional associations never suppress the ordinary time projection. */ }
       const edits = manualTimeEdits(stored.batches);
-      const projection = timeRecallProjection(items, source, currentTime, currentAnnualRecords(stored.head, annual), qianshiProjection, edits);
+      const projection = timeRecallProjection(items, { ...source, floors: reachable.floors, deadlineObservations }, currentTime, currentAnnualRecords(stored.head, annual), qianshiProjection, edits);
       Object.assign(projection, lastKnownClock(visibleBodies, cached.floors));
       if (currentBody) {
         const { hostLocator, rawContent, canonicalContent, clockWitness, clockSignature, livePrecedingUserInput } = currentBody;

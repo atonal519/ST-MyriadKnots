@@ -527,27 +527,19 @@ export function createInlineRenderer({
     }
     if (showEcho) echo.reconcile(snapshot, [...chosen].filter(([, candidate])=>candidate.role==='assistant'));
     if (!showRecall && !showMemory) { removeAll(); return true; }
-    const assistants=[...chosen].filter(([,candidate])=>showMemory&&candidate.role==='assistant');
-    const hasUsers=[...chosen.values()].some(candidate=>showRecall&&candidate.role==='user');
-    let memoryState = assistants.length ? memoryRuntime.getState() : null;
-    const recallState=hasUsers?recallRuntime.getState():null;
+    const hasAssistants = showMemory && [...chosen.values()].some(candidate => candidate.role === 'assistant');
+    const hasUsers = showRecall && [...chosen.values()].some(candidate => candidate.role === 'user');
+    let memoryState = hasAssistants ? memoryRuntime.getState() : null;
+    const recallState = hasUsers ? recallRuntime.getState() : null;
     let sourceIndex;
     const sourceProvider = () => sourceIndex ??= createSourceIndex(chat, chatId, memoryState ??= memoryRuntime.getState());
-    const lookup=assistants.length?createInlineMemoryLookup(memoryState):null;
-    const fallbackIndices=new Set(assistants.filter(([index])=>!(lookup.primary.get(index)?.assistantSeq>0)).map(([index])=>index));
-    const assistantSequence=new Map();
-    if(fallbackIndices.size){
-      const last=Math.max(...fallbackIndices);let assistantSeq=0;
-      for(let index=0;index<=last;index++)if(classifyInlineMessage(chat[index])==='assistant'){
-        assistantSeq++;if(fallbackIndices.has(index))assistantSequence.set(index,assistantSeq);
-      }
-    }
+    const lookup = hasAssistants ? createInlineMemoryLookup(memoryState) : null;
     let complete = true;
     for (const [messageIndex, candidate] of chosen) {
       if (!visibleRole(candidate.role)) continue;
       const view = ensureView(candidate.element, messageIndex, candidate.role, chatKey);
       if (!view) { complete = false; continue; }
-      if (candidate.role === 'assistant') patchView(view, projectInlineMemoryFloor(memoryState, messageIndex, assistantSequence.get(messageIndex), {
+      if (candidate.role === 'assistant') patchView(view, projectInlineMemoryFloor(memoryState, messageIndex, null, {
         migrationAliasId: chat[messageIndex]?.extra?.[MIGRATION_ALIAS_KEY] ?? null,
         memoryExcluded: isMemoryExcludedMessage(chat[messageIndex]),
       },lookup), documentRef, null, groupExpanded);

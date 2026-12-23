@@ -1196,7 +1196,7 @@ export function createV3FoundationView({ runtime, recallRuntime = null, vectorRu
       const statusLabel = item.mergedInto ? '已归并' : item.following === false ? '随关联待办停止跟进' : stoppedLabel;
       const times = [];
       if (item.occurrenceTime?.date) times.push(`发生：${formatStoryTime(item.occurrenceTime)}`);
-      if (item.dueTime?.date) times.push(`${item.type === 'cycle' ? '预计周期日' : item.type === 'deadline' ? '约定时间' : '预计节点'}：${formatStoryTime(item.dueTime)}`);
+      if (item.dueTime?.date || item.type === 'deadline' && item.dueTime?.raw && item.dueTime.raw !== '时间未知') times.push(`${item.type === 'cycle' ? '预计周期日' : item.type === 'deadline' ? '约定时间' : '预计节点'}：${formatStoryTime(item.dueTime)}`);
       const results = [];
       if (item.status === 'active' && item.type !== 'deadline' && item.projection) results.push({ text: `当前推测：${item.projection}`, error: false });
       else if (item.status === 'active' && item.type !== 'deadline' && item.assessmentReason) results.push({ text: `依据不足：${item.assessmentReason}`, error: true });

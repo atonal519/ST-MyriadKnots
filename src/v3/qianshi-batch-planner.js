@@ -182,7 +182,7 @@ export function createQianshiBatchPlanner({ qianshiGraphProjector, liveFloorsFor
         const event = events.get(id);
         return { floorKey: `floor-${event.assistantSeq}`, title: event.title, description: event.description,
           object: event.object, people: event.people.map(person => person.name), storyTime: event.storyTime,
-          scheduledTime: event.scheduledTime, updatesMatter: event.updatesMatter, isCurrent: event.id === matter.currentEventId };
+          scheduledTime: event.scheduledTime, updatesMatter: event.updatesMatter, ...(event.id === matter.origin.eventId ? { isOrigin: true } : {}), isCurrent: event.id === matter.currentEventId };
       }) }));
     const bindings = new Map(selected.map((matter, index) => [matters[index].key, { matter, event: events.get(matter.currentEventId) }]));
     const estimate = request => estimateRecallTokens(`${resolveProcessingPrompt(processingPromptSnapshot)}\n\n${systemPrompt}\n${JSON.stringify(request)}`);

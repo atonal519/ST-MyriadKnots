@@ -367,6 +367,23 @@ test('无新召回时memory失败自动进入原槽，白名单/去重/清错后
  assert.ok(reads>0);h.channel.dispose();assert.equal(memoryListeners.size,0);
 });
 
+test('运行时长自然增长不重复写入，阶段变更和结束仍保留真实计时', async t => {
+  const request = { phase: 'requesting', outcome: 'running', elapsedMs: 100 };
+  const h = harness({ memoryRuntime: { getDiagnosticState: () => ({ cseRequest: request }) } });
+  t.after(h.channel.dispose);
+  await h.channel.start();
+  await h.channel.flush();
+  Object.assign(request, { elapsedMs: 5100, phaseElapsedMs: 5000, attemptElapsedMs: 4800 });
+  h.channel.capture();
+  assert.equal(await h.channel.flush(), false);
+  for (const change of [{ phase: 'saving' }, { outcome: 'completed', elapsedMs: 6500 }]) {
+    Object.assign(request, change);
+    h.channel.capture();
+    assert.equal(await h.channel.flush(), true);
+    assert.equal(h.writes.at(-1).data.events.at(-1).data.memory.cseRequest.elapsedMs, request.elapsedMs);
+  }
+});
+
 test('CSE失败独立进入原私有槽并保当次后端行与请求归因',async t=>{
  const listeners=new Set(),run='bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',floor='cccccccc-cccc-4ccc-8ccc-cccccccccccc';let memory={chatId:'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',lastCseError:null};
  let backend={latestRead:{recordType:'root',method:'GET',outcome:'failure',code:'BACKEND_NETWORK',sequence:1},lastFailure:{recordType:'root',method:'GET',outcome:'failure',code:'BACKEND_NETWORK',sequence:1}};

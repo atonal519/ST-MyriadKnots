@@ -360,7 +360,7 @@ test('历史编译把事件校验路径转成中文楼内原因，不泄露 even
   assert.doesNotMatch(allInvalid.reason, /QIANSHI_|events\[|progress|context|partial/u);
 });
 
-test('千事显式坏状态只拒绝对应事件，旧缺省与 lineStatus/status 别名仍可整理', async () => {
+test('千事坏整线状态只拒绝对应事件，局部坏值保留主体，兼容 lineStatus/status', async () => {
   const source = floor('11111111-1111-4111-8111-111111111111', 76);
   const compiled = await compileQianshiDelta({ floor: source, now: NOW, packet: { qianshi: { events: [
     { key: 'legacy', title: '旧格式事件', description: '旧存档没有提供状态', matter: false },
@@ -372,6 +372,7 @@ test('千事显式坏状态只拒绝对应事件，旧缺省与 lineStatus/statu
   assert.equal(compiled.status, 'partial');
   assert.deepEqual(compiled.events.map(event => [event.title, event.status, event.actionStatus ?? null]), [
     ['旧格式事件', 'occurred', null], ['兼容格式事件', 'inProgress', 'occurred'],
+    ['坏兼容动作状态', 'inProgress', 'unknown'], ['坏新动作状态', 'inProgress', 'unknown'],
   ], '保留旧缺省回退和已支持的 lineStatus/status 字段兼容');
   assert.match(compiled.reason, /整件事或本次动作状态无法识别/u);
 

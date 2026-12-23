@@ -16,7 +16,7 @@ import { buildEntityIdentityDirectory, identityLabelKey } from './entity-identit
 import { compileIdentityFacts, identityFactBindings, identityFactsForPrompt, identityFactsText, sameIdentityFacts } from './identity-brief.js';
 import { normalizeCseQuantification, advanceAdaptiveStrength, cseQuantificationFields, isCseQuantificationOnlyChange } from './cse-quantification.js';
 
-export const CSE_PROMPT_VERSION = 'qqj-v3-cse-prompt-64';
+export const CSE_PROMPT_VERSION = 'qqj-v3-cse-prompt-65';
 export const CSE_COMPILER_VERSION = 'qqj-v3-cse-prompt-2/calibration-compiler-30';
 export const CSE_CALIBRATION_VERSION = LATEST_CSE_CALIBRATION_VERSION;
 
@@ -50,6 +50,7 @@ relevantPriorContext 若存在，是用户导入的过去经历资料，仅用�
 
 subjectRelevantEvidence 按 tracked subject 汇集角色相关条目；每项只给 floorMemory 同名数组中从 0 开始的 index 和 relationToSubject，请按 index 读取 floorMemory 中的完整条目。这个索引只用于定位结构化背景，不是可填入 evidence.source 的来源标识。relationToSubject 只说明该人物在既有 FloorMemory 条目里的结构角色，不是“此人已知证据”。participant 的 mentioned/privateCognitionOnly 不表示本人在场；行动 target 不表示本人知情，completion 为 intended/attempted/interrupted/uncertain 时尤其不能写成已完成；信息发送者只证明其说出或发出了相应内容，不证明消息内容客观为真，只有正文或实际送达证据才能支持接收者知情；承诺或指令的 target 不自动表示收到、同意或执行，plan 也不能写成已执行；单方邀请、要求或安排只记提出者的意向，接受方须有实际回应才能写成已答应；made 表示提出者已作出，accepted 才表示已接受，不能把前者改成双方同意；cseSignal 的 object 只表示相关对象。远程行为与通信要按正文中的行为主体、对象、消息来源、接收者、渠道和完成状态分别理解，待转告不等于已经转告。不得把正文明确写出的人物认知反写为不知；人物被提及、被计划涉及或从叙述中推断出相关性，也不等于本人在场、参与或知情。
 
+世界书中的脚本和条件分支均未执行。只按已有证据判断条件是否成立，保留设定的适用范围，引用限同一段连续原文。
 previousState 按 subject 分列各人的 ownState，只说明对应人物自身的前态，不代表其他人物已经知道这些状态；这里展示的是合并身份后同一个人的有效状态，不要把合并前的旧名称或旧身份另算作另一人。沿 floorMemory 已确认的人物身份和本次 trackedSubjects 的姓名、别名处理正文称呼，返回时优先用该人物的登记姓名。仅同姓、同称谓或宠物与人共名时，结合本楼场景确认指向，无法确定的感受、看法或动作不分配给同名的人。authorialOtherStateContext 不重复 previousState 已提供的人物，并已按 visibility 排除 private 和 authorial 状态项，是其余人物的作者侧连续性参考。为精简请求，Core/Adaptive 前态不重复传输旧 reason；这不表示原状态没有依据，旧状态仍不是本楼新 evidence。Situational 前态保留原 reason，因为完整情境列表需要用它核对是否发生变化。
 
 五种 visibility 按信息本身和正文证据判断，所有主体使用同一标准。private 是主体未向他人显露的内心或未公开认知；正文明确写出的内心可直接记录，不因主体是用户或非用户而区别，也不得从外在表现猜成确定的私密心理。expressed 是主体通过言语或行为明确表达的想法、意图或态度；表达不等于已被他人接收，也不证明表达内容客观为真。observable 是能从实际言行观察到的情感或关系变化；可观察不等于任意人物实际在场观察，只写显露的部分，不把内心或判断当外在事实。另有依据的私下动机记为 private，相关动作可放 reason。shared 是正文已证实相关人物共同知情的内容，只限证据支持的共同范围，不等于全员知情。authorial 是作者设定或仅供塑造的参考，不代表本人或任何角色已知。需要区分表达者、接收者或共同知情范围时，在现有 text/reason 中保留有依据的归属，不强迫补全受众；不确定时不扩大知情范围。公开表达的顾虑与其后未说出口的私下缓解，可以是同一态度的不同可见层；归纳近义状态时仍要分别保留有独立依据的公开部分和私密变化，不把私下变化并入 expressed 或 shared。公开条目的 text 和 reason 都只使用已显露的依据；私下变化及其内心依据归在私密条目中。toward 只表示态度对象，不表示接收或知情。
@@ -73,7 +74,7 @@ Situational 记录本楼结束时仍存在的短期情绪和看法，不必先�
 分区只决定结果放在哪里：主要是人物自身感受、看法、边界或成长时放 self；中心是对某个明确人物的态度或相处反应时，完整放 relations 并填写 toward。同一对象引起的一次心理反应，若已在 relations 完整表达，就不在 self 换说法再记一条；有另行证据支持的独立自身变化，才另记 self。例如甲因乙履约而安心，只在对乙的 relations 记“履约顾虑缓解”；若正文另写甲对自己独立应对困难更有把握，才另在 self 记这项变化。态度对象是方案、机构等非人物时，在 self 的 text 写清实际对象，不编造人物对象或强迫填写 toward。任一区都可为空，不要求两区都有内容。
 旧自动 Situational 中已结束、被替代、仅属事件或在本楼结束时已不再成立的项退出当前列表，无需等待剧情宣布事件已经结束。离场本身不证明感受、看法或关系结束，仍有效的结果保留。历史事实继续保在原剧情资料中。旧 Core/Adaptive 仍按原 review 与 evidence 门槛变更。人工项和明确人工清空为最高校准，人工条目独立保留，不参与自动归纳；在场人物后续有实际剧情变化时，按该时点的新依据判断自然演进。
 每次输出 situational 使用完整分区对象 {"self":[...],"relations":[...]}。两区都明确为 [] 才清空整类，结构不完整或省略分类沿用旧值。关系对象无法唯一绑定时按既有规则隔离，不能改放进 self。连续未变且含义独立的旧观察保持原含义与可见性；明确结束后再次发生按本楼新经历理解。编译后总数上限120。
-trackedSubjects 中 reviewOnly=true 的人物仅复核其 previousState.ownState.situational 旧自动项，按人物结果的有效意义保留或移除。旧条目若只是事件、已知事实、消息、计划或同义历史流水，即使当前事实仍正确，也应移除；仍有效的独立心理和关系条目保留原 text、visibility 与 toward。其人工项和其它分类由程序保留，无需回抄。该范围不用于新增情境、Core、Adaptive或身份资料。可在该人物对象上用 keepKeys 和 removeKeys 引用其本次 reviewKey，如 {"subject":"甲","keepKeys":["S1"],"removeKeys":["S2"]}。编号只在该人物内有效，未提到的保留。也可在原一次响应中输出其完整 self/relations 自动列表，确认全部退出时两区均为空。sourceAssistantSeq 是原状态的来源 AI 楼号，currentAssistantSeq 是本楼，按剧情判断有效性，不按楼数淘汰。
+trackedSubjects 中 reviewOnly=true 的人物仅复核其 previousState.ownState.situational 旧自动项，按人物结果的有效意义保留或移除。旧条目若只是事件、已知事实、消息、计划或同义历史流水，即使当前事实仍正确，也应移除；仍有效的独立心理和关系条目保留原 text、visibility 与 toward。其人工项和其它分类由程序保留，无需回抄。该范围不用于新增情境、Core、Adaptive或身份资料。复核后全数保留的 reviewOnly 人物可省略。仅有退出项时只需提交 removeKeys。可在该人物对象上用 keepKeys 和 removeKeys 引用其本次 reviewKey，如 {"subject":"甲","keepKeys":["S1"],"removeKeys":["S2"]}。编号只在该人物内有效，未提到的保留。也可在原一次响应中输出其完整 self/relations 自动列表，确认全部退出时两区均为空。sourceAssistantSeq 是原状态的来源 AI 楼号，currentAssistantSeq 是本楼，按剧情判断有效性，不按楼数淘汰。
 
 【持续校准合同】
 若本次请求包含 userCoreExtraction，必须独立检查 relevantBaseline.userPersona.description 中是否存在有原句支持的稳定长期核心特质。该任务不依赖本楼是否出现变化，也不依赖 previousState 中是否已有 Core：没有新变化或旧 Core 为空都不能作为跳过理由。有明确依据时，在用户 subject 的 additions.core 中写入特质及 userPersona 逐字证据，并返回 userCoreExtraction:{status:"traits"}；依据不足时不新增 Core，并返回 userCoreExtraction:{status:"insufficient"}。此提取任务不得仅凭 Persona 改动其他人物或其他分类；本楼对所有 trackedSubjects 的常规状态分析仍照常进行。
@@ -320,7 +321,7 @@ function cseEvidenceSources({ floor, baseline, currentUserInput, requestSources 
     { source: 'userPersona', kind: 'authorialSetting', subjectEntityId: baseline.userPersona.entityId, contents: [userPersona.description] },
     // 角色卡可包含多人设定，具体人物归属由正文语义判断，不固定归给卡名对应实体。
     { source: 'characterCard', kind: 'authorialSetting', subjectEntityId: null, contents: [characterCard.description, characterCard.personality, characterCard.scenario] },
-    ...worldInfoSources.map((entry, index) => ({ source: `worldbook:${index + 1}`, kind: 'authorialSetting', subjectEntityId: null, contents: [entry.content],
+    ...worldInfoSources.map((entry, index) => ({ source: `worldbook:${index + 1}`, kind: 'authorialSetting', subjectEntityId: null, contents: entry.evidenceContents ?? [entry.content],
       ...(entry.locator ? { locator: entry.locator } : {}), ...(entry.fingerprint ? { fingerprint: entry.fingerprint } : {}) })),
   ];
   if (requestSources.authorNote?.content) sources.push({ source: 'authorNote', kind: 'authorialReference', subjectEntityId: null, contents: [requestSources.authorNote.content] });
@@ -436,7 +437,7 @@ export function createCseEnvelope({ floor, floorMemory, baseline, currentState, 
         const subject = previousForPrompt([previous], entities, coreUserEdited, sourceSequences)[0];
         return reviewOnlyIds.has(previous.subjectEntityId)
           ? { subject: subject.subject, reviewOnly: true, ownState: { situational: subject.ownState.situational.filter(item => item.origin !== 'manual')
-            .map((item, index) => ({ ...item, reviewKey: `S${index + 1}` })) } }
+            .map(({ quantification, origin, ...item }, index) => ({ ...item, reviewKey: `S${index + 1}` })) } }
           : subject;
       }),
       ...(floor.assistantSeq ? { currentAssistantSeq: floor.assistantSeq } : {}),
@@ -1646,6 +1647,15 @@ export function projectCseDeltasForSources({ floors = [], stateDeltas = [], conf
     if (snapshots.length) projected.push({ ...delta, subjectSnapshots: snapshots, fixedChanges: changes.filter(subject => subject.items.length) });
   }
   return projected;
+}
+
+// 指纹包括每条状态、参与重放的增量及末楼。只复用当前根已经引用的同一份状态。
+export function reusableCurrentState(source, replayed) {
+  const stored = source.currentStates?.[0];
+  return replayed && stored?.recordStatus === 'active' && source.currentStates.length === 1
+    && source.root?.activeStateRefs?.[0] === stored.id && source.checkpoint?.producedRefs?.currentStates?.[0] === stored.id
+    && stored.chatId === replayed.chatId && stored.narrativeGeneration === replayed.narrativeGeneration
+    && stored.baselineId === replayed.baselineId && stored.fingerprint === replayed.fingerprint ? stored : null;
 }
 
 export async function replayCurrentState({ chatId, narrativeGeneration, baselineId, floors = [], floorMemories = [], stateDeltas = [], now, id = null, previousId = null }) {

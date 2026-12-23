@@ -236,6 +236,40 @@ test('请求来源使用最新人设/角色/note和目标最近两轮，排除�
   assert.deepEqual(h.loaded, ['当前书'], '第二次调用已排除整本，不得再次读取该书');
 });
 
+test('双丝网只省略动态调度、加载和写入协议，保留条件与独立引文', async () => {
+  const { createCseEnvelope, locateEvidenceQuote } = await import('../src/v3/cse-engine.js');
+  const h = await sourceHarness();
+  const loader = "<%_ await getwi('外部条目').then(value => print(String(value))) _%>";
+  const dispatcher = '<%_ await Promise.resolve(getvar("flag")); print( "<event_trigger>" ); ids.map(id => getwi(id)); print( "</event_trigger>" ); _%>';
+  const profile = "<% if (x) { %>甲信任乙<% } else { %>甲防备乙<% } %>";
+  const custom = "<%_ const x=await getwi('甲'); print(String('她答应陪同'+x)) _%>";
+  const mixed = '---\n变量更新规则:\n  变量: 1\n人物:\n  乙: 船长';
+  h.context.loadWorldInfo = async () => ({ entries: [
+    { uid: 1, constant: true, content: "<%_ if (getvar('x')) { _%>" + loader + '<%_ } _%>' },
+    { uid: 2, constant: true, content: profile + loader + '乙信任甲' },
+    { uid: 3, constant: true, content: "<% print('甲是船长') %>" },
+    { uid: 4, constant: true, comment: '[mvu_update]变量输出格式', content: '<UpdateVariable><JSONPatch>[]</JSONPatch></UpdateVariable>' },
+    { uid: 5, constant: true, content: custom },
+    { uid: 6, constant: true, comment: '[mvu_update]变量更新规则', content: mixed },
+    { uid: 7, constant: true, content: dispatcher },
+    { uid: 8, constant: true, content: dispatcher + profile },
+    { uid: 9, constant: true, content: '<%_ await getwi("甲").then( ( result ) => print( String(result) ) ) _%>' },
+  ] });
+  const sources = await captureCseRequestSources({ ...h, expectedChatId: CHAT });
+  assert.deepEqual(sources.worldInfoSources.map(row => row.locator), ['当前书:2', '当前书:3', '当前书:5', '当前书:6', '当前书:8']);
+  assert.deepEqual(sources.worldInfoSources.slice(2).map(row => row.content), [custom, mixed, dispatcher + profile]);
+  assert.ok(sources.worldInfoSources[0].content.includes(profile));
+  assert.equal(sources.worldInfoSources[1].content, "<% print('甲是船长') %>");
+  const envelope = createCseEnvelope({ floor: h.floor, floorMemory: { summary: { aiText: '在船上' } }, baseline: h.baseline,
+    requestSources: sources, trackedSubjects: [], entities: [] });
+  const ref = envelope.request.payload.relevantBaseline.worldInfo[0].evidenceSource;
+  const evidence = envelope.scope.evidenceSources.find(row => row.source === ref);
+  assert.equal(evidence.locator, '当前书:2');
+  assert.equal(locateEvidenceQuote(evidence.contents, '乙信任甲'), '乙信任甲');
+  assert.equal(locateEvidenceQuote(evidence.contents, profile + '乙信任甲'), null);
+  assert.equal(locateEvidenceQuote(evidence.contents, '外部条目'), null);
+});
+
 test('来源异步读取期间切聊天或改目标窗口会 stale，修改目标后的无关尾楼不会作废冻结请求', async () => {
   const switched = await sourceHarness({ onLoad: ({ context }) => { context.chatMetadata.qianqianjie.chatId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'; } });
   await assert.rejects(captureCseRequestSources({ hostAdapter: switched.hostAdapter, baseline: switched.baseline, floor: switched.floor, expectedChatId: CHAT }), error => error.code === 'V3_CSE_STALE');

@@ -5,9 +5,9 @@ import { cseQuantificationFields, isCseQuantificationOnlyChange } from './cse-qu
 import { identityBriefFields } from './identity-brief.js';
 import { memoriesBySourceFloor, selectedUserInput, storedSourceUserInput } from './user-input-source.js';
 import { newIdentityUuid, sha256 } from '../identity.js';
-import { buildFoundationIndexes } from './foundation-runtime.js';
+import { buildFoundationIndexes, persistRunCheckpoint } from './foundation-runtime.js';
 import { createCheckpointInputFingerprints, deterministicUuid, isConfirmedGenerationPlaceholder, precedingStoryMessageIndex, selectAssistantMessage } from './foundation-domain.js';
-import { validateFoundationCheckpoint, validateFoundationRoot, validateFoundationRun, V3_INDEX_LAYOUT_FLOOR_ORDER } from './foundation-schema.js';
+import { sameReachableRoot, validateFoundationCheckpoint, validateFoundationRoot, validateFoundationRun, V3_INDEX_LAYOUT_FLOOR_ORDER } from './foundation-schema.js';
 import { validateCseGraph, validateStateDeltaRecord } from './cse-schema.js';
 import { diagnosticsWithRealtimeOrigin, realtimeOriginFromReachable } from './memory-coverage.js';
 import {
@@ -408,10 +408,13 @@ export function createCseRuntime({ store, hostAdapter, generateAnalysisTask, isE
     : identityValue && typeof store?.forIdentity === 'function' ? store.forIdentity(identityValue) : store;
   const captureTargetIdentity = () => { try { return typeof captureBusinessIdentity === 'function' ? captureBusinessIdentity() : null; } catch { return null; } };
   const currentIdentityProjection = () => identityProjection;
-  const readTargetReachable = async (targetStore, targetIdentity) => {
-    if (reachable?.root && (!targetIdentity || reachable.root.chatId === targetIdentity.chatId) && typeof targetStore.readRoot === 'function') {
+  const readTargetReachable = async (targetStore, targetIdentity, source = null) => {
+    const chatId = targetIdentity?.chatId ?? source?.root?.chatId;
+    const matchesTarget = value => value?.root && (!chatId || value.root.chatId === chatId);
+    if (typeof targetStore.readRoot === 'function' && (matchesTarget(reachable) || matchesTarget(source))) {
       const rootResult = await targetStore.readRoot();
-      if (sameReachableRoot(reachable, rootResult)) return reachable;
+      if (matchesTarget(reachable) && sameReachableRoot(reachable, rootResult)) return reachable;
+      if (source !== reachable && matchesTarget(source) && sameReachableRoot(source, rootResult)) return source;
     }
     return targetStore.readReachable({ mode: 'runtime' });
   };
@@ -587,13 +590,6 @@ export function createCseRuntime({ store, hostAdapter, generateAnalysisTask, isE
     return true;
   }
 
-  const sameReachableRoot = (value, rootResult) => rootResult?.status === 'ready'
-    && rootResult.revision === value?.rootRevision
-    && rootResult.data?.chatId === value?.root?.chatId
-    && rootResult.data?.headCheckpointId === value?.root?.headCheckpointId
-    && rootResult.data?.narrativeGeneration === value?.root?.narrativeGeneration
-    && rootResult.data?.sourceSnapshotFingerprint === value?.root?.sourceSnapshotFingerprint;
-
   async function load(providedReachable = null, { reuseVerifiedState = false } = {}) {
     const expectedEpoch = epoch;
     let value = providedReachable;
@@ -747,14 +743,6 @@ export function createCseRuntime({ store, hostAdapter, generateAnalysisTask, isE
     })) };
   }
 
-  async function persist(records, signal, targetStore = store) {
-    for (const record of records) {
-      if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
-      const result = await targetStore.putRecord(record, { signal });
-      if (!['saved', 'reused'].includes(result.status)) throw errorWith('V3_CSE_PERSIST_FAILED', '无法确认人物状态记录已保存。');
-    }
-  }
-
   async function persistPhaseA(records, signal, targetStore = store) {
     let cursor = 0;
     let firstError = null;
@@ -776,33 +764,46 @@ export function createCseRuntime({ store, hostAdapter, generateAnalysisTask, isE
     if (firstError) throw firstError;
   }
 
+  const sameNarrative = (left, right) => left?.root?.chatId === right?.root?.chatId
+    && left?.root?.narrativeGeneration === right?.root?.narrativeGeneration;
+
+  // 分析前只更新双丝网视图，让正在同步楼号和覆盖范围的记忆视图继续使用自己的快照。
+  async function adoptTargetGraph(operation, next, projection) {
+    if (next === reachable || operation.epoch !== epoch || operation.controller.signal.aborted
+      || !sameNarrative(reachable, next) || reachable.rootRevision > next.rootRevision) return false;
+    reachable = next;
+    identityProjection = reuseIdentityProjection(identityProjection, projection ?? deriveUserIdentityProjection({ ...next, identityProjection }));
+    return calculateReplay(next);
+  }
+
   async function ensureBaseline(value, operation) {
     if (value.baseline) return value;
     const targetStore = operation.store ?? store;
     return commitGate(async () => {
-    const latest = await targetStore.readReachable({ mode: 'runtime' });
-    if ((!operation.pinnedTarget && operation.epoch !== epoch) || operation.controller.signal.aborted || latest.status !== 'ready' || latest.root.chatId !== value.root.chatId || latest.root.narrativeGeneration !== value.root.narrativeGeneration) throw errorWith('V3_CSE_STALE', '人物状态资料已变化，请刷新状态后重新分析。');
-    value = latest;
-    if (value.baseline) return value;
-    const created = await captureCseBaseline({ hostAdapter: operation.hostAdapter, chatId: value.root.chatId, narrativeGeneration: value.root.narrativeGeneration, entities: value.entities, sanitizerOptions: operation.sanitizerOptions, now: operation.startedAt });
-    const saved = await targetStore.putRecord(created.baseline, { signal: operation.controller.signal });
-    let adopted = ['saved', 'reused'].includes(saved.status) ? saved.data : null;
-    if (saved.status === 'conflict') {
-      const orphan = await targetStore.readRecord('baseline', created.baseline.id);
-      if (orphan.status === 'ready' && orphan.data.id === created.baseline.id && orphan.data.chatId === value.root.chatId && orphan.data.recordStatus === 'active' && await verifyCseBaselineFingerprint(orphan.data)) adopted = orphan.data;
-    }
-    if (!adopted || !await verifyCseBaselineFingerprint(adopted)) throw errorWith('V3_CSE_BASELINE_PERSIST_FAILED', '人物基础资料保存或校验失败，无法开始分析。');
-    const root = validateFoundationRoot({ ...value.root, baselineId: adopted.id, updatedAt: operation.startedAt }, { expectedChatId: value.root.chatId });
-    const committed = await targetStore.commitRoot(root, value.rootRevision, { signal: operation.controller.signal });
-    if (committed.status !== 'saved') {
-      const winner = await targetStore.readReachable({ mode: 'runtime' });
-      if (winner.status === 'ready' && winner.baseline) return winner;
-      if (committed.status === 'conflict') throw errorWith('V3_CSE_BASELINE_CAS_CONFLICT', '人物资料已更新，请刷新后重新分析。');
-      throw errorWith('V3_CSE_BASELINE_COMMIT_FAILED', '无法确认人物基础资料已保存，请刷新状态后查看。');
-    }
-    const next = committed.reachable;
-    if (next?.status !== 'ready' || next.rootRevision !== committed.revision || next.baseline?.id !== adopted.id) throw errorWith('V3_CSE_BASELINE_COLD_READ_FAILED', '人物基础资料已保存，但读取结果不完整，无法继续分析。');
-    return next;
+      const latest = await readTargetReachable(targetStore, operation.targetIdentity, value);
+      if ((!operation.pinnedTarget && operation.epoch !== epoch) || operation.controller.signal.aborted || latest.status !== 'ready' || !sameNarrative(latest, value)) throw errorWith('V3_CSE_STALE', '人物状态资料已变化，请刷新状态后重新分析。');
+      value = latest;
+      if (value.baseline) return value;
+      const created = await captureCseBaseline({ hostAdapter: operation.hostAdapter, chatId: value.root.chatId, narrativeGeneration: value.root.narrativeGeneration, entities: value.entities, sanitizerOptions: operation.sanitizerOptions, now: operation.startedAt });
+      const saved = await targetStore.putRecord(created.baseline, { signal: operation.controller.signal });
+      let adopted = ['saved', 'reused'].includes(saved.status) ? saved.data : null;
+      if (saved.status === 'conflict') {
+        const orphan = await targetStore.readRecord('baseline', created.baseline.id);
+        if (orphan.status === 'ready' && orphan.data.id === created.baseline.id && orphan.data.chatId === value.root.chatId && orphan.data.recordStatus === 'active' && await verifyCseBaselineFingerprint(orphan.data)) adopted = orphan.data;
+      }
+      if (!adopted || !await verifyCseBaselineFingerprint(adopted)) throw errorWith('V3_CSE_BASELINE_PERSIST_FAILED', '人物基础资料保存或校验失败，无法开始分析。');
+      const root = validateFoundationRoot({ ...value.root, baselineId: adopted.id, updatedAt: operation.startedAt }, { expectedChatId: value.root.chatId });
+      const committed = await targetStore.commitRoot(root, value.rootRevision, { signal: operation.controller.signal });
+      if (committed.status !== 'saved') {
+        const winner = await targetStore.readReachable({ mode: 'runtime' });
+        if (winner.status === 'ready' && !sameNarrative(winner, value)) throw errorWith('V3_CSE_STALE', '人物状态资料已变化，请刷新状态后重新分析。');
+        if (winner.status === 'ready' && winner.baseline) return winner;
+        if (committed.status === 'conflict') throw errorWith('V3_CSE_BASELINE_CAS_CONFLICT', '人物资料已更新，请刷新后重新分析。');
+        throw errorWith('V3_CSE_BASELINE_COMMIT_FAILED', '无法确认人物基础资料已保存，请刷新状态后查看。');
+      }
+      const next = committed.reachable;
+      if (next?.status !== 'ready' || !sameNarrative(next, value) || next.rootRevision !== committed.revision || next.baseline?.id !== adopted.id) throw errorWith('V3_CSE_BASELINE_COLD_READ_FAILED', '人物基础资料已保存，但读取结果不完整，无法继续分析。');
+      return next;
     });
   }
 
@@ -846,7 +847,9 @@ export function createCseRuntime({ store, hostAdapter, generateAnalysisTask, isE
     const existingIndexKeys = new Set((current.indexes ?? []).map(index => targetStore.recordKey(index)));
     const newIndexes = indexes.filter(index => !existingIndexKeys.has(targetStore.recordKey(index)));
     await persistPhaseA([...newEntities, delta, currentState, ...newIndexes], operation.controller.signal, targetStore);
-    await persist([run, checkpoint], operation.controller.signal, targetStore);
+    if (await persistRunCheckpoint(targetStore, run, checkpoint, operation.controller.signal)) {
+      throw errorWith('V3_CSE_PERSIST_FAILED', '无法确认人物状态记录已保存。');
+    }
     if ((!operation.pinnedTarget && operation.epoch !== epoch) || operation.controller.signal.aborted) throw errorWith('V3_CSE_STALE', '人物状态分析已停止。');
     if (operation.userCoreExtraction && (operation.hostAdapter.snapshot()?.userIdentity?.personaIdentifier ?? '') !== operation.userCoreExtraction.personaLocator) throw errorWith('V3_CSE_STALE', '任务捕获的用户身份与提取材料不一致，人物状态结果未采用。');
     const committed = await targetStore.commitRoot(root, current.rootRevision, { signal: operation.controller.signal });
@@ -857,11 +860,9 @@ export function createCseRuntime({ store, hostAdapter, generateAnalysisTask, isE
     if (next?.status !== 'ready') throw errorWith('V3_CSE_COMMIT_SNAPSHOT_INVALID', '人物状态结果已提交，但读取结果不完整，无法确认当前状态。');
     operation.committedReachable = next;
     publishFailureHint(next, floor.id, null);
-    if (reachable?.root?.chatId === next.root.chatId) {
-      reachable = next;
-      identityProjection = reuseIdentityProjection(identityProjection, operation.identityProjection ?? identityProjection);
-      const replayCurrent = await calculateReplay(next);
-      if (replayCurrent && reachable === next) { onGraphCommitted?.(next, identityProjection); lastFailure = null; }
+    if (await adoptTargetGraph(operation, next, operation.identityProjection) && reachable === next) {
+      onGraphCommitted?.(next, identityProjection);
+      lastFailure = null;
     }
     return notify();
   }
@@ -872,16 +873,8 @@ export function createCseRuntime({ store, hostAdapter, generateAnalysisTask, isE
 
   async function commitDeltaUnlocked(operation, result, roleEntities) {
     const targetStore = operation.store ?? store;
-    let current = null;
-    const targetChatId = operation.targetIdentity?.chatId ?? operation.sourceReachable?.root?.chatId;
-    const cached = [reachable, operation.sourceReachable].filter(value => value?.root?.chatId
-      && (!targetChatId || value.root.chatId === targetChatId)).sort((left, right) => right.rootRevision - left.rootRevision)[0];
-    if (cached && typeof targetStore.readRoot === 'function') {
-      const rootResult = await targetStore.readRoot();
-      if (sameReachableRoot(cached, rootResult)) current = cached;
-    }
-    current ??= await targetStore.readReachable({ mode: 'runtime' });
-    if (current.status !== 'ready' || (!operation.pinnedTarget && operation.epoch !== epoch) || operation.controller.signal.aborted) throw errorWith('V3_CSE_STALE', '相关人物状态资料已变化，请刷新后重新分析。');
+    const current = await readTargetReachable(targetStore, operation.targetIdentity, operation.sourceReachable);
+    if (current.status !== 'ready' || !sameNarrative(current, operation.sourceReachable) || (!operation.pinnedTarget && operation.epoch !== epoch) || operation.controller.signal.aborted) throw errorWith('V3_CSE_STALE', '相关人物状态资料已变化，请刷新后重新分析。');
     const floor = current.floors.find(item => item.id === operation.floorId);
     const memory = current.floorMemories.find(item => item.id === operation.floorMemoryId && item.floorId === operation.floorId && item.recordStatus === 'active');
     const memoryClockSignature = memory?.sourceStoryClockSignature ?? current.run?.diagnostics?.floorProvenance?.[floor?.id]?.storyClockSignature ?? '';
@@ -958,9 +951,10 @@ export function createCseRuntime({ store, hostAdapter, generateAnalysisTask, isE
     let value = await readTargetReachable(targetStore, targetIdentity);
     if (!['ready', 'needsReseal'].includes(value.status)) throw errorWith('V3_CSE_LOAD_FAILED', '人物状态读取失败，请刷新状态后重试。');
     if (migrationPartition(value).isFrozenFloor(floorId)) throw errorWith('V3_MIGRATION_FLOOR_READ_ONLY', '来源聊天的已迁移楼只读，不能重新分析状态。');
-    const existing = filterReachableDeltas({ floors: value?.floors ?? [], floorMemories: value?.floorMemories ?? [], stateDeltas: value?.stateDeltas ?? [] })
-      .find(delta => delta.floorId === floorId);
-    if (existing && !replaceExisting && !cseRebuild) return notify();
+    const targetDelta = graph => filterReachableDeltas(graph).find(delta => delta.floorId === floorId);
+    const fillMissing = !replaceExisting && !cseRebuild;
+    let existing = targetDelta(value);
+    if (fillMissing && existing) return notify();
     const floor = value?.floors?.find(item => item.id === floorId);
     const memory = value?.floorMemories?.find(item => item.floorId === floorId && item.recordStatus === 'active');
     if (!floor || !memory) throw errorWith('V3_CSE_FLOOR_UNAVAILABLE', '本楼记录或摘要不可用，无法分析人物状态。');
@@ -979,6 +973,18 @@ export function createCseRuntime({ store, hostAdapter, generateAnalysisTask, isE
     try {
       operation.identityProjection = await readCseIdentityProjection(targetIdentity, reachable?.root?.chatId === value.root.chatId ? currentIdentityProjection() : {});
       value = await ensureBaseline(value, operation);
+      if (value.status === 'ready' && value !== reachable) await adoptTargetGraph(operation, value);
+      if (value.root.headCheckpointId !== operation.sourceReachable.root.headCheckpointId) {
+        // 等待基线时，别的任务可能已完成本楼或替换了分析来源。
+        existing = targetDelta(value);
+        if (fillMissing && existing) {
+          if (active === operation) active = null;
+          return notify();
+        }
+        if (!value.floorMemories.some(item => item.id === memory.id && item.floorId === floorId && item.recordStatus === 'active')) {
+          throw errorWith('V3_CSE_STALE', '本楼摘要已变化，请刷新状态后重新分析。');
+        }
+      }
       operation.sourceReachable = value;
       operation.phase = 'analyzing'; notify();
       const roleEntities = await createBaselineRoleEntities(value.baseline);
