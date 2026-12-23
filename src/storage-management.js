@@ -288,8 +288,13 @@ export function createStorageManagement({
     const home = ttHome();
     if (!home) try { identity = currentIdentity(); } catch { /* current chat may still be preparing */ }
     const sameChat = identity?.chatId && resultState.chatId === identity.chatId;
+    // Use only the published checkpoint already in memory. Never scan a chat for a UI hint.
+    const cached = identity && client.maintenance ? foundationRuntime?.getReachable?.() : null;
+    const refs = cached?.status === 'ready' && cached.root?.chatId === identity?.chatId
+      && cached.checkpoint?.id === cached.root.headCheckpointId ? cached.checkpoint?.producedRefs?.floorMemories : null;
     return Object.freeze({
       ...(home ? { ttHome: true } : {}),
+      ...(Array.isArray(refs) ? { rememberedFloors: refs.length } : {}),
       status: operation && (operation.home ? home : inCurrentHost(operation.identity)) ? operationPhase() : sameChat ? resultState.status : 'idle',
       chatId: sameChat ? resultState.chatId : identity?.chatId ?? null,
       stats: sameChat && resultState.stats ? clone(resultState.stats) : null,

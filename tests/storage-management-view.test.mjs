@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createStorageManagementView } from '../src/ui/storage-management-view.js';
+import { mockWindowsTt } from './helpers/windows-tt-solo.mjs';
+import { selectedChat } from '../src/solo-target.js';
 
 class Node {
   constructor(tag) { this.tag = tag; this.children = []; this.listeners = {}; this.className = ''; this._text = ''; this.hidden = false; this.disabled = false; this.checked = false; }
@@ -36,6 +38,32 @@ function fixture() {
   };
   return { manager, calls, setState(patch) { state = { ...state, ...patch }; publish(); } };
 }
+
+test('Android TT 记忆层数仅作建议，统计中可切换本机加速，危险操作仍锁定', async t => {
+  mockWindowsTt(t).navigator.userAgentData = { platform: 'Android' };
+  const f = fixture(), container = new Node('div');
+  f.manager.maintenance = () => assert.fail('选择加速不能启动维护操作');
+  const id = '12345678-1234-4123-8123-123456789012';
+  f.setState({ chatId: id, rememberedFloors: 510 });
+  const view = createStorageManagementView({ manager: f.manager, documentRef });
+  view.mount(container); await view.activate();
+  const button = label => flatten(container).find(n => n.tag === 'button' && n.textContent.startsWith(label));
+  assert.match(container.textContent, /当前聊天已记忆 510 层/);
+  assert.equal(selectedChat(), null);
+  f.setState({ status: 'scanning', rememberedFloors: 120 });
+  assert.match(container.textContent, /当前聊天已记忆 120 层/);
+  assert.equal(button('整理同步文件').disabled, true);
+  assert.equal(button('仅加速当前聊天').disabled, false);
+  assert.equal(button('仅加速当前聊天').className, button('刷新统计').className);
+  assert.equal(button('永久删除所选').className, button('清理旧版本').className);
+  await button('仅加速当前聊天').fire('click');
+  assert.equal(selectedChat(), id);
+  assert.equal(button('仅加速当前聊天').disabled, true);
+  await button('关闭本机加速').fire('click');
+  assert.equal(selectedChat(), null);
+  assert.deepEqual(f.calls, ['scan']);
+  view.deactivate();
+});
 
 test('TT 首页回收站和记忆任务忙时仍可查看概览和明细，整理与删除入口保持受限', async () => {
   const f = fixture(), container = new Node('div'), calls = [];

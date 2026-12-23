@@ -273,6 +273,16 @@ test('TT 首页忙碌时可只读统计，拒绝重复请求、聊天切换、�
   f.manager.dispose();
 });
 
+test('TT 当前聊天楼数仅取已发布检查点的记忆引用，未加载时不触发扫描', () => {
+  for (const warmCache of [true, false]) {
+    const f = fixture({ warmCache, stableCount: 700, maintenance: async () => assert.fail() });
+    const before = f.counts();
+    assert.equal(f.manager.getState().rememberedFloors, warmCache ? 1 : undefined);
+    assert.deepEqual(f.counts(), before);
+    f.manager.dispose();
+  }
+});
+
 test('TT 重置只在空闲首页执行，拒绝重复、聊天内和改写中发起', async () => {
   const wait = Promise.withResolvers();
   const f = fixture({ maintenance: async (action, { current, check }) => {

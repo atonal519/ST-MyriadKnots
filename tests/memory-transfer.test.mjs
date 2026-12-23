@@ -256,8 +256,8 @@ test('volume graph batches preserve missing, HTTP, transport and revision-change
   });
 });
 
-test('Windows TT 加速前后分卷字节相同，导出中改正文仍停止', async t => {
-  mockWindowsTt(t);
+for (const platform of ['Windows', 'Android']) test(`${platform} TT 加速前后分卷字节相同，导出中改正文仍停止`, async t => {
+  mockWindowsTt(t).navigator.userAgentData = { platform };
   const f = await fixture({ transferOptions: { now: () => new Date(NOW) } });
   f.ctx.chat.push(...Array.from({ length: 2048 }, (_, i) => user('消息 ' + i)));
   f.api.reloadFromContext();

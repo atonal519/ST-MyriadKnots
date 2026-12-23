@@ -323,8 +323,38 @@ test('TT 重置大目录按表读取归属，避免逐文件打开或删除', as
   assert.equal(f.stats.deletes, 0);
 });
 
-test('Windows TT 单聊天加速只复用同批页面，首页整理结果和版本与关闭时一致', async t => {
+test('Android TT 手机选择独立于 Windows，切换聊天不串用，浏览器和不可写环境不启用', t => {
   const host = mockWindowsTt(t);
+  assert.ok(selectChat(chat));
+  host.navigator.platform = 'Linux armv8l';
+  host.navigator.userAgent = 'Mozilla/5.0 (Linux; Android 14; wv) Mobile';
+  assert.equal(selectedChat(), null);
+  assert.ok(selectChat(orphan));
+  assert.equal(selectedCollection(c(orphan)), true);
+  assert.equal(selectedCollection(c(chat)), false);
+  host.navigator.userAgent = '';
+  host.navigator.userAgentData = { platform: 'Android' };
+  assert.equal(selectedChat(), orphan);
+  assert.ok(selectChat(other));
+  assert.equal(selectedCollection(c(orphan)), false);
+  assert.equal(selectedCollection(c(other)), true);
+  assert.ok(selectChat(null));
+  assert.equal(selectedChat(), null);
+  host.navigator.userAgentData.platform = 'Windows';
+  assert.equal(selectedChat(), chat);
+  host.navigator.userAgentData.platform = 'Android';
+  host.localStorage.setItem = () => { throw Error('storage denied'); };
+  assert.equal(selectChat(chat), false);
+  assert.equal(selectedChat(), null);
+  host.navigator.userAgentData.platform = 'Windows';
+  delete host.__TAURITAVERN__.api.extension.store;
+  assert.equal(selectedChat(), null);
+  assert.equal(selectChat(chat), false);
+});
+
+for (const platform of ['Windows', 'Android']) test(`${platform} TT 单聊天加速只复用同批页面，首页整理结果和版本与关闭时一致`, async t => {
+  const host = mockWindowsTt(t);
+  host.navigator.userAgentData = { platform };
   assert.equal(selectedChat(), null);
   const f = await fixture(320);
   const original = structuredClone(f.files);
@@ -348,11 +378,46 @@ test('Windows TT 单聊天加速只复用同批页面，首页整理结果和版
   const data = { ...payload(orphan, 0), text: '本批结束后的新版本' };
   await f.client.put(c(orphan), item(0), data, 1);
   assert.deepEqual((await f.client.getMany(c(orphan), ids))[0].envelope.data, data);
+  delete host.navigator.userAgentData;
   host.navigator.platform = 'Linux armv8l';
   assert.equal(selectedChat(), null);
-  host.navigator.platform = 'Win32';
+  host.navigator.userAgentData = { platform };
   assert.ok(selectChat(null));
   assert.equal(selectedChat(), null);
+});
+
+test('Android TT 500 层合成聊天：按页复用批读，开关不修改记忆和检查点', async t => {
+  const host = mockWindowsTt(t);
+  host.navigator.platform = 'Linux armv8l';
+  host.navigator.userAgent = 'Mozilla/5.0 (Linux; Android 13; wv)';
+  const f = await fixture(0, true);
+  const records = [];
+  for (let i = 0; i < 500; i++) {
+    for (const [prefix, recordType] of [['floor', 'floor'], ['floor-memory', 'floorMemory'], ['state-delta', 'stateDelta']]) {
+      const id = prefix + '-' + i;
+      records.push({ recordId: 'v3-' + prefix + '-' + id, expectedRevision: 0,
+        data: { recordType, chatId: orphan, schemaVersion: 3, id, text: '合成数据'.repeat(recordType === 'floor' ? 256 : 48) } });
+    }
+  }
+  for (let start = 0; start < records.length; start += 64) await f.client.putMany(c(orphan), records.slice(start, start + 64));
+  await f.client.put(c(orphan), 'v3-checkpoint-head',
+    { recordType: 'checkpoint', schemaVersion: 3, chatId: orphan, id: 'head', refs: records.map(r => r.recordId) }, 0);
+  const before = structuredClone(f.files);
+  const read = async enabled => {
+    assert.ok(selectChat(enabled ? orphan : null));
+    const cold = openAgain(f);
+    const start = f.stats.reads;
+    for (let i = 0; i < records.length; i += 64) {
+      const batch = records.slice(i, i + 64);
+      const result = await cold.client.getMany(c(orphan), batch.map(r => r.recordId));
+      assert.deepEqual(result.map(row => row.envelope.data), batch.map(r => r.data));
+    }
+    return f.stats.reads - start;
+  };
+  const normal = await read(false), fast = await read(true);
+  t.diagnostic(JSON.stringify({ androidFloors: 500, logical: records.length + 2, files: f.files.size - 2, normal, fast }));
+  assert.ok(fast < normal);
+  assert.deepEqual(f.files, before);
 });
 
 test('TT manual compaction shrinks physical entries, preserves revisions/order, restarts, CAS, trash and concurrent same-page PUTs', async t => {

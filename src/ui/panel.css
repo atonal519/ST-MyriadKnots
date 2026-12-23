@@ -268,8 +268,6 @@
 
 .qqj-profile-picker .qqj-temporary-people-toggle{grid-column:1/-1;justify-self:start}.qqj-profile-picker .qqj-temporary-people-toggle[hidden],.qqj-profile-picker>.qqj-more-people-list>[hidden]{display:none}
 .qqj-maintenance{display:grid;grid-template-columns:minmax(0,1fr);gap:9px;padding-block:12px;border-top:1px solid var(--line);color:var(--ink)}
-.qqj-maintenance .settings-actions{display:flex;flex-wrap:wrap;gap:8px}
-.qqj-maintenance button{min-height:44px;white-space:normal}
 .qqj-maintenance [hidden]{display:none!important}
 .qqj-maintenance-list{max-height:min(44vh,420px);overflow:auto;overscroll-behavior:contain}
 .qqj-maintenance-item{display:grid;grid-template-columns:24px minmax(0,1fr);align-items:center;gap:8px;padding:10px 6px;border-bottom:1px solid var(--line);cursor:pointer}

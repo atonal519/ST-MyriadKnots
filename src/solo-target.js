@@ -1,20 +1,30 @@
 import { isUuid } from './identity.js';
 
-const key = 'qqj.local.single-chat.v1';
-export function soloHost() {
+const windowsKey = 'qqj.local.single-chat.v1';
+const androidKey = 'qqj.local.single-chat.android.v1';
+function deviceKey() {
   try {
-    const platform = globalThis.navigator?.userAgentData?.platform || globalThis.navigator?.platform || '';
-    return /^Win/i.test(platform) && !!globalThis.__TAURITAVERN__?.api?.extension?.store;
-  } catch { return false; }
+    if (!globalThis.__TAURITAVERN__?.api?.extension?.store) return null;
+    const nav = globalThis.navigator;
+    const platform = nav?.userAgentData?.platform || nav?.platform || '';
+    // Android WebView can identify itself as Linux arm when client hints are absent.
+    if (/^Android/i.test(platform) || /\bAndroid\b/i.test(nav?.userAgent ?? '')) return androidKey;
+    return /^Win/i.test(platform) ? windowsKey : null;
+  } catch { return null; }
+}
+export function soloHost() {
+  return !!deviceKey();
 }
 export function selectedChat() {
   try {
-    const id = soloHost() && globalThis.localStorage.getItem(key);
+    const key = deviceKey();
+    const id = key && globalThis.localStorage.getItem(key);
     return id && isUuid(id) ? id : null;
   } catch { return null; }
 }
 export function selectChat(id) {
-  if (!soloHost() || (id !== null && !isUuid(id))) return false;
+  const key = deviceKey();
+  if (!key || (id !== null && !isUuid(id))) return false;
   try {
     if (id === null) globalThis.localStorage.removeItem(key);
     else globalThis.localStorage.setItem(key, id);

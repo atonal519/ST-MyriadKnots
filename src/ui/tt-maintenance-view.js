@@ -34,7 +34,7 @@ export function createMaintenanceView({ manager, element, confirmImpl, promptImp
   const duplicates = element('p', 'settings-hint');
   const status = element('p', 'settings-result');
   status.setAttribute('role', 'status');
-  let task, report, busy = false, chatId, home = false, pending = false;
+  let task, report, busy = false, choiceBusy = false, chatId, rememberedFloors, home = false, pending = false;
   const selection = new Set();
   function button(label, handler, danger = false) {
     const b = element('button', danger ? 'danger-action' : 'secondary-action', label);
@@ -45,6 +45,8 @@ export function createMaintenanceView({ manager, element, confirmImpl, promptImp
   const details = button('查看各聊天明细', () => start('scan', true));
   const pack = button('整理同步文件', () => start('compact'));
   const erase = button('永久删除所选', () => start('delete'), true);
+  const eraseActions = element('div', 'settings-actions');
+  const resetActions = element('div', 'settings-actions');
   const stop = button('停止', () => task?.abort());
   const wipe = button('重置本机千千结存储', () => start('reset'), true);
   const warning = element('p', 'settings-hint', '仅用于从备份或另一台设备重新拉取。重置会清空本机所有聊天的千千结记忆，包括现存聊天。');
@@ -53,7 +55,8 @@ export function createMaintenanceView({ manager, element, confirmImpl, promptImp
   const choose = button('仅加速当前聊天', () => changeTarget(chatId));
   const off = button('关闭本机加速', () => changeTarget(null));
   function changeTarget(id) {
-    if (!chatId || home || busy || pending || task || manager.getState().chatId !== chatId) return;
+    const state = manager.getState();
+    if (!chatId || home || choiceBusy || pending || task || state.ttHome || state.chatId !== chatId) return;
     if (!selectChat(id)) hint.textContent = '本机无法保存选择。';
     else showChoice();
   }
@@ -63,28 +66,32 @@ export function createMaintenanceView({ manager, element, confirmImpl, promptImp
       return;
     }
     const selected = selectedChat();
-    const blocked = busy || !!task || pending;
+    const blocked = choiceBusy || !!task || pending;
     choose.disabled = blocked || selected === chatId;
     off.disabled = blocked || !selected;
-    hint.textContent = (selected === chatId ? '已选择当前聊天。' : selected ? '已选择另一聊天，重新选择会替换它。' : '未开启。')
-      + '仅本机生效。选中后加速该聊天的读取、导出、预览和整理，记忆格式不变。';
+    const count = Number.isSafeInteger(rememberedFloors) ? '当前聊天已记忆 ' + rememberedFloors + ' 层。' : '';
+    hint.textContent = count + (selected === chatId ? '已选择当前聊天。' : selected ? '已选择另一聊天，重新选择会替换它。' : '未开启。')
+      + (selected === chatId ? '' : '建议记忆达到 500 层或已感到卡顿时开启。')
+      + '仅加速本机所选聊天的读取、导出、预览和整理，记忆格式不变。';
     if (!local.parentNode) section.append(hint, local);
   }
+  eraseActions.append(erase);
+  resetActions.append(wipe);
   local.append(choose, off);
   actions.append(scan, details, pack, stop);
   section.append(element('strong', '', 'TT 同步文件整理与' + title),
     element('p', 'settings-hint', '新增小记录会自动合并写入。手动整理仅处理旧散文件。同步前请将所有设备升级到兼容版本。清理只核对本机，请先备份、暂停同步并确认其他设备没有独有聊天。'),
-    duplicates, actions, status, output, erase, warning, wipe);
+    duplicates, actions, status, output, eraseActions, warning, resetActions);
   function controls() {
     showChoice();
     scan.disabled = !!task || pending || (!home && busy);
     details.hidden = !home || !report?.summaryOnly;
     details.disabled = scan.disabled;
     pack.disabled = busy || !!task || pending;
-    wipe.hidden = warning.hidden = !home;
+    resetActions.hidden = wipe.hidden = warning.hidden = !home;
     wipe.disabled = !home || pack.disabled;
     stop.hidden = !task;
-    erase.hidden = home || !report?.rows.some(row => row.selectable);
+    eraseActions.hidden = erase.hidden = home || !report?.rows.some(row => row.selectable);
     erase.disabled = home || pack.disabled || !selection.size;
     erase.textContent = '永久删除所选（' + selection.size + '）';
   }
@@ -215,7 +222,10 @@ export function createMaintenanceView({ manager, element, confirmImpl, promptImp
         : '最近一次自动去重移除 ' + result.removed + ' 个相同副本。'
           + (result.conflicts || result.skipped ? '有 ' + result.conflicts + ' 个冲突，' + result.skipped
             + ' 张表未完成核验。已保留疑似冲突的文件，请暂停同步并核对备份。' : '');
+    rememberedFloors = state.rememberedFloors;
     busy = blocked || state.busy;
+    // Choosing a local preference never reruns an in-flight read-only scan.
+    choiceBusy = state.busy || (blocked && state.status !== 'scanning');
     controls(); page.append(section);
   } };
 }

@@ -1064,6 +1064,23 @@ test('最终TT bundle召回SSE中断通过宿主abort阻止正文派发', async 
   }
 });
 
+for (const nativeBranch of ['full3', 'checkpoint1']) test('TT 分支与检查点自动合并新记录 ' + nativeBranch, async t => {
+  const result = await isolateBundle('SillyTavern', { enabled: true, tauri: true, nativeBranch, coreCacheEnabled: false });
+  const target = result.finalQqjMetadata.chatId;
+  const collection = 'chat-' + target;
+  const table = 'r-' + createHash('sha256').update(JSON.stringify(['qianqianjie', collection])).digest('hex');
+  const files = [...result.ttRecords].filter(([path]) => path.startsWith('qqj-bainiao-v1/' + table + '/'));
+  const pages = files.filter(([path]) => path.includes('/w-'));
+  const records = files.flatMap(([, value]) => value.rows?.map(([, raw]) => raw) ?? [value])
+    .map(raw => JSON.parse(raw.serialized));
+  assert.ok(records.every(slot => slot.collection === collection));
+  assert.ok(pages.length > 0 && files.length < records.length);
+  assert.ok(records.some(slot => slot.current?.data?.recordType === 'checkpoint'));
+  assert.equal(records.filter(slot => slot.current?.data?.recordType === 'floorMemory').length, nativeBranch === 'full3' ? 3 : 1);
+  assert.ok(result.ttRootChecks.includes(target));
+  t.diagnostic(JSON.stringify({ nativeBranch, records: records.length, files: files.length, pages: pages.length }));
+});
+
 test('TT生产默认路由分支批写四路并在全部引用保存后才发布root', async () => {
   const result = await isolateBundle('SillyTavern', { enabled: true, tauri: true, nativeBranch: 'full3', coreCacheEnabled: false });
   const snapshot = JSON.parse(JSON.stringify(result.getPublicSnapshot())), target = result.finalQqjMetadata.chatId;
@@ -1195,9 +1212,9 @@ test('manifest 唯一登记主入口，生产分包依赖完整、内容哈希�
   const cacheDate = new Date(Date.UTC(Number(year), Number(month) - 1, Number(day)));
   assert.equal(cacheDate.toISOString().slice(0, 10), `${year}-${month}-${day}`, 'cache key 必须包含合法日期');
   assert.equal(manifest.generate_interceptor, 'qqj_v3_recall_interceptor');
-  assert.equal(manifest.version, '1.3.10-tt-studio.18');
+  assert.equal(manifest.version, '1.3.10-tt-studio.19');
   const notice = await readFile(resolve(dirname(manifestPath), manifest.update_notice), 'utf8');
-  assert.deepEqual([...notice.matchAll(/^## (\S+?)（\d{4}-\d{2}-\d{2}）$/gm)].map(m => m[1]), [manifest.version, '1.3.10-tt-studio.17']);
+  assert.deepEqual([...notice.matchAll(/^## (\S+?)（\d{4}-\d{2}-\d{2}）$/gm)].map(m => m[1]), [manifest.version, '1.3.10-tt-studio.18']);
   assert.equal(typeof manifest.author, 'string', 'TT 2.2.0 installer requires author');
   assert.ok(manifest.author.length > 0);
   const bundlePath = resolve(process.env.QQJ_TEST_BUNDLE ?? resolve(root, manifest.js.split('?')[0]));
