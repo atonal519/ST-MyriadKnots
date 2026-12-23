@@ -42,7 +42,7 @@ const assistant = mes => ({ is_user: false, is_system: false, mes, swipes: [mes]
 const user = mes => ({ is_user: true, is_system: false, mes });
 const fingerprint = char => `sha256:${char.repeat(64)}`;
 
-function fixture({ host = 'SillyTavern', frozenContent = `<StatusBar>当前状态：${OLD_TIME}</StatusBar>旧档正文`,
+function fixture({ host = 'SillyTavern', storyCalendarProvider, frozenContent = `<StatusBar>当前状态：${OLD_TIME}</StatusBar>旧档正文`,
   frozenChronology = [], frozenTimeEdited = false, liveMessage = `<StatusBar>当前状态：${LIVE_TIME}</StatusBar>当前正文`, referenceTags = '', rebound = false,
   migration = true, firstCurrentMessage = `<StatusBar>当前状态：${LIVE_TIME}</StatusBar>当前聊天首楼` } = {}) {
   const context = { chatId: 'host-chat', chatMetadata: { qianqianjie: { schemaVersion: 1, chatId: CHAT } },
@@ -89,11 +89,11 @@ function fixture({ host = 'SillyTavern', frozenContent = `<StatusBar>当前状�
   const store = { readReachable: async () => reachable, readRecord: async () => null,
     async putRecord() { calls.putRecord++; throw new Error('unexpected record write'); },
     async commitRoot() { calls.commitRoot++; throw new Error('unexpected root write'); }, recordKey: () => 'probe', invalidate: async () => {} };
-  const runtime = createV3MemoryRuntime({ foundationRuntime, store, hostAdapter,
+  const runtime = createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, storyCalendarProvider,
     async generateAnalysisTask() { calls.generateAnalysisTask++; throw new Error('unexpected model request'); },
     async generateUtilityTask() { calls.generateUtilityTask++; throw new Error('unexpected model request'); },
-    automationSettings: () => ({ enabled: false }), storyClockReferenceTags: () => referenceTags });
-  return { runtime, hostAdapter, context, reachable, calls };
+    automationSettings: () => ({ enabled: false }), storyClockReferenceTags: () => typeof referenceTags === 'function' ? referenceTags() : referenceTags });
+  return { runtime, hostAdapter, context, reachable, calls, foundationState, foundationRuntime };
 }
 
 async function project(h, floorId = FROZEN_ID) {
@@ -193,4 +193,183 @@ test('普通聊天没有迁移前缀时仍读取 host clock，无 host 时间时
   assert.notEqual(canonicalFallback.floor.frozen, true);
   assert.equal(canonicalFallback.floor.timeFallback, OLD_TIME);
   assert.equal(canonicalFallback.viewTime, OLD_TIME);
+});
+
+import { mockWindowsTt } from './helpers/windows-tt-solo.mjs';
+
+async function displayRows(h, force = false) {
+  await h.runtime.refreshStatus({ preferCached: !force, reconcileFoundation: force });
+  const end = performance.now() + 3000;
+  while (h.runtime.getState().memorySyncStatus === 'syncing' && performance.now() < end) await new Promise(r => setImmediate(r));
+  const state = h.runtime.getState();
+  assert.equal(state.memorySyncStatus, 'idle');
+  return state.floors.map(({ floorId, timeFallback, manualTime, frozen, summary, sourceFloorIds }) =>
+    ({ floorId, timeFallback, manualTime, frozen, summary, sourceFloorIds }));
+}
+
+for (const platform of ['Android', 'Windows']) {
+  test(platform + ' TT 04 跨根逐楼对照强制重算，覆盖合并摘要、正文、时间标签和回滚', async t => {
+    mockWindowsTt(t).navigator.userAgentData = { platform };
+    let tags = '';
+    const h = fixture({ migration: false, liveMessage: '正文未给时间。', referenceTags: () => tags });
+    const g = h.reachable, live = g.floors[1], memory = g.floorMemories[1];
+    live.content.canonicalContent = `<StatusBar>当前状态：${LIVE_TIME}</StatusBar>当前正文`;
+    const check = async (expected, count = 2) => {
+      const cached = await displayRows(h);
+      assert.deepEqual(cached, await displayRows(h, true));
+      assert.equal(cached.length, count);
+      assert.equal(cached.find(row => row.floorId === LIVE_ID).timeFallback, expected);
+      return cached;
+    };
+    await check(LIVE_TIME);
+    const saved = structuredClone(g);
+    const advance = () => {
+      g.rootRevision++;
+      g.root.headCheckpointId = '55555555-5555-4555-8555-' + String(g.rootRevision).padStart(12, '0');
+    };
+    advance();
+    live.content.canonicalContent = '净化后也未给出时间。';
+    memory.extractorVersion = 'qqj-v3-extractor-prompt-33';
+    memory.chronology = [{ time: { kind: 'absolute', sourceText: OLD_TIME } }];
+    await check(OLD_TIME);
+    advance();
+    memory.sourceFloorIds = [FROZEN_ID, LIVE_ID];
+    g.floorMemories = [memory];
+    memory.summary = { effectiveSource: 'user', aiText: '旧版本', userText: '两楼的合并摘要' };
+    memory.chronology[0].time.sourceText = '傍晚';
+    assert.equal((await check('傍晚', 1))[0].summary, '两楼的合并摘要');
+    memory.summary.userText = '同楼更新的合并摘要';
+    memory.chronology[0].time.sourceText = '清晨';
+    assert.equal((await check('清晨', 1))[0].summary, '同楼更新的合并摘要');
+    g.run = { diagnostics: { floorProvenance: { [LIVE_ID]: { timeEdited: true } } } };
+    assert.equal((await check('', 1))[0].manualTime, true);
+    g.run = null;
+    h.context.chat[3].mes = h.context.chat[3].swipes[0] = '<Ti>次日中午</Ti>正文';
+    tags = 'Ti';
+    await check('次日中午', 1);
+    tags = '';
+    await check('清晨', 1);
+    // Rolling back advances the root revision but restores the previous checkpoint.
+    const revision = g.rootRevision;
+    Object.assign(g, saved, { rootRevision: revision + 1 });
+    await check(LIVE_TIME);
+    assert.deepEqual(h.calls, { putRecord: 0, commitRoot: 0, generateAnalysisTask: 0, generateUtilityTask: 0 });
+  });
+
+  test(platform + ' TT 04 迁移冻结不借用上一轮现聊时间，解除冻结后重新绑定', async t => {
+    mockWindowsTt(t).navigator.userAgentData = { platform };
+    const h = fixture();
+    const descriptor = h.reachable.migrationDescriptor;
+    for (const frozen of [false, true, false]) {
+      h.reachable.migrationDescriptor = frozen ? descriptor : null;
+      const rows = await displayRows(h);
+      assert.equal(rows[0].timeFallback, frozen ? OLD_TIME : LIVE_TIME);
+      assert.deepEqual(rows, await displayRows(h, true));
+    }
+    const live = h.context.chat[3];
+    for (const body of ['没有时间', '回想上个月的事', '<StatusBar>当前状态：2026年10月15日 14:20</StatusBar>', '没有时间']) {
+      live.mes = live.swipes[0] = h.reachable.floors[1].content.canonicalContent = body;
+      assert.deepEqual(await displayRows(h), await displayRows(h, true));
+    }
+  });
+
+  test(platform + ' TT 04 旧聊天的晚到读取不得覆盖新聊天时间或缓存', async t => {
+    mockWindowsTt(t).navigator.userAgentData = { platform };
+    const h = fixture({ migration: false });
+    await displayRows(h);
+    const started = Promise.withResolvers(), gate = Promise.withResolvers();
+    const oldState = { ...h.foundationState };
+    h.foundationRuntime.inspect = async () => { started.resolve(); await gate.promise; return oldState; };
+    const pending = h.runtime.refreshStatus({ preferCached: false });
+    await started.promise;
+    const other = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+    h.context.chatId = 'other';
+    h.context.chatMetadata.qianqianjie.chatId = other;
+    const b = structuredClone(h.reachable);
+    b.root.chatId = h.foundationState.chatId = other;
+    for (const item of [...b.floors, ...b.floorMemories]) item.chatId = other;
+    h.foundationRuntime.getReachable = () => b;
+    h.foundationRuntime.inspect = async () => ({ ...h.foundationState });
+    h.context.chat[3].mes = h.context.chat[3].swipes[0] = '<StatusBar>当前状态：2026年8月5日 11:23</StatusBar>新档';
+    const before = await displayRows(h);
+    assert.equal(before.at(-1).timeFallback, '2026年8月5日 11:23');
+    gate.resolve();
+    await pending;
+    assert.equal(h.runtime.getState().floors.at(-1).timeFallback, '2026年8月5日 11:23');
+    assert.deepEqual(await displayRows(h), before);
+    assert.deepEqual(await displayRows(h, true), before);
+  });
+}
+
+test('TT 04 待核对聊天手动刷新也重新解析冻结楼的时间', async t => {
+  mockWindowsTt(t);
+  const h = fixture();
+  const text = h.reachable.floors[0].content.canonicalContent;
+  let parses = 0;
+  // Count conversions of the frozen source, which never uses the current host clock.
+  h.reachable.floors[0].content.canonicalContent = { toString() { parses++; return text; } };
+  const refresh = async () => {
+    parses = 0;
+    await h.runtime.refreshStatus({ preferCached: false, recoverTailDeletion: true, reconcileFoundation: true });
+    const state = h.runtime.getState();
+    assert.equal(state.memorySyncStatus, 'needsReview');
+    assert.equal(state.floors.find(row => row.floorId === FROZEN_ID).timeFallback, OLD_TIME);
+    assert.ok(parses > 0);
+  };
+  h.foundationState.status = 'needsReview';
+  await refresh();
+  await refresh();
+});
+
+for (const platform of ['Android', 'Windows']) test(platform + ' TT 04 同一根版本切换回复与历法，切回仍以本轮时间为准', async t => {
+  mockWindowsTt(t).navigator.userAgentData = { platform };
+  const calendar = { months: 12, prefix: '' };
+  const spring = '春20日 10:00 → 春20日 10:30';
+  const h = fixture({ storyCalendarProvider: () => calendar });
+  const message = h.context.chat[3];
+  const locator = h.reachable.floors[1].hostLocator;
+  const read = async index => {
+    locator.swipeId = locator.selectedSwipeIndex = message.swipe_id = index;
+    message.mes = message.swipes[index];
+    await h.runtime.refreshStatus({ preferCached: true });
+    const end = performance.now() + 2000;
+    while (h.runtime.getState().memorySyncStatus === 'syncing' && performance.now() < end) await new Promise(r => setImmediate(r));
+    assert.equal(h.runtime.getState().memorySyncStatus, 'idle');
+    return h.runtime.getState().floors.find(row => row.floorId === LIVE_ID).timeFallback;
+  };
+  const pair = (name, date) => `<!-- ${name}-start | date=${date} | weekday=未知 | time=10:00 -->正文<!-- ${name}-end | date=${date} | weekday=未知 | time=10:30 -->`;
+  message.swipes.push(pair('QQJ', '春20日') + pair('SDC', '1月20日'));
+  assert.equal(await read(0), LIVE_TIME);
+  calendar.months = 4;
+  assert.equal(await read(1), spring);
+  calendar.months = 12;
+  assert.equal(await read(1), '10:00 → 10:30');
+  calendar.months = 4;
+  assert.equal(await read(1), spring);
+  calendar.months = 12;
+  assert.equal(await read(0), LIVE_TIME);
+  assert.deepEqual(h.calls, { putRecord: 0, commitRoot: 0, generateAnalysisTask: 0, generateUtilityTask: 0 });
+});
+
+for (const platform of ['Android','Win32']) test(platform+' TT 04 刷新重验迁移冻结、楼标重绑、同 swipe 改写及摘要人工时间', async t => {
+  mockWindowsTt(t).navigator.platform=platform;
+  const h=fixture({rebound:true});
+  const read=async id=>{
+    await h.runtime.refreshStatus({preferCached:false});
+    const end=performance.now()+2000;
+    while(h.runtime.getState().memorySyncStatus==='syncing' && performance.now()<end) await new Promise(r=>setImmediate(r));
+    await new Promise(r=>setImmediate(r));
+    return h.runtime.getState().floors.find(row=>row.floorId===id).timeFallback;
+  };
+  assert.equal(await read(FROZEN_ID),OLD_TIME);
+  assert.equal(await read(LIVE_ID),LIVE_TIME);
+  h.context.chat[3].swipes[0]=h.context.chat[3].mes='<StatusBar>当前状态：2026年8月5日 11:23</StatusBar>改写';
+  assert.equal(await read(LIVE_ID),'2026年8月5日 11:23');
+  h.context.chat[3].extra={};
+  assert.notEqual(await read(LIVE_ID),'2026年8月5日 11:23');
+  h.reachable.migrationDescriptor=null;
+  assert.equal(await read(FROZEN_ID),LIVE_TIME);
+  h.reachable.run={diagnostics:{floorProvenance:{[FROZEN_ID]:{timeEdited:true}}}};
+  assert.equal(await read(FROZEN_ID),'');
+  assert.deepEqual(h.calls,{putRecord:0,commitRoot:0,generateAnalysisTask:0,generateUtilityTask:0});
 });

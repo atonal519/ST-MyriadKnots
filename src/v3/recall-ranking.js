@@ -1,3 +1,5 @@
+import { ttDaily } from '../tt-daily.js';
+
 const HAN_RUN = /[\p{Script=Han}]+/gu;
 const LATIN_NUMBER_WORD = /[\p{Script=Latin}\p{N}_]+/gu;
 
@@ -33,9 +35,46 @@ const finiteWeight = value => Number.isFinite(Number(value)) && Number(value) > 
 /**
  * 查询分支分别计分，再按有效分支权重合并；弱重合不放大为满分。
  */
-export function rankRecallDocuments({ documents = [], queries = [], k1 = BM25_DEFAULTS.k1, b = BM25_DEFAULTS.b } = {}) {
+export function rankRecallDocuments(options = {}) {
+  return rankDocuments(options, tokenizeRecallText);
+}
+
+const queryTerms = text => [...new Set(tokenizeRecallText(text))];
+const emptyTokens = Object.freeze([]);
+
+// Owned by one synchronous scoring pass. Only queries and entity labels are
+// reused. Each corpus retains empty documents and computes its own statistics.
+export function createRecallRanker() {
+  if (!ttDaily()) return rankRecallDocuments;
+  const queries = new Map(), entities = new Map();
+  function terms(text) {
+    if (queries.has(text)) return queries.get(text);
+    const result = queryTerms(text);
+    if (queries.size < 3 && typeof text === 'string' && text.length <= 8192) queries.set(text, result);
+    return result;
+  }
+  const budget = 1024 * 1024;
+  let used = 0;
+  function entityTokens(text) {
+    if (text == null || text === '') return emptyTokens;
+    if (typeof text !== 'string' || text.length > 8192) return tokenizeRecallText(text);
+    const hit = entities.get(text);
+    if (hit) return hit;
+    const tokens = tokenizeRecallText(text);
+    // UTF-16 payload plus an allowance per token. This is not a JS heap measurement.
+    let size = text.length * 2 + 64;
+    for (const token of tokens) size += token.length * 2 + 24;
+    if (entities.size >= 1024 || used + size > budget) return tokens;
+    entities.set(text, tokens);
+    used += size;
+    return tokens;
+  }
+  return (options, field) => rankDocuments(options, field === 'entity' ? entityTokens : tokenizeRecallText, terms);
+}
+
+function rankDocuments({ documents = [], queries = [], k1 = BM25_DEFAULTS.k1, b = BM25_DEFAULTS.b } = {}, tokenize, terms = queryTerms) {
   const corpus = (Array.isArray(documents) ? documents : []).map((document, index) => {
-    const tokens = tokenizeRecallText(document?.text);
+    const tokens = tokenize(document?.text);
     return { id: document?.id ?? index, index, length: tokens.length, frequencies: termFrequency(tokens) };
   });
   if (!corpus.length) return [];
@@ -47,7 +86,7 @@ export function rankRecallDocuments({ documents = [], queries = [], k1 = BM25_DE
   const activeQueries = (Array.isArray(queries) ? queries : []).map((query, index) => ({
     key: String(query?.key ?? index),
     weight: finiteWeight(query?.weight),
-    terms: [...new Set(tokenizeRecallText(query?.text))],
+    terms: terms(query?.text),
   })).filter(query => query.weight > 0 && query.terms.length);
   const weightTotal = activeQueries.reduce((sum, query) => sum + query.weight, 0);
   if (!activeQueries.length || weightTotal <= 0) return corpus.map(document => ({ id: document.id, score: 0, branchScores: Object.freeze({}), branchRawScores: Object.freeze({}), branchMatchCounts: Object.freeze({}), documentLength: document.length }));

@@ -84,7 +84,7 @@ function cacheRecordRefs(checkpoint, selectedIndexIds = checkpoint.producedRefs.
     floorMemory: refs.floorMemories.map(id => `${RECORD_PREFIX.floorMemory}${id}`),
     entity: refs.entities.map(id => `${RECORD_PREFIX.entity}${id}`),
     stateDelta: refs.stateDeltas.map(id => `${RECORD_PREFIX.stateDelta}${id}`),
-    index: refs.indexes.filter(id => selectedIndexIds.includes(id)),
+    index: selectedIndexIds,
   };
 }
 
@@ -704,7 +704,7 @@ export function createFoundationStore({ client, contextProvider, isEnabled = tru
     return execute(async (current, operation) => {
     const readType = (recordType, idOrKey, batchItem = null) => {
       const key = String(idOrKey).startsWith('v3-') ? String(idOrKey) : `${RECORD_PREFIX[recordType] ?? ''}${idOrKey}`;
-      const cachedType = ['floor', 'floorMemory', 'entity', 'stateDelta', 'index'].includes(recordType) ? recordType : null;
+      const cachedType = CACHED_CONTENT_TYPES.has(recordType) ? recordType : null;
       return read(current, key, validatorFor(recordType), 'missing', cachedType && !bypassCache
         ? { operation, witness: operation.cacheWitness, manifest: operation.cacheManifest, recordType: cachedType }
         : null, batchItem, operation);
@@ -726,15 +726,7 @@ export function createFoundationStore({ client, contextProvider, isEnabled = tru
     const runResult = await readType('run', checkpoint.runId);
     if (runResult.status !== 'ready') fail('V3_STORE_RUN_MISSING');
     if (operation.cacheScope && rootResult.generationId) {
-      operation.cacheWitness = Object.freeze({
-        formatVersion: 1,
-        generationId: rootResult.generationId,
-        revision: rootResult.revision,
-        headCheckpointId: root.headCheckpointId,
-        narrativeGeneration: root.narrativeGeneration,
-        sourceSnapshotFingerprint: root.sourceSnapshotFingerprint,
-      });
-      if (coreRecordCache) operation.cacheObserved = new Map();
+      operation.cacheWitness = cacheWitness(root, rootResult);
       if (!bypassCache) {
         try { operation.cacheManifest = await coreRecordCache?.readManifest?.(operation.cacheScope, operation.cacheWitness) ?? null; }
         catch { operation.cacheManifest = null; }
@@ -869,11 +861,10 @@ export function createFoundationStore({ client, contextProvider, isEnabled = tru
     const state = operationState(operation);
     if (state !== 'current') return { status: state };
     if (operation.cacheScope && operation.cacheWitness && reachable.status === 'ready' && !manifestNeedsReseal && !cseUnavailable) {
-      const recordRefs = cacheRecordRefs(checkpoint, indexKeys);
-      const missingManifestRefs = Object.entries(recordRefs).some(([type, ids]) => ids.some(id => !operation.cacheManifest?.recordRefs?.[type]?.includes(id)));
       void Promise.resolve(coreRecordCache?.maintain?.(operation.cacheScope)).catch(() => {});
-      if (!operation.cacheManifest || (operation.cacheObserved?.size ?? 0) || missingManifestRefs) {
-        void Promise.resolve(coreRecordCache?.publish?.(operation.cacheScope, operation.cacheWitness, [...(operation.cacheObserved?.values() ?? [])], recordRefs, operation.cacheVersion,
+      // 命中已核对同版本清单中的类型和记录号，缺项回源后进入 cacheObserved。
+      if (!operation.cacheManifest || operation.cacheObserved?.size) {
+        void Promise.resolve(coreRecordCache?.publish?.(operation.cacheScope, operation.cacheWitness, [...(operation.cacheObserved?.values() ?? [])], cacheRecordRefs(checkpoint, indexKeys), operation.cacheVersion,
           () => verifyCacheRootGeneration(current, signal))).catch(() => {});
       }
     }

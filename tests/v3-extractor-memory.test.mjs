@@ -1888,8 +1888,8 @@ test('历史同版本循环复用已同步图，每份新摘要仍各执行一�
   await waitFor(() => registeredGraphCaughtUp(h.runtime.getState()) && !h.runtime.getState().memoryWorkBusy);
   assert.equal(anchorSyncs - anchorsAfterStart, 2,
     '两份摘要提交各同步一次挂标，循环顶部和下一批准备不得重复执行相同版本后处理');
-  assert.deepEqual(h.readReachableModes.slice(fullReadsAfterStart), ['runtime'],
-    '两批历史只允许基线初始化所需的一次 runtime 整图读，循环与下一批准备不得重复读取');
+  assert.deepEqual(h.readReachableModes.slice(fullReadsAfterStart), [],
+    '基线初始化、循环顶部和下一批准备均应复用已核验的同版本图');
   assert.equal(h.calls.length, 4);
   assert.equal(h.calls.filter(call => call.systemPrompt === CSE_SYSTEM_PROMPT).length, 2);
 });
@@ -20407,4 +20407,35 @@ test('实体冲突诊断区分地点与人物，模型错误不冒充后端记�
       else { assert.equal(error.recordType, 'entity'); assert.equal(error.entityType, kind); assert.equal(error.failureSource, 'backend'); assert.equal(error.httpStatus, 409); assert.match(error.message, kind === 'place' ? /地点记录与已存记录冲突/u : /人物记录与已存记录冲突/u); }
     }
   });
+});
+
+// Adapted from atonal519/ST-MyriadKnots 7848e2c for the TT integration.
+test('首次基线提交与记忆管理同步重叠，CSE 失败后挂标仍能正常结束', async () => {
+  const baseline = Promise.withResolvers(), anchors = Promise.withResolvers();
+  let submitting = false, syncing = false;
+  const h = harness({ modernAnchors: true, initialChat: [assistant('新的开场。'), user('继续。')],
+    persistAnchors: async () => { if (submitting) { syncing = true; await anchors.promise; } },
+    utility: options => {
+      if (options.systemPrompt === EXTRACTOR_SYSTEM_PROMPT) return { jsonData: { summary: '开场摘要。' } };
+      throw Object.assign(new Error('分析失败'), { code: 'TEST_CSE_FAILURE' });
+    } });
+  await h.runtime.start();
+  const { floorId } = h.runtime.getState().floors[0];
+  await h.runtime.extractFloor(floorId, { analyzeState: false });
+  h.backend.setBeforePut(async ({ key, data }) => {
+    if (key === 'v3-root' && data.baselineId) { submitting = true; await baseline.promise; }
+  });
+  const work = h.runtime.startHistoricalRebuild();
+  try {
+    await waitFor(() => submitting, '正在保存第一份基线');
+    await h.runtime.refreshStatus({ preferCached: false });
+    await waitFor(() => syncing, '刷新时开始同步楼号');
+    baseline.resolve();
+    await work;
+    assert.equal(h.runtime.getState().lastCseError?.floorId, floorId);
+    assert.equal(h.runtime.getState().memorySyncStatus, 'syncing');
+  } finally { baseline.resolve(); anchors.resolve(); }
+  await waitFor(() => !h.runtime.getActivityState().busy, '楼号已同步，记忆状态应结束忙碌');
+  assert.equal(h.runtime.getState().memorySyncStatus, 'idle');
+  assert.equal(h.runtime.getState().rememberedCount, 1);
 });

@@ -1,4 +1,4 @@
-import { memoryParticipantsForDisplay } from '../v3/memory-participants.js';
+import { memoryParticipantDisplayIndex, memoryParticipantsForDisplay } from '../v3/memory-participants.js';
 import { readManualArtifactBlocks, manualCseChangePrefix, RECALL_KNOWLEDGE_GUIDANCE, RECALL_COMPACT_KNOWLEDGE_GUIDANCE } from '../v3/recall-text.js';
 import { CSE_QUANTIFICATION_GUIDANCE } from '../v3/cse-quantification.js';
 import { selectAssistantMessage } from '../v3/foundation-domain.js';
@@ -477,15 +477,36 @@ function inlineMemoryHeaderTime(floor, memory) {
   return times && fallback && hasInternalTimeFields(times) ? fallback : times || fallback;
 }
 
-export function projectInlineMemoryFloor(state, messageIndex, fallbackAssistantSeq = null, { migrationAliasId = null, memoryExcluded = false } = {}) {
+// Adapted from atonal519 beta/20261222 d32d815. Retain the first display row.
+export function createInlineMemoryLookup(state) {
+  const primary = new Map(), inherited = new Map(), frozen = new Set(), aliases = new Map();
+  for (const floor of state?.floors ?? []) {
+    if (floor?.frozen === true) { frozen.add(floor.floorId); continue; }
+    const rows = floor?.inherited === true ? inherited : primary;
+    if (!rows.has(floor?.messageIndex)) rows.set(floor?.messageIndex, floor);
+  }
+  if (!state?.reviewReason) for (const alias of state?.migrationAliases ?? []) {
+    if (!frozen.has(alias.floorId)) continue;
+    if (!aliases.has(alias.targetMessageIndex)) aliases.set(alias.targetMessageIndex, new Set());
+    aliases.get(alias.targetMessageIndex).add(alias.aliasId);
+  }
+  function firstByIndex(rows) {
+    const map = new Map();
+    for (const row of rows ?? []) if (!map.has(row?.messageIndex)) map.set(row?.messageIndex, row);
+    return map;
+  }
+  return { primary, inherited, aliases, participants: memoryParticipantDisplayIndex(state), issues: firstByIndex(state?.contentIssues), waiting: firstByIndex(state?.unregisteredCandidates) };
+}
+
+export function projectInlineMemoryFloor(state, messageIndex, fallbackAssistantSeq = null, { migrationAliasId = null, memoryExcluded = false, lookup = null } = {}) {
   const floors = state?.floors ?? [];
-  const inheritedFloor = floors.find(value => value?.frozen !== true && value?.inherited === true && value?.messageIndex === messageIndex) ?? null;
-  const aliasHint = !state?.reviewReason && migrationAliasId && (state?.migrationAliases ?? []).some(alias =>
+  const inheritedFloor = lookup ? lookup.inherited.get(messageIndex) : floors.find(value => value?.frozen !== true && value?.inherited === true && value?.messageIndex === messageIndex) ?? null;
+  const aliasHint = lookup ? migrationAliasId && lookup.aliases.get(messageIndex)?.has(migrationAliasId) : !state?.reviewReason && migrationAliasId && (state?.migrationAliases ?? []).some(alias =>
     alias.aliasId === migrationAliasId && alias.targetMessageIndex === messageIndex
       && floors.some(value => value?.frozen === true && value.floorId === alias.floorId));
-  const floor = floors.find(value => value?.frozen !== true && value?.inherited !== true && value?.messageIndex === messageIndex) ?? null;
-  const contentIssue = (state?.contentIssues ?? []).find(value => value?.messageIndex === messageIndex) ?? null;
-  const waitingCandidate = contentIssue ?? (state?.unregisteredCandidates ?? []).find(value => value?.messageIndex === messageIndex) ?? null;
+  const floor = lookup ? lookup.primary.get(messageIndex) : floors.find(value => value?.frozen !== true && value?.inherited !== true && value?.messageIndex === messageIndex) ?? null;
+  const contentIssue = lookup ? lookup.issues.get(messageIndex) : (state?.contentIssues ?? []).find(value => value?.messageIndex === messageIndex) ?? null;
+  const waitingCandidate = contentIssue ?? (lookup ? lookup.waiting.get(messageIndex) : (state?.unregisteredCandidates ?? []).find(value => value?.messageIndex === messageIndex)) ?? null;
   const assistantSeq = Number.isSafeInteger(floor?.assistantSeq) && floor.assistantSeq > 0
     ? floor.assistantSeq
     : Number.isSafeInteger(fallbackAssistantSeq) && fallbackAssistantSeq > 0 ? fallbackAssistantSeq : null;
@@ -527,7 +548,7 @@ export function projectInlineMemoryFloor(state, messageIndex, fallbackAssistantS
   const fallbackTime = String(floor.timeFallback ?? '').trim();
   const time = times && fallbackTime && hasInternalTimeFields(times) ? fallbackTime : times || fallbackTime || '时间未明确';
   const locations = uniqueText((memory?.locations ?? []).map(item => item?.name)).join('、') || (memory || floor.status === 'ready' ? '未记录' : '未提取');
-  const people = memoryParticipantsForDisplay(state, memory, floor).map(entry => entry.displayName).join('、') || (memory || floor.status === 'ready' ? '未记录' : '未提取');
+  const people = memoryParticipantsForDisplay(state, memory, floor, lookup?.participants).map(entry => entry.displayName).join('、') || (memory || floor.status === 'ready' ? '未记录' : '未提取');
   const busy = Boolean(state?.memoryWorkBusy || state?.activeAutoMemory || state?.activeExtraction || state?.activeCse);
   const statusText = contentIssue ? '正文未识别' : floor.sourceUnavailable ? '来源待核' : floor.status === 'running' ? '正在提取'
     : floor.status === 'ready' ? (floor.summarySource === 'user' ? '人工修订' : '摘要已保存')

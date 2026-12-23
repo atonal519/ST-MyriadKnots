@@ -1,3 +1,4 @@
+import { ttDaily, clockPass } from '../tt-daily.js';
 import { readCombinedPacket } from './combined-task.js';
 import { buildMemoryParticipantDirectory } from './memory-participants.js';
 import { identityBriefFields } from './identity-brief.js';
@@ -333,14 +334,16 @@ function currentRawSelection(hostAdapter, floor) {
   if (typeof hostAdapter?.snapshot !== 'function') return null;
   return rawSelectionFromSnapshot(hostAdapter.snapshot(), floor);
 }
-function rawSelectionFromSnapshot(snapshot, floor) {
+function rawSelectionFromSnapshot(snapshot, floor, binding = null) {
   const messageIndex = floor?.hostLocator?.messageIndex;
+  if (binding) binding.index = messageIndex;
   const message = snapshot.chat?.[messageIndex];
   const selected = selectAssistantMessage(message);
   if (selected && sameHostLocator(floor?.hostLocator, { messageIndex, swipeId: selected.swipeId, selectedSwipeIndex: selected.selectedSwipeIndex })) return selected;
   const rebound = (snapshot.chat ?? []).map((candidate, index) => ({ candidate, index, anchor: inspectMessageFloorAnchor(candidate, floor?.chatId) }))
     .filter(item => item.anchor.status === 'valid' && item.anchor.anchor.floorId === floor?.id);
   if (rebound.length !== 1) return null;
+  if (binding) binding.index = rebound[0].index;
   const reboundSelected = selectAssistantMessage(rebound[0].candidate);
   if (!reboundSelected || floor.hostLocator.swipeId !== reboundSelected.swipeId || floor.hostLocator.selectedSwipeIndex !== reboundSelected.selectedSwipeIndex) return null;
   return reboundSelected;
@@ -542,6 +545,7 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
   let identityProjectionChatId = null;
   const memoryPlaceEntitiesCache = new WeakMap();
   let timeFallbackByFloor = new Map();
+  let displayClocks = null;
   let failureScope = null;
   const sessionCandidates = new Map();
   const pendingResults = new Map();
@@ -1391,7 +1395,7 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
     }
   };
   const cancelEarlyStabilization = reason => { try { foundationRuntime.cancelEarlyStabilization?.(reason); } catch { /* foundation cancellation is best-effort */ } };
-  const invalidate = ({ deletedChatId = null } = {}) => { cancelContentIssueSettlement(); lastContentIssueNoticeKey = null; lastExtractorRequest = null; if (deletedChatId) clearChatFailures(deletedChatId); placeWorkspaceStore?.invalidate?.(deletedChatId); releaseUnstartedQianshiPlans(); cancelEarlyStabilization('memoryInvalidated'); cancelAutomation('memoryInvalidated'); qianshiHistoryRun?.controller.abort('memoryInvalidated'); qianshiHistoryRun = null; qianshiHistoryPlan = null; qianshiRejudgePlan = null; qianshiHistoryState = Object.freeze({ status: 'idle', jobId: null, processedFloors: 0, totalFloors: 0, calls: 0, message: '', request: null }); qianshiCandidateIndex?.invalidate(); epoch += 1; lastCseCommit = null; active?.controller.abort('memoryInvalidated'); active = null; workRun?.controller?.abort('memoryInvalidated'); workRun = null; cseRebuildPlan = null; reachable = null; memorySnapshotStatus = 'unavailable'; memorySyncStatus = 'idle'; memorySyncError = null; backgroundSync = null; backgroundSyncKey = null; timeFallbackByFloor = new Map(); failureScope = null; coverage = unknownCoverage(0); emptyRealtimeOrigin = null; pendingExplicitInitializations.clear(); formalGenerationActive = false; generationArm = null; generationLifecycle = null; stoppedGenerationFinal = null; observedHostChatLength = 0; establishedMemoryChatId = null; grantedEventKeys.clear(); suffixGenerationContext = null; lastFailure = null; lastAutoRun = null; lastAutomaticInputKey = null; lastNoticeKey = null; awaitingFoundation = false; historicalAggregate = false; sessionCandidates.clear(); pendingResults.clear(); cseRuntime.invalidate(); notify(); };
+  const invalidate = ({ deletedChatId = null } = {}) => { cancelContentIssueSettlement(); lastContentIssueNoticeKey = null; lastExtractorRequest = null; if (deletedChatId) clearChatFailures(deletedChatId); placeWorkspaceStore?.invalidate?.(deletedChatId); releaseUnstartedQianshiPlans(); cancelEarlyStabilization('memoryInvalidated'); cancelAutomation('memoryInvalidated'); qianshiHistoryRun?.controller.abort('memoryInvalidated'); qianshiHistoryRun = null; qianshiHistoryPlan = null; qianshiRejudgePlan = null; qianshiHistoryState = Object.freeze({ status: 'idle', jobId: null, processedFloors: 0, totalFloors: 0, calls: 0, message: '', request: null }); qianshiCandidateIndex?.invalidate(); epoch += 1; lastCseCommit = null; active?.controller.abort('memoryInvalidated'); active = null; workRun?.controller?.abort('memoryInvalidated'); workRun = null; cseRebuildPlan = null; reachable = null; memorySnapshotStatus = 'unavailable'; memorySyncStatus = 'idle'; memorySyncError = null; backgroundSync = null; backgroundSyncKey = null; timeFallbackByFloor = new Map(); displayClocks = null; failureScope = null; coverage = unknownCoverage(0); emptyRealtimeOrigin = null; pendingExplicitInitializations.clear(); formalGenerationActive = false; generationArm = null; generationLifecycle = null; stoppedGenerationFinal = null; observedHostChatLength = 0; establishedMemoryChatId = null; grantedEventKeys.clear(); suffixGenerationContext = null; lastFailure = null; lastAutoRun = null; lastAutomaticInputKey = null; lastNoticeKey = null; awaitingFoundation = false; historicalAggregate = false; sessionCandidates.clear(); pendingResults.clear(); cseRuntime.invalidate(); notify(); };
   cseRuntime.subscribe(state => notify(state));
   function runManualWork(reason, task) {
     if (workRun) return ['revising', 'revisingCse'].includes(reason)
@@ -1721,7 +1725,7 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
     return true;
   }
 
-  async function load(expectedEpoch = epoch, providedReachable = null, { readOnlyReview = false, skipSavedAnchors = false, skipCoverage = false } = {}) {
+  async function load(expectedEpoch = epoch, providedReachable = null, { readOnlyReview = false, skipSavedAnchors = false, skipCoverage = false, forceClocks = false } = {}) {
     const supplied = providedReachable && !providedReachable.status
       ? { ...providedReachable, status: providedReachable.root ? 'ready' : 'uninitialized' }
       : providedReachable;
@@ -1768,6 +1772,7 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
     memorySyncStatus = nextReachable ? 'syncing' : 'idle';
     memorySyncError = null;
     timeFallbackByFloor = new Map();
+    if (!nextReachable) displayClocks = null;
     if (nextReachable && typeof hostAdapter?.snapshot === 'function') {
       const snapshot = hostAdapter.snapshot();
       observedHostChatLength = snapshot?.chat?.length ?? observedHostChatLength;
@@ -1775,14 +1780,31 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
       const calendar = storyCalendarProvider(nextReachable.root?.chatId);
       const frozenFloorIds = migrationPartition(nextReachable).frozenFloorIds;
       const memoriesByFloor = new Map((nextReachable.floorMemories ?? []).filter(memory => memory.recordStatus === 'active').map(memory => [memory.floorId, memory]));
+      const tags = ttDaily() && nextReachable.root ? currentReferenceTags() : null;
+      const root = nextReachable.root;
+      // Graph freshness is checked above. Only the selected body's display clock
+      // can survive a new checkpoint, never a memory, binding or analysis result.
+      const pass = tags !== null ? clockPass(displayClocks, JSON.stringify([snapshot.chatId, root.chatId,
+        root.narrativeGeneration, calendar, tags]), forceClocks) : null;
       for (const floor of nextReachable.floors ?? []) {
-        // Frozen floor locators belong to their source chat, not the current chat.
-        const sameFloorClock = frozenFloorIds.has(floor.id) ? ''
-          : clockEvidence(rawSelectionFromSnapshot(snapshot, floor), currentReferenceTags(), calendar).displayText;
-        const manual = timeProvenance[floor.id]?.timeEdited === true;
-        const fallback = manual ? '' : sameFloorClock || inferCanonicalCurrentTime(floor.content?.canonicalContent, { calendar })?.text || mainlineTimeText(memoriesByFloor.get(floor.id));
+        if (timeProvenance[floor.id]?.timeEdited === true) {
+          timeFallbackByFloor.set(floor.id, '');
+          continue;
+        }
+        // Frozen locators belong to the source chat. Rebind all live rows, even on a hit.
+        const binding = pass ? {} : null;
+        const selected = frozenFloorIds.has(floor.id) ? null : rawSelectionFromSnapshot(snapshot, floor, binding);
+        const parse = () => clockEvidence(selected, tags ?? currentReferenceTags(), calendar).displayText;
+        const parsed = !selected ? '' : pass ? pass.parse(floor.id, [binding.index, selected.swipeId,
+          selected.selectedSwipeIndex, selected.rawContent], parse) : parse();
+        const canonical = floor.content?.canonicalContent;
+        // clockEvidence already tries body inference when no timestamp is available.
+        // A different sanitized body and the active memory must come from this load.
+        const fallback = parsed || (pass && !forceClocks && selected?.rawContent === canonical ? ''
+          : inferCanonicalCurrentTime(canonical, { calendar })?.text) || mainlineTimeText(memoriesByFloor.get(floor.id));
         timeFallbackByFloor.set(floor.id, fallback || '');
       }
+      displayClocks = pass?.current ?? null;
     } else {
       try { observedHostChatLength = hostAdapter.snapshot()?.chat?.length ?? observedHostChatLength; } catch { /* keep prior observation */ }
     }
@@ -1896,7 +1918,8 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
     const reviewReadable = foundation.status === 'needsReview'
       && foundation.chatId === expectedChatId
       && foundationReachable?.root?.chatId === expectedChatId;
-    if (reviewReadable) return load(expectedEpoch, foundationReachable, { readOnlyReview: true });
+    const forceClocks = recoverTailDeletion || reconcileFoundation;
+    if (reviewReadable) return load(expectedEpoch, foundationReachable, { readOnlyReview: true, forceClocks });
     if (!['ready', 'uninitialized'].includes(foundation.status)) {
       memorySyncStatus = foundation.status === 'error' ? 'error' : 'needsReview';
       memorySyncError = foundation.lastError ? Object.freeze({ code: 'V3_FOUNDATION_NOT_READY', message: safeErrorMessage(foundation.lastError) }) : null;
@@ -1909,7 +1932,7 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
       ? foundationReachable
       : null;
     return load(expectedEpoch, foundation.status === 'uninitialized' ? { status: 'uninitialized' } : reusable,
-      { skipSavedAnchors: recoverTailDeletion && !retryRecoveredAnchors });
+      { skipSavedAnchors: recoverTailDeletion && !retryRecoveredAnchors, forceClocks });
   }
   function refreshStatus(options = {}) {
     const expectedEpoch = epoch;
@@ -4686,6 +4709,7 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
         memorySyncStatus = 'syncing';
         memorySyncError = null;
         timeFallbackByFloor = new Map();
+        displayClocks = null;
         coverage = unknownCoverage(0);
         lastFailure = null;
         sessionCandidates.clear();

@@ -664,3 +664,28 @@ test('第七批缓存：原生blocked或error后迟到成功仅关闭原连接',
     assert.equal(await cache.readManifest(scope, witness), false);
   });
 });
+
+// Adapted from atonal519/ST-MyriadKnots 7848e2c for the TT integration.
+test('同一份已核验清单跨批和单读只遍历一次楼目录，普通引用仍以本次内容为准', async () => {
+  const { h, cache, scope, records } = await publishedBatch(130);
+  const persisted = [...h.data].find(([key]) => key.startsWith('v:'))[1];
+  let visits = 0;
+  persisted.recordRefs.floor = new Proxy(persisted.recordRefs.floor, {
+    get(target, key, receiver) {
+      if (typeof key === 'string' && /^\d+$/u.test(key)) visits++;
+      return Reflect.get(target, key, receiver);
+    },
+  });
+  const manifest = await cache.readManifest(scope, witness);
+  for (let offset = 0; offset < records.length; offset += 64) {
+    const batch = records.slice(offset, offset + 64);
+    assert.deepEqual(await cache.readRecords(scope, witness, 'floor', batch.map(row => row.recordId), manifest), batch.map(row => row.envelope));
+  }
+  const last = records.at(-1);
+  assert.deepEqual(await cache.readRecord(scope, witness, 'floor', last.recordId, manifest), last.envelope);
+  assert.equal(visits, records.length);
+  const refs = { floor: [last.recordId] };
+  assert.deepEqual(await cache.readRecord(scope, witness, 'floor', last.recordId, refs), last.envelope);
+  refs.floor.length = 0;
+  assert.equal(await cache.readRecord(scope, witness, 'floor', last.recordId, refs), null);
+});

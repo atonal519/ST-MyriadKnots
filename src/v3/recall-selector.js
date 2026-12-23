@@ -10,7 +10,7 @@ export const MAX_LLM_HISTORY_CANDIDATES = 48;
 export const MAX_LLM_HISTORY_CHARACTERS = 24000;
 export const MAX_LLM_CSE_CANDIDATES = 24;
 export const MAX_LLM_CSE_CHARACTERS = 12000;
-import { rankRecallDocuments, tokenizeRecallText } from './recall-ranking.js';
+import { createRecallRanker, rankRecallDocuments, tokenizeRecallText } from './recall-ranking.js';
 import { formatChronologyAnchor } from './recall-source.js';
 import { summaryCandidateText } from './vector-source.js';
 import { isMemoryExcludedMessage } from './memory-exclusion.js';
@@ -631,12 +631,12 @@ function recallQueries(queryContext, fallbackText) {
   return definitions.map(value => ({ ...value, normalizedWeight: value.weight / weightTotal }));
 }
 
-function scoreCandidates(candidates, queries, { summaryAssist = false, keepUnmatched = false } = {}) {
+function scoreCandidates(candidates, queries, { summaryAssist = false, keepUnmatched = false, rank = createRecallRanker() } = {}) {
   if (!candidates.length) return [];
   const documents = candidates.map((value, index) => ({ id: index, text: value._rankText }));
-  const ranked = rankRecallDocuments({ documents, queries });
-  const entityRanked = rankRecallDocuments({ documents: candidates.map((value, index) => ({ id: index, text: value._entityText })), queries });
-  const summaries = summaryAssist ? rankRecallDocuments({ documents: candidates.map((value, index) => ({ id: index, text: value._summary })), queries }) : [];
+  const ranked = rank({ documents, queries });
+  const entityRanked = rank({ documents: candidates.map((value, index) => ({ id: index, text: value._entityText })), queries }, 'entity');
+  const summaries = summaryAssist ? rank({ documents: candidates.map((value, index) => ({ id: index, text: value._summary })), queries }) : [];
   return candidates.map((value, index) => {
     const ranking = ranked[index], entityRanking = entityRanked[index], summary = summaries[index];
     const branchScores = {}, entityBranchScores = {}, summaryScores = {};
@@ -765,11 +765,12 @@ export function cseSelectionContext(source, queryContext) {
     .sort((a, b) => Number(mentioned.has(b)) - Number(mentioned.has(a))
       || (entityById.get(a)?.displayName ?? '').localeCompare(entityById.get(b)?.displayName ?? '', 'zh-CN')
       || a.localeCompare(b));
-  const states = (source.coverage?.cseCurrent ? scoreCandidates(stateCandidates(source, involvedIds), queries, { keepUnmatched: true }) : [])
+  const scoring = { keepUnmatched: true, rank: createRecallRanker() };
+  const states = (source.coverage?.cseCurrent ? scoreCandidates(stateCandidates(source, involvedIds), queries, scoring) : [])
     .sort((a, b) => ((b.layer === 'core' && (b.branchScores.latestUser ?? 0) > 0) ? 1 : 0) - ((a.layer === 'core' && (a.branchScores.latestUser ?? 0) > 0) ? 1 : 0)
       || (b.branchScores.latestUser ?? 0) - (a.branchScores.latestUser ?? 0) || b.score - a.score || b.priority - a.priority
       || entityOrder.indexOf(a.subjectEntityId) - entityOrder.indexOf(b.subjectEntityId) || a.layer.localeCompare(b.layer));
-  const changes = scoreCandidates(distinctCseChanges(cseChangeCandidates(source, involvedIds)), queries, { keepUnmatched: true })
+  const changes = scoreCandidates(distinctCseChanges(cseChangeCandidates(source, involvedIds)), queries, scoring)
     .filter(change => !(change.action === 'add' && states.some(state => state.subjectEntityId === change.subjectEntityId && state.layer === change.layer && sameStateSource(state, change.after))))
     .sort((a, b) => (b.branchScores.latestUser ?? 0) - (a.branchScores.latestUser ?? 0) || b.score - a.score || b.priority - a.priority
       || b.assistantSeq - a.assistantSeq || entityOrder.indexOf(a.subjectEntityId) - entityOrder.indexOf(b.subjectEntityId));
@@ -828,7 +829,7 @@ const currentSources = values => uniqueReferences(values.flatMap(value => [
   ...(value.sourceRefs ?? []).map(ref => ({ kind: 'body', floorId: ref.floorId, quote: ref.quotedText })),
 ]));
 
-function placeFeatureCandidates(source, queryContext, entityById, queries, memories, selectedPlaceIds = null) {
+function placeFeatureCandidates(source, queryContext, entityById, queries, memories, selectedPlaceIds = null, scoring = { keepUnmatched: true }) {
   const placeFloors = (source.bodyMatchRefs ?? []).map(floor => ({ id: floor.floorId, assistantSeq: floor.assistantSeq }));
   const scenePlaces = currentPlaceEntityIds(memories, source.coverage.stableThroughAssistantSeq, placeFloors, source.placeWorkspace);
   let places = new Set(selectedPlaceIds ?? scenePlaces);
@@ -887,7 +888,7 @@ function placeFeatureCandidates(source, queryContext, entityById, queries, memor
     else retained.push({ ...latest, itemIds: [...new Set(group.flatMap(value => value.itemIds))],
       sourceRefs: uniqueReferences(group.flatMap(value => value.sourceRefs ?? [])), source: { ...latest.source, references: currentSources(group) } });
   }
-  return scoreCandidates(retained, queries, { keepUnmatched: true }).map(value => ({ ...value, score: Math.max(value.score, value._contextScore) }));
+  return scoreCandidates(retained, queries, scoring).map(value => ({ ...value, score: Math.max(value.score, value._contextScore) }));
 }
 
 function bundlePlaceCandidates(facts) {
@@ -966,17 +967,18 @@ export function historySelectionContext(source, queryContext) {
     .map(memory => historySummary(memory)).filter(Boolean)
     .map(value => ({ ...value, score: 1, branchScores: Object.freeze({}), entityBranchScores: Object.freeze({}), summaryScores: Object.freeze({}), recallSection: 'recent' }));
   const oldMemories = floorMemories.filter(memory => bodyCoverage(memory) !== 'all' && !recentWindowFloorIds.has(memory.floorId));
+  const scoring = { keepUnmatched: true, rank: createRecallRanker() };
   let placeCandidates = [], placesUnavailable = source.unavailableSources?.includes('places') === true;
   if (!placesUnavailable) {
     try {
       placeCandidates = bundlePlaceCandidates([
-        ...scoreCandidates(floorMemories.filter(memory => bodyCoverage(memory) !== 'all').flatMap(memory => placeHistoryFacts(memory, entityById, bodyCoveredFloorIds, source.coverage.stableThroughAssistantSeq)), queries, { keepUnmatched: true }),
-        ...placeFeatureCandidates(source, queryContext, entityById, queries, floorMemories),
-        ...scoreCandidates(manualPlaceCandidates(source, entityById), queries, { keepUnmatched: true })]);
+        ...scoreCandidates(floorMemories.filter(memory => bodyCoverage(memory) !== 'all').flatMap(memory => placeHistoryFacts(memory, entityById, bodyCoveredFloorIds, source.coverage.stableThroughAssistantSeq)), queries, scoring),
+        ...placeFeatureCandidates(source, queryContext, entityById, queries, floorMemories, null, scoring),
+        ...scoreCandidates(manualPlaceCandidates(source, entityById), queries, scoring)]);
     } catch { placesUnavailable = true; }
   }
   const historyMemories = placesUnavailable ? oldMemories.map(memory => ({ ...memory, locations: [], spatialFacts: null })) : oldMemories;
-  const facts = [...scoreCandidates(historyMemories.flatMap(memory => historyFacts(memory, entityById)), queries, { keepUnmatched: true }), ...placeCandidates];
+  const facts = [...scoreCandidates(historyMemories.flatMap(memory => historyFacts(memory, entityById)), queries, scoring), ...placeCandidates];
   const artifactMemories = floorMemories.filter(memory => memory.assistantSeq <= source.coverage.stableThroughAssistantSeq);
   const manualNames = source.manualEntityNames ?? {};
   const manualEntityById = new Map([...entityById, ...Object.entries(manualNames).map(([entityId, displayName]) =>
@@ -994,7 +996,7 @@ export function historySelectionContext(source, queryContext) {
       _rankText: `${anchor.carrier} ${anchor.exactText}`, _entityText: entityNameText([anchor.speakerEntityId, ...knownEntityIds], manualEntityById),
       _coreText: `${anchor.carrier} ${anchor.exactText}`, _summary: memory.summary,
       _subjectKey: anchor.speakerEntityId ?? '', _visibilityKey: 'artifact', _statusKey: anchor.anchorId, _sourceOrder: 100000 + index,
-      _chronology: memory.chronology ?? [], _poolGroup: 'fact' }); })), queries, { keepUnmatched: true });
+      _chronology: memory.chronology ?? [], _poolGroup: 'fact' }); })), queries, scoring);
   const compactFactTextsByFloor = new Map();
   for (const fact of facts) {
     // Only a locally eligible fact replaces its same-floor summary; unmatched facts may still need the adjacent-summary path.
@@ -1004,7 +1006,7 @@ export function historySelectionContext(source, queryContext) {
     compactFactTextsByFloor.set(fact.floorId, texts);
   }
   const summaries = scoreCandidates(oldMemories.map(memory => historySummary(memory)).filter(Boolean)
-    .filter(summary => !compactFactTextsByFloor.get(summary.floorId)?.has(compact(summary._coreText))), queries, { keepUnmatched: true });
+    .filter(summary => !compactFactTextsByFloor.get(summary.floorId)?.has(compact(summary._coreText))), queries, scoring);
   const direct = [...facts, ...summaries].filter(value => value.score > 0)
     .sort((a, b) => b.score - a.score || b.priority - a.priority || b.assistantSeq - a.assistantSeq || String(a.floorId ?? '').localeCompare(String(b.floorId ?? '')) || a._sourceOrder - b._sourceOrder);
   const summaryByFloor = new Map(summaries.map(value => [value.floorId, value]));

@@ -13,6 +13,7 @@ import { assessMemoryCoverageFromHost } from '../src/v3/memory-coverage.js';
 import { scanAssistantCandidates } from '../src/v3/foundation-domain.js';
 import { createExtractorEnvelope, normalizeExtractorResponse } from '../src/v3/extractor.js';
 import { rankRecallDocuments, tokenizeRecallText } from '../src/v3/recall-ranking.js';
+import { mockWindowsTt } from './helpers/windows-tt-solo.mjs';
 import { projectInlineRecallReceipt } from '../src/ui/inline-projection.js';
 import { createCompactApiClient } from '../src/compact-api-client.js';
 import { createTaskRouter } from '../src/api-routing.js';
@@ -1753,6 +1754,51 @@ function changingCseSource({ withHistory = false } = {}) {
   ];
   return source;
 }
+
+for (const platform of ['Android', 'Windows']) test(platform + ' TT 05 同次召回复用分词，跨轮重算，保留各分支打分、顺序和注入', t => {
+  const source = changingCseSource({ withHistory: true });
+  source.floorMemories = Array.from({ length: 48 }, (_, i) => recallMemory(i + 1, {
+    summary: '门锁和院子 ' + i,
+    openLoops: [{ description: '钟楼钥匙 ＡＢＣ123', ownerEntityIds: [PERSON] }],
+  }));
+  source.coverage.stableThroughAssistantSeq = 48;
+  const queryContext = { ...llmQuery, recentAssistantText: '左佐去院子', previousUserText: 'ABC123' };
+  const measure = () => {
+    const matchAll = String.prototype.matchAll;
+    let calls = 0;
+    const spy = t.mock.method(String.prototype, 'matchAll', function (pattern) {
+      if (pattern.source.includes('Script=Han')) {
+        const text = String(this);
+        if (text === '钟楼钥匙 abc123') calls++;
+        if (text === '左佐去院子') counts.queries++;
+        if (text.includes('左先生')) counts.entities++;
+        if (!text) counts.empty++;
+      }
+      return matchAll.call(this, pattern);
+    });
+    const counts = { queries: 0, entities: 0, empty: 0 };
+    let history;
+    try { history = historySelectionContext(source, queryContext); }
+    finally { spy.mock.restore(); }
+    const cse = cseSelectionContext(source, queryContext);
+    const pool = buildRecallHistoryCandidatePool({ source, queryContext, historyContext: history });
+    const selection = selectRecall({ source, queryContext, contextSize: 2048 });
+    return { calls, counts, result: { history, cse, pool, selection } };
+  };
+  const reference = measure();
+  assert.equal(reference.calls, 44);
+  assert.ok(reference.counts.queries > 1 && reference.counts.entities > 1 && reference.counts.empty > 0, JSON.stringify(reference.counts));
+  assert.ok(reference.result.selection.injectionText.length > 0);
+  mockWindowsTt(t).navigator.userAgentData = { platform };
+  for (let i = 0; i < 2; i++) {
+    const next = measure();
+    assert.equal(next.calls, 44, '相同正文仍单独分词');
+    assert.deepEqual(next.counts, { queries: 1, entities: 1, empty: 0 });
+    assert.deepEqual(next.result, reference.result);
+  }
+  source.floorMemories[0].openLoops[0].description = '门锁修订';
+  assert.notDeepEqual(measure().result.history.facts, reference.result.history.facts);
+});
 
 test('CSE 候选按人物单份组织当前与时序变化，可靠同源 add/current 只保留当前键', () => {
   const source = changingCseSource();

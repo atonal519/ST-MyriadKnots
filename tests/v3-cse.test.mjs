@@ -5336,3 +5336,78 @@ test('CSE57冷读旧55与56已存整楼空结果，不把提示升级当作整�
   assert.deepEqual(cold.runtime.getState().cseSubjects, []);
  });
 });
+
+// Adapted from atonal519/ST-MyriadKnots 7848e2c for the TT integration.
+test('首次基线确认后跨楼复用，失败保留待办，换根只重读一次', async t => {
+  for (const race of [false, true]) await t.test(race ? '另一任务先提交基线' : '本次提交基线', async () => {
+    const h = runtimeHarness({ chat: [assistant('第一楼。'), user('继续'), assistant('第二楼。'), user('确认')] });
+    await h.foundationRuntime.start();
+    await h.runtime.start();
+    for (const floor of h.runtime.getState().floors) await h.runtime.extractFloor(floor.floorId, { analyzeState: false });
+    const graph = await h.store.readReachable({ mode: 'runtime' });
+    const [first, second] = graph.floors;
+    assert.equal(graph.baseline, null);
+    let succeed = false, calls = 0, rootReads = 0;
+    const store = { ...h.store,
+      readRoot() { rootReads++; return h.store.readRoot(); },
+      async commitRoot(...args) {
+        const saved = await h.store.commitRoot(...args);
+        return race && !succeed ? { status: 'conflict' } : saved;
+      },
+    };
+    const runtime = createCseRuntime({ store, hostAdapter: h.hostAdapter,
+      generateAnalysisTask: async options => {
+        calls++;
+        if (!succeed) throw Object.assign(new Error('分析失败'), { code: 'TEST_CSE_FAILURE' });
+        return { jsonData: reviewedCsePacket(options) };
+      }, now: () => new Date(NOW), newUuid: uuidFactory(), logger: { warn() {} } });
+    await runtime.load(graph);
+    h.readModes.length = 0;
+    await runtime.analyzeFloor(first.id);
+    const afterFirst = h.readModes.length;
+    await runtime.analyzeFloor(second.id);
+    assert.equal(h.readModes.length, afterFirst, '第二楼不重读已确认的基线图');
+    assert.equal(afterFirst, race ? 1 : 0);
+    assert.ok(rootReads >= 3, '两楼准备与首次提交前都核验当前根');
+    const { baselineId, lastCseError, cseReady, cseFloors } = runtime.getState();
+    const saved = await h.baseStore.readReachable();
+    assert.equal(baselineId, saved.baseline.id);
+    assert.equal(lastCseError.floorId, second.id);
+    assert.equal(cseReady, false);
+    assert.ok(cseFloors.every(floor => !floor.deltaId));
+    assert.equal(saved.stateDeltas.length, 0);
+    assert.equal((await h.baseStore.commitRoot(saved.root, saved.rootRevision)).status, 'saved');
+    await runtime.analyzeFloor(first.id);
+    const attempts = calls;
+    succeed = true;
+    await runtime.analyzeFloor(second.id);
+    assert.equal(calls, attempts + 1);
+    assert.equal(h.readModes.length, afterFirst + 1, '外部版本变化后重读一次，失败也保留已核验图');
+    assert.equal(runtime.getState().lastCseError, null);
+    assert.deepEqual((await h.baseStore.readReachable()).stateDeltas.map(delta => delta.floorId), [second.id]);
+  });
+});
+test('竞争任务已完成基线与本楼增量时沿用结果，明确重算仍可执行', async () => {
+  const h = runtimeHarness();
+  await h.foundationRuntime.start();
+  const { floorId } = (await h.runtime.start()).floors[0];
+  await h.runtime.extractFloor(floorId, { analyzeState: false });
+  const graph = await h.store.readReachable({ mode: 'runtime' });
+  let dispatches = 0, competing = true;
+  const runtime = createCseRuntime({ store: h.store, hostAdapter: h.hostAdapter,
+    commitGate: async task => {
+      if (competing) { competing = false; await h.runtime.retryStateAnalysis(floorId); }
+      return task();
+    },
+    generateAnalysisTask: async options => { dispatches++; return { jsonData: reviewedCsePacket(options) }; },
+    now: () => new Date(NOW), newUuid: uuidFactory(), logger: { warn() {} } });
+  await runtime.load(graph);
+  const completed = await runtime.analyzeFloor(floorId);
+  assert.equal(dispatches, 0);
+  assert.ok(completed.cseFloors[0].deltaId);
+  assert.equal(completed.activeCse, null);
+  assert.equal(completed.lastCseError, null);
+  const replaced = await runtime.analyzeFloor(floorId, { replaceExisting: true });
+  assert.equal(dispatches, 1);
+  assert.notEqual(replaced.cseFloors[0].deltaId, completed.cseFloors[0].deltaId);
+});

@@ -1,8 +1,9 @@
+import { ttDaily } from '../tt-daily.js';
 import { projectHistoricalRecallReceipt, RECALL_RECEIPT_KEY } from '../v3/recall-runtime.js';
 import { inspectMessageFloorAnchor } from '../v3/message-floor-anchor.js';
 import { MIGRATION_ALIAS_KEY } from '../v3/migration-prefix.js';
 import { isMemoryExcludedMessage } from '../v3/memory-exclusion.js';
-import { classifyInlineMessage, projectInlineMemoryFloor, projectInlineRecallReceipt } from './inline-projection.js';
+import { createInlineMemoryLookup, classifyInlineMessage, projectInlineMemoryFloor, projectInlineRecallReceipt } from './inline-projection.js';
 import { publicErrorMessage } from '../public-error.js';
 
 import { patchRecallTabs } from './recall-tabs.js';
@@ -459,16 +460,32 @@ export function createInlineRenderer({
       const previous = chosen.get(messageIndex);
       if (!previous || elementPriority(element, role) >= previous.priority) chosen.set(messageIndex, { element, role, priority: elementPriority(element, role) });
     }
-    const memoryState = memoryRuntime.getState(), recallState = recallRuntime.getState();
-    const sourceIndex = createSourceIndex(chat, chatId, memoryState);
-    const assistantSequence = new Map(); let assistantSeq = 0;
-    for (let index = 0; index < chat.length; index += 1) if (classifyInlineMessage(chat[index]) === 'assistant') assistantSequence.set(index, ++assistantSeq);
+    const optimized = ttDaily();
+    const hasAssistants = !optimized || (showMemory && [...chosen.values()].some(candidate => candidate.role === 'assistant'));
+    const hasUsers = !optimized || (showRecall && [...chosen.values()].some(candidate => candidate.role === 'user'));
+    let memoryState = hasAssistants ? memoryRuntime.getState() : null;
+    const recallState = hasUsers ? recallRuntime.getState() : null;
+    let sources;
+    const source = () => sources ??= createSourceIndex(chat, chatId, memoryState ??= memoryRuntime.getState());
+    const sourceIndex = optimized ? {
+      messageIndexFor: id => source().messageIndexFor(id),
+      sourceFor: id => source().sourceFor(id),
+    } : source();
+    const lookup = optimized && hasAssistants ? createInlineMemoryLookup(memoryState) : null;
+    // A pending TT card displays its message index. Its actions bind to messageIndex
+    // or floorId, never to an inferred assistant number. Do not scan the entire
+    // chat to invent one. Registered sequences and recall sources are unchanged.
+    const assistantSequence = new Map();
+    if (!optimized) {
+      let seq = 0;
+      for (let index = 0; index < chat.length; index++) if (classifyInlineMessage(chat[index]) === 'assistant') assistantSequence.set(index, ++seq);
+    }
     let complete = true;
     for (const [messageIndex, candidate] of chosen) {
       const view = ensureView(candidate.element, messageIndex, candidate.role, chatKey);
       if (!view) { complete = false; continue; }
       if (candidate.role === 'assistant') patchView(view, projectInlineMemoryFloor(memoryState, messageIndex, assistantSequence.get(messageIndex), {
-        migrationAliasId: chat[messageIndex]?.extra?.[MIGRATION_ALIAS_KEY] ?? null,
+        lookup, migrationAliasId: chat[messageIndex]?.extra?.[MIGRATION_ALIAS_KEY] ?? null,
         memoryExcluded: isMemoryExcludedMessage(chat[messageIndex]),
       }), documentRef, sourceIndex, groupExpanded);
       else updateUser(view, chat[messageIndex], messageIndex, chatId, sourceIndex, recallState, chat);
@@ -478,8 +495,9 @@ export function createInlineRenderer({
       const index = resolveInlineMessageIndex(host);
       if (!validIndex(index) || cards.get(index)?.host !== host) remove(host);
     }
-    const renderableCount = chat.reduce((count, message) => count + (visibleRole(classifyInlineMessage(message)) ? 1 : 0), 0);
-    if (renderableCount > 0 && chosen.size === 0) complete = false;
+    if (optimized) {
+      if (!chosen.size && chat.some(message => visibleRole(classifyInlineMessage(message)))) complete = false;
+    } else if (chat.reduce((count, message) => count + (visibleRole(classifyInlineMessage(message)) ? 1 : 0), 0) > 0 && !chosen.size) complete = false;
     for (const messageIndex of expectedIndices) if (visibleRole(classifyInlineMessage(chat[messageIndex])) && !chosen.has(messageIndex)) complete = false;
     if (complete) expectedIndices.clear();
     return complete;
@@ -501,7 +519,26 @@ export function createInlineRenderer({
     timer = windowRef?.setTimeout?.(() => { timer = null; runAttempts(mine); }, RETRY_DELAYS[delayIndex]) ?? null;
   };
 
+  // Only defer state notifications. Host mutations, user commands and initial
+  // mounting remain immediate and consume any older pending presentation.
+  let pendingFrame = null;
+  function cancelFrame() {
+    if (pendingFrame === null) return;
+    windowRef.cancelAnimationFrame(pendingFrame);
+    pendingFrame = null;
+  }
+  function schedulePresentation() {
+    if (!active || destroyed || pendingFrame !== null || queued) return;
+    if (!ttDaily() || typeof windowRef?.requestAnimationFrame !== 'function'
+      || typeof windowRef?.cancelAnimationFrame !== 'function') return schedule();
+    pendingFrame = windowRef.requestAnimationFrame(() => {
+      pendingFrame = null;
+      schedule();
+    });
+  }
+
   function schedule(...args) {
+    cancelFrame();
     if (!active || destroyed) return;
     for (const arg of args) {
       const direct = digits(arg);
@@ -525,7 +562,10 @@ export function createInlineRenderer({
     if (!source?.on) return;
     for (const name of ['CHAT_CHANGED', 'CHAT_RENAMED', 'MESSAGE_RECEIVED', 'MESSAGE_UPDATED', 'USER_MESSAGE_RENDERED', 'CHARACTER_MESSAGE_RENDERED', 'MESSAGE_EDITED', 'MESSAGE_DELETED', 'MESSAGE_SWIPED', 'MESSAGE_SWIPE_DELETED', 'MORE_MESSAGES_LOADED', 'GENERATION_ENDED']) {
       const event = types[name]; if (!event) continue;
-      const handler = (...args) => { if (name === 'CHAT_CHANGED' || name === 'CHAT_RENAMED') resetSession(); schedule(...args); };
+      const handler = (...args) => {
+        if (name === 'CHAT_CHANGED' || name === 'CHAT_RENAMED') resetSession();
+        schedule(...args);
+      };
       source.on(event, handler); eventBindings.push({ source, event, handler });
     }
   };
@@ -533,11 +573,12 @@ export function createInlineRenderer({
   function start() {
     if (destroyed || active) return { status: destroyed ? 'destroyed' : 'ready' };
     active = true; bindEvents();
-    unsubscribeMemory = memoryRuntime.subscribe?.(() => schedule()) ?? null;
-    unsubscribeRecall = recallRuntime.subscribe?.(() => schedule()) ?? null;
+    unsubscribeMemory = memoryRuntime.subscribe?.(schedulePresentation) ?? null;
+    unsubscribeRecall = recallRuntime.subscribe?.(schedulePresentation) ?? null;
     schedule(); return { status: 'ready' };
   }
   function stop() {
+    cancelFrame();
     active = false; resetSession();
     unsubscribeMemory?.(); unsubscribeMemory = null; unsubscribeRecall?.(); unsubscribeRecall = null;
     for (const { source, event, handler } of eventBindings.splice(0)) {
