@@ -1726,6 +1726,7 @@ export function createV3RecallRuntime({ store, hostAdapter, generateUtilityTask 
       const canonicalByRaw = new Map();
       const canonicalAssistantByCoreIndex = recallFrameAssistantContents(coreInput, operation.sanitizerOptions, canonicalByRaw);
       const queryContext = queryBuilder({ coreChat: coreInput, assistantTurns: 1, canonicalAssistantByCoreIndex,
+        currentUserInput: operation.userText,
         previousUserText: previousVisibleUserText(before, user.index, operation.sanitizerOptions) });
       operation.queryContext = queryContext;
       operation.prequelSourceText = currentPrequelText(before);
@@ -1974,7 +1975,7 @@ export function createV3RecallRuntime({ store, hostAdapter, generateUtilityTask 
         createdAt: nowIso(now),
       };
       if (receiptBase.timeDependencies.mode === 'selected' && selection.limits && (typeof manualMemorySnapshot === 'function'
-        || selection.knowledgeLimits || selection.manualPlaces?.length || selection.floors.some(floor => floor.items.some(item => item.placeEntityId || item.kind === 'manualArtifact' || item.backgroundLineId))
+        || selection.knowledgeLimits || selection.manualPlaces?.length || selection.floors.some(floor => floor.items.some(item => item.requestedFloorLabel || item.placeEntityId || item.kind === 'manualArtifact' || item.backgroundLineId))
         || receiptBase.timeDependencies.corrections.length || receiptBase.timeDependencies.reminders.length)) {
         receiptBase.timeDependencies.renderPlan = { entityNames: source.entities.map(entity => [entity.entityId, entity.displayName]), floors: selection.floors.map(({ floorId, floorMemoryId, assistantSeq, reasons, chronology, items }) => ({ floorId, floorMemoryId, assistantSeq, reasons: [...reasons], chronology: clone(chronology),
           items: items.map(({ rankScore, rankBranches, rankEntityBranches, ...item }) => clone(item)) })), limits: { maxCharacters: selection.limits.maxCharacters, estimatedTokenBudget: selection.limits.estimatedTokenBudget } };

@@ -228,7 +228,7 @@ export function createInlineRenderer({
   let fontScale = 1, uiScale = 1, fontFamily = '', fontCssUrl = '';
   const receiptCache = new WeakMap();
   const owner = {};
-  const echo = createThreadEchoRenderer({ memoryRuntime, echoStore, documentRef, windowRef, accountHandleProvider, applyPalette: host => applyPalette(host) });
+  const echo = createThreadEchoRenderer({ memoryRuntime, echoStore, resolveInlineMessageIndex, documentRef, windowRef, accountHandleProvider, applyPalette: host => applyPalette(host) });
   let historicalBatch = null;
   const clearHistoricalPending = batch => {
     for (const item of batch) if (item.view.receiptPending === item.pendingReceipt) item.view.receiptPending = null;

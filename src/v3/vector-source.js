@@ -60,6 +60,29 @@ export async function projectVectorSources(memories, floors, { includeSummaries 
   return Object.freeze({ rawSources: Object.freeze(rawSources), summarySources: Object.freeze(summarySources) });
 }
 
+export function rawSourceChunks(source) {
+  return (source.rawSources ?? []).flatMap(raw => {
+    const chunks = [];
+    const content = raw.canonicalContent;
+    for (let offset = 0; offset < content.length; offset += 320) {
+      let start = offset;
+      const first = content.charCodeAt(start), previous = content.charCodeAt(start - 1);
+      if (start > 0 && first >= 0xdc00 && first <= 0xdfff && previous >= 0xd800 && previous <= 0xdbff) start -= 1;
+      let end = Math.min(content.length, start + 400);
+      const last = content.charCodeAt(end - 1), next = content.charCodeAt(end);
+      if (end < content.length && last >= 0xd800 && last <= 0xdbff && next >= 0xdc00 && next <= 0xdfff) end -= 1;
+      const text = content.slice(start, end);
+      if (text.trim()) chunks.push({ text, witness: {
+        floorId: raw.floorId, assistantSeq: raw.assistantSeq, floorMemoryId: raw.floorMemoryId,
+        memoryFloorId: raw.memoryFloorId, memoryAssistantSeq: raw.memoryAssistantSeq,
+        fingerprint: raw.fingerprint, offset: start, length: text.length,
+      } });
+      if (end >= content.length) break;
+    }
+    return chunks;
+  });
+}
+
 export function summaryCandidateText(value) {
   const fullText = String(value ?? '').normalize('NFKC').replace(/<[^>]*>/g, ' ').replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 12000);
   return fullText.length > 2000 ? `${fullText.slice(0, 1988)}…（摘要已截断）` : fullText;

@@ -1,7 +1,7 @@
 import { readRecallSelectionTransfers } from './recall-source.js';
 import { relationTokens } from './recall-ranking.js';
 import { recallPeopleDirectory } from './recall-people.js';
-import { estimateRecallTokens, readManualArtifactBlocks, RECALL_FACT_SCOPE_HEADING } from './recall-text.js';
+import { estimateRecallTokens, requestedSourceLabel, readManualArtifactBlocks, RECALL_FACT_SCOPE_HEADING } from './recall-text.js';
 
 export const RECALL_SCENE_CHECKS_GUIDANCE = [
   '本次还要为多人续写逐项核实资料的实际使用者。输出 JSON 时先填 scene_checks 数组，再填原有选材字段。先看 query.latestUser：需要谁回答什么、谁要作何判断、谁要据此行动？每个要点一行，同一人被连问几件事时逐项列，同一件事两个人要分别交代时分两行。必须包括有明确答案的项和只能答一部分的项。提问本身不算告知。没有需要核对的事实才给空数组。最多12行。',
@@ -105,6 +105,10 @@ function retainedSummary(reference, selection, body) {
     }
     const header = /^\[来源 AI #(\d+)(?:（.*）)?\]$/u.exec(line);
     if (header) seq = Number(header[1]);
+    else if (line.startsWith('[来源 第 ')) {
+      const label = requestedSourceLabel(line);
+      seq = label && floor.items.some(value => value.requestedFloorLabel === label) ? item.assistantSeq : null;
+    }
     else if (line.startsWith('[')) narrative = line === '[叙事回顾]';
     if (section === (recent ? 'recent' : 'distant')) {
       const short = narrative ? /^- AI #(\d+)(?:（.*?）)?：(.*)$/u.exec(line) : null;

@@ -171,7 +171,7 @@ function* buildLink(index, row, candidate) {
   };
 }
 
-function* echoSteps(index, rowId) {
+function* echoSteps(index, rowId, confirmed) {
   const row = index.byId.get(rowId);
   if (!row || row.duplicateOf || row.isCurrent?.()===false) return [];
   const candidates = [...rowMentions(row), ...objectCandidates(row)];
@@ -184,12 +184,13 @@ function* echoSteps(index, rowId) {
     if (!link) continue;
     seen.add(key); links.push(link);
   }
-  const clue = yield* plotClueSteps(index, row, candidates);
-  if (clue && !links.some(link => link.start < clue.end && link.end > clue.start)) links.push(clue);
+  for (const clue of yield* plotClueSteps(index, row, candidates, confirmed)) {
+    if (!links.some(link => link.start < clue.end && link.end > clue.start)) links.push(clue);
+  }
   links.sort((a, b) => b.priority - a.priority || a.start - b.start);
   const selected = [];
   for (const link of links) {
-    if (selected.some(item => item.kind === link.kind || item.start < link.end && item.end > link.start)) continue;
+    if (selected.some(item => item.kind === link.kind && link.kind !== 'clue' || item.start < link.end && item.end > link.start)) continue;
     selected.push(link);
   }
   return selected.sort((a, b) => a.start - b.start).map(({ priority, ...link }) => link);
@@ -198,15 +199,15 @@ function* echoSteps(index, rowId) {
 
 
 // Synchronous callers (tests and tooling) and the cooperative UI use one policy.
-export function findEchoes(index, rowId) {
-  const steps = echoSteps(index, rowId);
+export function findEchoes(index, rowId, confirmed) {
+  const steps = echoSteps(index, rowId, confirmed);
   let result = steps.next();
   while (!result.done) result = steps.next();
   return result.value;
 }
 
-export async function findEchoesCooperative(index, rowId, isCurrent = () => true) {
-  const steps = echoSteps(index, rowId);
+export async function findEchoesCooperative(index, rowId, isCurrent = () => true, confirmed) {
+  const steps = echoSteps(index, rowId, confirmed);
   let started = performance.now();
   for (let result = steps.next(); ; result = steps.next()) {
     if (result.done) return result.value;

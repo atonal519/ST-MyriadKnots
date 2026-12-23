@@ -96,7 +96,7 @@ function element(document,tag,className,text='') {
   const node=document.createElement(tag); node.className=className; if (text) node.textContent=text; return node;
 }
 
-export function createThreadEchoRenderer({memoryRuntime,echoStore,documentRef,windowRef,accountHandleProvider,applyPalette}) {
+export function createThreadEchoRenderer({memoryRuntime,echoStore,resolveInlineMessageIndex,documentRef,windowRef,accountHandleProvider,applyPalette}) {
   let session = null, sourceKey = null, hostSnapshot = null, workspaceRead = null;
   let observer = null, scrollRoot = null, idle = null, style = null, activeStep = null;
   let open = null, palette = {}, removed = new Set(), preferenceKey = null;
@@ -194,6 +194,8 @@ export function createThreadEchoRenderer({memoryRuntime,echoStore,documentRef,wi
   }
   function clearEntry(entry){
     queue.delete(entry);
+    entry.pendingBody?.disconnect();
+    entry.pendingBody = null;
     if (open?.entry === entry) close();
     const parents = new Set();
     for (const marker of entry.markers) {
@@ -368,6 +370,30 @@ export function createThreadEchoRenderer({memoryRuntime,echoStore,documentRef,wi
     });
     mark.addEventListener('keydown',event=>{if(event.key==='Enter'||event.key===' '){event.preventDefault();event.stopPropagation();display(entry,mark,link,null,true);}else if(event.key==='Escape'&&open?.mark===mark){event.stopPropagation();close(true);}});
   }
+  // A virtualized host may mount a placeholder and fill this same body later.
+  // Watch only unmatched bodies and disconnect before touching our own marks.
+  function waitForBody(entry) {
+    if (!win.MutationObserver) return;
+    const body = entry.body, parent = body.parentElement, message = body.closest('.mes');
+    entry.pendingBody = new win.MutationObserver(changes => {
+      if (entries.get(entry.messageIndex) !== entry) return;
+      if (message && resolveInlineMessageIndex && resolveInlineMessageIndex(message) !== entry.messageIndex) return;
+      if (!body.isConnected) {
+        const replacement = parent?.querySelector(':scope > .mes_text');
+        if (!replacement?.isConnected || replacement.closest('.mes') !== message) return;
+        observer?.unobserve(body);
+        clearEntry(entry);
+        entry.body = replacement;
+        observer?.observe(replacement);
+      } else {
+        if (changes.every(change => change.target === parent)) return;
+        clearEntry(entry);
+      }
+      enqueue(entry);
+    });
+    entry.pendingBody.observe(body,{ childList:true, characterData:true, subtree:true });
+    if (parent && message && resolveInlineMessageIndex) entry.pendingBody.observe(parent,{ childList:true });
+  }
   function enqueue(entry) {
     if (entry.state !== 'idle' || !sourceKey || !isNear(entry.body)) return;
     queue.add(entry);
@@ -403,6 +429,7 @@ export function createThreadEchoRenderer({memoryRuntime,echoStore,documentRef,wi
       if(win.getSelection?.()?.isCollapsed===false){entry.state='idle';return;}
       for(const link of links)markWord(entry,link);
       entry.state='ready';
+      if (entry.markers.length < links.length) waitForBody(entry);
     }catch{if(stamp===epoch)entry.state='ready';}
     finally {
       if (activeStep === stepToken) activeStep = null;

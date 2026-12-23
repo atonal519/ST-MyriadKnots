@@ -1,5 +1,5 @@
 import { memoryParticipantsForDisplay, memoryParticipantDisplayIndex } from '../v3/memory-participants.js';
-import { readManualArtifactBlocks, manualCseChangePrefix, RECALL_KNOWLEDGE_GUIDANCE, RECALL_COMPACT_KNOWLEDGE_GUIDANCE, RECALL_FACT_SCOPE_HEADING } from '../v3/recall-text.js';
+import { requestedSourceLabel, readManualArtifactBlocks, manualCseChangePrefix, RECALL_KNOWLEDGE_GUIDANCE, RECALL_COMPACT_KNOWLEDGE_GUIDANCE, RECALL_FACT_SCOPE_HEADING } from '../v3/recall-text.js';
 import { CSE_QUANTIFICATION_GUIDANCE } from '../v3/cse-quantification.js';
 import { isAssistantMessage } from '../v3/foundation-domain.js';
 import { publicErrorMessage } from '../public-error.js';
@@ -330,7 +330,7 @@ function parseRecallHistory(injectionText, selectedFloors, manualBlocks = null) 
   return Object.freeze(items);
 }
 
-function parseStorylineHistory(injectionText, selectedFloors, selectedChanges, storylines, manualBlocks = null) {
+function parseStorylineHistory(injectionText, selectedFloors, selectedChanges, storylines, manualBlocks, renderPlan) {
   if (typeof injectionText !== 'string' || !injectionText || !Array.isArray(storylines)) return null;
   const lines = injectionText.split('\n');
   const noticeIndex = recallBodyStart(lines);
@@ -343,7 +343,7 @@ function parseStorylineHistory(injectionText, selectedFloors, selectedChanges, s
   const allowedSequences = new Set([...historySequences, ...changeSequences]);
   const lineById = new Map(storylines.map(value => [value.storylineId, value]));
   const seenLines = new Set(), items = [];
-  let currentLine = null, currentSequence = null, inStates = false, inProgressions = false;
+  let currentLine = null, currentSequence = null, requestedFloorLabel = null, inStates = false, inProgressions = false;
   for (let index = bodyStart; index < lines.length - 1; index += 1) {
     const line = lines[index];
     if (!line) continue;
@@ -358,7 +358,7 @@ function parseStorylineHistory(injectionText, selectedFloors, selectedChanges, s
     if (storylineMatch) {
       const expected = lineById.get(storylineMatch[1]);
       if (!expected || expected.title !== storylineMatch[2] || seenLines.has(expected.storylineId)) return null;
-      currentLine = expected; currentSequence = null; inStates = false; inProgressions = false; seenLines.add(expected.storylineId);
+      currentLine = expected; currentSequence = null; requestedFloorLabel = null; inStates = false; inProgressions = false; seenLines.add(expected.storylineId);
       const basis = lines[index + 1];
       if (compact) {
         if (basis?.startsWith('[关联依据] ')) return null;
@@ -369,6 +369,13 @@ function parseStorylineHistory(injectionText, selectedFloors, selectedChanges, s
       continue;
     }
     if (!currentLine) return null;
+    if (currentLine.storylineId === 'requested' && line.startsWith('[来源 第 ')) {
+      const label = requestedSourceLabel(line);
+      const floor = label && renderPlan?.floors?.find(value => value.items.some(item => item.requestedFloorLabel === label));
+      if (!floor || !historySequences.has(floor.assistantSeq)) return null;
+      currentSequence = floor.assistantSeq; requestedFloorLabel = label;
+      continue;
+    }
     const sourceMatch = /^\[来源 AI #(\d+)(?:（.*）)?\]$/u.exec(line);
     if (sourceMatch) {
       currentSequence = Number(sourceMatch[1]); inStates = false; inProgressions = false;
@@ -402,7 +409,8 @@ function parseStorylineHistory(injectionText, selectedFloors, selectedChanges, s
     const item = text ? Object.freeze({ assistantSeq: currentSequence, text: manualArtifactText(text, manualBlocks), section, ...(manualBlocks?.has(text) ? { manualArtifact: true } : {}) })
       : parseHistoryBullet(line, allowedSequences, 'objective', section, manualBlocks);
     if (!item || item.assistantSeq !== currentSequence || !historySequences.has(currentSequence) && !auxiliaryRecallHistory(item)) return null;
-    items.push(Object.freeze({ ...historyMaterial(item, { group: 'objective' }), storylineId: currentLine.storylineId }));
+    items.push(Object.freeze({ ...historyMaterial(item, { group: 'objective' }), storylineId: currentLine.storylineId,
+      ...(requestedFloorLabel ? { requestedFloorLabel } : {}) }));
   }
   if (storylines.length && seenLines.size !== storylines.length) return null;
   return Object.freeze(items);
@@ -685,7 +693,7 @@ export function projectInlineRecallReceipt(receipt) {
     ? Object.freeze([])
     : (timeReference.onlyTime || locationReferenceItems.length > 0 && noOrdinaryRecall) && noOrdinaryRecall
     ? Object.freeze([])
-    : storylineProtocol ? parseStorylineHistory(timeReference.historyText, selectedFloors, cseChangeItems, storylines, manualBlocks.blocks) : parseRecallHistory(timeReference.historyText, selectedFloors, manualBlocks.blocks)) : null;
+    : storylineProtocol ? parseStorylineHistory(timeReference.historyText, selectedFloors, cseChangeItems, storylines, manualBlocks.blocks, receipt.timeDependencies?.renderPlan) : parseRecallHistory(timeReference.historyText, selectedFloors, manualBlocks.blocks)) : null;
   const timeReferenceItems = Object.freeze(parsedHistory !== null && ['ready', 'empty'].includes(receipt.status ?? 'ready') ? timeReference.items : []);
   const timeReferenceCount = timeReferenceItems.length;
   const locationReferenceCount = locationReferenceItems.length;

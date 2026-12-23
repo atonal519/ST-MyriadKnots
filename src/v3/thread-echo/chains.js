@@ -1,4 +1,4 @@
-import { exactSpans, sourceUnits } from '../story-source.js';
+import { exactSpans } from '../story-source.js';
 import { nodeKey, pairKey } from './workspace.js';
 
 export function currentNode(row,node) {
@@ -28,7 +28,7 @@ export function chainPairs(chain) {
 }
 
 function quoteFor(row,node) {
-  const units=sourceUnits(row.text), end=node.quoteStart+node.quote.length;
+  const units=row.units, end=node.quoteStart+node.quote.length;
   return {sourceId:row.id,sourceOrder:row.order,floor:row.floor,archived:row.archived,quote:node.quote,start:node.quoteStart,end,
     before:units.findLast(unit=>unit.end<=node.quoteStart)?.quote??'',after:units.find(unit=>unit.start>=end)?.quote??'',
     term:node.term,id:JSON.stringify(['confirmed',nodeKey(node)])};
@@ -37,10 +37,34 @@ function quoteFor(row,node) {
 // Every confirmed node is independently checked against the active source view.
 // Only the prefix ending at the clicked node reaches the reading surface.
 export function createConfirmedEchoProjection(index,workspace) {
-  const byFloor=new Map(), rejected=new Set((workspace?.rejectedPairs??[]).map(pairKey));
+  const byFloor=new Map(), byTerm=new Map(), rejected=new Set((workspace?.rejectedPairs??[]).map(pairKey));
   for(const chain of workspace?.chains??[])for(const node of chain.nodes){
     if(!byFloor.has(node.floorId))byFloor.set(node.floorId,[]);
     byFloor.get(node.floorId).push({chain,node});
+    if(!byTerm.has(node.term))byTerm.set(node.term,new Set());
+    byTerm.get(node.term).add(chain);
+  }
+  // Only valid earlier nodes may inform an automatic match. A shared label
+  // cannot identify which of several independent lines the reader meant.
+  function earlierLine(row,term) {
+    let found;
+    for(const chain of byTerm.get(term)??[]) {
+      if(chain.nodes.some(node=>node.floorId===row.id))continue;
+      const nodes=chain.nodes.map(item=>({item,document:index.byId.get(item.floorId)}))
+        .filter(({item,document})=>document?.order<row.order&&currentNode(document,item));
+      if(nodes.length<2||!nodes.some(({item})=>item.term===term))continue;
+      if(found)return null;
+      found=nodes.sort((a,b)=>b.document.order-a.document.order);
+    }
+    return found;
+  }
+  function anchoredDetail(document,paragraph,words) {
+    return byFloor.get(document.id)?.some(({chain,node})=>node.start>=paragraph.start&&node.start<paragraph.end
+      &&words.some(word=>node.quote.includes(word))&&currentNode(document,node)
+      &&chain.nodes.some(item=>{
+        const previous=index.byId.get(item.floorId);
+        return previous?.order<document.order&&currentNode(previous,item);
+      }));
   }
   function confirmedAt(row) {
     const links=[];
@@ -57,7 +81,8 @@ export function createConfirmedEchoProjection(index,workspace) {
   }
   function filterAutomatic(row,links,confirmed) {
     return links.flatMap(link=>{
-      if(confirmed.some(item=>item.start<link.end&&item.end>link.start))return [];
+      if(confirmed.some(item=>item.start<link.end&&item.end>link.start
+        ||link.kind==='clue'&&item.sources.some(source=>link.term.includes(source.term)||source.sourceId===link.sources[0]?.sourceId&&link.term.length<4)))return [];
       const sources=link.sources.filter(witness=>{
         const source=index.byId.get(witness.sourceId);
         return source&&!rejected.has(pairKey(occurrencePair(row,link,source)));
@@ -65,5 +90,8 @@ export function createConfirmedEchoProjection(index,workspace) {
       return sources.length?[{...link,sources}]:[];
     });
   }
-  return {confirmedAt,filterAutomatic};
+  function olderQuotes(line,order) {
+    return line.filter(item=>item.document.order<order).map(({document,item})=>quoteFor(document,item));
+  }
+  return {confirmedAt,filterAutomatic,earlierLine,anchoredDetail,olderQuotes};
 }

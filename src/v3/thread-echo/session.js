@@ -24,7 +24,7 @@ export function createThreadEchoSession(sourceSnapshot, hostSnapshot, workspace 
       if (!receipts.has(id)) receipts.set(id, receiptSources(chat,messageIndex,chatId).catch(()=>[]));
       row.evidence.selectedFloors = await receipts.get(id);
       if (!row.isCurrent() || !isCurrent()) return [];
-      const links = await findEchoesCooperative(index, id, isCurrent);
+      const links = await findEchoesCooperative(index, id, isCurrent, confirmed);
       if (!links || !isCurrent()) return [];
       results.set(id, links);
     }

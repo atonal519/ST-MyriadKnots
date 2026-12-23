@@ -30,7 +30,7 @@ export function createEchoFixture(initialRows=syntheticRows()) {
     const index=createSourceIndex(rows),projection=createConfirmedEchoProjection(index,data);
     return {async linksAt(messageIndex){const row=index.documents.find(item=>item.floor===messageIndex);if(!row)return [];
       const manual=projection.confirmedAt(row);
-      return [...manual,...projection.filterAutomatic(row,findEchoes(index,row.id),manual)].map(link=>({...link,beforeText:row.text.slice(0,link.start),afterText:row.text.slice(link.end)}));
+      return [...manual,...projection.filterAutomatic(row,findEchoes(index,row.id,projection),manual)].map(link=>({...link,beforeText:row.text.slice(0,link.start),afterText:row.text.slice(link.end)}));
     }};
   }
   const coverage=new WeakMap();

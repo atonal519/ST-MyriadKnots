@@ -365,3 +365,14 @@ test('auto preserves a host mid-gray foreground that is readable on the final bl
   assert.ok(appearanceContrast(palette.ink, palette.paper) >= 4.5);
   assert.ok(appearanceContrast(palette.ink, palette.panel) >= 4.5);
 });
+
+test('常规与紧凑控件各自共用高度，分年历法不单独覆盖触屏输入框', async () => {
+  const { sharedUiCss, sharedDialogCss } = await import('../src/ui/shared-ui-style.js');
+  const css = await readFile(new URL('../src/ui/panel.css',import.meta.url),'utf8');
+  for (const style of [sharedUiCss,sharedDialogCss]) {
+    assert.doesNotMatch(style,/--qqj-(?:compact|control)-height:\s*0px/u);
+    assert.match(style,/button\.secondary-action\.compact[^{}]*\{[^}]*min-height:var\(--qqj-compact-height\)/u);
+  }
+  assert.doesNotMatch(css,/\.qqj-calendar-prefix[^{}]*\{[^}]*\b(?:height|min-height):/u);
+  assert.match(css,/\.qqj-year-grid \.settings-num\{[^}]*min-height:var\(--qqj-compact-height\)[^}]*line-height:var\(--qqj-compact-line\)/u);
+});

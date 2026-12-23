@@ -2,7 +2,8 @@ import { newIdentityUuid, sha256 } from '../identity.js';
 import { recordWriteBatches } from '../backend-client.js';
 import { normalizeVector, vectorRequestBatchSize } from '../vector-api.js';
 import { rawWitnessShape, rawWitnessValid, vectorWitnessShape } from './vector-source.js';
-import { createRawSourceLookup, projectVectorSources, rawSourceKey } from './vector-source.js';
+import { createRawSourceLookup, projectVectorSources, rawSourceKey, rawSourceChunks } from './vector-source.js';
+export { rawSourceChunks };
 import { selectRecallMemories } from './recall-source.js';
 import { assessMemoryCoverageFromHost, memoryCoverageHostBindings } from './memory-coverage.js';
 
@@ -73,29 +74,6 @@ export function vectorRecordOwned(record) {
     && Number.isSafeInteger(data.chunkCount) && data.chunkCount >= 0 && Array.isArray(data.shardIds) && data.shardIds.every(shardId) && new Set(data.shardIds).size === data.shardIds.length;
   return shardId(record.recordId) && Array.isArray(data.rows) && data.rows.length > 0 && data.rows.length <= BATCH
     && data.rows.every(row => vectorWitnessShape(row?.witness) && typeof row.vector === 'string' && row.vector.length > 0 && row.vector.length <= 44000 && /^[A-Za-z0-9+/]+={0,2}$/u.test(row.vector));
-}
-
-export function rawSourceChunks(source) {
-  return (source.rawSources ?? []).flatMap(raw => {
-    const chunks = [];
-    const content = raw.canonicalContent;
-    for (let offset = 0; offset < content.length; offset += 320) {
-      let start = offset;
-      const first = content.charCodeAt(start), previous = content.charCodeAt(start - 1);
-      if (start > 0 && first >= 0xdc00 && first <= 0xdfff && previous >= 0xd800 && previous <= 0xdbff) start -= 1;
-      let end = Math.min(content.length, start + 400);
-      const last = content.charCodeAt(end - 1), next = content.charCodeAt(end);
-      if (end < content.length && last >= 0xd800 && last <= 0xdbff && next >= 0xdc00 && next <= 0xdfff) end -= 1;
-      const text = content.slice(start, end);
-      if (text.trim()) chunks.push({ text, witness: {
-        floorId: raw.floorId, assistantSeq: raw.assistantSeq, floorMemoryId: raw.floorMemoryId,
-        memoryFloorId: raw.memoryFloorId, memoryAssistantSeq: raw.memoryAssistantSeq,
-        fingerprint: raw.fingerprint, offset: start, length: text.length,
-      } });
-      if (end >= content.length) break;
-    }
-    return chunks;
-  });
 }
 
 // 新索引统一取当前可验证的原文；旧摘要向量只保留在读取兼容合同中。

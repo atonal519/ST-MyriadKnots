@@ -3492,6 +3492,103 @@ function createRuntimeHarness({ sourceReader, selector = selectRecall, useDefaul
   return { runtime, prompts, handlers, userMessage, chat, context, source, contextWrappers, setSnapshotHook(value) { currentSnapshotHook = value; }, get saves() { return saves; }, get snapshots() { return snapshots; } };
 }
 
+test('点名楼号只看本轮完整输入，支持相邻汉字、开场、多楼和范围，跳过链接、颜色与过大范围', () => {
+  const coreChat = [{ is_user: true, mes: '#1' }, { is_user: false, mes: '回忆#2' }, { is_user: true, mes: '继续' }];
+  assert.deepEqual(buildRecallQueryContext({ coreChat }).requestedFloorIndexes, []);
+  assert.deepEqual(buildRecallQueryContext({ coreChat, currentUserInput: '<inputs title="#2">回想第 54 楼，第68楼和第 40–42 楼。</inputs>' }).requestedFloorIndexes, [54, 68, 40, 41, 42]);
+  const currentUserInput = '字'.repeat(4100) + '回想#54那一天，#0、#54楼、#54-58楼。https://x.io/a#10 #ABC #123def 颜色 #123 #654321 #2-900000 #8-4';
+  assert.deepEqual(buildRecallQueryContext({ coreChat, currentUserInput }).requestedFloorIndexes, [54, 0, 55, 56, 57, 58]);
+});
+
+async function requestedFloorChat(count, focusIndex, focusText) {
+  const chat = Array.from({ length: count * 2 - 1 }, (_, index) => ({ is_user: index % 2 === 1, is_hidden: true, mes: '路过' + index }));
+  chat[focusIndex].mes = focusText;
+  const candidates = await scanAssistantCandidates(chat, { chatId: CHAT });
+  const raw = await singleFloorReachable();
+  raw.floors = candidates.map(({ assistantSeq, hostLocator, rawFingerprint, canonicalFingerprint }) =>
+    ({ id: '楼' + assistantSeq, assistantSeq, hostLocator, content: { rawFingerprint, canonicalFingerprint } }));
+  return { chat, raw };
+}
+
+test('点名楼号按宿主消息下标直取摘要和清洗原话，原选材未留此楼仍注入并可复用回执', async () => {
+  const { chat, raw } = await requestedFloorChat(7, 4, '<content>密语是山雀。</content><think>不可召回</think>');
+  raw.floorMemories = raw.floors.map(({ id, assistantSeq }, i) => ({ ...emptyMemory, id: '稿' + assistantSeq, floorId: id,
+    recordStatus: 'active', summary: { effectiveSource: 'ai', aiText: ['钟楼留下旧伞。', '旧日海风。', '钟楼交代了密语。'][i] ?? '路过摘要' + i } }));
+  let calls = 0;
+  const h = createRuntimeHarness({ useDefaultSelector: true, sourceReader: readRecallSource, reachableReader: async () => structuredClone(raw),
+    generateUtilityTask: async options => {
+      calls++;
+      const { candidates } = JSON.parse(options.taskMessages[0].content);
+      assert.ok(candidates.some(item => item.fact.includes('交代了密语')));
+      return { jsonData: { history_retain_keys: candidates.filter(item => item.fact.includes('旧伞')).map(item => item.key), state_retain_keys: [] } };
+    } });
+  h.userMessage.mes = '<inputs>回想第 4 楼钟楼的原话和旧伞，#4楼。</inputs>';
+  h.chat.splice(0, h.chat.length, ...chat, h.userMessage);
+  const result = await h.runtime.intercept([h.userMessage], 12000, null, 'normal');
+  const text = latestPromptValue(h.prompts, RECALL_PROMPT_SLOT);
+  assert.equal(result.lastRecall.status, 'ready', JSON.stringify(result.lastRecall));
+  assert.match(text, /来源 第 4 楼/u);
+  assert.doesNotMatch(text, /来源 AI #3/u);
+  assert.equal(text.split('钟楼交代了密语。').length, 2);
+  assert.match(text, /密语是山雀。/u);
+  assert.match(text, /钟楼留下旧伞。/u);
+  assert.doesNotMatch(text, /不可召回|旧日海风/u);
+  const projected = projectInlineRecallReceipt(result.lastRecall);
+  assert.equal(projected.protocolRecognized, true);
+  assert.equal(projected.historyItems.find(item => item.text.includes('交代了密语')).requestedFloorLabel, '第 4 楼');
+  await flushReceiptSave();
+  assert.equal(h.userMessage.extra[RECALL_RECEIPT_KEY].injectionText, text);
+  const reused = await h.runtime.intercept([h.userMessage], 12000, null, 'regenerate');
+  assert.equal(reused.lastRecall.reusedReceipt, true);
+  assert.equal(calls, 1);
+});
+
+test('点名楼号优先占用共享预算，去重且不穿透已覆盖、冻结、失效或用户楼', async () => {
+  const source = selectorSource({ memories: Array.from({ length: 10 }, (_, i) => recallMemory(i + 1, { summary: '记忆' + (i + 1) })) });
+  source.bodyMatchRefs = source.floorMemories.map(({ floorId, floorMemoryId, assistantSeq }, i) =>
+    ({ floorId, floorMemoryId, assistantSeq, hostLocator: { messageIndex: i * 2 }, frozen: i === 1 }));
+  source.bodyMatchRefs[2].floorMemoryId = '旧稿';
+  source.bodyMatch = { recentBodyFloorIds: ['floor-4'] };
+  const queryContext = { text: '#0-8', latestUserText: '#0-8' };
+  const result = await selectRecallWithLlm({ source, queryContext });
+  assert.deepEqual(result.floors.filter(floor => floor.items.some(item => item.storylineId === 'requested')).map(floor => floor.assistantSeq), [1, 5]);
+  const tiny = selectRecall({ source, queryContext, selectedHistoryCandidates: [], maxItems: 1 });
+  assert.deepEqual(tiny.floors.map(value => value.assistantSeq), [1]);
+  assert.match(tiny.injectionText, /来源 第 0 楼/u);
+  assert.ok(tiny.limits.actualCharacters <= tiny.limits.maxCharacters);
+});
+
+test('点名十楼合并中的一楼取该楼原文，合并稿标出来源，人工稿取代原文，清空后不回填', async () => {
+  const { chat, raw } = await requestedFloorChat(10, 8, '第五日登山。');
+  const memory = raw.floorMemories[0];
+  memory.floorId = raw.floors.at(-1).id;
+  memory.sourceFloorIds = raw.floors.map(floor => floor.id);
+  memory.summary.aiText = '十日行程。';
+  const hostSnapshot = { context: { chatMetadata: { qianqianjie: { chatId: CHAT } } }, chat };
+  const run = async (text = '#8') => selectRecallWithLlm({ source: await projectRecallSource(raw, () => new Date(NOW), null, hostSnapshot),
+    queryContext: { text, latestUserText: text } });
+  const selected = await run();
+  assert.match(selected.injectionText, /来源 第 8 楼[^]*第五日登山。/u);
+  assert.match(selected.injectionText, /来源 第 0–18 楼（合并摘要，点名第 8 楼）[^]*十日行程。/u);
+  assert.doesNotMatch(selected.injectionText, /路过/u);
+  const last = await run('#8 #18');
+  assert.match(last.injectionText, /来源 第 0–18 楼（合并摘要，点名第 8、18 楼）\]\n- .*十日行程。\n\[来源 第 18 楼\]\n- .*路过18/u);
+  const inline = projectInlineRecallReceipt({ ...last, schemaVersion: RECALL_RECEIPT_SCHEMA_VERSION, strategyVersion: RECALL_STRATEGY_VERSION,
+    timeDependencies: { ...last.timeDependencies, renderPlan: { floors: last.floors } },
+    selectedFloors: last.floors, selectedStates: last.states, selectedCseChanges: last.cseChanges });
+  assert.equal(inline.historyItems.find(item => item.text.includes('路过18')).requestedFloorLabel, '第 18 楼');
+  const range = await run('第 0–18 楼');
+  assert.match(range.injectionText, /来源 第 0–18 楼（合并摘要）/u);
+  assert.doesNotMatch(range.injectionText, /路过|登山/u);
+  memory.summary.effectiveSource = 'user';
+  memory.summary.userText = '行程已取消。';
+  const manual = await run();
+  assert.match(manual.injectionText, /行程已取消/u);
+  assert.doesNotMatch(manual.injectionText, /登山|十日行程/u);
+  memory.summary.userText = '';
+  assert.equal((await run()).injectionText, '');
+});
+
 test('旧票正文沿用已签接收范围格式，重生不再选材', async () => {
   let selections = 0;
   const h = createRuntimeHarness({ selector: input => { selections++; return selectRecall(input); } });

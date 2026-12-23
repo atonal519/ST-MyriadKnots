@@ -45,10 +45,6 @@ const sharedTokens = Object.freeze({
   font_caption: 'calc(12px * var(--qqj-ui-scale,1))',
   font_meta: 'calc(11px * var(--qqj-ui-scale,1))',
   button_scale: '.85',
-  compact_button_line: 'calc(var(--qqj-font-caption) * 1.5)',
-  compact_button_pad_y: 'calc(5px * var(--qqj-button-scale,.85) - 1px)',
-  compact_button_pad_x: 'calc(8px * var(--qqj-button-scale,.85))',
-  compact_button_height: 'max(calc(28px * var(--qqj-button-scale,.85)),calc(var(--qqj-compact-button-line) + 10px * var(--qqj-button-scale,.85)))',
   control_height: 'calc(36px * var(--qqj-ui-scale,1))',
   control_line: 'calc(20px * var(--qqj-ui-scale,1))',
   control_pad_y: 'calc(8px * var(--qqj-ui-scale,1) - 1px)',
@@ -78,10 +74,19 @@ const navigation = '.tab,.recall-tab,.qqj-profile-tab,.qqj-relation-person,.even
 const pills = '.qqj-profile-tab,.qqj-relation-person,.event-pill,.person-pill';
 const controls = `${secondary},${menu},${icons},${navigation},.primary-action,.danger-action,.sp-dialog-button-primary,.qqj-inline-select-trigger`;
 const selected = '.active,[aria-selected="true"],[aria-pressed="true"],[aria-expanded="true"]';
-// Preserve the current 85% control geometry while text continues to follow appearance.
-// Fields and surrounding layout keep their own scale; text buttons grow from content.
+// Text buttons share field heights at every appearance scale. Keep their
+// horizontal padding and icon sizes independent of the available line width.
 const buttonGeometryCss = `
-:where(button,a.secondary-action,.qqj-memory-menu-toggle,.qqj-profile-menu-toggle){--qqj-control-height:0px;--qqj-control-line:calc(var(--qqj-font-body) * 20 / 13);--qqj-control-pad-y:calc(8px * var(--qqj-button-scale,.85) - 1px);--qqj-control-pad-x:calc(10px * var(--qqj-button-scale,.85));--qqj-compact-height:0px;--qqj-compact-line:var(--qqj-compact-button-line);--qqj-compact-pad-y:var(--qqj-compact-button-pad-y);--qqj-compact-pad-x:var(--qqj-compact-button-pad-x);--qqj-radius-control:calc(8px * var(--qqj-button-scale,.85));--qqj-radius-compact:calc(8px * 28 / 36 * var(--qqj-button-scale,.85));--qqj-radius-option:calc(6px * var(--qqj-button-scale,.85));--qqj-space-small:calc(4px * var(--qqj-button-scale,.85));--qqj-space-group:calc(8px * var(--qqj-button-scale,.85))}
+:where(button,a.secondary-action,.qqj-memory-menu-toggle,.qqj-profile-menu-toggle){--qqj-control-pad-x:calc(10px * var(--qqj-button-scale,.85));--qqj-compact-pad-x:calc(8px * var(--qqj-button-scale,.85))}
+button.secondary-action.compact:not(.qqj-place-picker-open),
+.qqj-more-person-actions>:is(.primary-action,.secondary-action),
+.qqj-inline-select-search-row>input.settings-input.qqj-inline-select-search-input,
+.qqj-cse-page-heading>.qqj-history-search+.qqj-cse-view-toggle,
+.qqj-recent-items-dialog .qqj-recent-batch-controls>button.secondary-action{
+  min-height:var(--qqj-compact-height);padding:var(--qqj-compact-pad-y) var(--qqj-compact-pad-x);
+  font-size:var(--qqj-font-caption);line-height:var(--qqj-compact-line);border-radius:var(--qqj-radius-compact)
+}
+:is(button,input,textarea,select,a)[hidden]{display:none!important}
 `;
 const actionRowsCss = `
 :where(.settings-actions,.qqj-profile-toolbar-actions,.qqj-qianshi-toolbar-actions,.qqj-window-toolbar-actions,.qqj-recent-primary-actions,.qqj-recent-list-actions,.qqj-recent-batch-controls,.qqj-editor-inline-actions,.qqj-editor-actions,.qqj-qianshi-edit-actions,.sp-dialog-actions) > :is(.primary-action,.secondary-action,.danger-action,.sp-dialog-button),

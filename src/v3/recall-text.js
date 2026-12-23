@@ -44,4 +44,11 @@ export function estimateRecallTokens(value) {
   return Math.ceil(total);
 }
 
+// 点名来源按千结的楼号显示，解析时从同一份选材记录找回内部序号。
+export function requestedSourceLabel(line) {
+  return /^\[来源 (第 [^｜\]\n]+ 楼(?:（[^｜\]\n]+）)?)(?:｜.*)?\]$/u.exec(line)?.[1];
+}
+
 export const MAX_RECALL_ITEM_TEXT = 4000;
+export const MAX_RECEIPT_FLOORS = 256;
+export const MAX_RAW_WITNESSES_PER_FLOOR = 12;

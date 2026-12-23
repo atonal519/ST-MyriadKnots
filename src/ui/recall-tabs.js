@@ -204,7 +204,7 @@ export function patchRecallTabs(card, projection, doc, sourceIndex, uiStates) {
     if (!items.length) continue;
     groupHeader(events, title);
     for (const { item, index } of items) {
-      const floor = itemFloors.get(item), source = floorLabel(floor?.floorId);
+      const floor = itemFloors.get(item), source = item.requestedFloorLabel ?? floorLabel(floor?.floorId);
       const kind = item.manualArtifact ? '关键原文' : item.materialKind === 'sourceFragment' ? '原文片段' : item.materialKind === 'narrative' ? '叙事回顾' : '';
       const id = `floor:${floor?.floorId || `sequence-${item.assistantSeq}`}:${index}`;
       addEntry(events, eventEntries, id, source, excerptFor(item), [kind, item.materialCaption].filter(Boolean).join(' · '), 'event', detail => {

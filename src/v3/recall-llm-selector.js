@@ -2,7 +2,7 @@ import { appendRecallBackground, buildRecallBackgroundCandidates } from './recal
 import { applyRecallSceneChecks, prepareRecallSceneChecks, RECALL_SCENE_CHECKS_GUIDANCE } from './recall-knowledge.js';
 import { RECALL_KNOWLEDGE_GUIDANCE } from './recall-text.js';
 import { withBaseProcessingPrompt } from '../internal-processing-prompt.js';
-import { addSemanticHistory, mergeSemanticHistoryPool, semanticHistoryCharacters, groupRecallPlaces, placeRecallText } from './recall-selector.js';
+import { prepareRequestedFragments, addSemanticHistory, mergeSemanticHistoryPool, semanticHistoryCharacters, groupRecallPlaces, placeRecallText } from './recall-selector.js';
 import { MODEL_FIELD_CONFLICT, readModelTaskPacket } from './model-output.js';
 import { buildRecallAnnualCandidatePool, buildRecallOverdueCandidates, buildRecallCseCandidatePool, buildRecallHistoryCandidatePool, cseSelectionContext, estimateRecallTokens, historySelectionContext, recallBudget, selectRecall } from './recall-selector.js';
 import { formatChronologyAnchor, readRecallSelectionUserEvidence } from './recall-source.js';
@@ -251,6 +251,7 @@ export async function selectRecallWithLlm({
     if (signal?.aborted) throw abortError(signal.reason);
   }
   updateStep('candidateBuild');
+  if (historyContext?.requested.fragments.length) historyContext.requestedFragments = await prepareRequestedFragments(historyContext, source, queryContext);
   let nativeHistoryContext = historyContext;
   if (semantic.candidates?.length) historyContext = addSemanticHistory(historyContext, semantic.candidates, source);
   if (historyContext?.semantic?.length) {

@@ -1,4 +1,4 @@
-import { MAX_RECALL_ITEM_TEXT } from './recall-text.js';
+import { MAX_RECALL_ITEM_TEXT, MAX_RECEIPT_FLOORS, MAX_RAW_WITNESSES_PER_FLOOR } from './recall-text.js';
 import { cseQuantificationFields } from './cse-quantification.js';
 import { sha256 } from '../identity.js';
 import { rawWitnessShape, summaryWitnessShape } from './vector-source.js';
@@ -12,7 +12,6 @@ export const RECALL_STRATEGY_VERSION = 'continuity-v34';
 const IDENTIFIED_RECALL_STRATEGIES = [RECALL_STRATEGY_VERSION, 'continuity-v33', 'continuity-v32', 'continuity-v31', 'continuity-v30', 'continuity-v29', 'continuity-v28', 'continuity-v27', 'continuity-v26', 'continuity-v25', 'continuity-v24', 'continuity-v23', 'continuity-v22', 'continuity-v21', 'continuity-v20', 'continuity-v19', 'continuity-v18', 'continuity-v17', 'continuity-v16', 'continuity-v15', 'continuity-v14', 'continuity-v13', 'continuity-v12', 'continuity-v11'];
 
 export const SUPPORTED_TYPES = new Set(['normal', 'regenerate', 'swipe', 'continue']);
-const MAX_RECEIPT_FLOORS = 256;
 const MAX_RECEIPT_STATES = 256;
 const MAX_RECEIPT_CSE_CHANGES = 256;
 const MAX_RECEIPT_STORYLINES = 256;
@@ -209,7 +208,7 @@ function receiptShapeValid(receipt, { historical = false } = {}) {
   if (!receipt.selectedFloors.every(value => value && typeof value === 'object' && !Array.isArray(value)
     && boundedString(value.floorId, 500) && boundedString(value.floorMemoryId, 500)
     && Number.isSafeInteger(value.assistantSeq) && value.assistantSeq > 0
-    && (value.rawWitnesses === undefined || receipt.schemaVersion >= 17 && Array.isArray(value.rawWitnesses) && value.rawWitnesses.length > 0 && value.rawWitnesses.length <= 12
+    && (value.rawWitnesses === undefined || receipt.schemaVersion >= 17 && Array.isArray(value.rawWitnesses) && value.rawWitnesses.length > 0 && value.rawWitnesses.length <= MAX_RAW_WITNESSES_PER_FLOOR
       && value.rawWitnesses.every(witness => rawWitnessShape(witness) && witness.floorId === value.floorId && witness.floorMemoryId === value.floorMemoryId && witness.assistantSeq === value.assistantSeq))
     // schema17旧回执继续按原形状读取；新 receiptFloorRef 不再写入该历史字段。
     && (value.summaryWitnesses === undefined || receipt.schemaVersion >= 17 && Array.isArray(value.summaryWitnesses) && value.summaryWitnesses.length <= 12
