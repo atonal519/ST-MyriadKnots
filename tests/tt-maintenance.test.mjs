@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { createTauriBackendFetch } from '../src/tauri-backend.js';
 import { createBackendClient } from '../src/backend-client.js';
 import { API_BASE } from '../src/constants.js';
-import { selectChat, selectedChat, selectedCollection } from '../src/solo-target.js';
+import { inheritChat, selectChat, selectedChat, selectedCollection } from '../src/solo-target.js';
 import { mockWindowsTt } from './helpers/windows-tt-solo.mjs';
 import { DATA, EXPIRY } from '../src/tt-pages.js';
 
@@ -350,6 +350,39 @@ test('Android TT 手机选择独立于 Windows，切换聊天不串用，浏览�
   delete host.__TAURITAVERN__.api.extension.store;
   assert.equal(selectedChat(), null);
   assert.equal(selectChat(chat), false);
+});
+
+for (const platform of ['Windows', 'Android']) test(platform + ' TT 继承加速后按各自聊天核对，结果与未加速一致，错表仍拒收', async t => {
+  mockWindowsTt(t).navigator.userAgentData = { platform };
+  const f = await fixture(128, true);
+  const home = { current: null };
+  const before = structuredClone(f.files);
+  const baseline = await f.run();
+  const homeBaseline = await f.run('scan', [], home);
+  assert.ok(baseline.verified && baseline.pages > 0);
+  assert.deepEqual(baseline.rows.filter(row => row.selectable).map(row => row.id), [orphan]);
+  assert.ok(selectChat(chat));
+  assert.ok(inheritChat(chat, other));
+  assert.deepEqual(await f.run(), baseline);
+  assert.ok(inheritChat(other, orphan));
+  const start = f.stats.reads;
+  assert.deepEqual(await f.run(), baseline);
+  assert.equal(f.stats.reads - start, f.files.size, '多个加速聊天仍只遍历一次物理文件');
+  assert.deepEqual(await f.run('scan', [], home), homeBaseline);
+  assert.deepEqual(f.files, before);
+
+  // Two valid roots have the same logical key. Substituting the parent's
+  // root in the child table must still fail the per-collection check.
+  const roots = new Map([...f.files].flatMap(([path, value]) => {
+    const slot = value.serialized && JSON.parse(value.serialized);
+    return slot?.recordId === 'v3-root' ? [[slot.collection, path]] : [];
+  }));
+  assert.equal(roots.size, 3);
+  f.files.set(roots.get(c(other)), f.files.get(roots.get(c(chat))));
+  const writes = f.stats.writes;
+  await assert.rejects(f.run(), /Invalid stored record/);
+  assert.equal(f.stats.writes, writes);
+  assert.equal(f.stats.deletes, 0);
 });
 
 for (const platform of ['Windows', 'Android']) test(`${platform} TT 单聊天加速只复用同批页面，首页整理结果和版本与关闭时一致`, async t => {

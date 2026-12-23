@@ -9567,7 +9567,10 @@ function cl({ globalRef: e, io: t, unpack: n, decodeSlot: r, keyFor: i, tableFor
 			}
 			return t;
 		}
-		let D = c === "scan" || c === "compact" ? kt() : [], O = new Set(await Promise.all(D.map((e) => a(Ss, "chat-" + e))));
+		let D = c === "scan" || c === "compact" ? kt() : [], O = new Map(await Promise.all(D.map(async (e) => {
+			let t = "chat-" + e;
+			return [await a(Ss, t), t];
+		})));
 		if (c === "compact") {
 			let e = 0, t = await w(T);
 			for (let n of [...t, null]) {
@@ -9614,7 +9617,7 @@ function cl({ globalRef: e, io: t, unpack: n, decodeSlot: r, keyFor: i, tableFor
 				}, f = (await t(() => _.listKeys(u))).sort();
 				if (!f.length) continue;
 				Ws(f), d += f.length;
-				let v, y, b = !0, S = 0, w = 0, T = "", k = /* @__PURE__ */ new Set(), A = [], M = [], N = 0;
+				let v = O.get(e), y, b, S = !0, w = 0, T = 0, D = "", k = /* @__PURE__ */ new Set(), A = [], M = [], N = 0;
 				for (let n = 0; n < f.length; n += 6) {
 					let o = f.slice(n, n + 6), d = await t(async () => (await Promise.allSettled(o.map((e) => Us(_, {
 						...u,
@@ -9625,16 +9628,16 @@ function cl({ globalRef: e, io: t, unpack: n, decodeSlot: r, keyFor: i, tableFor
 						let d = o[t];
 						Ms(d) && p++;
 						let f = As(n);
-						S += f, N += ol(u, d, f), l && A.push([d, await tl(n)]);
+						w += f, N += ol(u, d, f), l && A.push([d, await tl(n)]);
 						let m = Hs({
 							...u,
 							key: d
 						}, n), h;
 						for (let [t, [n, o]] of m.entries()) {
-							O.has(e) && t % 8 == 0 && (x(), h = await Promise.all(m.slice(t, t + 8).map(([t, n]) => E(e, t, n, "chat-" + D)))), k.has(n) && (b = !1), k.add(n);
-							let u = h ? h[t % 8] : await E(e, n, o, v);
-							v = u.collection, w++;
-							let f = nl(v), p = u.current?.data;
+							v && t % 8 == 0 && (x(), h = await Promise.all(m.slice(t, t + 8).map(([t, n]) => E(e, t, n, v)))), k.has(n) && (S = !1), k.add(n);
+							let u = h ? h[t % 8] : await E(e, n, o, y);
+							y = u.collection, T++;
+							let f = nl(y), p = u.current?.data;
 							if (c === "delete" && s.has(f) && u.trash.length) {
 								let t = await i(e + ":" + n);
 								for (let e of new Set(u.trash.map((e) => Date.parse(e.expiresAt)))) $c(Number.isFinite(e)), M.push({
@@ -9642,7 +9645,7 @@ function cl({ globalRef: e, io: t, unpack: n, decodeSlot: r, keyFor: i, tableFor
 									logical: n
 								});
 							}
-							if (v === Zc) {
+							if (y === Zc) {
 								if (!p && !u.current) continue;
 								$c(p?.kind === "qqj-chat-identity-binding" && p.schemaVersion === 1 && j(p.chatId) && u.recordId === "binding-" + p.chatId && p.owner?.hostChatId && p.owner?.characterLocator), a.set(p.chatId, {
 									data: p,
@@ -9651,49 +9654,49 @@ function cl({ globalRef: e, io: t, unpack: n, decodeSlot: r, keyFor: i, tableFor
 									safe: !u.trash.length && p.state === "ready" && !Ms(d)
 								});
 							}
-							for (let e of [u.current, ...u.trash.map((e) => e.envelope)]) e && (l && (sl(e.data, r), f && !il(f, e.data, u.recordId) && (b = !1)), e.updatedAt > T && (T = e.updatedAt));
-							l && u.recordId === "v3-root" && f && p && (y = Ka(p, { expectedChatId: f }), Ms(d) && (b = !1));
+							for (let e of [u.current, ...u.trash.map((e) => e.envelope)]) e && (l && (sl(e.data, r), f && !il(f, e.data, u.recordId) && (S = !1)), e.updatedAt > D && (D = e.updatedAt));
+							l && u.recordId === "v3-root" && f && p && (b = Ka(p, { expectedChatId: f }), Ms(d) && (S = !1));
 						}
 						C();
 					}
 					n % 96 == 0 && await el();
 				}
 				l && o.push([e, await tl(A)]), g += N;
-				let P = nl(v);
+				let P = nl(y);
 				if (!P) {
-					v !== Zc && (m += f.length);
+					y !== Zc && (m += f.length);
 					continue;
 				}
-				b || (h = !0), n.push({
+				S || (h = !0), n.push({
 					id: P,
 					table: e,
 					entryBytes: N,
 					pointers: M,
 					signatures: s.has(P) ? A : null,
-					bytes: S,
-					count: w,
+					bytes: w,
+					count: T,
 					files: f.length,
-					updated: T,
-					ready: b && y?.status === "ready" && !y.activeRunId
+					updated: D,
+					ready: S && b?.status === "ready" && !b.activeRunId
 				});
 			}
 			let S = await t(() => _.listKeys(b));
 			Ws(S);
 			for (let e of S) g += ol(b, e, Ms(e) ? 1e4 : 150);
-			let w = l ? await tl(o) : null, k;
+			let w = l ? await tl(o) : null, D;
 			try {
-				l && (k = await oc(e, l, x, f));
+				l && (D = await oc(e, l, x, f));
 			} catch {
 				x();
 			}
 			return {
 				rows: n.map((e) => {
-					let t = e.id.toLowerCase(), n = a.get(e.id), i = n?.data.owner, o = i && k?.files.has(JSON.stringify([i.characterLocator, i.hostChatId])), s = l ? t === l.chatId.toLowerCase() ? "当前聊天" : k ? k.ids.has(t) || o ? "现存聊天" : r.has(t) ? "分支、搬家或撤销引用" : h || !e.ready || n && !n.safe ? "需保留核查" : "" : "身份核对不完整" : "仅统计占用";
+					let t = e.id.toLowerCase(), n = a.get(e.id), i = n?.data.owner, o = i && D?.files.has(JSON.stringify([i.characterLocator, i.hostChatId])), s = l ? t === l.chatId.toLowerCase() ? "当前聊天" : D ? D.ids.has(t) || o ? "现存聊天" : r.has(t) ? "分支、搬家或撤销引用" : h || !e.ready || n && !n.safe ? "需保留核查" : "" : "身份核对不完整" : "仅统计占用";
 					return {
 						...e,
 						binding: n,
 						reason: s,
-						name: k?.names.get(t) ?? i?.hostChatId ?? "",
+						name: D?.names.get(t) ?? i?.hostChatId ?? "",
 						selectable: !s
 					};
 				}),
@@ -9703,8 +9706,8 @@ function cl({ globalRef: e, io: t, unpack: n, decodeSlot: r, keyFor: i, tableFor
 				unknown: m,
 				manifest: g,
 				snapshot: w,
-				inventory: k?.fingerprint,
-				verified: !!k && !h
+				inventory: D?.fingerprint,
+				verified: !!D && !h
 			};
 		}
 		if (c === "scan") {
@@ -16757,7 +16760,7 @@ async function wm({ store: e, targetIdentity: t, cachedReachable: n = null, getR
 }
 //#endregion
 //#region manifest.json
-var Tm = "1.3.10-tt-studio.20", Em = "VERSION-NOTES.md", Dm = /* @__PURE__ */ new Set([
+var Tm = "1.3.10-tt-studio.21", Em = "VERSION-NOTES.md", Dm = /* @__PURE__ */ new Set([
 	"bodyVersion",
 	"replySelection",
 	"timeEvidence",

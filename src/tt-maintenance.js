@@ -195,7 +195,10 @@ export function createTtMaintenance({ globalRef, io, unpack, decodeSlot, keyFor,
       return result;
     }
     const chosen = action === 'scan' || action === 'compact' ? selectedChats() : [];
-    const fastTables = new Set(await Promise.all(chosen.map(id => tableFor(NAMESPACE, 'chat-' + id))));
+    const fastTables = new Map(await Promise.all(chosen.map(async id => {
+      const collection = 'chat-' + id;
+      return [await tableFor(NAMESPACE, collection), collection];
+    })));
     if (action === 'compact') {
       let reduced = 0;
       const tableList = await read(tables);
@@ -237,6 +240,7 @@ export function createTtMaintenance({ globalRef, io, unpack, decodeSlot, keyFor,
         if (!keys.length) continue;
         layout(keys);
         files += keys.length;
+        const fastCollection = fastTables.get(table);
         let collection, root, valid = true, bytes = 0, count = 0, updated = '';
         const seen = new Set(), signatures = [], pointers = [];
         let entryBytes = 0;
@@ -257,10 +261,10 @@ export function createTtMaintenance({ globalRef, io, unpack, decodeSlot, keyFor,
             const entries = entriesOf({ ...target, key }, value);
             let checked;
             for (const [row, [logical, payload]] of entries.entries()) {
-              if (fastTables.has(table) && row % 8 === 0) {
+              if (fastCollection && row % 8 === 0) {
                 guard();
                 checked = await Promise.all(entries.slice(row, row + 8).map(([id, data]) =>
-                  verifiedSlot(table, id, data, 'chat-' + chosen)));
+                  verifiedSlot(table, id, data, fastCollection)));
               }
               if (seen.has(logical)) valid = false;
               seen.add(logical);

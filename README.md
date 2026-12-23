@@ -2,7 +2,7 @@
 
 `ST-MyriadKnots` 是 SillyTavern 的长期记忆扩展，界面中文名为“千千结”。项目仓库：[github.com/atonal519/ST-MyriadKnots](https://github.com/atonal519/ST-MyriadKnots)。
 
-当前 TT 联用测试版为 **1.3.10-tt-studio.20**，基于原作者 1.3.10（16fc7b4），已合入[上游许可证](LICENSE)。[最近两版说明](VERSION-NOTES.md) · [更新记录](CHANGELOG.md)。
+当前 TT 联用测试版为 **1.3.10-tt-studio.21**，基于原作者 1.3.10（16fc7b4），已合入[上游许可证](LICENSE)。[最近两版说明](VERSION-NOTES.md) · [更新记录](CHANGELOG.md)。
 
 ### TT 接收端重置
 
