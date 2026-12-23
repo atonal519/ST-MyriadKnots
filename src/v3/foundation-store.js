@@ -699,7 +699,7 @@ export function createFoundationStore({ client, contextProvider, isEnabled = tru
       throw error;
     }
   }
-  async function readReachable({ mode = V3_READ_MODES.full, allowRecallCseFallback = false, identity: identityOverride = null, bypassCache = false, signal = null } = {}) {
+  async function readReachable({ mode = V3_READ_MODES.full, deferProjectionCache = null, allowRecallCseFallback = false, identity: identityOverride = null, bypassCache = false, signal = null } = {}) {
     if (!Object.values(V3_READ_MODES).includes(mode)) fail('V3_STORE_READ_MODE_INVALID');
     return execute(async (current, operation) => {
     const readType = (recordType, idOrKey, batchItem = null) => {
@@ -793,7 +793,7 @@ export function createFoundationStore({ client, contextProvider, isEnabled = tru
     let activeEntities;
     try { activeEntities = projectEntityFloorBounds(entityResults.map(result => result.data), activeFloors, activeMemories, activeDeltas); }
     catch (error) {
-      if (operation.cacheHits > 0 && !bypassCache) return readReachable({ mode, allowRecallCseFallback, identity: current, bypassCache: true, signal });
+      if (operation.cacheHits > 0 && !bypassCache) return readReachable({ mode, allowRecallCseFallback, identity: current, bypassCache: true, signal, deferProjectionCache });
       throw error;
     }
     const graphInput = {
@@ -812,7 +812,7 @@ export function createFoundationStore({ client, contextProvider, isEnabled = tru
       try {
         await validateCseGraph({ ...graphInput, baseline: baselineResult?.data ?? null, stateDeltas: activeDeltas, currentStates: currentStateResults.map(result => result.data) });
       } catch (error) {
-        if (operation.cacheHits > 0 && !bypassCache) return readReachable({ mode, allowRecallCseFallback, identity: current, bypassCache: true, signal });
+        if (operation.cacheHits > 0 && !bypassCache) return readReachable({ mode, allowRecallCseFallback, identity: current, bypassCache: true, signal, deferProjectionCache });
         throw error;
       }
     } else {
@@ -827,7 +827,7 @@ export function createFoundationStore({ client, contextProvider, isEnabled = tru
           currentStateResults = [];
         }
       } catch {
-        if (operation.cacheHits > 0 && !bypassCache) return readReachable({ mode, allowRecallCseFallback, identity: current, bypassCache: true, signal });
+        if (operation.cacheHits > 0 && !bypassCache) return readReachable({ mode, allowRecallCseFallback, identity: current, bypassCache: true, signal, deferProjectionCache });
         await validateMemoryGraph(graphInput);
         baselineResult = null;
         deltaResults = [];
@@ -855,18 +855,24 @@ export function createFoundationStore({ client, contextProvider, isEnabled = tru
       cseUnavailable,
       migrationDescriptor,
     }); } catch (error) {
-      if (operation.cacheHits > 0 && !bypassCache) return readReachable({ mode, allowRecallCseFallback, identity: current, bypassCache: true, signal });
+      if (operation.cacheHits > 0 && !bypassCache) return readReachable({ mode, allowRecallCseFallback, identity: current, bypassCache: true, signal, deferProjectionCache });
       throw error;
     }
     const state = operationState(operation);
     if (state !== 'current') return { status: state };
     if (operation.cacheScope && operation.cacheWitness && reachable.status === 'ready' && !manifestNeedsReseal && !cseUnavailable) {
-      void Promise.resolve(coreRecordCache?.maintain?.(operation.cacheScope)).catch(() => {});
-      // 命中已核对同版本清单中的类型和记录号，缺项回源后进入 cacheObserved。
-      if (!operation.cacheManifest || operation.cacheObserved?.size) {
-        void Promise.resolve(coreRecordCache?.publish?.(operation.cacheScope, operation.cacheWitness, [...(operation.cacheObserved?.values() ?? [])], cacheRecordRefs(checkpoint, indexKeys), operation.cacheVersion,
-          () => verifyCacheRootGeneration(current, signal))).catch(() => {});
-      }
+      const updateCache = () => {
+        if (operationState(operation) !== 'current') return;
+        void Promise.resolve(coreRecordCache?.maintain?.(operation.cacheScope)).catch(() => {});
+        // 命中已核对同版本清单中的类型和记录号，缺项回源后进入 cacheObserved。
+        if (!operation.cacheManifest || operation.cacheObserved?.size) {
+          void Promise.resolve(coreRecordCache?.publish?.(operation.cacheScope, operation.cacheWitness, [...(operation.cacheObserved?.values() ?? [])], cacheRecordRefs(checkpoint, indexKeys), operation.cacheVersion,
+            () => verifyCacheRootGeneration(current, signal))).catch(() => {});
+        }
+      };
+      if (mode === V3_READ_MODES.projection && typeof deferProjectionCache === 'function') {
+        deferProjectionCache(updateCache, reachable);
+      } else updateCache();
     }
     return annotateQianshiFollowingReviews(reachable);
     }, identityOverride, signal);

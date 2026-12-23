@@ -1,4 +1,4 @@
-import { isSoloChat } from '../solo-target.js';
+import { ttDaily, coveragePass } from '../tt-daily.js';
 import { sha256 } from '../identity.js';
 import { sanitizeMemoryContent } from '../memory-content-sanitizer.js';
 import { inspectMessageFloorAnchor } from './message-floor-anchor.js';
@@ -131,6 +131,7 @@ export async function scanAssistantCandidates(chat, {
   sanitizerOptions = {},
   chatId = '',
   captureRawContent = false,
+  coverageRoot = null,
   includeExcludedEmpty = false,
   excludedEmptyMessageIndexes = null,
   yieldEvery = 50,
@@ -140,7 +141,8 @@ export async function scanAssistantCandidates(chat, {
 } = {}) {
   const source = Array.isArray(chat) ? chat : [];
   const candidates = [];
-  const solo = isSoloChat(chatId);
+  const tt = ttDaily();
+  const pass = tt && coverageRoot ? coveragePass(coverageRoot, chatId, sanitizerOptions) : null;
   const sanitizerHash = await sanitizerFingerprint(sanitizerOptions);
   let assistantSeq = 0;
   let lastYieldAt = globalThis.performance?.now?.() ?? Date.now();
@@ -152,7 +154,8 @@ export async function scanAssistantCandidates(chat, {
     if (afterStudioFeedback) continue;
     const selected = selectAssistantMessage(message);
     if (!selected) continue;
-    const canonicalContent = sanitizeMemoryContent(selected.rawContent, sanitizerOptions);
+    const cached = pass?.get(messageIndex, selected.rawContent);
+    const canonicalContent = cached?.canonical ?? sanitizeMemoryContent(selected.rawContent, sanitizerOptions);
     const messageAnchor = inspectMessageFloorAnchor(message, chatId);
     const memoryExcluded = isMemoryExcludedMessage(message);
     let issueRawFingerprint = null;
@@ -164,19 +167,25 @@ export async function scanAssistantCandidates(chat, {
     if (!canonicalContent && (!chatId || messageAnchor.status === 'none')
       && !((includeExcludedEmpty || excludedEmptyMessageIndexes?.has(messageIndex)) && memoryExcluded)) continue;
     assistantSeq += 1;
-    const rawDigest = issueRawFingerprint ?? prefixedHash(selected.rawContent);
-    const [rawFingerprint, canonicalFingerprint] = await Promise.all([
-      rawDigest,
-      solo && selected.rawContent === canonicalContent ? rawDigest : prefixedHash(canonicalContent),
-    ]);
+    let rawFingerprint = cached?.rawFingerprint, canonicalFingerprint = cached?.canonicalFingerprint;
+    if (!cached) {
+      const rawDigest = issueRawFingerprint ?? prefixedHash(selected.rawContent);
+      [rawFingerprint, canonicalFingerprint] = await Promise.all([
+        rawDigest,
+        tt && selected.rawContent === canonicalContent ? rawDigest : prefixedHash(canonicalContent),
+      ]);
+    }
     const anchor = selectUserStabilityAnchor(source, messageIndex + 1);
-    const stabilityProof = anchor && canUseNextUserAnchor(source, messageIndex, selected.rawContent, memoryExcluded) ? Object.freeze({
-      kind: 'nextUser',
-      messageIndex: messageIndex + 1,
-      fingerprint: await prefixedHash(JSON.stringify(anchor.sentAt
+    let proofInput = null, stabilityProof = null;
+    if (anchor && canUseNextUserAnchor(source, messageIndex, selected.rawContent, memoryExcluded)) {
+      proofInput = JSON.stringify(anchor.sentAt
         ? ['sendDate', anchor.sentAt]
-        : ['position', messageIndex + 1, anchor.name, anchor.isSystem])),
-    }) : null;
+        : ['position', messageIndex + 1, anchor.name, anchor.isSystem]);
+      stabilityProof = cached?.proofInput === proofInput ? cached.proof : Object.freeze({
+        kind: 'nextUser', messageIndex: messageIndex + 1, fingerprint: await prefixedHash(proofInput),
+      });
+    }
+    pass?.save(messageIndex, selected.rawContent, canonicalContent, rawFingerprint, canonicalFingerprint, proofInput, stabilityProof);
     candidates.push(Object.freeze({
       assistantSeq,
       messageAnchor,
@@ -203,6 +212,7 @@ export async function scanAssistantCandidates(chat, {
   const finalNow = globalThis.performance?.now?.() ?? Date.now();
   maximumChunkMs = Math.max(maximumChunkMs, finalNow - lastYieldAt);
   if (metrics && typeof metrics === 'object') metrics.maximumChunkMs = maximumChunkMs;
+  pass?.finish();
   return Object.freeze(candidates);
 }
 

@@ -131,6 +131,10 @@ function hostCoverageProof(reachable, snapshot, hostCandidates) {
 
 export function assessMemoryCoverage({ reachable, snapshot, hostCandidates, realtimeOrigin = false } = {}) {
   const hostProof = reachable?.root && Array.isArray(reachable.floors) ? hostCoverageProof(reachable, snapshot, hostCandidates) : null;
+  return coverageFromProof(reachable, snapshot, hostCandidates, realtimeOrigin, hostProof);
+}
+
+function coverageFromProof(reachable, snapshot, hostCandidates, realtimeOrigin, hostProof) {
   const partition = migrationPartition(reachable);
   const pendingTailId = pendingMemoryTailFloorId(reachable, hostCandidates);
   const floors = partition.liveFloors.filter(floor => floor.id !== pendingTailId && (!hostProof || hostProof.candidateByFloorId.has(floor.id)) && hostProof?.candidateByFloorId.get(floor.id)?.canonicalContent !== '' && !isMemoryExcludedFloor(
@@ -202,10 +206,10 @@ export function assessMemoryCoverage({ reachable, snapshot, hostCandidates, real
 export async function assessMemoryCoverageFromHost({ reachable, snapshot, sanitizerOptions = {}, captureGuard = false, realtimeOrigin = false } = {}) {
   try {
     const chatId = reachable?.root?.chatId ?? '';
-    const scanned = await scanAssistantCandidates(snapshot?.chat, { sanitizerOptions, chatId, captureRawContent: captureGuard });
+    const scanned = await scanAssistantCandidates(snapshot?.chat, { sanitizerOptions, chatId, coverageRoot: reachable?.root, captureRawContent: captureGuard });
     const hostCandidates = partitionScannedCandidates(reachable, snapshot?.chat, chatId, scanned).all;
-    const coverage = assessMemoryCoverage({ reachable, snapshot, hostCandidates, realtimeOrigin });
     const bindings = hostCoverageProof(reachable, snapshot, hostCandidates);
+    const coverage = coverageFromProof(reachable, snapshot, hostCandidates, realtimeOrigin, bindings);
     const guarded = { ...coverage, ...(bindings?.unmatchedFloorIds.length ? { unmatchedFloorIds: bindings.unmatchedFloorIds } : {}) };
     Object.defineProperty(guarded, HOST_BINDINGS, { value: bindings });
     if (captureGuard) Object.defineProperty(guarded, HOST_GUARD, { value: captureHostGuard(snapshot, hostCandidates, bindings) });

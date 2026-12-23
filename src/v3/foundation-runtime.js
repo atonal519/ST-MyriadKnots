@@ -664,7 +664,7 @@ export function createFoundationRuntime({
     return graphMatchesCandidates(cache, candidates);
   }
 
-  async function performInspect(reason = 'inspect', { allowCached = false } = {}) {
+  async function performInspect(reason = 'inspect', { allowCached = false, deferProjectionCache } = {}) {
     if (!enabled()) return publish('disabled');
     const inspectEpoch = sessionEpoch;
     const controller = new AbortController();
@@ -699,7 +699,8 @@ export function createFoundationRuntime({
           return publish(reviewReason ? 'needsReview' : 'ready');
         }
       }
-      const loaded = await store.readReachable({ mode: 'projection', signal: controller.signal });
+      const loaded = await store.readReachable({ mode: 'projection', signal: controller.signal,
+        ...(deferProjectionCache ? { deferProjectionCache } : {}) });
       if (inspectEpoch !== sessionEpoch) return publicState;
       inspectedStableCount = stableCountFor(candidates, loaded?.floors ?? []);
       if (['ready', 'needsReseal'].includes(loaded.status)) {

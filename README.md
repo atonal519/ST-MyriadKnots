@@ -2,9 +2,9 @@
 
 `ST-MyriadKnots` 是 SillyTavern 的长期记忆扩展，界面中文名为“千千结”。项目仓库：[github.com/atonal519/ST-MyriadKnots](https://github.com/atonal519/ST-MyriadKnots)。
 
-当前 TT 联用测试版为 **1.3.10-tt-studio.23**，基于原作者 1.3.10（16fc7b4），已合入[上游许可证](LICENSE)。[最近两版说明](VERSION-NOTES.md) · [更新记录](CHANGELOG.md)。
+当前 TT 联用测试版为 **1.3.10-tt-studio.24**，基于原作者 1.3.10（16fc7b4），已合入[上游许可证](LICENSE)。[最近两版说明](VERSION-NOTES.md) · [更新记录](CHANGELOG.md)。
 
-本版合入了[上游 cache485](https://github.com/atonal519/ST-MyriadKnots/commit/7848e2cdde94c3a67e6850ba0b8728cefa8a2e6f) 的楼层卡片、缓存核验和人物分析优化。已有聊天可直接继续使用，无需重建记忆或重置存储。
+本版优化了 Android 和 Windows 端长聊天的记忆加载与首次发送，保留了上一版合入的[上游 cache485](https://github.com/atonal519/ST-MyriadKnots/commit/7848e2cdde94c3a67e6850ba0b8728cefa8a2e6f) 的楼层卡片、缓存核验和人物分析优化。已有聊天可直接继续使用，无需重建记忆或重置存储。
 
 ### TT 接收端重置
 

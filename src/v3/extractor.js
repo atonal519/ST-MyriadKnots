@@ -2061,9 +2061,21 @@ export async function normalizeExtractorResponse(options) {
   return Object.freeze({ ...withQianshi, memory, storyClockSource: clock?.namespace ?? null });
 }
 
+function openingRelativeTime(openingFallback) {
+  const relativePattern = '(?:次日|翌日|第二天|当天|当晚|翌晨|随后|片刻后|不久后|[一二三四五六七八九十百两\\d]+(?:分钟|小时|天|周|个月|年)(?:前|后))';
+  const relative = new RegExp(`^\\s*(?:【[^】]{0,40}】\\s*)?(${relativePattern})`, 'u').exec(openingFallback)?.[1] ?? '';
+  return relative ? Object.freeze({ text: relative, kind: 'relative' }) : null;
+}
+
 export function inferCanonicalCurrentTime(canonicalContent, { allowOpeningFallback = true, calendar = null } = {}) {
   const source = String(canonicalContent ?? '');
   const safeSource = source.replace(/<!--[\s\S]*?-->/gu, ' ');
+  // Plain prose has no structured fields. Every accepted opening date includes
+  // a year/month marker or a four-digit numeric date. Relative openings still count.
+  if (!safeSource.includes('<')) {
+    const opening = safeSource.slice(0, 400);
+    if (!/[年月]|\d{4}[-/.]/u.test(opening)) return allowOpeningFallback ? openingRelativeTime(opening) : null;
+  }
   const numericDatePattern = '(?:\\d{4}[-/.]\\d{1,2}[-/.]\\d{1,2}|(?:(?<![\\p{L}\\p{N}])|(?<=[至到]))(?:\\d{2,4}年\\s*)?\\d{1,2}月\\s*\\d{1,2}日|(?:(?<![\\p{L}\\p{N}])|(?<=[至到]))(?:[\\p{L}]{1,12})?\\d{1,4}年\\s*(?:(?![0-9零〇一二两兩三四五六七八九壹贰貳叁參叄肆伍陆陸柒捌玖十拾百佰千仟廿卄卅卌初月日号號])\\p{L}){1,12}?\\s*(?:初)?[0-9零〇一二两兩三四五六七八九十拾廿卄卅卌]+日)';
   const chineseNumber = '[0-9零〇一二两兩三四五六七八九十拾百佰千仟廿卄卅卌]+';
   const datePattern = `(?:(?:[\\p{L}]{0,12}?${chineseNumber}年\\s*)?(?:闰|閏)?(?:${chineseNumber}|正|冬|腊|臘|[\\p{L}]{1,12}?)月\\s*(?:初)?${chineseNumber}(?:日|号|號)?|${numericDatePattern})`;
@@ -2073,7 +2085,6 @@ export function inferCanonicalCurrentTime(canonicalContent, { allowOpeningFallba
   const rangeSeparator = '(?:→|->|⟶|至|到|[~～—–－]|\\s-\\s|(?<=\\d)-(?=\\d))';
   const explicitDate = `(?:${datePattern})(?:\\s*(?:周|星期)[一二三四五六日天])?`;
   const explicitPattern = `(?:${explicitDate})(?:\\s*${clockPattern})?(?:\\s*${rangeSeparator}\\s*(?:${explicitDate}|${clockPattern}))?|${clockPattern}(?:\\s*${rangeSeparator}\\s*${clockPattern})?`;
-  const relativePattern = '(?:次日|翌日|第二天|当天|当晚|翌晨|随后|片刻后|不久后|[一二三四五六七八九十百两\\d]+(?:分钟|小时|天|周|个月|年)(?:前|后))';
   const timeValue = new RegExp(explicitPattern, 'u');
   const dateValue = new RegExp(datePattern, 'iu');
   const hasDate = value => {
@@ -2136,21 +2147,25 @@ export function inferCanonicalCurrentTime(canonicalContent, { allowOpeningFallba
       if (candidate && (candidate.ambiguous ? hasDate(current) : hasDate(candidate.text))) add(candidate, 4, block.depth);
     }
     const semanticContainer = /^(?:time|clock|date|status|statusbar|status_bar|story_status|时间|状态|状态栏|时间栏)$/iu.test(block.name) || statusContainer;
-    const values = [...plain.matchAll(new RegExp(explicitPattern, 'gu'))].map(match => match[0]);
+    // Explicit fields above keep their precedence. Only status and scene blocks
+    // can contribute an unlabelled value; never scan unrelated prose for one.
+    const sceneCluster = /(?:当前场景|本楼场景|场景|地点|在场人物)/u.test(plain);
     const containsHistory = /历史|回忆|过去|此前|之前|旧记录|截止|到期|deadline|due|event|事件|Date\s*\/\s*Event/iu.test(plain);
+    if ((!semanticContainer && !sceneCluster) || containsHistory) continue;
+    const values = [...plain.matchAll(new RegExp(explicitPattern, 'gu'))].map(match => match[0]);
     const uniqueValue = values.length === 1 ? parts(values[0]) : null;
     const uniqueValueHasDate = uniqueValue?.ambiguous ? hasDate(values[0]) : hasDate(uniqueValue?.text);
-    if (semanticContainer && !containsHistory && uniqueValue && uniqueValueHasDate) add(uniqueValue, 2, block.depth);
-    const sceneCluster = /(?:当前场景|本楼场景|场景|地点|在场人物)/u.test(plain);
-    if (!semanticContainer && sceneCluster && !containsHistory && uniqueValue && uniqueValueHasDate) add(uniqueValue, 2, block.depth);
+    if (uniqueValue && uniqueValueHasDate) add(uniqueValue, 2, block.depth);
   }
-  const opening = safeSource.split(/\r?\n/u, 1)[0].slice(0, 400);
-  const openingCandidate = parts(opening);
-  const openingDateIndex = opening.search(dateValue);
-  const openingPrefix = openingDateIndex < 0 ? '' : opening.slice(0, openingDateIndex).trim();
-  const openingPrefixValid = !openingPrefix || /^[\p{P}\p{S}\s]*$/u.test(openingPrefix)
-    || /^(?:(?:当前|本楼)?(?:场景|地点|日期|时间)|Time)\s*[:：=]?\s*$/iu.test(openingPrefix);
-  if (openingCandidate && openingDateIndex >= 0 && openingPrefixValid) add(openingCandidate, 1, 0);
+  // All structured candidates outrank the opening, including ambiguous ones.
+  if (!candidates.length) {
+    const opening = safeSource.split(/\r?\n/u, 1)[0].slice(0, 400);
+    const openingDateIndex = opening.search(dateValue);
+    const openingPrefix = openingDateIndex < 0 ? '' : opening.slice(0, openingDateIndex).trim();
+    const openingPrefixValid = !openingPrefix || /^[\p{P}\p{S}\s]*$/u.test(openingPrefix)
+      || /^(?:(?:当前|本楼)?(?:场景|地点|日期|时间)|Time)\s*[:：=]?\s*$/iu.test(openingPrefix);
+    if (openingDateIndex >= 0 && openingPrefixValid) add(parts(opening), 1, 0);
+  }
   if (candidates.length) {
     const priority = Math.max(...candidates.map(candidate => candidate.priority));
     const priorityWinners = candidates.filter(candidate => candidate.priority === priority);
@@ -2164,8 +2179,7 @@ export function inferCanonicalCurrentTime(canonicalContent, { allowOpeningFallba
   const openingFallback = safeSource.slice(0, 400);
   const explicit = new RegExp(`^\\s*(?:【[^】]{0,40}】\\s*)?(?:日期\\s*[：:]\\s*)?(${explicitPattern})`, 'iu').exec(openingFallback)?.[1] ?? '';
   if (explicit && hasDate(explicit)) return Object.freeze({ text: explicit, kind: 'explicit' });
-  const relative = new RegExp(`^\\s*(?:【[^】]{0,40}】\\s*)?(${relativePattern})`, 'u').exec(openingFallback)?.[1] ?? '';
-  return relative ? Object.freeze({ text: relative, kind: 'relative' }) : null;
+  return openingRelativeTime(openingFallback);
 }
 
 export async function runExtractorRequest({ generateUtilityTask, envelope, floor, calendar = null, existingEntities = [], now, supersedes = null, preservedSummary = null, expectedScope, promptGuidance = '', processingPrompt = '', aggregate = false, signal, transportBudget = { remaining: 3, used: 0 } }) {

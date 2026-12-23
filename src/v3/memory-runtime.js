@@ -35,7 +35,7 @@ import { parseJsonOutput } from '../compact-api-client.js';
 import { sanitizeMemoryContent } from '../memory-content-sanitizer.js';
 import { buildEntityIdentityDirectory, deriveUserIdentityProjection, entitiesThroughFloorIds, identityLabelKey, normalizeIdentityProjection, projectFloorMemoryIdentityReferences, resolveIdentityEntityId, reuseIdentityProjection } from './entity-identity.js';
 import { matchFloorCandidates } from './floor-binding.js';
-import { inspectMessageFloorAnchor, messageFloorAnchorCandidateSnapshot } from './message-floor-anchor.js';
+import { inspectMessageFloorAnchor, messageFloorAnchorCandidateSnapshot, persistMessageFloorAnchors } from './message-floor-anchor.js';
 import { captureFloorVariableReference } from './floor-variable-reference.js';
 import { readLocationReference } from './location-reference.js';
 import { publicErrorMessage } from '../public-error.js';
@@ -375,7 +375,7 @@ function capturePrecedingUserInputSnapshot(hostAdapter, floor, options) {
   return capturePrecedingUserInputFromSnapshot(hostAdapter.snapshot(), floor, options);
 }
 function clockEvidence(selected, referenceTags, calendar = null) {
-  const resolved = resolveStoryClock(selected?.rawContent, referenceTags, calendar);
+  const resolved = selected?.rawContent?.includes('<') ? resolveStoryClock(selected.rawContent, referenceTags, calendar) : null;
   if (!resolved || resolved.status !== 'available' && !resolved.text) {
     const current = inferCanonicalCurrentTime(selected?.rawContent, { calendar });
     if (current?.text) {
@@ -1216,13 +1216,39 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
     assertExtractionTarget(target);
     return { floorId: floor.id, target: Object.freeze({ ...target, floorId: floor.id }) };
   }
+  // Explicit markers reserve their floor before content matching. If every
+  // selected reply already carries the correct unique marker, the built-in
+  // writer cannot install anything. Never use this to infer content freshness.
+  function allAnchorsPresent(value, snapshot) {
+    if (value.migrationDescriptor || !Array.isArray(value.floors) || !Array.isArray(snapshot.chat)
+      || snapshot.context?.chatMetadata?.qianqianjie?.chatId !== value.root.chatId) return false;
+    const seen = new Set();
+    let index = 0;
+    for (const [messageIndex, message] of snapshot.chat.entries()) {
+      const selected = selectAssistantMessage(message);
+      if (!selected) continue;
+      const floor = value.floors[index++];
+      if (!floor || seen.has(floor.id) || !sameHostLocator(floor.hostLocator, {
+        messageIndex, swipeId: selected.swipeId, selectedSwipeIndex: selected.selectedSwipeIndex,
+      })) return false;
+      const marker = inspectMessageFloorAnchor(message, value.root.chatId);
+      if (marker.status !== 'valid' || marker.anchor.floorId !== floor.id) return false;
+      seen.add(floor.id);
+    }
+    return index === value.floors.length;
+  }
+
   async function ensureSavedAnchors(value, expectedEpoch = epoch) {
     if (!value?.root || typeof persistAnchors !== 'function' || expectedEpoch !== epoch) return true;
     try {
+      const snapshot = hostAdapter.snapshot();
+      if (ttDaily() && persistAnchors === persistMessageFloorAnchors && allAnchorsPresent(value, snapshot)) {
+        if (lastFailure?.phase === 'anchor') lastFailure = null;
+        return true;
+      }
       const activeFloorIds = new Set((value.floorMemories ?? [])
         .filter(memory => memory.recordStatus === 'active')
         .flatMap(memorySourceFloorIds));
-      const snapshot = hostAdapter.snapshot();
       const scanned = await scanAssistantCandidates(snapshot.chat, { sanitizerOptions: sanitizerOptions(), chatId: value.root.chatId });
       const partition = migrationPartition(value), prepared = partitionScannedCandidates(value, snapshot.chat, value.root.chatId, scanned);
       const candidates = prepared.live, liveFloors = partition.liveFloors;
@@ -1866,7 +1892,7 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
       : stored;
     return load(expectedEpoch, merged);
   }
-  async function performRefreshStatus({ preferCached = false, recoverTailDeletion = false, reconcileFoundation = false } = {}, expectedEpoch = epoch, expectedChatId = currentHostChatId(), recoveryTarget = null) {
+  async function performRefreshStatus({ deferProjectionCache, preferCached = false, recoverTailDeletion = false, reconcileFoundation = false } = {}, expectedEpoch = epoch, expectedChatId = currentHostChatId(), recoveryTarget = null) {
     const recoveryRequested = recoveryTarget && recoverTailDeletion && reconcileFoundation;
     const stillCurrent = () => expectedEpoch === epoch && expectedChatId === currentHostChatId();
     if (!recoveryRequested && !stillCurrent()) return getState();
@@ -1885,7 +1911,7 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
       : !recoverTailDeletion && reconcileFoundation && typeof foundationRuntime.refreshStatus === 'function'
       ? foundationRuntime.refreshStatus('manualRefresh', { verifyRoot: true })
       : typeof foundationRuntime.inspect === 'function'
-      ? foundationRuntime.inspect('memoryRefresh', { allowCached: preferCached })
+      ? foundationRuntime.inspect('memoryRefresh', { allowCached: preferCached, ...(deferProjectionCache ? { deferProjectionCache } : {}) })
       : foundationRuntime.refreshStatus();
     // inspect enters its existing queue in a microtask before this projection.
     await Promise.resolve();
@@ -1963,7 +1989,18 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
     if (requested.recoverTailDeletion || requested.reconcileFoundation) { ++syncRevision; backgroundSyncKey = null; }
     const pending = (sameScope ? prior.promise.catch(() => {}) : Promise.resolve()).then(async () => {
       try {
-        await performRefreshStatus(requested, expectedEpoch, expectedChatId, recoveryTarget);
+        // Avoid opening an IndexedDB transaction just before the synchronous
+        // display-clock pass. Only the owning refresh can release this job.
+        let cacheJob = null;
+        const options = ttDaily() && !requested.preferCached && !requested.reconcileFoundation
+          ? { ...requested, deferProjectionCache: (run, source) => { cacheJob = { run, source }; } }
+          : requested;
+        await performRefreshStatus(options, expectedEpoch, expectedChatId, recoveryTarget);
+        if (cacheJob && epoch === expectedEpoch && refreshInFlight === entry
+          && expectedChatId === currentHostChatId() && reachable?.root === cacheJob.source.root
+          && reachable.rootRevision === cacheJob.source.rootRevision) {
+          try { cacheJob.run(); } catch { /* Optional cache work cannot invalidate a loaded view. */ }
+        }
         const settlement = backgroundSync;
         if ((requested.recoverTailDeletion || requested.reconcileFoundation) && expectedEpoch === epoch && expectedChatId === currentHostChatId() && settlement) await settlement;
       } catch (error) {

@@ -1,4 +1,6 @@
 import test from 'node:test';
+import { mockWindowsTt } from './helpers/windows-tt-solo.mjs';
+import { persistMessageFloorAnchors } from '../src/v3/message-floor-anchor.js';
 import { reviewedCsePacket } from './helpers/reviewed-cse-packet.mjs';
 import assert from 'node:assert/strict';
 import { createTauriBackendFetch } from '../src/tauri-backend.js';
@@ -217,4 +219,83 @@ test('TT实际记忆导入切换新chatId与撤销返回旧chatId，各自缓存
   const restored = f.makeRuntime(f.makeCache()); await restored.foundation.inspect('undo');
   assert.deepEqual(restored.foundation.getReachable(), graph);
   assert.equal(f.nativeReads.some(type => coreTypes.includes(type)), false, '撤销后核旧root，复用旧身份的已验证副本');
+});
+
+function startProbe(f, cache, options = {}) {
+  const { foundation, store } = f.makeRuntime(cache);
+  return createV3MemoryRuntime({
+    foundationRuntime: foundation, store, hostAdapter: f.host,
+    automationSettings: () => ({ enabled: false }), newUuid: () => crypto.randomUUID(),
+    now: () => new Date(NOW), logger: { warn() {} },
+    generateAnalysisTask: async () => assert.fail('无需状态模型'),
+    generateUtilityTask: async () => assert.fail('无需摘要模型'),
+    ...options,
+  });
+}
+
+test('TT 开档先发布记忆快照，再维护派生缓存，首发准备不等缓存写入', async t => {
+  const f = await fixture();
+  mockWindowsTt(t);
+  const events = [];
+  let finish;
+  const pending = new Promise(resolve => { finish = resolve; });
+  const memory = startProbe(f, { ...f.cache,
+    maintain() { events.push('maintain'); return pending; },
+    publish() { events.push('publish'); return pending; },
+  });
+  memory.subscribe(s => {
+    if (s.memorySnapshotStatus === 'ready' && !events.includes('ready')) events.push('ready');
+  });
+  const started = memory.start();
+  const prepared = await memory.prepareCurrent();
+  assert.equal(prepared.status, 'ready');
+  assert.deepEqual(events, ['ready', 'maintain', 'publish']);
+  finish(true);
+  await started;
+  assert.equal(memory.getState().memorySyncStatus, 'idle');
+});
+
+test('TT 载入过程中切档，旧快照不能启动缓存维护或发布', async t => {
+  const f = await fixture();
+  mockWindowsTt(t);
+  const events = [];
+  let changed = false;
+  const memory = startProbe(f, { ...f.cache,
+    maintain() { events.push('maintain'); }, publish() { events.push('publish'); },
+  }, { placeWorkspaceStore: {}, identityProjectionProvider: async () => {
+    changed = true;
+    memory.invalidate();
+    return {};
+  } });
+  await memory.start();
+  assert.equal(changed, true);
+  assert.deepEqual(events, []);
+  assert.equal(memory.getState().memorySnapshotStatus, 'unavailable');
+});
+
+test('TT 标识缺失仍保存并读回核对，已标记时无需重复写入', async t => {
+  const f = await fixture();
+  mockWindowsTt(t);
+  const originalFetch = globalThis.fetch;
+  t.after(() => { globalThis.fetch = originalFetch; });
+  let saves = 0, checks = 0;
+  f.context.saveChat = async () => { saves++; return true; };
+  globalThis.fetch = async path => {
+    assert.equal(path, '/api/chats/get');
+    checks++;
+    return Response.json([{}, ...f.context.chat]);
+  };
+  const before = f.memory.getState().floors;
+  for (const [index, floor] of before.entries()) {
+    f.context.chat[2 * index + 1].extra = { qianqianjie_floor: { schemaVersion: 1, chatId: CHAT, floorId: floor.floorId } };
+  }
+  const reopen = () => startProbe(f, null, { persistAnchors: persistMessageFloorAnchors }).start();
+  assert.equal((await reopen()).memorySyncStatus, 'idle');
+  assert.equal(saves, 0);
+  delete f.context.chat[1].extra.qianqianjie_floor;
+  assert.equal((await reopen()).memorySyncStatus, 'idle');
+  assert.equal(f.context.chat[1].extra.qianqianjie_floor.floorId, before[0].floorId);
+  assert.deepEqual([saves, checks], [1, 1]);
+  await reopen();
+  assert.deepEqual([saves, checks], [1, 1]);
 });

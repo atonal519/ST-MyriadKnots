@@ -22,3 +22,32 @@ export function clockPass(previous, scope, force) {
   }
   return { current, parse };
 }
+
+// A single bounded pass per live, verified projection root. Weak keys let the
+// snapshot and its strings go together on invalidation. Never cache bindings,
+// exclusion decisions, the chosen swipe, or the final coverage result.
+const coverageRows = new WeakMap();
+export function coveragePass(root, chatId, options) {
+  if (!root || typeof root !== 'object' || !chatId || root.chatId !== chatId) return null;
+  const keep = options.keepTags ?? 'content', extra = options.extraTags ?? '';
+  if (typeof keep !== 'string' || typeof extra !== 'string') return null;
+  const previous = coverageRows.get(root);
+  const prior = previous?.keep === keep && previous.extra === extra ? previous.rows : null;
+  const rows = new Map();
+  let remaining = 4 * 1024 * 1024;
+  return {
+    get(index, raw) {
+      const row = prior?.get(index);
+      return row?.raw === raw ? row : null;
+    },
+    save(index, raw, canonical, rawFingerprint, canonicalFingerprint, proofInput, proof) {
+      const size = raw.length + (raw === canonical ? 0 : canonical.length) + (proofInput?.length ?? 0);
+      if (rows.size >= 8192 || size > remaining) return;
+      remaining -= size;
+      rows.set(index, { raw, canonical, rawFingerprint, canonicalFingerprint, proofInput, proof });
+    },
+    finish() {
+      if (coverageRows.get(root) === previous) coverageRows.set(root, { keep, extra, rows });
+    },
+  };
+}
