@@ -14,7 +14,7 @@ import { createRecallRanker, rankRecallDocuments, tokenizeRecallText } from './r
 import { formatChronologyAnchor } from './recall-source.js';
 import { summaryCandidateText } from './vector-source.js';
 import { isMemoryExcludedMessage } from './memory-exclusion.js';
-import { finishRecallWork, scheduleRecallWork } from './recall-work.js';
+import { finishRecallWork, scheduleRecallWork, sliceRecall } from './recall-work.js';
 
 const clean = (value, maximum = 4000) => String(value ?? '').normalize('NFKC').replace(/<[^>]*>/g, ' ').replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, maximum);
 const cleanLiteral = (value, maximum = 4000) => String(value ?? '').replace(/<[^>]*>/g, ' ').replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, maximum);
@@ -864,7 +864,7 @@ const currentSources = values => uniqueReferences(values.flatMap(value => [
   ...(value.sourceRefs ?? []).map(ref => ({ kind: 'body', floorId: ref.floorId, quote: ref.quotedText })),
 ]));
 
-function placeFeatureCandidates(source, queryContext, entityById, queries, memories, selectedPlaceIds = null, scoring = { keepUnmatched: true }) {
+function* placeFeatureSteps(source, queryContext, entityById, queries, memories, selectedPlaceIds = null, scoring = { keepUnmatched: true }) {
   const placeFloors = (source.bodyMatchRefs ?? []).map(floor => ({ id: floor.floorId, assistantSeq: floor.assistantSeq }));
   const scenePlaces = currentPlaceEntityIds(memories, source.coverage.stableThroughAssistantSeq, placeFloors, source.placeWorkspace);
   let places = new Set(selectedPlaceIds ?? scenePlaces);
@@ -878,8 +878,16 @@ function placeFeatureCandidates(source, queryContext, entityById, queries, memor
   if (!selectedPlaceIds) places = expandPlaceParents(places, memories, source.coverage.stableThroughAssistantSeq, placeFloors, source.placeWorkspace);
   const current = projectPlaceFeatures({ floorMemories: memories, throughAssistantSeq: source.coverage.stableThroughAssistantSeq });
   const currentReferences = (source.bodyMatch?.locationReferences ?? []).map(ref => ref.text);
-  const candidates = current.filter(feature => places.has(feature.placeEntityId)).map((feature, index) => {
-    const carrier = memories.find(memory => (memory.floorMemoryId ?? memory.id) === feature.floorMemoryId);
+  const selected = current.filter(feature => places.has(feature.placeEntityId));
+  const carriers = new Map();
+  if (selected.length > 1) for (const [index, memory] of memories.entries()) {
+    if (index % 128 === 0) yield;
+    const key = memory.floorMemoryId ?? memory.id;
+    if (!carriers.has(key)) carriers.set(key, memory);
+  }
+  const candidates = selected.map((feature, index) => {
+    const carrier = selected.length > 1 ? carriers.get(feature.floorMemoryId)
+      : memories.find(memory => (memory.floorMemoryId ?? memory.id) === feature.floorMemoryId);
     const priorReferences = carrier ? placeSourceLocationReference(carrier, feature.floorId) : [];
     const currentPlaceConfirmed = (!scenePlaces.size || scenePlaces.has(feature.placeEntityId))
       && (!currentReferences.length || !priorReferences.length || currentReferences.some(reference => priorReferences.includes(reference)));
@@ -923,7 +931,7 @@ function placeFeatureCandidates(source, queryContext, entityById, queries, memor
     else retained.push({ ...latest, itemIds: [...new Set(group.flatMap(value => value.itemIds))],
       sourceRefs: uniqueReferences(group.flatMap(value => value.sourceRefs ?? [])), source: { ...latest.source, references: currentSources(group) } });
   }
-  return scoreCandidates(retained, queries, scoring).map(value => ({ ...value, score: Math.max(value.score, value._contextScore) }));
+  return (yield* scoreSteps(retained, queries, scoring)).map(value => ({ ...value, score: Math.max(value.score, value._contextScore) }));
 }
 
 function bundlePlaceCandidates(facts) {
@@ -971,7 +979,7 @@ export function projectSelectedRecallPlaces(source, selectedPlaceIds) {
   // 冻结回执按已选地点更新资料，不借缺失的新查询扩大地点范围。
   try {
     return bundlePlaceCandidates([
-      ...placeFeatureCandidates(source, null, entityById, [], source.floorMemories, ids),
+      ...finishRecallWork(placeFeatureSteps(source, null, entityById, [], source.floorMemories, ids)),
       ...manualPlaceCandidates(source, entityById).filter(item => ids.has(item.placeEntityId)),
     ]).flatMap(item => item._placeMembers ?? [item])
       .filter(item => ids.has(item.placeEntityId) && ['manualPlace', 'placeFoundation'].includes(item.kind));
@@ -986,7 +994,15 @@ export function scheduledHistorySelection(source, queryContext, signal) {
   return scheduleRecallWork(historySelectionSteps(source, queryContext), signal);
 }
 
-function* historySelectionSteps(source, queryContext) {
+// Re-evaluate places from the fresh source with exactly the original query,
+// visible floors, grouping and corpus. Do not reuse a stale selected fact.
+export async function recallPlaceFacts(source, queryContext, signal) {
+  const steps = historySelectionSteps(source, queryContext, true);
+  const context = sliceRecall(source) ? await scheduleRecallWork(steps, signal) : finishRecallWork(steps);
+  return context?.facts ?? [];
+}
+
+function* historySelectionSteps(source, queryContext, placesOnly = false) {
   const query = clean(queryContext?.text, MAX_QUERY_CHARACTERS);
   if (source?.status !== 'ready' || !query) return null;
   const queries = recallQueries(queryContext, query);
@@ -1005,7 +1021,7 @@ function* historySelectionSteps(source, queryContext) {
     if (index % 64 === 0) yield;
     if (bodyCoverage(memory) === 'all') continue;
     visible.push(memory);
-    if (memory.assistantSeq <= source.coverage.stableThroughAssistantSeq && clean(memory.summary, 12000)) eligible.push(memory);
+    if (!placesOnly && memory.assistantSeq <= source.coverage.stableThroughAssistantSeq && clean(memory.summary, 12000)) eligible.push(memory);
   }
   const recentWindow = eligible
     .sort((a, b) => b.assistantSeq - a.assistantSeq || String(b.floorId ?? '').localeCompare(String(a.floorId ?? '')))
@@ -1015,7 +1031,6 @@ function* historySelectionSteps(source, queryContext) {
   const recentSummaries = recentWindow
     .map(memory => historySummary(memory)).filter(Boolean)
     .map(value => ({ ...value, score: 1, branchScores: Object.freeze({}), entityBranchScores: Object.freeze({}), summaryScores: Object.freeze({}), recallSection: 'recent' }));
-  const oldMemories = visible.filter(memory => !recentWindowFloorIds.has(memory.floorId));
   const scoring = { keepUnmatched: true, rank: createRecallRanker() };
   let placeCandidates = [], placesUnavailable = source.unavailableSources?.includes('places') === true;
   if (!placesUnavailable) {
@@ -1027,10 +1042,12 @@ function* historySelectionSteps(source, queryContext) {
       }
       placeCandidates = bundlePlaceCandidates([
         ...yield* scoreSteps(placeFacts, queries, scoring),
-        ...placeFeatureCandidates(source, queryContext, entityById, queries, floorMemories, null, scoring),
+        ...yield* placeFeatureSteps(source, queryContext, entityById, queries, floorMemories, null, scoring),
         ...yield* scoreSteps(manualPlaceCandidates(source, entityById), queries, scoring)]);
     } catch { placesUnavailable = true; }
   }
+  if (placesOnly) return { facts: placeCandidates };
+  const oldMemories = visible.filter(memory => !recentWindowFloorIds.has(memory.floorId));
   const historyMemories = placesUnavailable ? oldMemories.map(memory => ({ ...memory, locations: [], spatialFacts: null })) : oldMemories;
   const rawFacts = [];
   for (const [index, memory] of historyMemories.entries()) {

@@ -11,85 +11,135 @@ const statuses = {
   unknown: "未确定"
 };
 const sourceIds = (memory) => memory.sourceFloorIds?.length ? memory.sourceFloorIds : [memory.floorId];
+function summaryText(row, terms, names, room) {
+  const text = row.memory.summary;
+  if (row.memory.summarySource === "user") return text;
+  const sentences = text.match(/[^。！？!?]+[。！？!?]*/gu) ?? [text];
+  if (sentences.length < 5) return text;
+  // A matching sentence always brings its direct neighbours. If even the
+  // shortest such window cannot fit, skip this detail, not the following ones.
+  if (room < text.length && !sentences.some((s, i) => s.length + (sentences[i - 1]?.length ?? 0)
+    + (sentences[i + 1]?.length ?? 0) <= room)) return null;
+  const selected = new Set();
+  for (const [index, sentence] of sentences.entries()) {
+    let hits = 0;
+    for (const token of relationTokens(sentence, names)) {
+      if (!terms.has(token) || ++hits < 2) continue;
+      // Keep complete sentences and their neighbours, including negation.
+      if (room < sentence.length + (sentences[index - 1]?.length ?? 0) + (sentences[index + 1]?.length ?? 0)) return null;
+      selected.add(index - 1); selected.add(index); selected.add(index + 1);
+      break;
+    }
+  }
+  return selected.size ? sentences.filter((_, index) => selected.has(index)).join("") : text;
+}
+
 function* summaryLines(memories, entities) {
-  const names = new Set(entities.flatMap((entity) => [
-    entity.displayName,
-    ...entity.labels ?? [],
-    ...entity.aliases ?? []
-  ]).flatMap(tokenizeRecallText));
-  const records = [], frequency = new Map();
+  if (memories.length < 2) return [];
+  const names = new Set();
+  for (const [i, entity] of entities.entries()) {
+    if (i % 64 === 0) yield;
+    for (const label of [entity.displayName, ...entity.labels ?? [], ...entity.aliases ?? []]) {
+      for (const token of tokenizeRecallText(label)) names.add(token);
+    }
+  }
+  const records = [], dictionary = new Map();
+  const rareLimit = Math.max(3, Math.ceil(memories.length * .2));
+  // This is the private filtered list, never the source array.
+  memories.sort((a, b) => a.assistantSeq - b.assistantSeq);
   for (const [index, memory] of memories.entries()) {
-    if (index % 32 === 0) yield;
-    const tokens = new Set([...relationTokens(memory.summary, names)].filter(token => token.length >= 2));
-    for (const token of tokens) frequency.set(token, (frequency.get(token) ?? 0) + 1);
+    if (index % 16 === 0) yield;
+    const tokens = [];
+    for (const word of relationTokens(memory.summary, names)) {
+      if (word.length < 2) continue;
+      let token = dictionary.get(word);
+      if (!token) {
+        token = { word, postings: [] };
+        dictionary.set(word, token);
+      }
+      if (token.postings && token.postings.push(index) > rareLimit) token.postings = null;
+      tokens.push(token);
+    }
     records.push({
-      memory, text: memory.summary, floorId: memory.floorId, assistantSeq: memory.assistantSeq,
-      people: new Set((memory.participants ?? []).map(person => person.entityId).filter(Boolean)),
-      tokens,
+      memory, floorId: memory.floorId, assistantSeq: memory.assistantSeq,
+      people: new Set((memory.participants ?? []).map(person => person.entityId).filter(Boolean)), tokens,
     });
   }
-  const rareLimit = Math.max(3, Math.ceil(records.length * .2));
-  const groups = [], postings = new Map(), groupByRecord = new WeakMap();
-  for (const row of records.sort((a, b) => a.assistantSeq - b.assistantSeq)) {
-    yield;
-    const candidates = new Map();
-    for (const token of row.tokens) if (frequency.get(token) <= rareLimit) {
-      for (const other of postings.get(token) ?? []) candidates.set(other, (candidates.get(other) ?? 0) + 1);
-    }
-    // Both sides use token sets. Postings already counted the exact rare
-    // intersection. A strict increase preserves the stable tie order.
-    let prior = null, best = 1;
-    for (const [other, count] of candidates) {
-      if (count <= best || count / Math.max(1, Math.min(row.tokens.size, other.tokens.size)) < .14) continue;
-      if (count < 3 && ![...row.people].some(id => other.people.has(id))) continue;
-      prior = other;
-      best = count;
-    }
-    const group = prior ? groupByRecord.get(prior) : [];
-    if (!prior) groups.push(group);
-    groupByRecord.set(row, group);
-    group.push(row);
-    for (const token of row.tokens) if (frequency.get(token) <= rareLimit) {
-      const values = postings.get(token) ?? [];
-      values.push(row);
-      postings.set(token, values);
+  // Terms that occur in exactly the same ordered rows contribute together.
+  // Use the complete index sequence, not a lossy key or a similarity threshold.
+  const lists = new Map();
+  let words = 0;
+  for (const token of dictionary.values()) {
+    if (++words % 256 === 0) yield;
+    const ids = token.postings;
+    if (!ids || ids.length < 2) { token.postings = null; continue; }
+    const key = ids.length >= 8 ? ids.join(',') : null;
+    const shared = key && lists.get(key);
+    if (shared) { shared.weight++; token.postings = shared; }
+    else {
+      token.postings = { ids, weight: 1, last: -1 };
+      if (key) lists.set(key, token.postings);
     }
   }
-  // 共用人物不构成剧情线；旧格式只保留有独立主题连续性的来源组。
+  lists.clear();
+  dictionary.clear();
+  // Only rare terms can join two records. Count the exact set intersections
+  // in encounter order so the first equally strong predecessor still wins.
+  const groups = [], membership = [];
+  const counts = new Uint32Array(records.length), touched = new Uint32Array(records.length);
+  let visits = 0;
+  for (const [index, row] of records.entries()) {
+    if (index % 8 === 0) yield;
+    let size = 0;
+    for (const token of row.tokens) {
+      const list = token.postings;
+      if (!list || list.last === index) continue;
+      list.last = index;
+      for (const other of list.ids) {
+        if (other >= index) break;
+        if (!counts[other]) touched[size++] = other;
+        counts[other] += list.weight;
+        if (++visits % 32768 === 0) yield;
+      }
+    }
+    let group, best = 1;
+    for (let i = 0; i < size; i++) {
+      const other = touched[i], count = counts[other];
+      counts[other] = 0;
+      if (count <= best) continue;
+      const previous = records[other];
+      if (count / Math.max(1, Math.min(row.tokens.length, previous.tokens.length)) < .14) continue;
+      if (count < 3 && ![...row.people].some(id => previous.people.has(id))) continue;
+      group = membership[other];
+      best = count;
+    }
+    if (!group) { group = []; groups.push(group); }
+    membership.push(group);
+    group.push(row);
+  }
   const lines = [];
   for (const rows of groups) {
     if (rows.length < 2) continue;
     yield;
-    const shared = new Map();
-    for (const row of rows) for (const token of row.tokens) if (frequency.get(token) <= rareLimit) shared.set(token, (shared.get(token) ?? 0) + 1);
-    const terms = new Set([...shared].filter(([, count]) => count > 1).map(([token]) => token));
-    const shorten = row => {
-      if (row.memory.summarySource === "user") return row;
-      const sentences = row.text.match(/[^。！？!?]+[。！？!?]*/gu) ?? [row.text];
-      if (sentences.length < 5) return row;
-      const matching = sentences.flatMap((sentence, index) => [...relationTokens(sentence, names)].filter((token) => terms.has(token)).length >= 2 ? [index] : []);
-      if (!matching.length) return row;
-      // 只取完整句并保留紧邻上下文，承接主体、否定和知情范围；不裁半句话。
-      const selected = new Set(matching.flatMap((index) => [
-        index - 1,
-        index,
-        index + 1
-      ]));
-      return {
-        ...row,
-        text: sentences.filter((_, index) => selected.has(index)).join("")
-      };
-    };
-    const records = [];
+    const seen = new Set(), terms = new Set();
     for (const [index, row] of rows.entries()) {
-      if (index % 16 === 0) yield;
-      records.push(shorten(row));
+      if (index % 64 === 0) yield;
+      for (const token of row.tokens) {
+        if (!token.postings) continue;
+        if (seen.has(token)) terms.add(token.word);
+        else seen.add(token);
+      }
+      row.tokens = null;
+      row.people = null;
     }
+    // Most rows never reach the shared budget. Split sentences only for
+    // endpoints or intermediate evidence actually visited by the selector.
     lines.push({
       lineId: `summary:${rows[0].floorId}`,
       title: "相关旧事记录",
       kind: "summary",
-      records
+      records: rows,
+      read: (row, room) => row.text ??= summaryText(row, terms, names, room),
     });
   }
   return lines;
@@ -134,11 +184,18 @@ export function* backgroundSteps({ source, selection, queryContext, historyConte
     ...(selection.cseChanges ?? []).flatMap((row) => [row.before?.text, row.after?.text]),
     qianshiProgress?.text
   ].filter(Boolean);
-  const forbiddenTexts = [...excludedTexts, ...blockedTexts];
+  const forbiddenTexts = [...new Set([...excludedTexts, ...blockedTexts, ...foregroundTexts].map(normalized).filter(text => text.length >= 12))];
   const summaryMemories = [];
   for (const [index, memory] of memories.entries()) {
     if (index % 32 === 0) yield;
-    if (memory.summary?.trim() && !sourceIds(memory).every((id) => bodyCovered.has(id)) && !sourceIds(memory).some((id) => excludedSummaryFloors.has(id)) && !forbiddenTexts.some((text) => sameContent(text, memory.summary)) && !foregroundTexts.some((text) => sameContent(text, memory.summary))) summaryMemories.push(memory);
+    if (!memory.summary?.trim()) continue;
+    const ids = sourceIds(memory);
+    if (ids.every(id => bodyCovered.has(id)) || ids.some(id => excludedSummaryFloors.has(id))) continue;
+    if (forbiddenTexts.length) {
+      const summary = normalized(memory.summary);
+      if (summary.length >= 12 && forbiddenTexts.some(text => text.includes(summary) || summary.includes(text))) continue;
+    }
+    summaryMemories.push(memory);
   }
   const providedMatterIds = new Set(qianshiProgress?.matterIds ?? []);
   const providedEventIds = new Set(qianshiProgress?.eventIds ?? []);
@@ -180,13 +237,16 @@ export function* backgroundSteps({ source, selection, queryContext, historyConte
     }
   });
   let text = selection.injectionText, addedItems = 0;
+  const detailPrefix = "过程记录（来源当时）";
   const makeRow = (line, record, role, storylineId) => {
     const memory = record.memory ?? memoryBySource.get(record.floorId);
-    const content = record.text ?? record.description;
+    const content = line.kind === "summary"
+      ? line.read(record, role === "detail" ? characterLimit - text.length - detailPrefix.length - 1 : Infinity)
+      : record.text ?? record.description;
     if (!memory || !content?.trim() || bodyCovered.has(record.floorId) || line.kind === "summary" && sourceIds(memory).some((id) => excludedSummaryFloors.has(id)) || excludedTexts.some((value) => sameContent(value, content)) || textSeen.some((value) => sameContent(value, content) && (line.kind !== "qianshi" || role !== "latest" || value.includes(statuses[line.status] ?? line.status)))) return null;
     const state = line.kind === "qianshi" && role === "latest" && (line.following || !["planned", "inProgress"].includes(line.status)) ? `；截至该来源的记录状态：${statuses[line.status] ?? line.status}` : "";
     const originalSource = line.kind === "qianshi" && Number.isSafeInteger(record.assistantSeq) && record.assistantSeq !== memory.assistantSeq ? `（原来源 AI #${record.assistantSeq}）` : "";
-    const prefix = role === "origin" ? line.kind === "summary" ? "较早记录（来源当时）" : "起始记录（来源当时）" : role === "latest" ? "最后记录（来源当时）" : "过程记录（来源当时）";
+    const prefix = role === "origin" ? line.kind === "summary" ? "较早记录（来源当时）" : "起始记录（来源当时）" : role === "latest" ? "最后记录（来源当时）" : detailPrefix;
     return {
       memory,
       content,
@@ -216,11 +276,7 @@ export function* backgroundSteps({ source, selection, queryContext, historyConte
     const newFloors = new Set(rows.filter((row) => !floors.some((floor) => floor.floorId === row.memory.floorId)).map((row) => row.memory.floorId));
     if (floors.length + newFloors.size > floorLimit || foregroundItems + addedItems + rows.length > itemLimit) return false;
     if (!rows.length || rows.reduce((sum, row) => sum + row.item.text.length, 0) > characterLimit - text.length || rows.reduce((sum, row) => sum + estimateRecallTokens(row.item.text), 0) > tokenLimit - usedTokens) return false;
-    const oldFloors = floors.map((floor) => ({
-      ...floor,
-      items: [...floor.items],
-      reasons: [...floor.reasons]
-    }));
+    const previousLength = floors.length, touched = new Map();
     for (const row of rows) {
       let floor = floors.find((value) => value.floorId === row.memory.floorId);
       if (!floor) {
@@ -234,16 +290,22 @@ export function* backgroundSteps({ source, selection, queryContext, historyConte
         };
         floors.push(floor);
       }
+      if (!touched.has(floor)) touched.set(floor, [floor.items.length, floor.reasons.length]);
       floor.items.push(row.item);
       if (!floor.reasons.includes("crossLineBackground")) floor.reasons.push("crossLineBackground");
     }
     const attempted = render();
-    if (attempted.length > characterLimit || estimateRecallTokens(attempted) > tokenLimit) {
-      floors.splice(0, floors.length, ...oldFloors);
+    const tokens = attempted.length > characterLimit ? Infinity : estimateRecallTokens(attempted);
+    if (tokens > tokenLimit) {
+      floors.length = previousLength;
+      for (const [floor, [items, reasons]] of touched) {
+        floor.items.length = items;
+        floor.reasons.length = reasons;
+      }
       return false;
     }
     text = attempted;
-    usedTokens = estimateRecallTokens(text);
+    usedTokens = tokens;
     rows.forEach((row) => textSeen.push(row.content));
     addedItems += rows.length;
     return true;
@@ -273,10 +335,15 @@ export function* backgroundSteps({ source, selection, queryContext, historyConte
     else storylines.pop();
     if (tokenLimit - usedTokens < minimumTokens || characterLimit - text.length < minimumShell.length + 1) break;
   }
-  for (const line of acceptedLines) for (const record of line.records.slice(1, -1)) {
-    yield;
-    const row = makeRow(line, record, "detail", line.storylineId);
-    if (row) tryAdd([row]);
+  const detailMinimum = estimateRecallTokens(detailPrefix + "：");
+  details: for (const line of acceptedLines) {
+    for (let i = 1; i + 1 < line.records.length; i++) {
+      if (tokenLimit - usedTokens < detailMinimum || characterLimit - text.length < detailPrefix.length + 2
+        || foregroundItems + addedItems >= itemLimit) break details;
+      yield;
+      const row = makeRow(line, line.records[i], "detail", line.storylineId);
+      if (row) tryAdd([row]);
+    }
   }
   if (!addedItems) return selection;
   return Object.freeze({
@@ -293,13 +360,13 @@ export function* backgroundSteps({ source, selection, queryContext, historyConte
       storylineCount: storylines.length,
       backgroundLineCount: acceptedLines.length,
       backgroundItemCount: addedItems,
-      estimatedTokenCount: estimateRecallTokens(text)
+      estimatedTokenCount: usedTokens
     }),
     limits: Object.freeze({
       ...selection.limits,
       actualCharacters: text.length,
       estimatedTokenBudget: tokenLimit,
-      estimatedTokenCount: estimateRecallTokens(text)
+      estimatedTokenCount: usedTokens
     })
   });
 }

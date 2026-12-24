@@ -1,6 +1,6 @@
 import { monotonic, observeStalls } from '../tt-timing.js';
 
-const stages = ['key', 'annual', 'read', 'body', 'replay', 'qianshi', 'compute', 'verify'];
+const stages = ['key', 'annual', 'publication', 'read', 'body', 'replay', 'qianshi', 'compute', 'verify'];
 const safeNumbers = (input, keys) => Object.fromEntries(keys.filter(key => Number.isFinite(input?.[key]) && input[key] >= 0).map(key => [key, input[key]]));
 
 // One observer per live attempt. Only fixed phase names and aggregate times
@@ -57,7 +57,7 @@ export function projectionDiagnostic(timings) {
       ...(item?.read && { read: {
         owner: ['source', 'commit', 'time'].includes(item.read.owner) ? item.read.owner : null,
         shared: item.read.shared === true, snapshotHit: item.read.snapshotHit === true,
-        ...safeNumbers(item.read, ['id', 'epoch', 'joins', 'joinedMs', 'sinceInvalidationMs', 'invalidatedMs', 'batches', 'windows', 'reads', 'queueMs', 'nativeMs']),
+        ...safeNumbers(item.read, ['id', 'epoch', 'joins', 'joinedMs', 'sinceInvalidationMs', 'invalidatedMs', 'batches', 'reusedBatches', 'windows', 'reads', 'queueMs', 'nativeMs']),
       } }),
     }));
   }
@@ -132,6 +132,8 @@ export function createTimeReadTrace(id, owner, epoch, invalidatedAt) {
       };
     },
     batch() { data.batches++; },
+    reuse(count) { data.reusedBatches = count; },
+    obsoleteRecall: () => data.invalidatedMs != null && (owner === 'commit' || owner === 'source') && data.joins === 0,
     hit() { data.snapshotHit = true; },
     invalidate() { data.invalidatedMs ??= Math.round(elapsed(start)); },
     observe(check, shared) {

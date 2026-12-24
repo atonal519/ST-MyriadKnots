@@ -2389,7 +2389,7 @@ export function createV3FoundationView({ runtime, recallRuntime = null, vectorRu
           details.append(row(prefix + '召回最大心跳间隔', [maxHeartbeatGapMs + ' ms', interval, hidden ? '期间曾切到后台' : ''].filter(Boolean).join(' · ')));
         }
       }
-      const names = { key: '整档比对键', annual: '年度设定', read: '读取', body: '正文', replay: '时间重放', qianshi: '千事投影', compute: '计算', verify: '末尾复核' };
+      const names = { key: '整档比对键', annual: '年度设定', publication: '等待本次时间写入', read: '读取', body: '正文', replay: '时间重放', qianshi: '千事投影', compute: '计算', verify: '末尾复核' };
       if (data.pendingStepMs != null) details.append(row('终止时当前步骤', '已等待 ' + data.pendingStepMs + ' ms'));
       if (data.commitAuxiliaryMs != null) details.append(row(prefix + '提交前准备',
         (data.commitBodyMatchMs == null ? '沿用正文匹配' : '正文匹配 ' + data.commitBodyMatchMs + ' ms') + ' · 辅助材料 ' + data.commitAuxiliaryMs + ' ms'));
@@ -2408,6 +2408,7 @@ export function createV3FoundationView({ runtime, recallRuntime = null, vectorRu
         const owner = { source: '选材前', commit: '提交前', time: '时间模块' }[read.owner];
         const io = [owner + '发起 #' + read.id, read.shared ? '第 ' + read.joinedMs + ' ms 加入' : '发起读取', '共用方 ' + read.joins,
           '缓存代次 ' + read.epoch, read.snapshotHit ? '快照命中' : '批读 ' + read.batches + ' 批'];
+        if (read.reusedBatches) io.push('复用已核对的旧记录 ' + read.reusedBatches + ' 条');
         if (read.sinceInvalidationMs != null) io.push('距上次失效 ' + read.sinceInvalidationMs + ' ms');
         if (read.invalidatedMs != null) io.push('读取后第 ' + read.invalidatedMs + ' ms 失效');
         if (read.windows) io.push('排队与等锁 ' + read.queueMs + ' ms', '桥往返 ' + read.nativeMs + ' ms', '原生读取 ' + read.reads + ' 次');

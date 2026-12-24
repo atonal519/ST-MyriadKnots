@@ -1260,9 +1260,9 @@ test('manifest 唯一登记主入口，生产分包依赖完整、内容哈希�
   const cacheDate = new Date(Date.UTC(Number(year), Number(month) - 1, Number(day)));
   assert.equal(cacheDate.toISOString().slice(0, 10), `${year}-${month}-${day}`, 'cache key 必须包含合法日期');
   assert.equal(manifest.generate_interceptor, 'qqj_v3_recall_interceptor');
-  assert.equal(manifest.version, '1.3.10-tt-studio.28');
+  assert.equal(manifest.version, '1.3.10-tt-studio.29');
   const notice = await readFile(resolve(dirname(manifestPath), manifest.update_notice), 'utf8');
-  assert.deepEqual([...notice.matchAll(/^## (\S+?)（\d{4}-\d{2}-\d{2}）$/gm)].map(m => m[1]), [manifest.version, '1.3.10-tt-studio.27']);
+  assert.deepEqual([...notice.matchAll(/^## (\S+?)（\d{4}-\d{2}-\d{2}）$/gm)].map(m => m[1]), [manifest.version, '1.3.10-tt-studio.28']);
   assert.equal(typeof manifest.author, 'string', 'TT 2.2.0 installer requires author');
   assert.ok(manifest.author.length > 0);
   const bundlePath = resolve(process.env.QQJ_TEST_BUNDLE ?? resolve(root, manifest.js.split('?')[0]));
@@ -2327,11 +2327,13 @@ test('生产 bundle 的 native/Luker 历史reader保留旧回执识别与人物�
     }
     assert.ok(card, `${hostGlobalName} 应由实际inline renderer挂载用户楼卡`);
     let publicSnapshot = null;
-    for (let attempt = 0; attempt < 100; attempt += 1) {
+    // As in isolateBundle, wait for host I/O without starting another read.
+    const deadline = performance.now() + 3000;
+    do {
       publicSnapshot = result.getPublicSnapshot();
       if (publicSnapshot?.memory?.status === 'ready' && publicSnapshot.memory.syncStatus === 'idle') break;
-      await new Promise(resolvePromise => setImmediate(resolvePromise));
-    }
+      await new Promise(resolvePromise => setTimeout(resolvePromise, 5));
+    } while (performance.now() < deadline);
     assert.equal(publicSnapshot?.memory?.status, 'ready', `${hostGlobalName} 的已有记忆投影应完成准备`);
     assert.equal(publicSnapshot.memory.syncStatus, 'idle', `${hostGlobalName} 的既有记忆同步应处于空闲状态`);
     await new Promise(resolvePromise => setImmediate(resolvePromise));

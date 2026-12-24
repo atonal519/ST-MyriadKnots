@@ -1,4 +1,5 @@
-// Run against an extracted .27 and the working tree. No real model, pages or profile.
+// Compare an extracted .28 and the current tree. TT_HOTSPOTS=1 isolates
+// cross-line selection and commit-time places, without a model or user profile.
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
@@ -18,9 +19,14 @@ for (const n of [24, 360]) {
   fixtures[n] = rows.map(row => row.mes);
 }
 
-async function bundle(root) {
+const hotspots = process.env.TT_HOTSPOTS === '1';
+async function bundle(root, version) {
+  const manifest = JSON.parse(await readFile(resolve(root, 'manifest.json'), 'utf8'));
+  assert.equal(manifest.version, '1.3.10-tt-studio.' + version);
   const entry = resolve('tests/tt-qa-work-entry.js').replaceAll('\\', '/');
   const files = [resolve(root, 'src/v3/recall-llm-selector.js'), resolve('tests/tt-recall-work-fixture.js')];
+  if (hotspots) files.push(...['recall-background', 'recall-selector', 'recall-work'].map(name => resolve(root, 'src/v3/' + name + '.js')),
+    resolve('tests/tt-recall-hotspots-fixture.js'));
   const result = await build({
     configFile: false, publicDir: false, logLevel: 'error', resolve: { dedupe: ['graphology', 'graphology-dag'] },
     plugins: [{ name: 'offline-qa',
@@ -35,10 +41,11 @@ async function bundle(root) {
   return output[0].code;
 }
 
-async function measure({ fixtures, platform, n, exclude }) {
+async function measure({ fixtures, platform, n, exclude, hotspots }) {
   if (platform !== 'ST') window.__TAURITAVERN__ = { api: { extension: { store: {} } } };
   const chat = fixtures[n === 24 ? 24 : 360];
-  const source = n === 4608 ? qa.makeLongSource(chat, n) : qa.makeSource(n);
+  const hot = hotspots ? qa.hotspotCase(chat, n, exclude) : null;
+  const source = hot?.source ?? (n === 4608 ? qa.makeLongSource(chat, n) : qa.makeSource(n));
   const queryContext = { ...qa.queryContext, recentAssistantText: chat.slice(5, 35).join(' ').slice(0, 3600) };
   let prompt, calls = 0, beats = 0, gap = 0, previous = performance.now();
   const phases = {};
@@ -69,7 +76,16 @@ async function measure({ fixtures, platform, n, exclude }) {
   const start = previous, pulse = setInterval(tick, 8);
   let result;
   try {
-    result = await qa.selectRecallWithLlm({
+    if (hot) {
+      const tt = platform !== 'ST';
+      mark('background');
+      result = tt ? await qa.scheduleRecallWork(qa.backgroundSteps(hot)) : qa.appendRecallBackground(hot);
+      mark('places');
+      const facts = qa.recallPlaceFacts ? await qa.recallPlaceFacts(source, hot.queryContext)
+        : (tt ? await qa.scheduledHistorySelection(source, hot.queryContext) : qa.historySelectionContext(source, hot.queryContext)).facts;
+      prompt = facts.flatMap(item => item._placeMembers ?? [item]).filter(item => ['placeFoundation', 'manualPlace'].includes(item.kind));
+      if (prompt.length !== 2) throw Error('unexpected place count');
+    } else result = await qa.selectRecallWithLlm({
       source, queryContext, contextSize: 32000, onWorkPhase: mark,
       async generateUtilityTask({ systemPrompt, taskMessages }) {
         calls++;
@@ -88,11 +104,11 @@ async function measure({ fixtures, platform, n, exclude }) {
   const bytes = new TextEncoder().encode(JSON.stringify([prompt, material]));
   const digest = await crypto.subtle.digest('SHA-256', bytes);
   return { n, exclude, calls, ms, gap: Math.round(gap), beats: beats - 1, frames, frameGap: Math.round(frameGap), phases,
-    history: selectorDiagnostic.historyCandidateCount, background: result.stages.backgroundItemCount ?? 0,
+    history: selectorDiagnostic?.historyCandidateCount, background: result.stages.backgroundItemCount ?? 0,
     proof: Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, '0')).join('') };
 }
 
-const code = { 27: await bundle(QQJ_BASELINE), 28: await bundle('.') };
+const code = { 28: await bundle(QQJ_BASELINE, 28), 29: await bundle('.', 29) };
 const browser = await chromium.launch({ headless: true, executablePath: CHROMIUM_PATH,
   args: ['--disable-background-networking', '--disable-sync', '--no-first-run'] });
 const proofs = new Map();
@@ -100,7 +116,7 @@ try {
   console.log('Chromium', browser.version());
   for (const platform of ['Windows', 'Android', 'ST']) {
     const mobile = platform === 'Android';
-    const runs = platform === 'ST' ? [27, 28] : [27, 28, 28, 27, 27, 28];
+    const runs = platform === 'ST' ? [28, 29] : [28, 29, 29, 28, 28, 29];
     for (const [index, version] of runs.entries()) {
       const context = await browser.newContext({ isMobile: mobile, hasTouch: mobile, colorScheme: mobile ? 'dark' : 'light',
         viewport: mobile ? { width: 360, height: 751 } : { width: 1280, height: 720 } });
@@ -112,12 +128,12 @@ try {
       await page.goto('https://tt.invalid/');
       await page.addScriptTag({ content: code[version] });
       for (const [n, exclude] of [[24, false], [360, false], [4608, true], [4608, false]]) {
-        const sample = await page.evaluate(measure, { fixtures, platform, n, exclude });
+        const sample = await page.evaluate(measure, { fixtures, platform, n, exclude, hotspots });
         const key = [n, exclude].join('-');
         if (!proofs.has(key)) proofs.set(key, sample.proof);
         assert.equal(sample.proof, proofs.get(key), '选材输入或注入内容有差异 ' + key);
-        assert.equal(sample.calls, 1);
-        if (platform !== 'ST' && n === 4608 && version === 28) assert.ok(sample.beats > 0 && sample.frames > 0);
+        assert.equal(sample.calls, hotspots ? 0 : 1);
+        if (platform !== 'ST' && n === 4608 && version === 29) assert.ok(sample.beats > 0 && sample.frames > 0);
         console.log(JSON.stringify({ platform, index, version, ...sample }));
       }
       assert.deepEqual(errors, []);

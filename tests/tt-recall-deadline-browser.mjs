@@ -189,7 +189,7 @@ async function measure({ fixtures, mode, version, stress }) {
   return result;
 }
 
-const codes = { 26: await bundle(QQJ_BASELINE, 26), 28: await bundle('.', 28) };
+const codes = { 26: await bundle(QQJ_BASELINE, 26), 29: await bundle('.', 29) };
 const browser = await chromium.launch({ headless: true, executablePath: process.env.CHROMIUM_PATH,
   args: ['--disable-background-networking', '--disable-sync', '--no-first-run'] });
 const median = values => [...values].sort((a, b) => a - b)[Math.floor(values.length / 2)];
@@ -198,7 +198,7 @@ try {
   for (const mode of stress ? ['Windows', 'Android'] : ['Windows', 'Android', 'ST']) {
     const mobile = mode === 'Android';
     let baseline;
-    for (const version of stress ? [26, 28, 28, 26] : [26, 28]) {
+    for (const version of stress ? [26, 29, 29, 26] : [26, 29]) {
       const context = await browser.newContext({ isMobile: mobile, hasTouch: mobile, colorScheme: mobile ? 'dark' : 'light',
         viewport: mobile ? { width: 360, height: 751 } : { width: 1280, height: 720 } });
       const page = await context.newPage(), errors = [];

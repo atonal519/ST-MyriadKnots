@@ -8,8 +8,7 @@ import { sha256 } from '../identity.js';
 import { rawWitnessShape, rawWitnessValid, summaryCandidateText, summaryWitnessShape, summaryWitnessValid } from './vector-source.js';
 import { sanitizeSensitiveText, sanitizeTaskMetadata } from './safe-metadata.js';
 import { projectRecallSource, readRecallSource, isolateRecallAuxiliarySources, stateDto, cseChangesDto } from './recall-source.js';
-import { buildRecallQueryContext, buildRecallQueryFrame, formatRecallInjection, estimateRecallTokens, recallBudget, groupRecallPlaces, historySelectionContext, scheduledHistorySelection, projectSelectedRecallPlaces, placeRecallBlocks, CSE_RECALL_KNOWLEDGE_BOUNDARY, LEGACY_CSE_RECALL_KNOWLEDGE_BOUNDARY } from './recall-selector.js';
-import { sliceRecall } from './recall-work.js';
+import { buildRecallQueryContext, buildRecallQueryFrame, formatRecallInjection, estimateRecallTokens, recallBudget, groupRecallPlaces, recallPlaceFacts, projectSelectedRecallPlaces, placeRecallBlocks, CSE_RECALL_KNOWLEDGE_BOUNDARY, LEGACY_CSE_RECALL_KNOWLEDGE_BOUNDARY } from './recall-selector.js';
 import { selectRecallWithLlm } from './recall-llm-selector.js';
 import { selectAssistantMessage } from './foundation-domain.js';
 import { memoryCoverageHostBindings } from './memory-coverage.js';
@@ -833,8 +832,8 @@ async function refreshAuxiliaryReceipt(receipt, source, queryContext, signal) {
   // fact. Still check deletions, legacy scopes and the receipt as usual.
   let facts;
   if (placeIds.size && queryContext?.latestUserText) {
-    const history = sliceRecall(source) ? await scheduledHistorySelection(source, queryContext, signal) : historySelectionContext(source, queryContext);
-    facts = history.facts.flatMap(item => item._placeMembers ?? [item]);
+    const places = await recallPlaceFacts(source, queryContext, signal);
+    facts = places.flatMap(item => item._placeMembers ?? [item]);
   } else facts = projectSelectedRecallPlaces(source, placeIds);
   if (facts === null) placesUnavailable = true;
   const places = placesUnavailable ? [] : facts.filter(item => placeIds.has(item.placeEntityId) && ['manualPlace', 'placeFoundation'].includes(item.kind)).map(item => {
