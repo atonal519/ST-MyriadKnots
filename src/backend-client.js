@@ -367,7 +367,11 @@ export function createBackendClient({ fetchImpl, headers = () => ({}), baseUrl =
         for (const item of batch) yield recordEnvelope(item);
       }
     },
-    async put(collection, recordId, data, expectedRevision, { signal } = {}) { return request(key(collection, recordId), { method: 'PUT', body: JSON.stringify({ data, expectedRevision }), signal }, { method: 'PUT', timeWrite: recordId.startsWith('v3-time-'), recordType: recordTypeFromId(recordId) }); },
+    async put(collection, recordId, data, expectedRevision, { signal, ttCoreProof } = {}) {
+      return request(key(collection, recordId), { method: 'PUT', body: JSON.stringify({ data, expectedRevision }), signal,
+        ...(useTauri && recordId === 'v3-root' && ttCoreProof ? { ttCoreProof } : {}) },
+      { method: 'PUT', timeWrite: recordId.startsWith('v3-time-'), recordType: recordTypeFromId(recordId) });
+    },
     async putMany(collection, records, { signal, negotiate = false } = {}) {
       if (!Array.isArray(records) || records.length < 1 || records.length > BATCH_WRITE_LIMIT
         || records.some(item => !item || typeof item.recordId !== 'string' || !Object.hasOwn(item, 'data') || !Number.isSafeInteger(item.expectedRevision) || item.expectedRevision < 0)

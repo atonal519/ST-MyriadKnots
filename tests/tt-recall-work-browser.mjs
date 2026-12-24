@@ -1,4 +1,4 @@
-// Compare an extracted .28 and the current tree. TT_HOTSPOTS=1 isolates
+// Compare an extracted .29 and the current tree. TT_HOTSPOTS=1 isolates
 // cross-line selection and commit-time places, without a model or user profile.
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
@@ -108,7 +108,7 @@ async function measure({ fixtures, platform, n, exclude, hotspots }) {
     proof: Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, '0')).join('') };
 }
 
-const code = { 28: await bundle(QQJ_BASELINE, 28), 29: await bundle('.', 29) };
+const code = { 29: await bundle(QQJ_BASELINE, 29), 30: await bundle('.', 30) };
 const browser = await chromium.launch({ headless: true, executablePath: CHROMIUM_PATH,
   args: ['--disable-background-networking', '--disable-sync', '--no-first-run'] });
 const proofs = new Map();
@@ -116,7 +116,7 @@ try {
   console.log('Chromium', browser.version());
   for (const platform of ['Windows', 'Android', 'ST']) {
     const mobile = platform === 'Android';
-    const runs = platform === 'ST' ? [28, 29] : [28, 29, 29, 28, 28, 29];
+    const runs = platform === 'ST' ? [29, 30] : [29, 30, 30, 29, 29, 30];
     for (const [index, version] of runs.entries()) {
       const context = await browser.newContext({ isMobile: mobile, hasTouch: mobile, colorScheme: mobile ? 'dark' : 'light',
         viewport: mobile ? { width: 360, height: 751 } : { width: 1280, height: 720 } });
@@ -133,7 +133,7 @@ try {
         if (!proofs.has(key)) proofs.set(key, sample.proof);
         assert.equal(sample.proof, proofs.get(key), '选材输入或注入内容有差异 ' + key);
         assert.equal(sample.calls, hotspots ? 0 : 1);
-        if (platform !== 'ST' && n === 4608 && version === 29) assert.ok(sample.beats > 0 && sample.frames > 0);
+        if (platform !== 'ST' && n === 4608 && version === 30) assert.ok(sample.beats > 0 && sample.frames > 0);
         console.log(JSON.stringify({ platform, index, version, ...sample }));
       }
       assert.deepEqual(errors, []);

@@ -1,4 +1,6 @@
 import test from 'node:test';
+import { createTtTiming } from '../src/tt-timing.js';
+import { sha256 } from '../src/identity.js';
 import { mockWindowsTt } from './helpers/windows-tt-solo.mjs';
 import { persistMessageFloorAnchors } from '../src/v3/message-floor-anchor.js';
 import { reviewedCsePacket } from './helpers/reviewed-cse-packet.mjs';
@@ -89,7 +91,7 @@ async function fixture(writePages = true) {
   const reopen = () => makeRuntime(null, createBackendClient({ fetchImpl: createTauriBackendFetch({
     globalRef: { ...globalRef, __TAURITAVERN__: { api: { extension: { store: { ...native } } } } },
   }) }));
-  return { client, idb, nativeReads, context, identity, host, memory, makeCache, makeRuntime, cache, settleCache, reopen, slots };
+  return { native, client, idb, nativeReads, context, identity, host, memory, makeCache, makeRuntime, cache, settleCache, reopen, slots };
 }
 
 test('TT 旧散文件升级后编辑一条摘要，重新打开保留原楼层、其他记忆和人物状态', async () => {
@@ -298,4 +300,146 @@ test('TT 标识缺失仍保存并读回核对，已标记时无需重复写入',
   assert.deepEqual([saves, checks], [1, 1]);
   await reopen();
   assert.deepEqual([saves, checks], [1, 1]);
+});
+
+// Two independent IndexedDB stores, with only the native authoritative store
+// shared at round boundaries. Each open uses a fresh TT adapter and context.
+async function syncPair(t, platform) {
+  const f = await fixture(false);
+  const globals = mockWindowsTt(t);
+  const devices = [f.idb, localForageHarness()];
+  function open(n, cache = f.makeCache(devices[n])) {
+    globals.navigator.platform = n === 0 ? platform : platform === 'Win32' ? 'Android' : 'Win32';
+    globals.__TAURITAVERN__.api.extension.store = { ...f.native };
+    globals.localStorage.setItem(globals.navigator.platform === 'Win32' ? 'qqj.local.single-chat.v1' : 'qqj.local.single-chat.android.v1', CHAT);
+    return { ...f.makeRuntime(cache, createBackendClient()), cache };
+  }
+  async function read(n, cache, signal) {
+    const device = open(n, cache);
+    f.nativeReads.length = 0;
+    const ttOpen = createTtTiming().begin();
+    const graph = await device.store.readReachable({ ttOpen, signal, mode: 'projection' });
+    ttOpen.finish(graph.status);
+    if (graph.status === 'ready' && device.cache && ttOpen.data.reuse?.status !== 'fallback') await f.settleCache(graph, device.cache);
+    return { graph, data: ttOpen.data, reads: [...f.nativeReads] };
+  }
+  async function edit(n, userText) {
+    const device = open(n);
+    const memory = createV3MemoryRuntime({ foundationRuntime: device.foundation, store: device.store, hostAdapter: f.host,
+      generateAnalysisTask: async () => assert.fail('手动修订禁止调用模型'), generateUtilityTask: async () => assert.fail('不得补发请求'),
+      automationSettings: () => ({ enabled: false }), newUuid: () => crypto.randomUUID(),
+      now: () => new Date(NOW), logger: { warn() {} } });
+    await memory.start();
+    const floorId = memory.getState().floors[0].floorId;
+    await memory.editSummary(floorId, userText);
+    const graph = device.foundation.getReachable();
+    assert.equal(graph.floorMemories.find(m => m.floorId === floorId).summary.userText, userText);
+    await f.settleCache(graph, device.cache);
+  }
+  const rootEntry = () => [...f.slots].find(([, v]) => v.serialized && JSON.parse(v.serialized)?.recordId === 'v3-root');
+  await read(0); await read(1);
+  return { ...f, open, read, edit, devices, rootEntry };
+}
+
+for (const platform of ['Win32', 'Android']) test(platform + ' TT 两端交替修订只复用核对过的记录，正式存储不写缓存', async t => {
+  const pair = await syncPair(t, platform);
+  for (const writer of [1, 0, 1]) {
+    const reader = 1 - writer;
+    const oldRoot = JSON.parse(pair.rootEntry()[1].serialized).current;
+    const text = '用户修订，第' + oldRoot.revision + '次';
+    await pair.edit(writer, text);
+    const before = structuredClone(pair.slots), root = JSON.parse(pair.rootEntry()[1].serialized).current;
+    assert.match(root.coreProof, /^v1:[0-9a-f]{64}$/);
+    assert.equal(root.data.coreProof, undefined);
+    assert.ok(root.revision > oldRoot.revision);
+    const received = await pair.read(reader);
+    assert.equal(received.graph.status, 'ready');
+    assert.equal(received.data.reuse.status, 'verified', JSON.stringify(received.data));
+    assert.equal(received.data.cache.floor.hit, 24);
+    assert.ok(received.data.cache.floorMemory.miss > 0);
+    assert.ok(!received.reads.includes('floor'));
+    assert.ok(received.data.cache.index.miss > 0);
+    assert.deepEqual(received.graph, (await pair.read(reader, null)).graph);
+    assert.equal(received.graph.floorMemories[0].summary.userText, text);
+    const hot = await pair.read(reader);
+    assert.equal(hot.data.reuse.status, 'exact');
+    assert.deepEqual(hot.graph, received.graph);
+    assert.deepEqual(pair.slots, before);
+    const keys = [...pair.devices[reader].data.keys()];
+    assert.ok(keys.filter(key => key.startsWith('v:')).length <= 2);
+    assert.ok(pair.devices[reader].data.get('b:core-cache').estimatedBytes <= 128 * 1024 * 1024);
+  }
+});
+
+test('TT 根记录缺少校验值、校验值不一致或代次变化时不采纳旧缓存', async t => {
+  const f = await syncPair(t, 'Android');
+  await f.edit(1, '新记录');
+  const [key, entry] = f.rootEntry();
+  const change = mutate => {
+    const slot = JSON.parse(entry.serialized);
+    mutate(slot.current);
+    f.slots.set(key, { ...entry, serialized: JSON.stringify(slot) });
+  };
+  change(root => { root.coreProof = 'v1:' + '0'.repeat(64); });
+  const bad = await f.read(0);
+  assert.equal(bad.data.reuse.status, 'fallback');
+  assert.ok(bad.reads.includes('floor'));
+  assert.deepEqual(bad.graph, (await f.read(0, null)).graph);
+  change(root => { delete root.coreProof; });
+  const legacy = await f.read(0);
+  assert.equal(legacy.data.reuse.status, 'noProof');
+  assert.equal(legacy.data.cache.floor.hit, 0);
+  change(root => { root.generationId = crypto.randomUUID(); });
+  assert.equal((await f.read(0)).data.cache.floor.hit, 0);
+});
+
+test('TT 旧缓存单条自检通过但与本次正式版本不一致，丢弃全部候选并读回正式图', async t => {
+  const f = await syncPair(t, 'Android');
+  await f.edit(1, '另一端修订');
+  const [key, value] = [...f.devices[0].data].find(([, row]) => row?.recordType === 'floor' && row.envelope);
+  // Model an intact but different stored revision with its own valid local checksum.
+  value.revision += 1;
+  value.envelope.revision = value.revision;
+  value.digest = await sha256(JSON.stringify(value.envelope));
+  f.devices[0].data.set(key, value);
+  const result = await f.read(0);
+  assert.equal(result.data.reuse.status, 'fallback');
+  assert.ok(result.data.reuse.discarded >= 24);
+  assert.ok(result.reads.includes('floor'));
+  assert.deepEqual(result.graph, (await f.read(0, null)).graph);
+});
+
+for (const mode of ['cancel', 'invalidate', 'root']) test('TT 跨版本复用期间取消、失效或根更换不发布旧记录 ' + mode, async t => {
+  const f = await syncPair(t, 'Win32');
+  await f.edit(1, '同步修订');
+  const cache = f.makeCache(f.devices[0]), controller = new AbortController();
+  let changed = false, publications = 0;
+  const result = await f.read(0, {
+    ...cache,
+    async readRecords(...args) {
+      const rows = await cache.readRecords(...args);
+      if (!changed) {
+        changed = true;
+        if (mode === 'cancel') controller.abort();
+        if (mode === 'invalidate') await cache.invalidateIdentity(f.identity());
+        if (mode === 'root') {
+          const [key, entry] = f.rootEntry();
+          const slot = JSON.parse(entry.serialized);
+          slot.current.revision++;
+          delete slot.current.coreProof;
+          f.slots.set(key, { ...entry, serialized: JSON.stringify(slot) });
+        }
+      }
+      return rows;
+    },
+    publish(...args) { publications++; return cache.publish(...args); },
+  }, controller.signal);
+  assert.ok(changed);
+  assert.equal(publications, 0);
+  if (mode === 'cancel') assert.equal(result.graph.status, 'stale');
+  else {
+    assert.equal(result.data.reuse.status, 'fallback');
+    assert.ok(result.reads.includes('floor'));
+    assert.deepEqual(result.graph, (await f.read(0, null)).graph);
+  }
 });

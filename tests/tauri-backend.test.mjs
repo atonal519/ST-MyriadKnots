@@ -404,14 +404,27 @@ test('TT流式枚举跳过已删除记录并在取消后停止后续native读取
 test('TT流式枚举沿用单次请求超时与诊断，并在迟到native读取结束后释放锁', { timeout: 5000 }, async t => {
   const f = await fixture(t); await f.client.put('c', 'r', '内容', 0);
   const originalRead = f.store.tryGetJson;
-  let release;
+  // Start the deadline check inside the native read. Real disk latency
+  // before entry and after release must not consume the test's fake 20 ms.
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let release, entered;
   const pendingRead = new Promise(resolve => { release = resolve; });
-  f.store.tryGetJson = async options => { await pendingRead; return originalRead(options); };
+  const started = new Promise(resolve => { entered = resolve; });
+  f.store.tryGetJson = async options => { entered(); await pendingRead; return originalRead(options); };
   const client = createBackendClient({ fetchImpl: f.fetchImpl, timeoutMs: 20 });
   const iterator = client.iterRecords('c', { requireStreaming: true });
-  await assert.rejects(iterator.next(), error => error.code === 'BACKEND_TIMEOUT');
-  assert.equal(client.getDiagnosticSnapshot().lastFailure.outcome, 'timeout');
-  release(); f.store.tryGetJson = originalRead;
+  try {
+    const timed = assert.rejects(iterator.next(), error => error.code === 'BACKEND_TIMEOUT');
+    await started;
+    t.mock.timers.tick(19);
+    assert.ok(!client.getDiagnosticSnapshot().lastFailure);
+    t.mock.timers.tick(1);
+    await timed;
+    assert.equal(client.getDiagnosticSnapshot().lastFailure.outcome, 'timeout');
+  } finally {
+    release();
+    f.store.tryGetJson = originalRead;
+  }
   assert.equal((await client.get('c', 'r')).data, '内容');
 });
 

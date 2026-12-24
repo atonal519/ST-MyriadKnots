@@ -1,4 +1,5 @@
 import { ttDaily } from '../tt-daily.js';
+import { loadTurns } from './tt-core-proof.js';
 import { sha256 } from '../identity.js';
 import { API_BASE, NAMESPACE } from '../constants.js';
 
@@ -413,6 +414,22 @@ export function createIndexedDbCoreRecordCache({
     return validatedRefs.get(ids) ?? new Set(ids);
   }
 
+  function validateManifest(value, scope, witness) {
+    if (value?.format !== FORMAT || value.scope !== scope || witnessKey(value.witness) !== witnessKey(witness)
+      || !value.recordRefs || typeof value.recordRefs !== 'object' || Array.isArray(value.recordRefs)) return null;
+    for (const type of CORE_TYPES) {
+      const ids = value.recordRefs[type];
+      if (!Array.isArray(ids)) return null;
+      const allowed = new Set();
+      for (const id of ids) {
+        if (typeof id !== 'string') return null;
+        allowed.add(id);
+      }
+      validatedRefs.set(Object.freeze(ids), allowed);
+    }
+    return value;
+  }
+
   async function readManifest(scope, witness) {
     if (ioUnavailable && scope && witness?.generationId) await retryTimedOutIo();
     const db = await ensureReady();
@@ -421,20 +438,34 @@ export function createIndexedDbCoreRecordCache({
     try {
       if (await boundedIo(db.getItem(`x:${scope}`), 'manifest-invalidation-read')) return null;
       const value = await boundedIo(db.getItem(key), 'manifest-read');
-      if (value?.format !== FORMAT || value.scope !== scope || witnessKey(value.witness) !== witnessKey(witness)
-        || !value.recordRefs || typeof value.recordRefs !== 'object' || Array.isArray(value.recordRefs)) return null;
-      for (const type of CORE_TYPES) {
-        const ids = value.recordRefs[type];
-        if (!Array.isArray(ids)) return null;
-        const allowed = new Set();
-        for (const id of ids) {
-          if (typeof id !== 'string') return null;
-          allowed.add(id);
-        }
-        validatedRefs.set(Object.freeze(ids), allowed);
-      }
-      return value;
+      return validateManifest(value, scope, witness);
     } catch (error) { recordIoFailure('manifest-read', error, 0, 0, 'rejected'); disableIo(); return false; }
+  }
+
+  // A previous directory allows *candidates* only. This never turns an
+  // unmatched version into a readManifest hit. The caller must prove the
+  // entire new selection against the current authoritative TT root.
+  async function priorCandidates(scope, witness) {
+    if (!ttDaily() || ioUnavailable || !scope || !witness?.generationId) return null;
+    const db = await ensureReady();
+    if (!db || ioUnavailable) return null;
+    try {
+      const dir = await boundedIo(db.getItem(`d:${scope}`), 'prior-directory-read');
+      if (dir?.format !== DIRECTORY_FORMAT || dir.scope !== scope || dir.generationId !== witness.generationId
+        || !Array.isArray(dir.items) || dir.items.length > 2) return null;
+      const item = dir.items[0];
+      if (!item || item.generationId !== witness.generationId || !Number.isSafeInteger(item.revision)
+        || item.revision >= witness.revision || !item.manifestKey?.startsWith(`v:${scope}:`)) return null;
+      const prior = await boundedIo(db.getItem(item.manifestKey), 'prior-manifest-read');
+      const old = prior?.witness;
+      if (!old || old.formatVersion !== witness.formatVersion || old.generationId !== witness.generationId
+        || old.revision !== item.revision || old.headCheckpointId !== item.headCheckpointId
+        || old.narrativeGeneration !== witness.narrativeGeneration || !old.sourceSnapshotFingerprint
+        || item.manifestKey !== `v:${scope}:${await sha256(witnessKey(old))}`) return null;
+      if (await boundedIo(db.getItem(`x:${scope}`), 'manifest-invalidation-read')) return null;
+      const checked = validateManifest(prior, scope, old);
+      return checked ? { recordRefs: { ...checked.recordRefs, index: [] } } : null;
+    } catch { return null; }
   }
 
   async function readCachedValue(value, scope, witness, recordType, recordId) {
@@ -748,14 +779,19 @@ export function createIndexedDbCoreRecordCache({
       latest.set(key, { key, recordType, recordId, envelope });
     }
     // Prepare every checksum before opening the transaction; duplicate keys keep the last valid input.
-    const prepared = [];
-    for (const { key, recordType, recordId, envelope } of latest.values()) {
-      const metadataKey = `s:${key}`, digest = await sha256(JSON.stringify(envelope));
-      const recordValue = { format: FORMAT, scope, rootGenerationId: witness.generationId, recordGenerationId: envelope.generationId,
-        recordType, recordId, revision: envelope.revision, digest, envelope };
-      const metadataBase = { cacheKey: key, recordKey: key, kind: 'record', createdAt: Date.now() };
-      const bytes = entryBytes(key, recordValue, metadataKey, metadataBase);
-      prepared.push({ key, metadataKey, digest, envelope, recordValue, metadataBase, bytes });
+    const prepared = [], inputs = [...latest.values()];
+    const width = ttDaily() ? 8 : 1;
+    for (let start = 0; start < inputs.length; start += width) {
+      const rows = inputs.slice(start, start + width);
+      const digests = await Promise.all(rows.map(row => sha256(JSON.stringify(row.envelope))));
+      for (const [i, { key, recordType, recordId, envelope }] of rows.entries()) {
+        const metadataKey = `s:${key}`, digest = digests[i];
+        const recordValue = { format: FORMAT, scope, rootGenerationId: witness.generationId, recordGenerationId: envelope.generationId,
+          recordType, recordId, revision: envelope.revision, digest, envelope };
+        const metadataBase = { cacheKey: key, recordKey: key, kind: 'record', createdAt: Date.now() };
+        const bytes = entryBytes(key, recordValue, metadataKey, metadataBase);
+        prepared.push({ key, metadataKey, digest, envelope, recordValue, metadataBase, bytes });
+      }
     }
     return prepared;
   }
@@ -910,9 +946,14 @@ export function createIndexedDbCoreRecordCache({
     let wroteRecords = false;
     let publicationFailed = false;
     await hydrateBudget(db);
+    const pause = records.length > PUBLISH_BATCH_SIZE ? loadTurns() : null;
     let cursor = 0;
     async function worker() {
       while (!ioUnavailable && !publicationFailed && publicationVersionIsCurrent(scope, expectedVersion) && cursor < records.length) {
+        if (cursor && pause) {
+          await pause();
+          if (!publicationVersionIsCurrent(scope, expectedVersion)) return false;
+        }
         const batch = records.slice(cursor, cursor + PUBLISH_BATCH_SIZE).filter(record => {
           const envelope = record?.envelope;
           return CORE_TYPES.has(envelope?.data?.recordType) && typeof record?.recordId === 'string' && plainRecord(envelope)
@@ -1014,7 +1055,7 @@ export function createIndexedDbCoreRecordCache({
     return !ioUnavailable;
   }
 
-  return Object.freeze({ scopeFor, captureScopeVersion, captureIdentityVersion, readManifest, readRecord, readRecords, removeRecord, publish, invalidateScope, invalidateIdentity,
+  return Object.freeze({ scopeFor, captureScopeVersion, captureIdentityVersion, readManifest, priorCandidates, readRecord, readRecords, removeRecord, publish, invalidateScope, invalidateIdentity,
     maintain,
     getStats: () => Object.freeze({ ...stats, firstFailure: publicFailure(stats.firstFailure), lastFailure: publicFailure(stats.lastFailure) }) });
 }

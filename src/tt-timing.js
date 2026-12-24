@@ -96,7 +96,7 @@ function openTrace(data, start) {
         row.nativeMs += w.nativeMs;
         row.maxNativeMs = Math.max(row.maxNativeMs, w.nativeMs);
       },
-      issue(page) {
+      issue(page, owner = type) {
         first ??= monotonic();
         w.reads++;
         if (!page || ended) return;
@@ -104,11 +104,11 @@ function openTrace(data, start) {
         const prev = pages.get(page);
         if (prev) {
           w.repeats++;
-          if (prev.type !== type) io.repeatAcrossTypes++;
+          if (prev.type !== owner) io.repeatAcrossTypes++;
           else if (prev.batchId === batchId) io.repeatWithinBatch++;
           else io.repeatAcrossBatches++;
         }
-        if (pages.size < 2048 || prev) pages.set(page, { type, batchId });
+        if (pages.size < 2048 || prev) pages.set(page, { type: owner, batchId });
         else io.pageHistoryTruncated = true;
       },
       returned(value) {
@@ -123,6 +123,15 @@ function openTrace(data, start) {
     fingerprint(begin) {
       if (begin) { if (!fingerprints++) fingerprintStart = monotonic(); }
       else if (--fingerprints === 0) this.stage('bodyVerifyMs', fingerprintStart);
+    },
+    mixedBatch(types) {
+      for (const type of types) {
+        const entry = hits[type] ??= { hit: 0, miss: 0, manifest: false };
+        entry.miss++;
+      }
+      io.mixedWindows = true;
+      const batchId = ++batch;
+      return { types, window: () => makeWindow('mixed', batchId) };
     },
     batch(type, manifest, count, missing) {
       const entry = hits[type] ??= { hit: 0, miss: 0, manifest };

@@ -1,5 +1,6 @@
 import { isUuid, sha256 } from '../identity.js';
 import { validateMemoryGraph } from './memory-schema.js';
+import { validateGraphRows } from './foundation-schema.js';
 
 export const CSE_VISIBILITIES = Object.freeze(['private', 'expressed', 'observable', 'shared', 'authorial']);
 export const CSE_ORIGINS = Object.freeze(['baseline', 'floor', 'reasonableProgression', 'manual']);
@@ -227,11 +228,11 @@ export async function stateFingerprint(subjects, appliedDeltaIds, headFloorId) {
   return `sha256:${await sha256(JSON.stringify([subjects, appliedDeltaIds, headFloorId]))}`;
 }
 
-export async function validateCseGraph({ root = null, checkpoint, run = null, floors = [], floorMemories = [], entities = [], indexes = [], indexKeys = [], baseline = null, stateDeltas = [], currentStates = [], allowMissingIndexes = false, allowLegacySnapshot = false } = {}) {
-  await validateMemoryGraph({ root, checkpoint, run, floors, floorMemories, entities, indexes, indexKeys, allowMissingIndexes, allowLegacySnapshot });
+export async function validateCseGraph({ root = null, checkpoint, run = null, floors = [], floorMemories = [], entities = [], indexes = [], indexKeys = [], baseline = null, stateDeltas = [], currentStates = [], allowMissingIndexes = false, allowLegacySnapshot = false, pauseValidation = null } = {}) {
+  await validateMemoryGraph({ root, checkpoint, run, floors, floorMemories, entities, indexes, indexKeys, allowMissingIndexes, allowLegacySnapshot, pauseValidation });
   const chatId = root?.chatId ?? checkpoint?.chatId;
   const safeBaseline = baseline ? validateBaselineRecord(baseline, { expectedChatId: chatId }) : null;
-  const deltas = stateDeltas.map(value => validateStateDeltaRecord(value, { expectedChatId: chatId }));
+  const deltas = await validateGraphRows(stateDeltas, value => validateStateDeltaRecord(value, { expectedChatId: chatId }), pauseValidation);
   const states = currentStates.map(value => validateCurrentStateRecord(value, { expectedChatId: chatId }));
   if ((root?.baselineId ?? null) !== (safeBaseline?.id ?? null)) fail('V3_CSE_GRAPH_BASELINE_REF_INVALID');
   if (checkpoint.producedRefs.stateDeltas.length !== deltas.length || checkpoint.producedRefs.stateDeltas.some((id, index) => id !== deltas[index]?.id)) fail('V3_CSE_GRAPH_DELTA_LIST_INVALID');
@@ -243,6 +244,7 @@ export async function validateCseGraph({ root = null, checkpoint, run = null, fl
     || (index > 0 && floorOrder.get(deltas[index - 1].floorId) >= floorOrder.get(delta.floorId)))) fail('V3_CSE_GRAPH_DELTA_ORDER_INVALID');
   const seenFloors = new Set();
   for (const delta of deltas) {
+    if (pauseValidation && seenFloors.size % 64 === 0) await pauseValidation();
     if (!safeBaseline || delta.baselineId !== safeBaseline.id || !floorsById.has(delta.floorId) || seenFloors.has(delta.floorId)) fail('V3_CSE_GRAPH_DELTA_REF_INVALID');
     seenFloors.add(delta.floorId);
     for (const subject of delta.subjectSnapshots) {
@@ -262,10 +264,11 @@ export async function validateCseGraph({ root = null, checkpoint, run = null, fl
     }
   }
   const current = states.at(-1) ?? null;
-  if (states.length > 1 || (current && (!safeBaseline || current.baselineId !== safeBaseline.id || current.appliedDeltaIds.some(id => !deltas.some(delta => delta.id === id))))) fail('V3_CSE_GRAPH_CURRENT_REF_INVALID');
+  const deltaIds = new Set(deltas.map(delta => delta.id));
+  if (states.length > 1 || (current && (!safeBaseline || current.baselineId !== safeBaseline.id || current.appliedDeltaIds.some(id => !deltaIds.has(id))))) fail('V3_CSE_GRAPH_CURRENT_REF_INVALID');
   if (current && current.fingerprint !== await stateFingerprint(current.subjects, current.appliedDeltaIds, current.headFloorId)) fail('V3_CSE_GRAPH_CURRENT_FINGERPRINT_INVALID');
   const activeMemories = floorMemories.filter(value => value.recordStatus === 'active');
-  const ready = activeMemories.length > 0 && activeMemories.every(memory => deltas.some(delta => delta.floorId === memory.floorId));
+  const ready = activeMemories.length > 0 && activeMemories.every(memory => seenFloors.has(memory.floorId));
   if (checkpoint.capabilities.cseReady !== ready || (root && root.capabilities.cseReady !== ready)) fail('V3_CSE_GRAPH_CAPABILITY_INVALID');
   return Object.freeze({ schemaValid: true, referencesValid: true, orderedReplayValid: true });
 }

@@ -1,6 +1,7 @@
 import { annotateQianshiFollowingReviews } from './qianshi-domain.js';
 import { isUuid, sha256 } from '../identity.js';
 import { ttDaily } from '../tt-daily.js';
+import { coreProof, loadTurns } from './tt-core-proof.js';
 import { monotonic } from '../tt-timing.js';
 import { selectedCollection } from '../solo-target.js';
 import { recordWriteBatches } from '../backend-client.js';
@@ -212,9 +213,9 @@ export function createFoundationStore({ client, contextProvider, isEnabled = tru
     stagedCoreRecords.set(confirmedKey(current, key), { recordId: key, envelope });
   };
   const confirmedCopy = value => ({ status: 'ready', data: structuredClone(value.data), revision: value.revision, generationId: value.generationId ?? null, recordId: value.recordId });
-  const rememberConfirmed = (current, value) => {
+  const rememberConfirmed = (current, value, operation) => {
     if (value?.status !== 'ready' || !CONFIRMED_CONTENT_TYPES.has(value.data?.recordType)) return value;
-    confirmedContent.set(confirmedKey(current, value.recordId), confirmedCopy(value));
+    (operation?.provisional ?? confirmedContent).set(confirmedKey(current, value.recordId), confirmedCopy(value));
     return value;
   };
   const readConfirmed = (current, key, validator, operation = null) => {
@@ -322,7 +323,8 @@ export function createFoundationStore({ client, contextProvider, isEnabled = tru
       if (before !== 'current') throw Object.assign(new Error(`V3_${before.toUpperCase()}`), { operationStatus: before });
       const indices = order?.slice(offset - windowStart, offset - windowStart + 64);
       const chunk = indices ? indices.map(row => items[row.index]) : items.slice(offset, offset + 64);
-      const keys = chunk.map(value => String(value).startsWith('v3-') ? String(value) : `${RECORD_PREFIX[recordType] ?? ''}${value}`);
+      const keys = recordType === 'mixed' ? chunk.map(row => row.key)
+        : chunk.map(value => String(value).startsWith('v3-') ? String(value) : `${RECORD_PREFIX[recordType] ?? ''}${value}`);
       try {
         let cached = null;
         if (operation.cacheManifest && CACHED_CONTENT_TYPES.has(recordType)) {
@@ -343,7 +345,8 @@ export function createFoundationStore({ client, contextProvider, isEnabled = tru
           if (cached?.[index]) loaded[index] = { status: 'fulfilled', value: cached[index] };
           else missing.push(index);
         }
-        const ttBatch = operation.ttOpen?.batch(recordType, !!operation.cacheManifest, chunk.length, missing.length);
+        const ttBatch = recordType === 'mixed' ? operation.ttOpen.mixedBatch(chunk.map(row => row.type))
+          : operation.ttOpen?.batch(recordType, !!operation.cacheManifest && !operation.provisional, chunk.length, missing.length);
         if (canGroup && offset === 0 && missing.length >= 32 && items.length >= 192) groupPages = true;
         if (missing.length) {
           const missingKeys = missing.map(index => keys[index]);
@@ -370,10 +373,37 @@ export function createFoundationStore({ client, contextProvider, isEnabled = tru
           else results[destination] = result.value;
         }
       } finally { operation.cacheBatch = null; }
+      if (operation.pause && offset + 64 < items.length) await operation.pause();
       const state = operationState(operation);
       if (state !== 'current') throw Object.assign(new Error(`V3_${state.toUpperCase()}`), { operationStatus: state });
     }
     return results;
+  }
+
+  // Cold TT only: interleave immutable types by their native address. Group
+  // within the existing eight-read locks, never hold page values across them.
+  async function coldGroups(operation, current, refs, readType) {
+    if (!operation.ttOpen?.mixedBatch || operation.cacheManifest || !ttDaily()
+      || typeof client.getMany !== 'function' || refs.floors.length < 96) return null;
+    const groups = { floor: refs.floors, floorMemory: refs.floorMemories, entity: refs.entities, stateDelta: refs.stateDeltas };
+    const total = Object.values(groups).reduce((n, rows) => n + rows.length, 0);
+    if (total > 16384) return null;
+    const rows = [], result = {};
+    for (const [type, ids] of Object.entries(groups)) {
+      result[type] = new Array(ids.length);
+      for (let offset = 0; offset < ids.length; offset += 64) {
+        if (operationState(operation) !== 'current') return null;
+        const keys = ids.slice(offset, offset + 64).map(id => RECORD_PREFIX[type] + id);
+        const hashes = await Promise.all(keys.map(key => sha256(key)));
+        keys.forEach((key, i) => rows.push({ type, key, hash: hashes[i], index: offset + i }));
+        if (operation.pause) await operation.pause();
+      }
+    }
+    rows.sort((a, b) => a.hash < b.hash ? -1 : a.hash > b.hash ? 1 : 0);
+    const loaded = await readManyBatched(operation, rows, 'mixed', current,
+      (row, item) => readType(row.type, row.key, item));
+    rows.forEach(({ type, index }, i) => { result[type][index] = loaded[i]; });
+    return result;
   }
   async function checkFloor(floor, chatId, operation) {
     const timing = operation?.ttOpen;
@@ -397,7 +427,7 @@ export function createFoundationStore({ client, contextProvider, isEnabled = tru
             cacheRead.operation.cacheHits += 1;
             const result = { status: 'ready', ...safe, recordId: key };
             Object.defineProperty(result, 'rawEnvelope', { value: cachedEnvelope, enumerable: false });
-            return rememberConfirmed(identityValue, result);
+            return rememberConfirmed(identityValue, result, cacheRead.operation);
           } catch {
             await coreRecordCache.removeRecord?.(cacheRead.operation.cacheScope, cacheRead.witness, cacheRead.recordType, key);
           }
@@ -430,7 +460,7 @@ export function createFoundationStore({ client, contextProvider, isEnabled = tru
       }
       const result = { status: 'ready', ...safe, recordId: key };
       Object.defineProperty(result, 'rawEnvelope', { value: envelope, enumerable: false });
-      return rememberConfirmed(identityValue, result);
+      return rememberConfirmed(identityValue, result, operation);
     } catch (error) {
       if (error?.status === 404) return { status: missingStatus };
       throw error;
@@ -668,9 +698,15 @@ export function createFoundationStore({ client, contextProvider, isEnabled = tru
       try { validatedGraph = await validateCommitGraph(current, safe, operation, onProgress); }
       catch (error) { clearStagedIdentity(current); throw error; }
       try {
+        const ttCoreProof = ttDaily() && operation.cacheScope
+          ? await coreProof(safe, expectedRevision + 1, validatedGraph, signal) : null;
+        if (operationState(operation) !== 'current') return { status: operationState(operation) };
         onProgress?.({ phase: 'committing' });
         let envelope;
-        try { envelope = await client.put(collection(current), V3_ROOT_RECORD_ID, safe, expectedRevision, { signal }); }
+        try {
+          envelope = await client.put(collection(current), V3_ROOT_RECORD_ID, safe, expectedRevision,
+            { signal, ...(ttCoreProof && { ttCoreProof }) });
+        }
         catch (error) {
           if (error?.status === 409 || !(error?.code === 'BACKEND_TIMEOUT' || error?.code === 'BACKEND_NETWORK' || ['TimeoutError', 'TypeError'].includes(error?.name))) throw error;
           let confirmed = null;
@@ -784,15 +820,33 @@ export function createFoundationStore({ client, contextProvider, isEnabled = tru
       : effectiveMode === V3_READ_MODES.runtime
         ? checkpoint.producedRefs.indexes.filter(key => String(key).startsWith('v3-index-floorOrder-') || String(key).startsWith('v3-index-fingerprint-'))
         : checkpoint.producedRefs.indexes.filter(key => String(key).startsWith('v3-index-floorOrder-'));
-    const floorResults = await readManyBatched(operation, checkpoint.producedRefs.floors, 'floor', current, (id, item) => readType('floor', id, item));
+    const proof = rootResult.rawEnvelope?.coreProof;
+    const canCheck = !bypassCache && ttDaily() && !legacySnapshot && operation.cacheScope && operation.cacheWitness
+      && typeof proof === 'string' && /^v1:[0-9a-f]{64}$/.test(proof);
+    const reuse = ttOpen?.data && ttDaily() ? ttOpen.data.reuse ??= {
+      status: bypassCache ? 'bypass' : operation.cacheManifest ? 'exact' : canCheck ? 'cold' : 'noProof',
+    } : null;
+    if (canCheck && !operation.cacheManifest) {
+      try { operation.cacheManifest = await coreRecordCache?.priorCandidates?.(operation.cacheScope, operation.cacheWitness); }
+      catch { operation.cacheManifest = null; }
+      if (operation.cacheManifest) {
+        // Do not expose candidates to concurrent commit/readConfirmed calls.
+        operation.provisional = new Map();
+        if (reuse) reuse.status = 'checking';
+      }
+    }
+    operation.pause = ttOpen && checkpoint.producedRefs.floors.length >= 64 ? loadTurns() : null;
+    const cold = !allowRecallCseFallback && !legacySnapshot
+      ? await coldGroups(operation, current, checkpoint.producedRefs, readType) : null;
+    const floorResults = cold?.floor ?? await readManyBatched(operation, checkpoint.producedRefs.floors, 'floor', current, (id, item) => readType('floor', id, item));
     if (floorResults.some(result => result.status !== 'ready')) fail('V3_STORE_FLOOR_MISSING');
     const indexResults = await readManyBatched(operation, selectedIndexKeys, 'index', current, (key, item) => readType('index', key, item));
     const indexesMissing = indexResults.some(result => result.status === 'missing');
     if (indexResults.some(result => !['ready', 'missing'].includes(result.status))) fail('V3_STORE_INDEX_UNAVAILABLE');
     if (indexesMissing && !legacySnapshot) fail('V3_STORE_INDEX_MISSING');
-    const memoryResults = await readManyBatched(operation, checkpoint.producedRefs.floorMemories, 'floorMemory', current, (id, item) => readType('floorMemory', id, item));
+    const memoryResults = cold?.floorMemory ?? await readManyBatched(operation, checkpoint.producedRefs.floorMemories, 'floorMemory', current, (id, item) => readType('floorMemory', id, item));
     if (memoryResults.some(result => result.status !== 'ready')) fail('V3_STORE_FLOOR_MEMORY_MISSING');
-    const entityResults = await readManyBatched(operation, checkpoint.producedRefs.entities, 'entity', current, (id, item) => readType('entity', id, item));
+    const entityResults = cold?.entity ?? await readManyBatched(operation, checkpoint.producedRefs.entities, 'entity', current, (id, item) => readType('entity', id, item));
     if (entityResults.some(result => result.status !== 'ready')) fail('V3_STORE_ENTITY_MISSING');
     let baselineResult;
     let deltaResults;
@@ -803,7 +857,7 @@ export function createFoundationStore({ client, contextProvider, isEnabled = tru
     if (!allowRecallCseFallback) {
       baselineResult = root.baselineId ? await readType('baseline', root.baselineId) : null;
       if (baselineResult && baselineResult.status !== 'ready') fail('V3_STORE_BASELINE_MISSING');
-      deltaResults = await readManyBatched(operation, checkpoint.producedRefs.stateDeltas, 'stateDelta', current, (id, item) => readType('stateDelta', id, item));
+      deltaResults = cold?.stateDelta ?? await readManyBatched(operation, checkpoint.producedRefs.stateDeltas, 'stateDelta', current, (id, item) => readType('stateDelta', id, item));
       if (deltaResults.some(result => result.status !== 'ready')) fail('V3_STORE_STATE_DELTA_MISSING');
       currentStateResults = await readManyBatched(operation, checkpoint.producedRefs.currentStates, 'currentState', current, (id, item) => readType('currentState', id, item));
       if (currentStateResults.some(result => result.status !== 'ready')) fail('V3_STORE_CURRENT_STATE_MISSING');
@@ -826,6 +880,14 @@ export function createFoundationStore({ client, contextProvider, isEnabled = tru
       deltaResults = ready(deltaSettled);
       currentStateResults = ready(currentSettled);
     }
+    const retryFresh = () => {
+      if (reuse && operation.provisional) { reuse.status = 'fallback'; reuse.discarded = operation.cacheHits; }
+      return readReachable({ mode, allowRecallCseFallback, identity: current, bypassCache: true, signal, deferProjectionCache, ttOpen, ttCommit });
+    };
+    if (operation.provisional && operation.cacheHits) {
+      const actual = await coreProof(root, rootResult.revision, { floorResults, memoryResults, entityResults, deltaResults }, signal);
+      if (actual !== proof) return retryFresh();
+    }
     const graphStart = ttOpen && monotonic();
     const indexes = indexResults.filter(result => result.status === 'ready').map(result => result.data);
     const indexKeys = indexResults.filter(result => result.status === 'ready').map(result => result.recordId);
@@ -837,11 +899,12 @@ export function createFoundationStore({ client, contextProvider, isEnabled = tru
     let activeEntities;
     try { activeEntities = projectEntityFloorBounds(entityResults.map(result => result.data), activeFloors, activeMemories, activeDeltas); }
     catch (error) {
-      if (operation.cacheHits > 0 && !bypassCache) return readReachable({ mode, allowRecallCseFallback, identity: current, bypassCache: true, signal, deferProjectionCache, ttOpen, ttCommit });
+      if (operation.cacheHits > 0 && !bypassCache) return retryFresh();
       throw error;
     }
     const graphInput = {
       root,
+      pauseValidation: operation.pause,
       checkpoint,
       run: runResult.data,
       floors: activeFloors,
@@ -856,7 +919,7 @@ export function createFoundationStore({ client, contextProvider, isEnabled = tru
       try {
         await validateCseGraph({ ...graphInput, baseline: baselineResult?.data ?? null, stateDeltas: activeDeltas, currentStates: currentStateResults.map(result => result.data) });
       } catch (error) {
-        if (operation.cacheHits > 0 && !bypassCache) return readReachable({ mode, allowRecallCseFallback, identity: current, bypassCache: true, signal, deferProjectionCache, ttOpen, ttCommit });
+        if (operation.cacheHits > 0 && !bypassCache) return retryFresh();
         throw error;
       }
     } else {
@@ -871,7 +934,7 @@ export function createFoundationStore({ client, contextProvider, isEnabled = tru
           currentStateResults = [];
         }
       } catch {
-        if (operation.cacheHits > 0 && !bypassCache) return readReachable({ mode, allowRecallCseFallback, identity: current, bypassCache: true, signal, deferProjectionCache, ttOpen, ttCommit });
+        if (operation.cacheHits > 0 && !bypassCache) return retryFresh();
         await validateMemoryGraph(graphInput);
         baselineResult = null;
         deltaResults = [];
@@ -879,6 +942,7 @@ export function createFoundationStore({ client, contextProvider, isEnabled = tru
         cseUnavailable = true;
       }
     }
+    if (operation.pause) await operation.pause();
     let reachable;
     try { reachable = buildReachableResult({
       root,
@@ -899,20 +963,32 @@ export function createFoundationStore({ client, contextProvider, isEnabled = tru
       cseUnavailable,
       migrationDescriptor,
     }); } catch (error) {
-      if (operation.cacheHits > 0 && !bypassCache) return readReachable({ mode, allowRecallCseFallback, identity: current, bypassCache: true, signal, deferProjectionCache, ttOpen, ttCommit });
+      if (operation.cacheHits > 0 && !bypassCache) return retryFresh();
       throw error;
+    }
+    if (operation.provisional) {
+      // A write, reset, deletion or account switch while checking voids the
+      // candidate set. Re-read the root before any publication or hand-off.
+      const live = await read(current, V3_ROOT_RECORD_ID, validateFoundationRoot, 'uninitialized', null, null, operation);
+      const version = coreRecordCache.captureIdentityVersion?.(current);
+      if (live.status !== 'ready' || !sameJson(cacheWitness(live.data, live), operation.cacheWitness)
+        || live.rawEnvelope?.coreProof !== proof || !sameJson(version, operation.cacheVersion)) return retryFresh();
     }
     const state = operationState(operation);
     if (state !== 'current') return { status: state };
+    if (operation.provisional) {
+      for (const [key, row] of operation.provisional) confirmedContent.set(key, row);
+      if (reuse) { reuse.status = operation.cacheHits ? 'verified' : 'cold'; reuse.records = operation.cacheHits; }
+    }
     ttOpen?.stage('graphMs', graphStart);
-    if (operation.cacheScope && operation.cacheWitness && reachable.status === 'ready' && !manifestNeedsReseal && !cseUnavailable) {
+    if (!bypassCache && operation.cacheScope && operation.cacheWitness && reachable.status === 'ready' && !manifestNeedsReseal && !cseUnavailable) {
       const updateCache = () => {
         if (operationState(operation) !== 'current') return;
         const maintain = coreRecordCache?.maintain?.(operation.cacheScope);
         if (ttOpen) ttOpen.cacheJob('maintenance', maintain);
         else void Promise.resolve(maintain).catch(() => {});
         // 命中已核对同版本清单中的类型和记录号，缺项回源后进入 cacheObserved。
-        if (!operation.cacheManifest || operation.cacheObserved?.size) {
+        if (!operation.cacheManifest || operation.provisional || operation.cacheObserved?.size) {
           const publication = coreRecordCache?.publish?.(operation.cacheScope, operation.cacheWitness, [...(operation.cacheObserved?.values() ?? [])], cacheRecordRefs(checkpoint, indexKeys), operation.cacheVersion,
             () => verifyCacheRootGeneration(current, signal));
           if (ttOpen) ttOpen.cacheJob('publication', publication);

@@ -6,7 +6,7 @@ import { pathToFileURL } from 'node:url';
 const { chromium } = await import(process.env.PLAYWRIGHT_ENTRY ? pathToFileURL(process.env.PLAYWRIGHT_ENTRY).href : 'playwright');
 const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH, headless: true,
   args: ['--disable-background-networking', '--disable-sync', '--no-first-run'] });
-const modules = new Set(['/src/v3/indexeddb-core-cache.js', '/src/constants.js', '/src/tt-daily.js', '/src/identity.js']);
+const modules = new Set(['/src/v3/indexeddb-core-cache.js', '/src/v3/tt-core-proof.js', '/src/constants.js', '/src/tt-daily.js', '/src/identity.js']);
 try {
   for (const platform of ['Android', 'Windows']) {
     const mobile = platform === 'Android';

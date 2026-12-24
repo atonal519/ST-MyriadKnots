@@ -298,13 +298,27 @@ const shardParts = shard => {
   return match ? { prefix: match[1], overflow: Number(match[2]) } : null;
 };
 
-export async function validateFoundationGraph({ root = null, checkpoint, run = null, floors = [], indexes = [], indexKeys = [], entityIds = [], allowMissingIndexes = false, allowLegacySnapshot = false } = {}) {
+// During a long TT open, bound the amount of synchronous shape validation
+// (and the number of pending digest jobs) before giving input a turn.
+// The same validators run in order, including every reference check.
+export async function validateGraphRows(rows, validate, pause) {
+  if (!pause) return Promise.all(rows.map(validate));
+  const checked = [];
+  for (let i = 0; i < rows.length; i += 64) {
+    checked.push(...await Promise.all(rows.slice(i, i + 64).map(validate)));
+    await pause();
+  }
+  return checked;
+}
+
+export async function validateFoundationGraph({ root = null, checkpoint, run = null, floors = [], indexes = [], indexKeys = [], entityIds = [], allowMissingIndexes = false, allowLegacySnapshot = false, pauseValidation = null } = {}) {
   const chatId = root?.chatId ?? checkpoint?.chatId;
   const safeRoot = root ? validateFoundationRoot(root, { expectedChatId: chatId }) : null;
   const safeCheckpoint = validateFoundationCheckpoint(checkpoint, { expectedChatId: chatId });
+  if (pauseValidation) await pauseValidation();
   const safeRun = run ? validateFoundationRun(run, { expectedChatId: chatId }) : null;
-  const safeFloors = await Promise.all(floors.map(floor => validateFoundationFloorContent(floor, { expectedChatId: chatId })));
-  const safeIndexes = indexes.map(index => validateFoundationIndex(index, { expectedChatId: chatId }));
+  const safeFloors = await validateGraphRows(floors, floor => validateFoundationFloorContent(floor, { expectedChatId: chatId }), pauseValidation);
+  const safeIndexes = await validateGraphRows(indexes, index => validateFoundationIndex(index, { expectedChatId: chatId }), pauseValidation);
   return validateFoundationGraphReferences({ root: safeRoot, checkpoint: safeCheckpoint, run: safeRun,
     floors: safeFloors, indexes: safeIndexes, indexKeys, entityIds, allowMissingIndexes, allowLegacySnapshot });
 }

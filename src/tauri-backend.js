@@ -257,7 +257,7 @@ export function createTauriBackendFetch({ globalRef = globalThis, writePages = t
     } catch { return { deleted: 0, failed: failed + expired.length }; }
   }
   const emptySlot = (namespace, collection, recordId) => ({ format: 'qqj-tt-record-v1', namespace, collection, recordId, current: null, trash: [] });
-  const saveSlot = async (store, table, key, existing, namespace, collection, recordId, body, signal, stage) => {
+  const saveSlot = async (store, table, key, existing, namespace, collection, recordId, body, signal, stage, ttCoreProof) => {
     const slot = existing ?? emptySlot(namespace, collection, recordId);
     const expected = revision(body?.expectedRevision), actual = slot.current?.revision ?? 0;
     if (actual !== expected) throw error(409, 'Revision conflict');
@@ -267,6 +267,11 @@ export function createTauriBackendFetch({ globalRef = globalThis, writePages = t
     if (!generationId) throw error(500, 'UUID unavailable');
     slot.current = { schemaVersion: 1, revision: actual + 1, generationId,
       createdAt: slot.current?.createdAt ?? timestamp, updatedAt: timestamp, data: body.data };
+    // Optional, fixed-size evidence on the current root only. Do not copy it
+    // from an earlier revision, write derived rows or add a storage key.
+    if (recordId === 'v3-root' && typeof ttCoreProof === 'string' && /^v1:[0-9a-f]{64}$/.test(ttCoreProof)) {
+      slot.current.coreProof = ttCoreProof;
+    }
     abort(signal);
     // A persisted empty slot or one with archived generations still owns its
     // address. Only a real native miss is eligible for automatic placement.
@@ -369,7 +374,8 @@ export function createTauriBackendFetch({ globalRef = globalThis, writePages = t
       if (!Array.isArray(body?.recordIds) || body.recordIds.length < 1 || body.recordIds.length > 64) throw error(400, 'Invalid recordIds');
       const ids = body.recordIds.map(segment), collection = segment(parts[2]);
       const table = await tableFor(namespace, collection), results = new Array(ids.length);
-      const fast = namespace === NAMESPACE && selectedCollection(collection);
+      const mixed = init.ttBatch?.types;
+      const fast = namespace === NAMESPACE && (selectedCollection(collection) || (mixed && collection.startsWith('chat-') && isUuid(collection.slice(5))));
       const order = ids.map((_, i) => i);
       const hashes = fast ? await Promise.all(ids.map(keyFor)) : null;
       if (fast) {
@@ -389,7 +395,8 @@ export function createTauriBackendFetch({ globalRef = globalThis, writePages = t
             try {
               const key = hashes?.[index] ?? await keyFor(recordId);
               abort(signal);
-              const slot = await read(store, table, key, namespace, collection, recordId, readWindow, null, meter, signal);
+              const trace = mixed ? { issue: page => meter.issue(page, mixed[index]), returned: meter.returned } : meter;
+              const slot = await read(store, table, key, namespace, collection, recordId, readWindow, null, trace, signal);
               abort(signal);
               results[index] = slot?.current ? { recordId, status: 200, envelope: slot.current }
                 : { recordId, status: 404, error: 'not_found', message: 'Record not found' };
@@ -590,7 +597,7 @@ export function createTauriBackendFetch({ globalRef = globalThis, writePages = t
         if (!['PUT', 'DELETE'].includes(method)) throw error(405, 'Unsupported method');
         let body;
         try { body = JSON.parse(init.body); } catch { throw error(400, 'Invalid JSON'); }
-        if (method === 'PUT') return saveSlot(store, table, key, slot, namespace, collection, recordId, body, signal);
+        if (method === 'PUT') return saveSlot(store, table, key, slot, namespace, collection, recordId, body, signal, null, init.ttCoreProof);
         const expected = revision(body?.expectedRevision);
         if (method === 'DELETE' && !slot?.current) throw error(404, 'Record not found');
         const actual = slot.current?.revision ?? 0;
