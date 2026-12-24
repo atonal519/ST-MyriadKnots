@@ -965,7 +965,7 @@ export function createV3FoundationView({ runtime, recallRuntime = null, vectorRu
       const recall = readDiagnosticState(() => recallRuntime?.getState?.());
       const projection = projectionDiagnostic((recall?.activeRecall ?? recall?.lastRecall)?.timings);
       value = JSON.stringify({ pluginVersion, timing, timedOutRootRead, recallIO,
-        ...(projection.timeProjections?.length && { projection }),
+        ...((projection.timeProjections?.length || projection.recallWork) && { projection }),
         latestRootRead: latestRootRead && latestRootRead.requestId !== timedOutRootRead?.requestId ? latestRootRead : undefined,
         cache: { enabled: coreCache?.enabled, available: coreCache?.available, writeFailures: coreCache?.writeFailures } });
     } else value = JSON.stringify(stateDiagnostic(), null, 2);
@@ -2378,6 +2378,17 @@ export function createV3FoundationView({ runtime, recallRuntime = null, vectorRu
     if (record.diagnosticPhase) details.append(row('所示诊断阶段', `${record.diagnosticAttempt ? `第 ${record.diagnosticAttempt} 次尝试 · ` : ''}${phaseCopy(record.diagnosticPhase)} · ${selectionCopy(record.selectionStatus)}${record.pendingStep ? ` · ${terminationStatus ? '终止时步骤' : '正在'} ${stepCopy(record.pendingStep)}` : ''}${record.lastCompletedStep ? ` · 上一步 ${stepCopy(record.lastCompletedStep)}` : ''}${uncommitted ? ' · 本轮未注入' : ''}`));
     const appendProjection = (value, prefix = '') => {
       const data = projectionDiagnostic(value);
+      if (data.recallWork) {
+        const { stages, maxHeartbeatGapMs, from, to, hidden } = data.recallWork;
+        const labels = { input: '输入', source: '来源', history: '历史评分', semantic: '向量查询', characters: '人物评分',
+          candidates: '候选准备', model: '选材接口', parse: '解析', selection: '选材排版', background: '跨线背景', verify: '提交核验' };
+        const parts = Object.entries(stages).map(([key, ms]) => labels[key] + ' ' + ms + ' ms');
+        if (parts.length) details.append(row(prefix + '召回分段', parts.join(' · ')));
+        if (maxHeartbeatGapMs != null) {
+          const interval = [labels[from], from === to ? null : labels[to]].filter(Boolean).join(' → ');
+          details.append(row(prefix + '召回最大心跳间隔', [maxHeartbeatGapMs + ' ms', interval, hidden ? '期间曾切到后台' : ''].filter(Boolean).join(' · ')));
+        }
+      }
       const names = { key: '整档比对键', annual: '年度设定', read: '读取', body: '正文', replay: '时间重放', qianshi: '千事投影', compute: '计算', verify: '末尾复核' };
       if (data.pendingStepMs != null) details.append(row('终止时当前步骤', '已等待 ' + data.pendingStepMs + ' ms'));
       if (data.commitAuxiliaryMs != null) details.append(row(prefix + '提交前准备',

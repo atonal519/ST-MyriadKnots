@@ -29,7 +29,7 @@ async function bundle(root, version) {
       load(id) {
         if (id !== '\0' + entry) return;
         return ['v3/time-runtime', 'v3/recall-runtime', 'v3/recall-selector', 'v3/foundation-domain', 'ui/v3-foundation-view',
-          ...(version === 27 ? ['v3/recall-time-check'] : [])]
+          ...(version >= 27 ? ['v3/recall-time-check'] : [])]
           .map(name => 'export * from ' + JSON.stringify(resolve(root, 'src', name + '.js').replaceAll('\\', '/'))).join(';');
       } }],
     build: { write: false, lib: { entry, formats: ['es'] }, rollupOptions: { output: { codeSplitting: false } } } });
@@ -150,7 +150,7 @@ async function measure({ fixtures, mode, version, stress }) {
         if (n !== 2 || aborted || record?.status !== 'ready' || !context.injected || context.injected !== record.injectionText) {
           throw Error(JSON.stringify({ count, kind, n, aborted, status: record?.status, code: record?.error?.code }));
         }
-        if ((version === 27 && kind !== 'ordinary') === context.injected.includes('明日归还旧书')) throw Error('time fallback');
+        if ((version >= 27 && kind !== 'ordinary') === context.injected.includes('明日归还旧书')) throw Error('time fallback');
         if (kind === 'default') {
           const check = record.timings.timeProjections.at(-1);
           late.resolve(null);
@@ -158,12 +158,13 @@ async function measure({ fixtures, mode, version, stress }) {
           result.defaultMs = check.totalMs;
         } else if (kind === 'slow') durations.push(Math.round(exit));
         else ordinary.push(context.injected);
-        if (version === 27 && kind === 'slow' && !result.copied) {
+        if (version >= 27 && kind === 'slow' && !result.copied) {
           const foundation = { status: 'ready', pluginEnabled: true, chatId, foundationStatus: 'ready', stableCount: 0, rememberedCount: 0,
             memorySyncStatus: 'idle', floors: [] };
           const view = api.createV3FoundationView({ runtime: { getState: () => foundation, refreshStatus: () => foundation, confirmLatest: () => foundation },
             recallRuntime: runtime, navigatorRef: { clipboard: { writeText: async text => {
-              result.copied = text.includes('提交前时间投影') && text.includes('超时') && !text.includes('TTQA-F');
+              result.copied = text.includes('提交前时间投影') && text.includes('超时') && !text.includes('TTQA-F')
+                && (mode === 'ST' || (text.includes('召回分段') && text.includes('召回最大心跳间隔')));
             } } } });
           view.mount(document.querySelector('main'));
           const copy = document.querySelector('.qqj-recall-copy');
@@ -177,8 +178,8 @@ async function measure({ fixtures, mode, version, stress }) {
       if (intervals.size) throw Error('leaked heartbeat');
     }
     for (let i = 0; i < 3; i++) { await send('ordinary', 15000); await send('slow'); }
-    if (version === 27) for (let i = 0; i < 10; i++) await send('cancel', 15000);
-    if (version === 27 && count === 360 && mode !== 'ST') await send('default');
+    if (version >= 27) for (let i = 0; i < 10; i++) await send('cancel', 15000);
+    if (version >= 27 && count === 360 && mode !== 'ST') await send('default');
     if (before !== JSON.stringify(chat[18]) || original !== JSON.stringify(chat)) throw Error('fixture mutated');
     if (reads !== 1) throw Error('unexpected store work');
     result.samples.push({ count, coldMs, hits, durations, ordinary, reads });
@@ -188,7 +189,7 @@ async function measure({ fixtures, mode, version, stress }) {
   return result;
 }
 
-const codes = { 26: await bundle(QQJ_BASELINE, 26), 27: await bundle('.', 27) };
+const codes = { 26: await bundle(QQJ_BASELINE, 26), 28: await bundle('.', 28) };
 const browser = await chromium.launch({ headless: true, executablePath: process.env.CHROMIUM_PATH,
   args: ['--disable-background-networking', '--disable-sync', '--no-first-run'] });
 const median = values => [...values].sort((a, b) => a - b)[Math.floor(values.length / 2)];
@@ -197,7 +198,7 @@ try {
   for (const mode of stress ? ['Windows', 'Android'] : ['Windows', 'Android', 'ST']) {
     const mobile = mode === 'Android';
     let baseline;
-    for (const version of stress ? [26, 27, 27, 26] : [26, 27]) {
+    for (const version of stress ? [26, 28, 28, 26] : [26, 28]) {
       const context = await browser.newContext({ isMobile: mobile, hasTouch: mobile, colorScheme: mobile ? 'dark' : 'light',
         viewport: mobile ? { width: 360, height: 751 } : { width: 1280, height: 720 } });
       const page = await context.newPage(), errors = [];

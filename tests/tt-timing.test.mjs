@@ -2,7 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createBackendClient } from '../src/backend-client.js';
 import { createTtTiming } from '../src/tt-timing.js';
-import { createProjectionCheck, createTimeReadTrace } from '../src/v3/recall-time-check.js';
+import { NAMESPACE } from '../src/constants.js';
+import { createProjectionCheck, createTimeReadTrace, observeRecallWork, projectionDiagnostic } from '../src/v3/recall-time-check.js';
 import { createTimeStore } from '../src/v3/time-runtime.js';
 
 function install(t, key, value) {
@@ -19,6 +20,46 @@ function fakeTT(t, platform, tryGetJson, locks) {
 }
 
 for (const platform of ['Android', 'Windows']) {
+  test(platform + ' TT 两笔读取排在根记录前，保留原顺序并给实际读取留出时间', async t => {
+    let now = 0, calls = 0, locks = 0;
+    const gates = Array.from({ length: 3 }, () => ({ started: Promise.withResolvers(), end: Promise.withResolvers() }));
+    install(t, 'performance', { now: () => now });
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const tick = ms => { now += ms; t.mock.timers.tick(ms); };
+    fakeTT(t, platform, async () => {
+      const gate = gates[calls++];
+      gate.started.resolve();
+      return gate.end.promise;
+    }, { async request(_, fn) { if (++locks === 3) tick(650); return fn(); } });
+    const client = createBackendClient();
+    const read = id => client.get('synthetic', id);
+    const first = assert.rejects(read('v3-entity-private'), { status: 404 });
+    await gates[0].started.promise;
+    const second = assert.rejects(read('v3-floor-memory-private'), { status: 404 });
+    const root = read('v3-root').catch(error => error);
+    await new Promise(resolve => setImmediate(resolve));
+    tick(6315);
+    gates[0].end.resolve({ found: false });
+    await gates[1].started.promise;
+    tick(7000);
+    gates[1].end.resolve({ found: false });
+    await gates[2].started.promise;
+    tick(4513);
+    gates[2].end.resolve({ found: true, value: { format: 'qqj-tt-record-v1', namespace: NAMESPACE, collection: 'synthetic',
+      recordId: 'v3-root', trash: [], current: { schemaVersion: 1, revision: 7, generationId: 'qa', createdAt: '', updatedAt: '', data: {} } } });
+    await Promise.all([first, second]);
+    const result = await root;
+    assert.equal(result.revision, 7, result.code);
+    const trace = client.getDiagnosticSnapshot().latestRootRead;
+    assert.deepEqual(trace.queueAtStart.readTypes, { entity: 1, floorMemory: 1 });
+    assert.equal(trace.nativeStartMs, 13965);
+    assert.equal(trace.nativeEndMs, 18478);
+    assert.equal(trace.queueCreditMs, 13315);
+    assert.equal(trace.effectiveBudgetMs, 28315);
+    assert.equal(calls, 3);
+    assert.doesNotMatch(JSON.stringify(trace), /private|synthetic/);
+  });
+
   test(platform + ' 时间读取共享锁不提前释放，超时不撤销后台读取，提交归属可区分', async t => {
     const hold = Promise.withResolvers(), entered = Promise.withResolvers();
     let calls = 0;
@@ -142,6 +183,86 @@ for (const platform of ['Android', 'Windows']) {
     assert.doesNotMatch(JSON.stringify(record), /private-id/);
   });
 }
+
+test('根记录补回排队时间后仍有硬上限，迟到的原生结果不抢锁也不补读', async t => {
+  let now = 0, count = 0;
+  const entered = Promise.withResolvers(), first = Promise.withResolvers(), second = Promise.withResolvers(), late = Promise.withResolvers();
+  install(t, 'performance', { now: () => now });
+  fakeTT(t, 'Windows', async () => {
+    count++;
+    if (count === 1) { entered.resolve(); return first.promise; }
+    if (count === 2) { second.resolve(); return late.promise; }
+    return { found: false };
+  });
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const tick = ms => { now += ms; t.mock.timers.tick(ms); };
+  const client = createBackendClient();
+  const earlier = assert.rejects(client.get('qa', 'v3-entity-test'), { status: 404 });
+  await entered.promise;
+  const timedOut = assert.rejects(client.get('qa', 'v3-root'), { code: 'BACKEND_TIMEOUT' });
+  await new Promise(resolve => setImmediate(resolve));
+  tick(14000);
+  first.resolve({ found: false });
+  await second.promise;
+  tick(14999);
+  assert.equal(client.getDiagnosticSnapshot().timedOutRootRead, undefined);
+  tick(1);
+  await timedOut;
+  assert.equal(client.getDiagnosticSnapshot().timedOutRootRead.timerMs, 29000);
+  const following = assert.rejects(client.get('qa', 'v3-root'), { status: 404 });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(count, 2);
+  tick(250);
+  late.resolve({ found: false });
+  await Promise.all([earlier, following]);
+  assert.equal(count, 3);
+  assert.equal(client.getDiagnosticSnapshot().timedOutRootRead.nativeEndMs, 29250);
+});
+
+test('召回心跳按阶段记录，取消后及时清理，复制只公开固定分类', t => {
+  const handlers = new Map();
+  let now = 0;
+  install(t, 'document', { hidden: false, addEventListener: (key, fn) => handlers.set(key, fn), removeEventListener: key => handlers.delete(key) });
+  install(t, 'performance', { now: () => now });
+  for (let i = 0; i < 10; i++) {
+    const controller = new AbortController(), timings = {};
+    const watch = observeRecallWork(timings, controller.signal);
+    now += 12; watch.mark('source');
+    now += 36; watch.mark('history');
+    handlers.get('visibilitychange')({ type: 'visibilitychange' });
+    now += 500; watch.mark('model');
+    controller.abort(); watch.end();
+    now += 5000; watch.mark('verify');
+    assert.equal(handlers.size, 0);
+    const trace = projectionDiagnostic(timings).recallWork;
+    assert.deepEqual(trace.stages, { input: 12, source: 36, history: 500, model: 0 });
+    assert.equal(trace.maxHeartbeatGapMs, 500);
+    assert.equal(trace.from, 'history');
+    assert.equal(trace.to, 'model');
+    timings.recallWork.stages.privateId = 1;
+    timings.recallWork.to = 'privateId';
+    assert.doesNotMatch(JSON.stringify(projectionDiagnostic(timings)), /privateId/);
+  }
+});
+
+test('WebView 定时器晚到时拒绝过期读取，不重置事件循环已经耗掉的期限', async t => {
+  let now = 0, calls = 0;
+  install(t, 'performance', { now: () => now });
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  fakeTT(t, 'Android', async () => {
+    calls++;
+    now += 15600; // 模拟主线程恢复时积压的原生回调先于定时器交付。
+    return { found: false };
+  });
+  const client = createBackendClient();
+  await assert.rejects(client.get('qa', 'v3-root'), { code: 'BACKEND_TIMEOUT' });
+  const failed = client.getDiagnosticSnapshot().timedOutRootRead;
+  assert.equal(failed.lateMs, 600);
+  assert.equal(failed.queueCreditMs, undefined);
+  assert.equal(calls, 1);
+  await assert.rejects(client.get('qa', 'v3-entity-qa'), { status: 404 });
+  assert.equal(calls, 2);
+});
 
 test('按每八条统计实际页、重复、先后批次与耗时，诊断不记录正文和键', t => {
   let time = 0;

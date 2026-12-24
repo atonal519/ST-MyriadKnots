@@ -3,6 +3,7 @@ import { API_BASE, NAMESPACE } from './constants.js';
 import { createTauriBackendFetch, isTauriTavern } from './tauri-backend.js';
 import { selectedCollection } from './solo-target.js';
 
+const DEFAULT_TIMEOUT_MS = 15000;
 const BATCH_WRITE_LIMIT = 64, BATCH_WRITE_BYTES = 1048576;
 // Only the current package is serialized while walking the caller's existing records.
 export function* recordWriteBatches(records) {
@@ -75,7 +76,7 @@ function recordTypeFromId(recordId) {
   return RECORD_TYPE_PREFIXES.find(([prefix]) => value.startsWith(prefix))?.[1] ?? 'unknown';
 }
 
-export function createBackendClient({ fetchImpl, headers = () => ({}), baseUrl = API_BASE, timeoutMs = 15000, listTimeoutMs = 120000 } = {}) {
+export function createBackendClient({ fetchImpl, headers = () => ({}), baseUrl = API_BASE, timeoutMs = DEFAULT_TIMEOUT_MS, listTimeoutMs = 120000 } = {}) {
   // TT routing is limited to the default transport so injected and custom HTTP clients retain ownership.
   const defaultTransport = !fetchImpl && baseUrl === API_BASE;
   const useTauri = defaultTransport && isTauriTavern();
@@ -107,11 +108,11 @@ export function createBackendClient({ fetchImpl, headers = () => ({}), baseUrl =
       data[name + 'Visibility'] = visibility();
       if (name === 'timer') {
         data.firedAt = Date.now();
-        data.lateMs = Math.max(0, data.timerMs - budgetMs);
+        data.lateMs = Math.max(0, data.timerMs - (data.effectiveBudgetMs ?? budgetMs));
         timedOutRootRead = data;
       }
     };
-    return { data, mark };
+    return { data, mark, elapsed: () => Math.max(0, clock() - start) };
   }
   let diagnosticSequence = 0;
   let capabilities = null;
@@ -159,15 +160,45 @@ export function createBackendClient({ fetchImpl, headers = () => ({}), baseUrl =
     const controller = new AbortController(), outerSignal = options.signal; let timedOut = false;
     const abortFromOuter = () => controller.abort(outerSignal?.reason);
     if (outerSignal?.aborted) abortFromOuter(); else outerSignal?.addEventListener?.('abort', abortFromOuter, { once: true });
-    const budget = Math.max(1, Number(requestTimeoutMs) || 15000);
+    const budget = Math.max(1, Number(requestTimeoutMs) || DEFAULT_TIMEOUT_MS);
     const trace = useTauri && requestDiagnostic?.method === 'GET' && requestDiagnostic.recordType === 'root'
       ? traceRoot(startedAt, budget, requestDiagnostic.ttCommit) : null;
     if (trace) requestDiagnostic.requestId = trace.data.requestId;
-    const timer = setTimeout(() => { timedOut = true; trace?.mark('timer'); controller.abort(); }, budget);
+    const expire = () => {
+      if (controller.signal.aborted) return;
+      timedOut = true;
+      trace?.mark('timer');
+      controller.abort();
+    };
+    let timer = setTimeout(expire, budget);
     let transport = null;
     try {
       const requestOptions = { ...options };
-      if (trace) requestOptions.ttRootMark = trace.mark;
+      if (useTauri && requestDiagnostic?.method === 'GET') {
+        requestOptions.ttReadType = requestDiagnostic.timeRead ? 'time' : requestDiagnostic.recordType;
+      }
+      if (trace) requestOptions.ttRootMark = (phase, ahead) => {
+        trace.mark(phase, ahead);
+        const data = trace.data;
+        if (controller.signal.aborted || data.settledMs != null) return;
+        // Admission must still finish within the original deadline. Once admitted,
+        // credit only observed time behind another client of the same TT FIFO.
+        // Web Lock, hashing and native execution still share the original budget.
+        if (phase === 'entered') {
+          const elapsed = trace.elapsed();
+          if (elapsed >= budget) return expire();
+          if (!data.queueAtStart?.first || budget !== DEFAULT_TIMEOUT_MS) return;
+          const credit = Math.min(budget, Math.max(0, data.dequeuedMs - data.queuedMs));
+          if (!credit) return;
+          data.queueCreditMs = credit;
+          data.effectiveBudgetMs = budget + credit;
+          data.deadlineAt += credit;
+          clearTimeout(timer);
+          timer = setTimeout(expire, Math.ceil(data.effectiveBudgetMs - elapsed));
+        }
+        // A stalled WebView can deliver a completion before an overdue timer.
+        if ((phase === 'nativeStart' || phase === 'nativeEnd') && trace.elapsed() >= (data.effectiveBudgetMs ?? budget)) expire();
+      };
       if (useTauri && requestDiagnostic?.method === 'GET' && requestDiagnostic.timeRead) requestOptions.ttTimeMark = requestDiagnostic.timeRead.mark;
       const requestHeaders = { Accept: 'application/json', ...(useTauri ? {} : headers()), ...(options.body ? { 'Content-Type': 'application/json' } : {}) };
       if (requestDiagnostic?.method === 'PUT' && typeof options.body === 'string') {

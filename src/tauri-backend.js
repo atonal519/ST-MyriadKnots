@@ -75,20 +75,21 @@ function envelope(value) {
 // The FIFO remains shared across clients. Keep just the outstanding operation
 // classes and their phase, never request bodies, table names or record keys.
 const queueTrace = Symbol.for('qqj.bainiao.tt.queueTrace.v1');
-function trackQueue(queues, name, kind, mark) {
+function trackQueue(queues, name, kind, mark, readType) {
   const all = queues[queueTrace] ??= new Map();
   if (!all.has(name)) all.set(name, new Set());
   const line = all.get(name);
-  const entry = { kind, phase: 'queued', at: monotonic() };
+  const entry = { kind, readType, phase: 'queued', at: monotonic() };
   const ahead = () => {
-    const counts = {};
+    const counts = {}, readTypes = {};
     let first = null;
     for (const item of line) {
       if (item === entry) break;
       counts[item.kind] = (counts[item.kind] ?? 0) + 1;
+      if (item.kind === 'read' && item.readType) readTypes[item.readType] = (readTypes[item.readType] ?? 0) + 1;
       first ??= { kind: item.kind, phase: item.phase, phaseMs: Math.round(monotonic() - item.at) };
     }
-    return { counts, first };
+    return { counts, first, ...(counts.read && { readTypes }) };
   };
   line.add(entry);
   mark?.('queued', ahead);
@@ -104,9 +105,9 @@ function trackQueue(queues, name, kind, mark) {
     },
   };
 }
-async function locked(globalRef, name, action, kind = 'maintenance', mark, readSignal) {
+async function locked(globalRef, name, action, kind = 'maintenance', mark, readSignal, readType) {
   const queues = globalRef[LOCKS] ??= new Map();
-  const trace = trackQueue(queues, name, kind, mark);
+  const trace = trackQueue(queues, name, kind, mark, readType);
   const run = async () => {
     trace.phase('entered');
     try { return await action(); } finally { trace.phase('leaving'); }
@@ -199,6 +200,7 @@ export function createTauriBackendFetch({ globalRef = globalThis, writePages = t
     const source = recordId === 'v3-root' && store.direct ? store.direct : store;
     let result;
     mark?.('nativeStart');
+    if (readSignal) abort(readSignal);
     try {
       result = (readWindow || meter) && source === store
         ? await source.tryGetJson(options(table, key), readWindow, meter)
@@ -661,7 +663,7 @@ export function createTauriBackendFetch({ globalRef = globalThis, writePages = t
       }
       throw error(404, 'Unsupported local backend route');
     }, init.ttRootMark ? 'rootRead' : method === 'GET' ? 'read' : method === 'PUT' ? 'put' : 'maintenance',
-      init.ttRootMark ?? init.ttTimeMark, method === 'GET' ? signal : null);
+      init.ttRootMark ?? init.ttTimeMark, method === 'GET' ? signal : null, init.ttReadType);
   };
   const fetch = async (url, init = {}) => {
     try {

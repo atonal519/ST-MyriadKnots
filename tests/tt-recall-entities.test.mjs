@@ -2,49 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { cseSelectionContext, historySelectionContext, scheduledHistorySelection } from '../src/v3/recall-selector.js';
 import { selectRecallWithLlm } from '../src/v3/recall-llm-selector.js';
-
-const person = '66666666-6666-4666-8666-666666666666';
-const user = '88888888-7777-4777-8777-777777777777';
-const queryContext = {
-  text: '月湾档案员 访客 归还 馆藏钥匙', latestUserText: '月湾档案员 访客 归还 馆藏钥匙',
-  recentAssistantText: '月湾档案员登记', previousUserText: '借阅', messageCount: 3,
-};
-
-function makeSource(n) {
-  return {
-    status: 'ready', chatId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
-    narrativeGeneration: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb', headCheckpointId: 'head', rootRevision: 1,
-    coverage: {
-      stableAiFloors: n, stableThroughAssistantSeq: n, rememberedAiFloors: n,
-      missingAssistantSeq: [], cseThroughAssistantSeq: n, memoryComplete: true, cseCurrent: true,
-    },
-    entities: [
-      { entityId: person, entityType: 'person', displayName: '月湾档案员', aliases: ['阿月'], specialRole: 'char' },
-      { entityId: user, entityType: 'person', displayName: '访客', aliases: ['客人'], specialRole: 'user' },
-    ],
-    floorMemories: Array.from({ length: n }, (_, i) => ({
-      floorId: 'floor-' + (i + 1), floorMemoryId: 'memory-' + (i + 1), assistantSeq: i + 1,
-      summary: '访客与月湾档案员办理馆藏钥匙归还手续 ' + i, participants: [person, user],
-      chronology: [], locations: [], commitments: [], openLoops: [], exactAnchors: [],
-      observations: [], privateCognition: [], informationTransfers: [],
-      events: [{
-        title: '归还钥匙', description: '月湾档案员向访客确认归还馆藏钥匙 ' + i,
-        candidateStatus: 'accepted', participantEntityIds: [person, user],
-      }],
-      actions: [{
-        actorEntityId: person, action: '将钥匙转交访客 ' + i, description: '交还馆藏钥匙 ' + i,
-        targetEntityIds: [user], candidateStatus: 'accepted',
-      }],
-    })),
-    currentState: [],
-    cseChanges: Array.from({ length: 18 }, (_, i) => ({
-      deltaId: 'd' + i, floorId: 'floor-' + (i + 1), assistantSeq: i + 1,
-      subjectEntityId: person, layer: 'adaptive', action: 'refine',
-      before: { text: '对访客借钥匙尚有疑虑 ' + i, towardEntityId: user },
-      after: { text: '归还馆藏钥匙后信任访客 ' + i, towardEntityId: user },
-    })),
-  };
-}
+import { makeSource, queryContext } from './tt-recall-work-fixture.js';
+import { rankRecallDocuments, tokenizeRecallText } from '../src/v3/recall-ranking.js';
 
 test('TT 分片沿用整组评分和顺序，实体改名与人物变化重新参与选材', async t => {
   const key = '__TAURITAVERN__';
@@ -76,4 +35,60 @@ test('TT 分片沿用整组评分和顺序，实体改名与人物变化重新�
   }
   assert.equal(prompts.length, 2);
   assert.notEqual(prompts[0], prompts[1]);
+});
+
+test('分片期间手停，下一段不再执行，接口返回后也不重发', async t => {
+  for (const key of ['__TAURITAVERN__', 'scheduler', 'performance']) {
+    const descriptor = Object.getOwnPropertyDescriptor(globalThis, key);
+    t.after(() => descriptor ? Object.defineProperty(globalThis, key, descriptor) : delete globalThis[key]);
+  }
+  const install = (key, value) => Object.defineProperty(globalThis, key, { configurable: true, value });
+  install('__TAURITAVERN__', { api: { extension: { store: {} } } });
+  const source = makeSource(540);
+  for (const stage of ['history', 'characters', 'candidates', 'selection', 'background']) {
+    let phase, time = 0, calls = 0, turns = 0;
+    const controller = new AbortController();
+    install('performance', { now: () => time += 7 });
+    install('scheduler', { async yield() {
+      if (phase === stage && ++turns === (stage === 'history' || stage === 'background' ? 2 : 1)) controller.abort();
+    } });
+    await assert.rejects(selectRecallWithLlm({ source, queryContext, contextSize: 32000, signal: controller.signal,
+      onWorkPhase: value => { phase = value; },
+      generateUtilityTask: async () => {
+        calls++;
+        return { jsonData: { history_exclude_keys: Array.from({ length: 46 }, (_, i) => 'R' + (i + 1)), state_exclude_keys: [] } };
+      },
+    }), { name: 'AbortError' }, stage);
+    assert.equal(phase, stage);
+    assert.equal(calls, ['selection', 'background'].includes(stage) ? 1 : 0);
+  }
+});
+
+test('倒排评分保持空文档、重复词和多分支的原有 BM25 公式及累加顺序', () => {
+  const documents = ['', 'ａｂ AB ab', '月湾访客归还馆藏钥匙', '访客访客', '完全无关', '钥匙归还 1234'].map((text, id) => ({ id, text }));
+  const queries = [{ key: 'a', text: '归还 钥匙 访客 访客', weight: 3 }, { key: 'b', text: 'ab 1234 ab', weight: 2 }];
+  const tokens = documents.map(row => tokenizeRecallText(row.text));
+  const average = tokens.reduce((n, row) => n + row.length, 0) / documents.length;
+  const ranked = rankRecallDocuments({ documents, queries });
+  for (const query of queries) {
+    const reference = tokens.map(row => {
+      let score = 0, count = 0;
+      for (const term of new Set(tokenizeRecallText(query.text))) {
+        const frequency = row.filter(word => word === term).length;
+        if (!frequency) continue;
+        count++;
+        const df = tokens.filter(words => words.includes(term)).length;
+        const idf = Math.log(1 + (tokens.length - df + 0.5) / (df + 0.5));
+        score += idf * ((frequency * 2.2) / (frequency + 1.2 * (0.25 + 0.75 * (row.length / average))));
+      }
+      return { score, count };
+    });
+    const divisor = Math.max(1, ...reference.map(item => item.score));
+    for (const [i, entry] of ranked.entries()) {
+      assert.equal(entry.documentLength, tokens[i].length);
+      assert.equal(entry.branchRawScores[query.key], reference[i].score);
+      assert.equal(entry.branchScores[query.key], reference[i].score / divisor);
+      assert.equal(entry.branchMatchCounts[query.key], reference[i].count);
+    }
+  }
 });

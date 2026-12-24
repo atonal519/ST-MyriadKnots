@@ -12,13 +12,15 @@ function pulse(event) {
   for (const watch of watchers) watch(now, event?.type);
 }
 const visibilityEvents = ['visibilitychange', 'freeze', 'resume'];
-export function observeStalls(data) {
+export function observeStalls(data, onSample) {
   const doc = globalThis.document;
   if (!doc?.addEventListener || !doc.removeEventListener) return () => {};
   let previous = monotonic();
   const begin = previous;
   const sample = (now, type) => {
-    data.maxHeartbeatGapMs = Math.max(data.maxHeartbeatGapMs ?? 0, ms(now - previous));
+    const gap = ms(now - previous);
+    data.maxHeartbeatGapMs = Math.max(data.maxHeartbeatGapMs ?? 0, gap);
+    onSample?.(gap);
     previous = now;
     if (type === 'freeze' || (type === 'visibilitychange' && doc.hidden)) data.lastHiddenAt = Date.now();
     if (type === 'resume' || (type === 'visibilitychange' && !doc.hidden)) data.lastVisibleAt = Date.now();

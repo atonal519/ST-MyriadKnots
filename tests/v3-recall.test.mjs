@@ -3286,6 +3286,29 @@ function createRuntimeHarness({ sourceReader, selector = selectRecall, useDefaul
   return { runtime, prompts, handlers, userMessage, chat, context, source, contextWrappers, setSnapshotHook(value) { currentSnapshotHook = value; }, get saves() { return saves; }, get snapshots() { return snapshots; } };
 }
 
+test('.28 TT 两次召回独立计时，分段和心跳只在当前页面展示，不写入聊天', async t => {
+  const prior = Object.getOwnPropertyDescriptor(globalThis, '__TAURITAVERN__');
+  t.after(() => prior ? Object.defineProperty(globalThis, '__TAURITAVERN__', prior) : delete globalThis.__TAURITAVERN__);
+  Object.defineProperty(globalThis, '__TAURITAVERN__', { configurable: true, value: { api: { extension: { store: {} } } } });
+  const h = createRuntimeHarness({ useDefaultSelector: true,
+    generateUtilityTask: async () => ({ jsonData: { history_exclude_keys: [], state_exclude_keys: [] } }),
+  });
+  for (const type of ['normal', 'regenerate']) {
+    const { lastRecall } = await h.runtime.intercept(h.chat, 12000, null, type);
+    assert.equal(lastRecall.status, 'ready');
+    const time = lastRecall.timings.recallWork;
+    assert.ok(time.stages.verify >= 0);
+    if (type === 'normal') {
+      assert.ok(time.stages.history >= 0 && time.stages.model >= 0 && time.stages.selection >= 0 && time.stages.background >= 0);
+      assert.equal(lastRecall.attemptDiagnostics[0].timings.recallWork.stages.history, time.stages.history);
+    } else {
+      assert.equal(lastRecall.reusedReceipt, true);
+      assert.equal(time.stages.model, undefined);
+    }
+    assert.doesNotMatch(JSON.stringify(h.userMessage.extra[RECALL_RECEIPT_KEY]), /recallWork|maxHeartbeatGapMs/);
+  }
+});
+
 test('Studio independent feedback does not replace the real recall user or write a receipt', async t => {
   const h = createRuntimeHarness();
   await h.runtime.intercept(h.chat, 12000, null, 'normal');

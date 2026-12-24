@@ -1,10 +1,10 @@
-import { ttDaily } from '../tt-daily.js';
-import { appendRecallBackground } from './recall-background.js';
+import { backgroundSteps } from './recall-background.js';
+import { sliceRecall, finishRecallWork, scheduleRecallWork } from './recall-work.js';
 import { RECALL_KNOWLEDGE_GUIDANCE } from './recall-text.js';
 import { withBaseProcessingPrompt } from '../internal-processing-prompt.js';
 import { addSemanticHistory, mergeSemanticHistoryPool, semanticHistoryCharacters } from './recall-selector.js';
 import { parseJsonOutput } from '../compact-api-client.js';
-import { buildRecallAnnualCandidatePool, buildRecallCseCandidatePool, buildRecallHistoryCandidatePool, cseSelectionContext, estimateRecallTokens, historySelectionContext, scheduledHistorySelection, recallBudget, selectRecall } from './recall-selector.js';
+import { buildRecallAnnualCandidatePool, csePoolSteps, historyPoolSteps, cseSelectionSteps, estimateRecallTokens, historySelectionContext, scheduledHistorySelection, recallBudget, selectionSteps } from './recall-selector.js';
 import { formatChronologyAnchor, readRecallSelectionUserEvidence } from './recall-source.js';
 import { sanitizeTaskMetadata } from './safe-metadata.js';
 import { projectQianshiCandidateSelection, qianshiRecallPendingHeader } from './qianshi-domain.js';
@@ -214,6 +214,7 @@ export async function selectRecallWithLlm({
   transportBudget = { remaining: 3, used: 0 },
   semanticProvider = null,
   onProgress = null,
+  onWorkPhase = null,
 } = {}) {
   const systemPrompt = withBaseProcessingPrompt(RECALL_LLM_SYSTEM_PROMPT, typeof processingPrompt === 'function' ? processingPrompt() : processingPrompt);
   const selectorStarted = Date.now();
@@ -230,15 +231,18 @@ export async function selectRecallWithLlm({
     if (typeof onProgress === 'function') try { onProgress(Object.freeze({ pendingStep, lastCompletedStep: progressState.lastCompletedStep, stageTimings: Object.freeze({ ...progressState.stageTimings }) })); } catch {}
   };
   updateStep('semanticQuery');
-  const cooperative = ttDaily() && source?.floorMemories?.length >= 512;
+  const cooperative = sliceRecall(source);
   const yieldForInput = async () => {
     await (globalThis.scheduler?.yield?.() ?? new Promise(resolve => setTimeout(resolve, 0)));
     if (signal?.aborted) throw abortError(signal.reason);
   };
+  const run = steps => scheduleRecallWork(steps, signal);
+  onWorkPhase?.('history');
   if (cooperative) await yieldForInput();
   let historyContext = cooperative
     ? await scheduledHistorySelection(source, queryContext, signal)
     : historySelectionContext(source, queryContext);
+  onWorkPhase?.('semantic');
   let semantic = { candidates: [], diagnostic: { status: 'disabled', candidateCount: 0, durationMs: 0 } };
   if (historyContext && typeof semanticProvider === 'function') {
     try { semantic = await semanticProvider({ source, queryContext, signal, eligibleFloorMemoryIds: historyContext.oldMemories.map(value => value.floorMemoryId) }); }
@@ -258,14 +262,19 @@ export async function selectRecallWithLlm({
     nativeHistoryContext = {...nativeHistoryContext,direct:[...nativeHistoryContext.direct,...linked]};
     historyContext = {...historyContext,direct:[...historyContext.direct,...linked]};
   }
-  const cseContext = cseSelectionContext(source, queryContext);
+  onWorkPhase?.('characters');
+  const characters = cseSelectionSteps(source, queryContext);
+  const cseContext = cooperative ? await run(characters) : finishRecallWork(characters);
   const baseInput = { source, queryContext, historyContext, cseContext, contextSize, recallTokenLimit, maxFloors, maxItems, reservedTokens, reservedCharacters };
   // 原文片段与人工摘要共用最多12个语义位置；命中已有摘要时只替换该候选，不另加重复项。
   const hasSemantic = historyContext.semantic?.length > 0;
+  onWorkPhase?.('candidates');
   if (cooperative) await yieldForInput();
-  const nativeHistoryPool = buildRecallHistoryCandidatePool({ source, queryContext, historyContext: nativeHistoryContext, maxCandidates: hasSemantic ? 36 : 48, maxCharacters: 24000 - semanticHistoryCharacters(historyContext) });
+  const pool = historyPoolSteps({ source, queryContext, historyContext: nativeHistoryContext, maxCandidates: hasSemantic ? 36 : 48, maxCharacters: 24000 - semanticHistoryCharacters(historyContext) });
+  const nativeHistoryPool = cooperative ? await run(pool) : finishRecallWork(pool);
   const historyPool = hasSemantic ? mergeSemanticHistoryPool(nativeHistoryPool, historyContext) : nativeHistoryPool;
-  const csePool = buildRecallCseCandidatePool({ source, queryContext, cseContext });
+  const statePool = csePoolSteps({ source, queryContext, cseContext });
+  const csePool = cooperative ? await run(statePool) : finishRecallWork(statePool);
   const annualCandidates = buildRecallAnnualCandidatePool({ source, queryContext, historyContext });
   const qianshiCandidates = Array.isArray(source?.qianshiCandidates) ? source.qianshiCandidates : [];
   const suppliedQianshiTokens = qianshiTokens(source?.qianshiProgress);
@@ -289,13 +298,17 @@ export async function selectRecallWithLlm({
     updateStep('localSelection');
     const projectedQianshi = qianshiCandidates.length ? projectCandidates([]) : source?.qianshiProgress ?? null;
     const qianshiProgress = projectedQianshi;
-    const primarySelection = selectRecall({ ...baseInput,
+    onWorkPhase?.('selection');
+    const primary = selectionSteps({ ...baseInput,
       reservedTokens: externalReservedTokens + qianshiTokens(qianshiProgress),
       reservedCharacters: externalReservedCharacters + qianshiCharacters(qianshiProgress),
       selectedHistoryCandidates: [], selectedCseCandidates: [], selectedAnnualReminderIds: [] });
+    const primarySelection = cooperative ? await run(primary) : finishRecallWork(primary);
+    onWorkPhase?.('background');
+    const background = backgroundSteps({ ...baseInput, qianshiProgress, selection:primarySelection, reservedTokens:externalReservedTokens+qianshiTokens(qianshiProgress), reservedCharacters:externalReservedCharacters+qianshiCharacters(qianshiProgress) });
+    const selection = cooperative ? await run(background) : finishRecallWork(background);
     const durationMs = Date.now() - selectorStarted;
     updateStep(null);
-    const selection = appendRecallBackground({ ...baseInput, qianshiProgress, selection:primarySelection, reservedTokens:externalReservedTokens+qianshiTokens(qianshiProgress), reservedCharacters:externalReservedCharacters+qianshiCharacters(qianshiProgress) });
     return Object.freeze({ ...selection, qianshiProgress: removeExactQianshiDuplicates(qianshiProgress, selection),
       selectorDiagnostic: diagnostic({ mode: 'local', durationMs, utilityRoundTripMs: 0, localSelectionMs: durationMs, ...candidateCounts, historyRetainedCount: 0, stateRetainedCount: 0, progressState }) });
   }
@@ -303,10 +316,11 @@ export async function selectRecallWithLlm({
   const plannedQianshi = qianshiCandidates.length ? maximumCandidateQianshi
     : { characters: suppliedQianshiCharacters, tokens: suppliedQianshiTokens };
   if (cooperative) await yieldForInput();
-  const planned = selectRecall({ ...baseInput,
+  const plan = selectionSteps({ ...baseInput,
     reservedTokens: externalReservedTokens + plannedQianshi.tokens,
     reservedCharacters: externalReservedCharacters + plannedQianshi.characters,
     selectedHistoryCandidates: [], selectedCseCandidates: [], selectedAnnualReminderIds: [] });
+  const planned = cooperative ? await run(plan) : finishRecallWork(plan);
   const selectionMemories = source?.floorMemories ?? [];
   const chronologyByFloor = new Map(selectionMemories.map(memory => [memory.floorId, formatChronologyAnchor(memory.chronology ?? [])]));
   const cseByKeyForPayload = new Map(csePool.candidates.map(candidate => [candidate.key, candidate]));
@@ -376,6 +390,7 @@ export async function selectRecallWithLlm({
     // The runtime and transport share this logical selection budget.
     const taskMessages = [{ role: 'user', content: serializedTaskInput }];
     updateStep('utilityTask');
+    onWorkPhase?.('model');
     result = await generateUtilityTask({
       systemPrompt,
       taskMessages,
@@ -390,6 +405,7 @@ export async function selectRecallWithLlm({
     const utilityCompleted = Date.now();
     if (signal?.aborted) throw abortError(signal.reason);
     updateStep('responseParse');
+    onWorkPhase?.('parse');
     const raw = result?.jsonData ?? result?.textData ?? result;
     const parsed = parseJsonOutput(raw, { finishReason: result?.taskMetadata?.finishReason });
     const historyAllowed = new Set(historyPool.candidates.map(candidate => candidate.key));
@@ -429,7 +445,8 @@ export async function selectRecallWithLlm({
       reservedTokens: externalReservedTokens + qianshiTokens(qianshiProgress),
       reservedCharacters: externalReservedCharacters + qianshiCharacters(qianshiProgress) };
     if (cooperative) await yieldForInput();
-    const primarySelection = selectRecall({
+    onWorkPhase?.('selection');
+    const primary = selectionSteps({
         ...finalInput,
         selectedHistoryCandidates: retainedHistory,
         selectedCseCandidates: retainedCse,
@@ -438,9 +455,12 @@ export async function selectRecallWithLlm({
         excludedHistoryCandidates: excludedHistory,
         excludedCseCandidates: excludedCse,
       });
+    const primarySelection = cooperative ? await run(primary) : finishRecallWork(primary);
+    onWorkPhase?.('background');
     if (cooperative) await yieldForInput();
-    const selection = appendRecallBackground({ ...finalInput, qianshiProgress, selection:primarySelection,
+    const background = backgroundSteps({ ...finalInput, qianshiProgress, selection:primarySelection,
       excludedHistoryCandidates:[...excludedHistory,...historyPool.candidates.filter(row=>summaryTexts.has(row.key))], excludedQianshiCandidates:qianshiCandidates.filter(row=>backgroundKeys.includes(row.key)) });
+    const selection = cooperative ? await run(background) : finishRecallWork(background);
     const selectorCompleted = Date.now();
     updateStep(null);
     // 向量阶段单独计时；本地选材只包含候选准备、回包解析与最终材料选择。

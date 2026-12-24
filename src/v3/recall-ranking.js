@@ -24,12 +24,6 @@ export function tokenizeRecallText(value) {
   return tokens;
 }
 
-const termFrequency = tokens => {
-  const frequencies = new Map();
-  for (const token of tokens) frequencies.set(token, (frequencies.get(token) ?? 0) + 1);
-  return frequencies;
-};
-
 const finiteWeight = value => Number.isFinite(Number(value)) && Number(value) > 0 ? Number(value) : 0;
 
 /**
@@ -82,21 +76,8 @@ function rankDocuments(options, tokenize, terms = queryTerms) {
 // Slices share one corpus and one set of complete branch statistics.
 // A boundary is a scheduling point only, never an independent BM25 query.
 function* rankSteps({ documents = [], queries = [], k1 = BM25_DEFAULTS.k1, b = BM25_DEFAULTS.b } = {}, tokenize, terms, sliced) {
-  const corpus = [];
   const input = Array.isArray(documents) ? documents : [];
-  for (let index = 0; index < input.length; index++) {
-    if (sliced && index % 64 === 0) yield;
-    const document = input[index];
-    const tokens = tokenize(document?.text);
-    corpus.push({ id: document?.id ?? index, index, length: tokens.length, frequencies: termFrequency(tokens) });
-  }
-  if (!corpus.length) return [];
-  const documentFrequency = new Map();
-  for (const document of corpus) {
-    if (sliced && document.index % 128 === 0) yield;
-    for (const token of document.frequencies.keys()) documentFrequency.set(token, (documentFrequency.get(token) ?? 0) + 1);
-  }
-  const averageLength = corpus.reduce((sum, document) => sum + document.length, 0) / corpus.length || 1;
+  if (!input.length) return [];
   const safeK1 = Number.isFinite(Number(k1)) && Number(k1) >= 0 ? Number(k1) : BM25_DEFAULTS.k1;
   const safeB = Number.isFinite(Number(b)) ? Math.max(0, Math.min(1, Number(b))) : BM25_DEFAULTS.b;
   const activeQueries = (Array.isArray(queries) ? queries : []).map((query, index) => ({
@@ -105,30 +86,48 @@ function* rankSteps({ documents = [], queries = [], k1 = BM25_DEFAULTS.k1, b = B
     terms: terms(query?.text),
   })).filter(query => query.weight > 0 && query.terms.length);
   const weightTotal = activeQueries.reduce((sum, query) => sum + query.weight, 0);
+  // Query terms alone can contribute to a score. Keep their postings in
+  // document order, but count every token (and empty document) in the mean.
+  const postings = new Map();
+  for (const query of activeQueries) for (const token of query.terms) postings.set(token, []);
+  const corpus = [];
+  let totalLength = 0;
+  for (let index = 0; index < input.length; index++) {
+    if (sliced && index % 64 === 0) yield;
+    const document = input[index];
+    const tokens = tokenize(document?.text);
+    totalLength += tokens.length;
+    corpus.push({ id: document?.id ?? index, index, length: tokens.length });
+    for (const token of tokens) {
+      const list = postings.get(token);
+      if (!list) continue;
+      const last = list[list.length - 1];
+      if (last?.index === index) last.frequency++;
+      else list.push({ index, frequency: 1 });
+    }
+  }
+  const averageLength = totalLength / corpus.length || 1;
   if (!activeQueries.length || weightTotal <= 0) return corpus.map(document => ({ id: document.id, score: 0, branchScores: Object.freeze({}), branchRawScores: Object.freeze({}), branchMatchCounts: Object.freeze({}), documentLength: document.length }));
 
   const rawByBranch = new Map(), normalizedByBranch = new Map();
   const matchesByBranch = new Map();
   for (const query of activeQueries) {
-    const matches = [];
-    const raw = [];
-    for (const document of corpus) {
-      if (sliced && document.index % 256 === 0) yield;
-      let score = 0;
-      let matched = 0;
-      for (const token of query.terms) {
-        const frequency = document.frequencies.get(token) ?? 0;
-        if (!frequency) continue;
-        matched += 1;
-        const df = documentFrequency.get(token) ?? 0;
-        const idf = Math.log(1 + ((corpus.length - df + 0.5) / (df + 0.5)));
-        const denominator = frequency + safeK1 * (1 - safeB + safeB * (document.length / averageLength));
-        score += idf * ((frequency * (safeK1 + 1)) / denominator);
+    const matches = new Array(corpus.length).fill(0);
+    const raw = new Array(corpus.length).fill(0);
+    // Each document accumulates terms in exactly the original query order.
+    let seen = 0, maximum = 0;
+    for (const token of query.terms) {
+      const list = postings.get(token);
+      const df = list.length;
+      const idf = Math.log(1 + ((corpus.length - df + 0.5) / (df + 0.5)));
+      for (const { index, frequency } of list) {
+        if (sliced && ++seen % 1024 === 0) yield;
+        matches[index]++;
+        const denominator = frequency + safeK1 * (1 - safeB + safeB * (corpus[index].length / averageLength));
+        raw[index] += idf * ((frequency * (safeK1 + 1)) / denominator);
+        maximum = Math.max(maximum, raw[index]);
       }
-      matches.push(matched);
-      raw.push(score);
     }
-    const maximum = Math.max(0, ...raw);
     rawByBranch.set(query.key, raw);
     // Do not promote a corpus-wide, low-IDF overlap to a perfect branch hit.
     // Strong branches are normalized to their best document; weak branches keep

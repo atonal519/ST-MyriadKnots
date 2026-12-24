@@ -3,9 +3,50 @@ import { monotonic, observeStalls } from '../tt-timing.js';
 const stages = ['key', 'annual', 'read', 'body', 'replay', 'qianshi', 'compute', 'verify'];
 const safeNumbers = (input, keys) => Object.fromEntries(keys.filter(key => Number.isFinite(input?.[key]) && input[key] >= 0).map(key => [key, input[key]]));
 
+// One observer per live attempt. Only fixed phase names and aggregate times
+// are copied. No source text, host identifiers or cross-round state.
+const workPhases = ['input', 'source', 'history', 'semantic', 'characters', 'candidates', 'model', 'parse', 'selection', 'background', 'verify'];
+export function observeRecallWork(timings, signal) {
+  const work = timings.recallWork = { stages: {}, hidden: Boolean(globalThis.document?.hidden) };
+  let phase = 'input', previous = phase, start = monotonic(), closed = false;
+  const stop = observeStalls({}, gap => {
+    if (gap > (work.maxHeartbeatGapMs ?? -1)) {
+      work.maxHeartbeatGapMs = gap;
+      work.from = previous;
+      work.to = phase;
+    }
+    previous = phase;
+    if (globalThis.document?.hidden) work.hidden = true;
+  });
+  function mark(next) {
+    if (closed || !workPhases.includes(next)) return;
+    const now = monotonic();
+    work.stages[phase] = (work.stages[phase] ?? 0) + Math.max(0, Math.round(now - start));
+    start = now;
+    phase = next;
+  }
+  function end() {
+    if (closed) return;
+    mark(phase);
+    closed = true;
+    stop();
+    signal.removeEventListener('abort', end);
+  }
+  if (signal.aborted) end();
+  else signal.addEventListener('abort', end, { once: true });
+  return { mark, end };
+}
+
 // Used for copied diagnostics only. These details stay out of persistent recall receipts.
 export function projectionDiagnostic(timings) {
   const result = safeNumbers(timings, ['pendingStepMs', 'commitBodyMatchMs', 'commitAuxiliaryMs']);
+  const work = timings?.recallWork;
+  if (work?.stages) result.recallWork = {
+    stages: safeNumbers(work.stages, workPhases), hidden: work.hidden === true,
+    ...safeNumbers(work, ['maxHeartbeatGapMs']),
+    from: workPhases.includes(work.from) ? work.from : null,
+    to: workPhases.includes(work.to) ? work.to : null,
+  };
   if (Array.isArray(timings?.timeProjections)) {
     result.timeProjections = timings.timeProjections.slice(0, 3).map(item => ({
       phase: ['source', 'commit'].includes(item?.phase) ? item.phase : null,
