@@ -348,7 +348,7 @@ export function createFoundationStore({ client, contextProvider, isEnabled = tru
         if (missing.length) {
           const missingKeys = missing.map(index => keys[index]);
           let batch, transportFailure = null;
-          try { batch = await client.getMany(collection(identityValue), missingKeys, { signal: operation.signal, ...(ttBatch && { ttBatch }) }); }
+          try { batch = await client.getMany(collection(identityValue), missingKeys, { signal: operation.signal, ...(ttBatch && { ttBatch }), ...(operation.ttCommit && { ttCommit: operation.ttCommit }) }); }
           catch (reason) { if (!settled) throw reason; transportFailure = reason; }
           if (transportFailure) {
             for (const index of missing) loaded[index] = { status: 'rejected', reason: transportFailure };

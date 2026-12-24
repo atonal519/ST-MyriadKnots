@@ -96,7 +96,7 @@ export async function readRecentBodyStoryTimes(host, { reachable = null, sanitiz
 }
 
 // Private projection: current selected body witnesses never rewrite foundation records.
-export async function readTimeBody(reachable, host, { sanitizerOptions = {}, storyClockReferenceTags = '', calendar = null } = {}) {
+export async function readTimeBody(reachable, host, { sanitizerOptions = {}, storyClockReferenceTags = '', calendar = null, timeCheck } = {}) {
   host = { ...host, chat: (host.chat ?? []).map(message => {
     if (!message || typeof message !== 'object') return message;
     const selectedIndex = Number.isSafeInteger(message.swipe_id) ? message.swipe_id : 0;
@@ -109,7 +109,12 @@ export async function readTimeBody(reachable, host, { sanitizerOptions = {}, sto
   }), context: { chatMetadata: { qianqianjie: { chatId: host.context?.chatMetadata?.qianqianjie?.chatId } } } };
   const partition = migrationPartition(reachable);
   const frozenFloors = partition.frozenFloors;
-  const scanned = await scanAssistantCandidates(host.chat ?? [], { sanitizerOptions, chatId: reachable.root.chatId, captureRawContent: true });
+  const scanned = await scanAssistantCandidates(host.chat ?? [], { sanitizerOptions, chatId: reachable.root.chatId, captureRawContent: true,
+    ...(timeCheck && { yieldControl: async () => {
+      if (timeCheck.cancelled()) throw new DOMException('Time projection cancelled', 'AbortError');
+      await new Promise(resolve => setTimeout(resolve, 0));
+    } }) });
+  if (timeCheck?.cancelled()) return null;
   const candidates = partitionScannedCandidates(reachable, host.chat ?? [], reachable.root.chatId, scanned).live;
   const binding = matchFloorCandidates(partition.liveFloors, candidates);
   if (binding.issue) throw Object.assign(new Error('正文楼绑定不唯一，未完成检查。'), { code: 'QQJ_TIME_BINDING' });
@@ -122,6 +127,7 @@ export async function readTimeBody(reachable, host, { sanitizerOptions = {}, sto
   const bodies = [], floors = [];
   let previousHistory = null, previousVisible = null, previousHistorySource = null, previousVisibleSource = null;
   for (const [index, candidate] of candidates.entries()) {
+    if (timeCheck && index % 32 === 0 && timeCheck.cancelled()) return null;
     const match = binding.candidateMatches.get(index);
     const message = host.chat?.[candidate.hostLocator?.messageIndex];
     if (candidate.memoryExcluded === true || isMemoryExcludedMessage(message)) continue;

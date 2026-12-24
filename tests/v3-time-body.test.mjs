@@ -1,4 +1,5 @@
 import * as timeBodyDomain from '../src/v3/time-body.js';
+import { createProjectionCheck } from '../src/v3/recall-time-check.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
@@ -381,6 +382,34 @@ test('千事候选派生图异常局部降级为空，不阻断原刻度请求',
   const body=await h.body(), plan=planTimeBody(body,[],{history:true});
   const prepared=await prepareTimeRequest(body,[],{fragments:plan.groups[0]});
   assert.equal(prepared.request.observations.length,1); assert.deepEqual(prepared.request.qianshiCandidates,[]); assert.deepEqual(prepared.qianshiCandidateBindings,[]);
+});
+
+test('.27 实际时间投影分段，迟到读不回填投影缓存，命中后仍校验整档与选中回复', async () => {
+  const h = await harness({ count: 3, tags: 'Ti' });
+  const recall = { status: 'ready', chatId: CHAT, headCheckpointId: 'head', rootRevision: 1, floorMemories: [], entities: [], currentState: [], identityProjection: {} };
+  const gate = Promise.withResolvers(), entered = Promise.withResolvers();
+  const get = h.back.client.get;
+  let requests = 0;
+  h.back.client.get = async (...args) => { requests++; entered.resolve(); await gate.promise; return get(...args); };
+  const stopped = createProjectionCheck('commit', null, 1000);
+  const late = h.runtime.recallProjection(recall, { timeCheck: stopped });
+  await entered.promise;
+  assert.equal(stopped.finish('timeout').stage, 'read');
+  gate.resolve();
+  assert.equal(await late, null);
+  const first = createProjectionCheck('source');
+  const value = await h.runtime.recallProjection(recall, { timeCheck: first });
+  assert.ok(value?.fingerprint);
+  const measured = first.finish('ready');
+  for (const name of ['key', 'annual', 'read', 'body', 'replay', 'qianshi', 'compute', 'verify']) assert.ok(measured[name + 'Ms'] >= 0, name);
+  assert.equal(requests, 2);
+  const hit = createProjectionCheck('commit', null, 1000);
+  assert.equal(await h.runtime.recallProjection(recall, { timeCheck: hit }), value);
+  assert.equal(hit.finish('ready').cacheHit, true);
+  assert.equal(requests, 2);
+  h.chat[0].swipes = [h.chat[0].mes + '修改'];
+  assert.notEqual(await h.runtime.recallProjection(recall), value);
+  assert.equal(requests, 3);
 });
 
 test('召回时钟取未摘要可见正文；覆盖49变50不推进时间，同root正文或默认swipe变化不复用旧缓存', async () => {

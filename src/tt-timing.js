@@ -196,6 +196,7 @@ export function createTtTiming() {
       const stop = observeStalls(info);
       lastCommit = info;
       return {
+        kind,
         start() { info.queueMs = elapsed(start); },
         root() { return { ...info, beforeGetMs: elapsed(start) }; },
         end() { info.totalMs = elapsed(start); stop(); },

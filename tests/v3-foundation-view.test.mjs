@@ -2496,6 +2496,26 @@ test('复制回执附核验保存计时及最新本轮请求，不混入新轮�
   assert.match(copied[1], /请求计时：未记录/u); assert.doesNotMatch(copied[1], /另一轮请求/u);
 });
 
+test('.27 复制回执展示两次投影、手停等待及共享读取，不展示原文', async () => {
+  const foundation = { status: 'ready', pluginEnabled: true, chatId: CHAT, foundationStatus: 'ready', stableCount: 0, rememberedCount: 0, memorySyncStatus: 'idle', floors: [] };
+  const timings = { totalMs: 17880, pendingStepMs: 15001, commitBodyMatchMs: 30, commitAuxiliaryMs: 20,
+    timeProjections: [{ phase: 'source', status: 'ready', totalMs: 30, cacheHit: true, keyMs: 20, annualMs: 10 },
+      { phase: 'commit', status: 'stopped', totalMs: 15001, stage: 'read', readMs: 14999,
+        read: { id: 3, owner: 'time', joins: 1, joinedMs: 500, shared: true, epoch: 1, windows: 3, batches: 2, queueMs: 100, nativeMs: 14222, reads: 5, text: 'PRIVATE_BODY' } }] };
+  const record = { status: 'stale', userMessageIndex: 4, generationType: 'normal', terminationEvent: 'GENERATION_STOPPED', receiptPersistence: 'none',
+    selectedFloors: [], selectedStates: [], timings, skipReasons: ['stopped'], attemptDiagnostics: [{ attempt: 1, phase: 'commit', timings }] };
+  const copied = [], container = new Node('main');
+  const view = createV3FoundationView({ runtime: { getState: () => foundation, refreshStatus: async () => foundation, confirmLatest: () => foundation },
+    recallRuntime: { getState: () => ({ recallStatus: 'stale', lastRecall: record }) }, documentRef,
+    navigatorRef: { clipboard: { writeText: async text => copied.push(text) } } });
+  view.mount(container);
+  await flatten(container).find(node => node.textContent === '复制回执').click();
+  assert.match(copied[0], /选材前时间投影.*投影缓存命中.*提交前时间投影.*停在读取/su);
+  assert.match(copied[0], /已等待 15001 ms.*时间模块发起 #3.*桥往返 14222 ms/su);
+  assert.doesNotMatch(copied[0], /PRIVATE_BODY|undefined/);
+  view.deactivate();
+});
+
 test('后台保存更新现有回执小字，等待与保存耗时分列，失败仍保留可用材料', async () => {
   const foundation = { status: 'ready', pluginEnabled: true, chatId: CHAT, foundationStatus: 'ready', stableCount: 0, rememberedCount: 0, memorySyncStatus: 'idle', floors: [] };
   const record = { status: 'ready', requestDiagnosticId: 7, userMessageIndex: 4, createdAt: '2026-10-02T11:46:51Z', generationType: 'normal', receiptPersistence: 'saving',

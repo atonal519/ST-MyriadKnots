@@ -2,6 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createBackendClient } from '../src/backend-client.js';
 import { createTtTiming } from '../src/tt-timing.js';
+import { createProjectionCheck, createTimeReadTrace } from '../src/v3/recall-time-check.js';
+import { createTimeStore } from '../src/v3/time-runtime.js';
 
 function install(t, key, value) {
   const before = Object.getOwnPropertyDescriptor(globalThis, key);
@@ -17,6 +19,44 @@ function fakeTT(t, platform, tryGetJson, locks) {
 }
 
 for (const platform of ['Android', 'Windows']) {
+  test(platform + ' 时间读取共享锁不提前释放，超时不撤销后台读取，提交归属可区分', async t => {
+    const hold = Promise.withResolvers(), entered = Promise.withResolvers();
+    let calls = 0;
+    fakeTT(t, platform, async () => {
+      ++calls; entered.resolve();
+      return hold.promise;
+    });
+    const backend = createBackendClient(), store = createTimeStore({ client: backend });
+    const check = createProjectionCheck('commit', null, 15000);
+    check.step('read');
+    const foreground = store.read('private-id', { timeCheck: check });
+    await entered.promise;
+    const background = store.read('private-id');
+    const timing = check.finish('timeout');
+    assert.equal(timing.read.joins, 1);
+    assert.equal(timing.read.reads, 1);
+    const commit = createTtTiming().commit('cse', 0);
+    const root = assert.rejects(backend.get('private-id', 'v3-root', { ttCommit: commit }), { status: 404 });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(calls, 1, '超时不能提早放锁让后继进入');
+    hold.resolve({ found: false });
+    assert.equal(await foreground, null);
+    assert.deepEqual((await background).batches, []);
+    await root; commit.end();
+    const { recallIO } = backend.getDiagnosticSnapshot();
+    assert.equal(recallIO.timeRead.id, timing.read.id);
+    assert.equal(recallIO.timeRead.owner, 'commit');
+    assert.equal(recallIO.cse.method, 'GET');
+    const trace = createTimeReadTrace(8, 'source', 2, null);
+    const batchCheck = createProjectionCheck('source');
+    trace.observe(batchCheck, false);
+    const items = await backend.getMany('private-id', ['v3-time-batch-a', 'v3-time-batch-b'], { ttBatch: trace, timeRead: trace });
+    assert.equal(items.length, 2);
+    assert.ok(batchCheck.finish('ready').read.windows >= 1);
+    assert.equal(backend.getDiagnosticSnapshot().recallIO.timeRead.id, 8);
+    assert.doesNotMatch(JSON.stringify(backend.getDiagnosticSnapshot()), /private-id|time-batch-a/);
+  });
+
   test(platform + ' 首次与重进分别计时，后台与迟到回调不串入后一次，停用清理监听', t => {
     const handlers = new Map();
     const document = {

@@ -1,4 +1,5 @@
 import { RECALL_KNOWLEDGE_GUIDANCE } from '../src/v3/recall-text.js';
+import { createTimeStore } from '../src/v3/time-runtime.js';
 import { resolveProcessingPrompt } from '../src/internal-processing-prompt.js';
 import test from 'node:test';
 import { processingTransport } from './fixtures/processing-transport.mjs';
@@ -3223,7 +3224,7 @@ function cseLaggingReachable(removeDeltaId = 'delta-remove') {
   };
 }
 
-function createRuntimeHarness({ sourceReader, selector = selectRecall, useDefaultSelector = false, generateUtilityTask, processingPrompt, semanticProvider, queryBuilder = buildRecallQueryContext, saveChat = true, reachableReader, rootReader, prepareMemory, preparationTimeoutMs, snapshotHook, fingerprint, memoryStatus, manualMemorySnapshot, realtimeOrigin, notifyUser, identityProjectionProvider, placeWorkspaceDependencyProvider, timeProjectionProvider, qianshiProgressProvider, qianshiDeletionProvider, pluginVersion = TEST_PLUGIN_VERSION, prequel = null, recentBodyFloorLimit, recallTokenLimit, sanitizerOptions } = {}) {
+function createRuntimeHarness({ sourceReader, selector = selectRecall, useDefaultSelector = false, generateUtilityTask, processingPrompt, semanticProvider, queryBuilder = buildRecallQueryContext, saveChat = true, reachableReader, rootReader, prepareMemory, preparationTimeoutMs, commitTimeTimeoutMs, snapshotHook, fingerprint, memoryStatus, manualMemorySnapshot, realtimeOrigin, notifyUser, identityProjectionProvider, placeWorkspaceDependencyProvider, timeProjectionProvider, qianshiProgressProvider, qianshiDeletionProvider, pluginVersion = TEST_PLUGIN_VERSION, prequel = null, recentBodyFloorLimit, recallTokenLimit, sanitizerOptions } = {}) {
   const prompts = [];
   const handlers = new Map();
   const userMessage = { is_user: true, is_system: false, mes: '阿裴，我们回钟楼赴约。' };
@@ -3267,6 +3268,7 @@ function createRuntimeHarness({ sourceReader, selector = selectRecall, useDefaul
     ...(qianshiDeletionProvider ? { qianshiDeletionProvider } : {}),
     ...(prepareMemory ? { prepareMemory } : {}),
     ...(preparationTimeoutMs ? { preparationTimeoutMs } : {}),
+    commitTimeTimeoutMs,
     ...(recentBodyFloorLimit ? { recentBodyFloorLimit } : {}),
     ...(recallTokenLimit ? { recallTokenLimit } : {}),
     ...(fingerprint ? { fingerprint } : {}),
@@ -4013,6 +4015,184 @@ test('局部放行仍拒绝其他chat的图，人工稿不跨聊天进入选材'
 
 const latestPromptValue = (prompts, slot) => prompts.filter(call => call[0] === slot).at(-1)?.[1];
 const flushReceiptSave = () => new Promise(resolve => setImmediate(resolve));
+
+function timedRecallFixture({ wait, selector = selectRecall, budget = 20, ...options }) {
+  const calls = { reads: 0, selections: 0, notices: [], timeAtProgress: [] };
+  const reminder = { itemId: 'deadline-book', text: '千事事项 / 阿裴 / 明日归还旧书', sourceSignature: 'clock',
+    qianshiRef: { matterId: 'matter-book', originEventId: 'event-origin' } };
+  const h = createRuntimeHarness({ commitTimeTimeoutMs: budget,
+    rootReader: async () => ({ status: 'ready', revision: 1, data: { chatId: CHAT, narrativeGeneration: GEN, headCheckpointId: 'head' } }),
+    selector: input => { calls.selections++; return selector(input); },
+    notifyUser: notice => calls.notices.push(notice.text),
+    timeProjectionProvider(source, context) {
+      const state = source.currentState[0].situational[0];
+      const time = { fingerprint: 'clock', reminders: [reminder], corrections: {
+        [state.stateId + '|' + PERSON + '|' + state.sourceFloorId]: { itemId: 'clock-state', text: '未核实的时间校正', sourceSignature: 'clock' },
+      } };
+      return ++calls.reads === 1 ? time : wait(time, context);
+    },
+    qianshiProgressProvider(source) {
+      calls.timeAtProgress.push(source.timeProjection?.fingerprint ?? null);
+      return { anchor: { narrativeGeneration: GEN, headCheckpointId: 'head' }, eventIds: ['event-origin'], matterIds: ['matter-book'],
+        text: '[相关时间线]\n- 阿裴借书\n\n[当前待接续]\n- 归还旧书；尚未记录完成。' + (source.timeProjection ? '明日归还旧书' : '') };
+    }, ...options });
+  h.source.currentState = [{ subjectEntityId: PERSON, core: [], adaptive: [],
+    situational: [recallState(ITEM, '始终记得钟楼承诺', 2)] }];
+  const run = () => h.runtime.intercept(h.chat, 12000, () => assert.fail('有输入的降级不应停止正文'), 'normal');
+  return { ...h, calls, run };
+}
+
+test('.27 提交前整段超时只剥离时间，千事无旧投影，迟到结果不能再注入或改回执', async () => {
+  const late = Promise.withResolvers();
+  const h = timedRecallFixture({ wait: time => late.promise.then(() => time) });
+  const safety = setTimeout(late.resolve, 400);
+  const { lastRecall: result } = await h.run();
+  clearTimeout(safety);
+  assert.equal(result.status, 'ready');
+  assert.equal(h.calls.reads, 2);
+  assert.equal(h.calls.selections, 1);
+  assert.deepEqual(h.calls.timeAtProgress, ['clock', null]);
+  assert.doesNotMatch(result.injectionText, /明日归还旧书|未核实的时间校正/u);
+  assert.match(result.injectionText, /钟楼|承诺/u);
+  const receipt = h.userMessage.extra[RECALL_RECEIPT_KEY];
+  assert.ok(receipt.selectedStates.length && receipt.injectionText.includes(receipt.selectedStates[0].text));
+  assert.ok(receipt.stages.optionalTimeDropped >= 2);
+  assert.ok(estimateRecallTokens(receipt.injectionText) <= receipt.stages.estimatedTokenBudget);
+  assert.equal(receipt.receiptFingerprint, await receiptFingerprint(receipt));
+  assert.deepEqual(result.timings.timeProjections.map(p => [p.phase, p.status]), [['source', 'ready'], ['commit', 'timeout']]);
+  assert.equal(result.timings.timeProjections[1].budgetMs, 20);
+  assert.ok(result.skipReasons.includes('timeProjectionTimeout'));
+  assert.ok(h.calls.notices.some(text => /时间.*超时/u.test(text)));
+  const saved = structuredClone(receipt), count = h.prompts.length;
+  late.resolve(); await flushReceiptSave();
+  assert.equal(h.prompts.length, count);
+  assert.deepEqual(h.userMessage.extra[RECALL_RECEIPT_KEY], saved);
+});
+
+test('.27 两批共用一次等待期限，前台退出后后台共享读取完成，旧结果不会复活', async () => {
+  const ids = Array.from({ length: 65 }, (_, i) => 'batch-' + i);
+  const second = Promise.withResolvers(), release = Promise.withResolvers();
+  let calls = 0, heads = 0, background;
+  const store = createTimeStore({ client: {
+    async get() {
+      heads++;
+      return { revision: 1, data: { chatId: CHAT, schemaVersion: 1, batchIds: ids } };
+    },
+    async getMany(collection, keys, { ttBatch, signal }) {
+      assert.equal(signal, undefined);
+      const meter = ttBatch.window();
+      meter.mark('queued'); meter.mark('entered'); meter.issue();
+      if (++calls === 1) await new Promise(resolve => setTimeout(resolve, 30));
+      else { second.resolve(); await release.promise; }
+      meter.returned(); meter.mark('leaving');
+      return keys.map(recordId => ({ recordId, status: 200, envelope: { revision: 1, data: { chatId: CHAT, schemaVersion: 1, id: recordId } } }));
+    },
+  } });
+  const h = timedRecallFixture({ budget: 80, wait: async (time, { timeCheck }) => {
+    timeCheck.step('read');
+    background = store.read(CHAT);
+    await store.read(CHAT, { timeCheck });
+    return time;
+  } });
+  const running = h.run();
+  await Promise.race([second.promise, running.then(() => assert.fail('未开始第二批'))]);
+  const active = h.runtime.getState().activeRecall.timings.timeProjections.at(-1);
+  assert.equal(active.read.batches, 2);
+  assert.equal(active.status, 'inProgress');
+  store.invalidate(CHAT);
+  const { lastRecall } = await running;
+  const check = lastRecall.timings.timeProjections.at(-1);
+  assert.equal(check.status, 'timeout');
+  assert.equal(check.read.id, 1);
+  assert.equal(check.read.owner, 'time');
+  assert.equal(check.read.shared, true);
+  assert.equal(check.read.joins, 1);
+  assert.ok(check.read.invalidatedMs >= 0);
+  assert.equal(check.read.batches, 2);
+  assert.equal(check.read.reads, 2);
+  assert.ok(check.read.nativeMs > 0);
+  const frozen = structuredClone(check);
+  release.resolve();
+  assert.equal((await background).batches.length, 65);
+  await flushReceiptSave();
+  assert.equal(calls, 2); assert.equal(heads, 1);
+  assert.deepEqual(check, frozen);
+  assert.doesNotMatch(lastRecall.injectionText, /明日归还旧书/u);
+  await store.read(CHAT);
+  assert.equal(calls, 4, '失效前的迟到读取不能回填缓存');
+});
+
+test('.27 无法重排或仅有整份时间指纹时，超时放弃普通注入且不重试', async () => {
+  for (const mode of ['projection', 'noPlan']) {
+    const h = timedRecallFixture({ wait: async time => { await new Promise(resolve => setTimeout(resolve, 50)); return time; },
+      selector: input => {
+        const value = selectRecall(input);
+        return mode === 'projection' ? { ...value, timeDependencies: undefined } : { ...value, limits: undefined };
+      } });
+    const { lastRecall: result } = await h.run();
+    assert.equal(result.status, 'stale', mode);
+    assert.equal(h.calls.reads, 2);
+    assert.equal(h.calls.selections, 1);
+    assert.equal(latestPromptValue(h.prompts, RECALL_PROMPT_SLOT), '');
+    assert.equal(h.userMessage.extra?.[RECALL_RECEIPT_KEY], undefined);
+    assert.ok(h.calls.notices.some(text => /时间.*超时.*正文继续/u.test(text)));
+  }
+});
+
+test('.27 事件循环被占满时仍按实际耗时判定超时，迟到拒绝也不重试', async () => {
+  for (const reject of [false, true]) {
+    const h = timedRecallFixture({ budget: 5, wait: time => {
+      const start = performance.now();
+      while (performance.now() - start < 12) { /* simulate synchronous projection */ }
+      if (reject) throw new Error('late projection failure');
+      return time;
+    } });
+    const { lastRecall: result } = await h.run();
+    assert.equal(result.timings.timeProjections.at(-1).status, 'timeout');
+    assert.doesNotMatch(result.injectionText, /明日归还旧书|未核实的时间校正/u);
+    assert.equal(h.calls.reads, 2);
+  }
+});
+
+test('.27 超时后仍核对输入与聊天身份，不允许旧结果写入新轮', async () => {
+  for (const change of ['user', 'chat']) {
+    const h = timedRecallFixture({ wait: () => {
+      if (change === 'user') h.userMessage.mes += '改动';
+      else h.context.chatMetadata.qianqianjie.chatId = GEN;
+      return new Promise(() => {});
+    } });
+    const { lastRecall } = await h.run();
+    assert.deepEqual(lastRecall.skipReasons, [change + 'Changed']);
+    assert.equal(h.calls.notices.length, 0);
+    assert.equal(h.userMessage.extra?.[RECALL_RECEIPT_KEY], undefined);
+    assert.equal(latestPromptValue(h.prompts, RECALL_PROMPT_SLOT), '');
+  }
+});
+
+test('.27 提交前手停或切档立即结束，保留当前步骤等待时间，忽略迟到失败', async () => {
+  for (const event of ['generation-stopped', 'chat-changed']) {
+    const started = Promise.withResolvers(), late = Promise.withResolvers();
+    const h = timedRecallFixture({ budget: 1000, wait: (_, options) => {
+      options?.timeCheck?.step('read'); started.resolve(); return late.promise;
+    } });
+    h.handlers.get('generation-started')('normal');
+    const running = h.run();
+    await Promise.race([started.promise, running.then(() => assert.fail('未进入提交前时间投影'))]);
+    await new Promise(resolve => setTimeout(resolve, 8));
+    h.handlers.get(event)();
+    await running;
+    const stopped = h.runtime.getState().lastTerminated;
+    assert.equal(stopped.pendingStep, 'timeProjection');
+    const timing = stopped.timings.timeProjections.at(-1);
+    assert.equal(timing.status, 'stopped');
+    assert.equal(timing.stage, 'read');
+    assert.ok(timing.readMs > 0 && stopped.timings.pendingStepMs > 0);
+    late.reject(new Error('late')); await flushReceiptSave();
+    assert.equal(h.calls.notices.length, 0);
+    assert.equal(h.userMessage.extra?.[RECALL_RECEIPT_KEY], undefined);
+    assert.equal(latestPromptValue(h.prompts, RECALL_PROMPT_SLOT), '');
+  }
+});
 
 test('时间投影await后长正文尾部/默认swipe改变只撤时间；USER或聊天改变仍阻断', async () => {
   for (const change of ['raw', 'swipe', 'user', 'chat']) {

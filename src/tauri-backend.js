@@ -580,7 +580,7 @@ export function createTauriBackendFetch({ globalRef = globalThis, writePages = t
         const recordId = segment(parts[3]);
         const key = await keyFor(recordId);
         if (method === 'GET') abort(signal);
-        const slot = await read(store, table, key, namespace, collection, recordId, null, init.ttRootMark, null, method === 'GET' ? signal : null);
+        const slot = await read(store, table, key, namespace, collection, recordId, null, init.ttRootMark ?? init.ttTimeMark, null, method === 'GET' ? signal : null);
         if (method === 'GET') {
           if (!slot?.current) throw error(404, 'Record not found');
           return slot.current;
@@ -661,7 +661,7 @@ export function createTauriBackendFetch({ globalRef = globalThis, writePages = t
       }
       throw error(404, 'Unsupported local backend route');
     }, init.ttRootMark ? 'rootRead' : method === 'GET' ? 'read' : method === 'PUT' ? 'put' : 'maintenance',
-      init.ttRootMark, method === 'GET' ? signal : null);
+      init.ttRootMark ?? init.ttTimeMark, method === 'GET' ? signal : null);
   };
   const fetch = async (url, init = {}) => {
     try {

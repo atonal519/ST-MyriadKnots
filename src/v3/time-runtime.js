@@ -1,4 +1,6 @@
 import { calendarKey } from './calendar-rules.js';
+import { createTimeReadTrace } from './recall-time-check.js';
+import { monotonic } from '../tt-timing.js';
 import { stableJson } from '../memory-transfer-json.js';
 import { createActivitySignal } from '../plugin-activity.js';
 import { withBaseProcessingPrompt } from '../internal-processing-prompt.js';
@@ -19,16 +21,16 @@ const channelUnavailable = error => ['QQJ_DISABLED', 'QQJ_CONFIG', 'QQJ_PRESET_I
 
 export function createTimeStore({ client }) {
   const BATCH_READ_CONCURRENCY = 16;
-  let cachedSnapshot = null, readEpoch = 0;
+  let cachedSnapshot = null, readEpoch = 0, readSequence = 0, invalidatedAt = null;
   const pendingReads = new Map();
   const collection = chatId => `chat-${chatId}`;
-  const readRecord = async (chatId, id) => {
-    try { return await client.get(collection(chatId), id); }
+  const readRecord = async (chatId, id, timeRead) => {
+    try { return await client.get(collection(chatId), id, timeRead ? { timeRead } : undefined); }
     catch (error) { if (error?.status === 404) return { data: null, revision: 0 }; throw error; }
   };
-  async function readSnapshot(chatId) {
+  async function readSnapshot(chatId, trace) {
     const token = readEpoch;
-    const head = await readRecord(chatId, TIME_HEAD_ID);
+    const head = await readRecord(chatId, TIME_HEAD_ID, trace);
     if (!head.data) {
       if (cachedSnapshot?.chatId === chatId && token === readEpoch) cachedSnapshot = null;
       return { head: null, revision: 0, batches: [] };
@@ -39,6 +41,7 @@ export function createTimeStore({ client }) {
     // an unchanged head revision therefore owns the same confirmed batch snapshot.
     if (cachedSnapshot?.chatId === chatId && cachedSnapshot.value.revision === head.revision && token === readEpoch
       && JSON.stringify(cachedSnapshot.value.head.batchIds) === JSON.stringify(head.data.batchIds)) {
+      trace.hit();
       return { ...cachedSnapshot.value, head: head.data };
     }
     const batches = [], batchRecords = [];
@@ -46,7 +49,8 @@ export function createTimeStore({ client }) {
     if (typeof client.getMany === 'function') {
       for (let offset = 0; offset < envelopes.length; offset += 64) {
         const ids = head.data.batchIds.slice(offset, offset + 64);
-        const loaded = await client.getMany(collection(chatId), ids);
+        trace.batch();
+        const loaded = await client.getMany(collection(chatId), ids, { ttBatch: trace, timeRead: trace });
         if (!Array.isArray(loaded) || loaded.length !== ids.length) throw new Error('时间增量记录无效。');
         for (let index = 0; index < ids.length; index++) {
           const item = loaded[index];
@@ -76,13 +80,21 @@ export function createTimeStore({ client }) {
     if (token === readEpoch) cachedSnapshot = { chatId, value: structuredClone(value) };
     return value;
   }
-  async function read(chatId) {
+  async function read(chatId, { timeCheck } = {}) {
     let pending = pendingReads.get(chatId);
+    const shared = Boolean(pending);
     if (!pending) {
-      pending = readSnapshot(chatId);
+      const trace = createTimeReadTrace(++readSequence, timeCheck?.phase ?? 'time', readEpoch, invalidatedAt);
+      pending = { trace, promise: readSnapshot(chatId, trace) };
       pendingReads.set(chatId, pending);
     }
-    try { return structuredClone(await pending); }
+    pending.trace.observe(timeCheck, shared);
+    try {
+      const value = await pending.promise;
+      // The shared snapshot may still be needed by another consumer. Avoid
+      // copying a large graph for a foreground consumer which already left.
+      return timeCheck?.cancelled() ? null : structuredClone(value);
+    }
     finally { if (pendingReads.get(chatId) === pending) pendingReads.delete(chatId); }
   }
   const refsFloor = (refs, floorId, fields = ['floorId']) => Array.isArray(refs)
@@ -113,6 +125,9 @@ export function createTimeStore({ client }) {
   }
   function invalidate(chatId) {
     readEpoch += 1;
+    invalidatedAt = monotonic();
+    if (chatId) pendingReads.get(chatId)?.trace.invalidate();
+    else for (const pending of pendingReads.values()) pending.trace.invalidate();
     if (!chatId || cachedSnapshot?.chatId === chatId) cachedSnapshot = null;
     if (chatId) pendingReads.delete(chatId); else pendingReads.clear();
   }
@@ -264,11 +279,11 @@ export function createTimeRuntime({ store, foundationStore, hostAdapter, session
         memory.sourceFloorSnapshots?.map(snapshot => [snapshot.floorId, snapshot.sourceUserInputSnapshot ?? null]) ?? null]),
       host.chatId, host.chat.map(message => [message.is_user, message.is_system, message.is_hidden, message.hidden, isMemoryExcludedMessage(message), message.mes, message.swipe_id, message.swipes?.[Number.isSafeInteger(message.swipe_id) ? message.swipe_id : 0]])]);
   };
-  async function bodySource(base = getReachable()) {
+  async function bodySource(base = getReachable(), timeCheck) {
     const owner = identity(), host = hostAdapter.snapshot();
     if (!owner.chatId || owner.hostChatId && owner.hostChatId !== host.chatId || host.context?.chatMetadata?.qianqianjie?.chatId && host.context.chatMetadata.qianqianjie.chatId !== owner.chatId) throw new Error('当前聊天身份已变化。');
     return readTimeBody(base ?? { root: { chatId: owner.chatId }, floors: [], floorMemories: [], entities: [] }, host,
-      { sanitizerOptions: sanitizerOptions(), storyClockReferenceTags: storyClockReferenceTags(), calendar: storyCalendarProvider() });
+      { sanitizerOptions: sanitizerOptions(), storyClockReferenceTags: storyClockReferenceTags(), calendar: storyCalendarProvider(), timeCheck });
   }
   async function annualSnapshot() {
     const provided = await annualSettingsProvider();
@@ -1042,20 +1057,31 @@ export function createTimeRuntime({ store, foundationStore, hostAdapter, session
     historyAuthorization = through ? { chatId: identity().chatId, through, reviewAuthorization: newUuid() } : null;
     return runBatch();
   }
-  async function recallProjection(source, { readOnly = false } = {}) {
-    if (!enabled() || source?.status !== 'ready' || identity().chatId !== source.chatId) return null;
-    const token = epoch, bodyKey = sourceKey(getReachable()), annual = await optionalAnnualSnapshot();
-    const key = JSON.stringify([source.chatId, source.headCheckpointId, source.rootRevision, source.identityProjection, bodyKey, annual.ready, annual.fingerprint]);
-    if (projectionCache?.key === key) return projectionCache.value;
+  async function recallProjection(source, { readOnly = false, timeCheck } = {}) {
+    if (timeCheck?.cancelled() || !enabled() || source?.status !== 'ready' || identity().chatId !== source.chatId) return null;
+    const token = epoch, bodyKey = sourceKey(getReachable());
+    if (timeCheck?.cancelled()) return null;
+    timeCheck?.step('annual');
+    const annual = await optionalAnnualSnapshot();
+    if (timeCheck?.cancelled()) return null;
+    // Compare the whole body witness separately. Escaping it a second time in
+    // the metadata key duplicates the entire chat even on a projection hit.
+    const key = JSON.stringify([source.chatId, source.headCheckpointId, source.rootRevision, source.identityProjection, annual.ready, annual.fingerprint]);
+    if (timeCheck?.cancelled()) return null;
+    if (projectionCache?.key === key && projectionCache.bodyKey === bodyKey) { timeCheck?.hit(); return projectionCache.value; }
     try {
-      const stored = await store.read(source.chatId);
-      if (!enabled() || token !== epoch || identity().chatId !== source.chatId) return null;
+      timeCheck?.step('read');
+      const stored = await store.read(source.chatId, { timeCheck });
+      if (timeCheck?.cancelled() || !enabled() || token !== epoch || identity().chatId !== source.chatId) return null;
+      timeCheck?.step('body');
       // Recall already validated this narrow source; no second foundation graph read is needed.
       const memories = source.floorMemories.map(memory => ({ ...memory, id: memory.floorMemoryId, recordStatus: 'active' }));
       const cached = getReachable();
       if (cached?.root?.chatId !== source.chatId) return null;
       const reachable = await bodySource({ root: cached.root, floorMemories: memories,
-        floors: cached.floors, run: cached.run, entities: [] });
+        floors: cached.floors, run: cached.run, entities: [] }, timeCheck);
+      if (timeCheck?.cancelled()) return null;
+      timeCheck?.step('replay');
       const items = replayTimeBatches(stored.batches, reachable);
       const host = hostAdapter.snapshot();
       const currentBody = reachable.bodyFloors.filter(body => {
@@ -1063,21 +1089,28 @@ export function createTimeRuntime({ store, foundationStore, hostAdapter, session
         return message && message.is_system !== true && message.is_hidden !== true && message.hidden !== true;
       }).at(-1);
       const currentTime = stableCurrentTime(reachable);
+      if (timeCheck?.cancelled()) return null;
+      timeCheck?.step('qianshi');
       let qianshiProjection = null;
       try { qianshiProjection = projectQianshiGraph(cached, { identityProjection: source.identityProjection, calendar: storyCalendarProvider() }); }
       catch { /* Optional associations never suppress the ordinary time projection. */ }
+      if (timeCheck?.cancelled()) return null;
+      timeCheck?.step('compute');
       const projection = timeRecallProjection(items, source, currentTime, currentAnnualRecords(stored.head, annual), qianshiProjection);
       if (currentBody) projection.currentBodyWitness = { hostLocator: currentBody.hostLocator, rawContent: currentBody.rawContent, canonicalContent: currentBody.content };
       const manualItems = Object.fromEntries([...manualTimeEdits(stored.batches)].map(([itemId, edit]) => [itemId,
         { revision: edit.revision, revisionsByObservation: edit.revisionsByObservation }]));
       const value = { ...projection, manualTimeItems: manualItems, presentItemIds: [...new Set(stored.batches.flatMap(batch => (batch.changes ?? []).map(item => item.id)))],
         fingerprint: await timeFingerprint([stored.head?.batchIds ?? [], annual.fingerprint, projection]) };
+      if (timeCheck?.cancelled()) return null;
+      timeCheck?.step('verify');
       const freshAnnual = await optionalAnnualSnapshot();
-      if (!enabled() || token !== epoch || identity().chatId !== source.chatId || sourceKey(getReachable()) !== bodyKey
-        || freshAnnual.ready !== annual.ready || freshAnnual.fingerprint !== annual.fingerprint) return null;
-      if (!readOnly) projectionCache = { key, value };
+      if (timeCheck?.cancelled() || !enabled() || token !== epoch || identity().chatId !== source.chatId || sourceKey(getReachable()) !== bodyKey
+        || freshAnnual.ready !== annual.ready || freshAnnual.fingerprint !== annual.fingerprint || timeCheck?.cancelled()) return null;
+      if (!readOnly) projectionCache = { key, bodyKey, value };
       return value;
     } catch (error) {
+      if (timeCheck?.cancelled()) return null;
       if (!readOnly && token === epoch) { last = { status: 'failed', message: '时间记录暂时无法读取；本轮继续使用原记忆召回。' }; notify(); }
       logger?.warn?.('[qianqianjie] time projection unavailable', { code: error?.code ?? error?.name ?? 'QQJ_TIME_READ_FAILED' });
       return null;
