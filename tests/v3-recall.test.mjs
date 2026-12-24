@@ -3565,7 +3565,7 @@ test('runtime core USER为空且无合法回执时停止正文，不选材或自
   });
 });
 
-test('runtime core USER为空的旧轮遇取消、后继操作或宿主身份变化不得误停正文', async t => {
+test('runtime core USER为空的旧轮遇取消、后继操作或宿主身份变化只拦原请求，手动停止不重复通知', async t => {
   for (const kind of ['stop', 'superseded', 'silentUser', 'silentChat']) await t.test(kind, async () => {
     let entered, release, first = true, oldAborts = 0, newAborts = 0;
     const started = new Promise(resolve => { entered = resolve; });
@@ -3586,7 +3586,7 @@ test('runtime core USER为空的旧轮遇取消、后继操作或宿主身份变
       assert.equal(newResult.recallStatus, 'ready');
     }
     release(); await pending;
-    assert.equal(oldAborts, 0); assert.equal(newAborts, 0);
+    assert.equal(oldAborts, kind === 'stop' ? 0 : 1); assert.equal(newAborts, 0);
     if (newResult) assert.equal(h.runtime.getState().lastRecall.injectionText, newResult.lastRecall.injectionText);
     else assert.notEqual(h.runtime.getState().lastRecall?.status, 'error');
   });
@@ -4040,7 +4040,7 @@ const latestPromptValue = (prompts, slot) => prompts.filter(call => call[0] === 
 const flushReceiptSave = () => new Promise(resolve => setImmediate(resolve));
 
 function timedRecallFixture({ wait, selector = selectRecall, budget = 20, ...options }) {
-  const calls = { reads: 0, selections: 0, notices: [], timeAtProgress: [] };
+  const calls = { reads: 0, selections: 0, aborts: [], notices: [], timeAtProgress: [] };
   const reminder = { itemId: 'deadline-book', text: '千事事项 / 阿裴 / 明日归还旧书', sourceSignature: 'clock',
     qianshiRef: { matterId: 'matter-book', originEventId: 'event-origin' } };
   const h = createRuntimeHarness({ commitTimeTimeoutMs: budget,
@@ -4061,7 +4061,7 @@ function timedRecallFixture({ wait, selector = selectRecall, budget = 20, ...opt
     }, ...options });
   h.source.currentState = [{ subjectEntityId: PERSON, core: [], adaptive: [],
     situational: [recallState(ITEM, '始终记得钟楼承诺', 2)] }];
-  const run = () => h.runtime.intercept(h.chat, 12000, () => assert.fail('有输入的降级不应停止正文'), 'normal');
+  const run = () => h.runtime.intercept(h.chat, 12000, value => calls.aborts.push(value), 'normal');
   return { ...h, calls, run };
 }
 
@@ -4086,6 +4086,7 @@ test('.27 提交前整段超时只剥离时间，千事无旧投影，迟到结�
   assert.equal(result.timings.timeProjections[1].budgetMs, 20);
   assert.ok(result.skipReasons.includes('timeProjectionTimeout'));
   assert.ok(h.calls.notices.some(text => /时间.*超时/u.test(text)));
+  assert.deepEqual(h.calls.aborts, []);
   const saved = structuredClone(receipt), count = h.prompts.length;
   late.resolve(); await flushReceiptSave();
   assert.equal(h.prompts.length, count);
@@ -4158,7 +4159,8 @@ test('.27 无法重排或仅有整份时间指纹时，超时放弃普通注入�
     assert.equal(h.calls.selections, 1);
     assert.equal(latestPromptValue(h.prompts, RECALL_PROMPT_SLOT), '');
     assert.equal(h.userMessage.extra?.[RECALL_RECEIPT_KEY], undefined);
-    assert.ok(h.calls.notices.some(text => /时间.*超时.*正文继续/u.test(text)));
+    assert.ok(h.calls.notices.some(text => /时间.*超时.*请求停止/u.test(text)));
+    assert.deepEqual(h.calls.aborts, [true]);
   }
 });
 
@@ -4186,7 +4188,8 @@ test('.27 超时后仍核对输入与聊天身份，不允许旧结果写入新�
     } });
     const { lastRecall } = await h.run();
     assert.deepEqual(lastRecall.skipReasons, [change + 'Changed']);
-    assert.equal(h.calls.notices.length, 0);
+    assert.deepEqual(h.calls.aborts, [true]);
+    assert.match(h.calls.notices.at(-1), /请求停止/u);
     assert.equal(h.userMessage.extra?.[RECALL_RECEIPT_KEY], undefined);
     assert.equal(latestPromptValue(h.prompts, RECALL_PROMPT_SLOT), '');
   }
@@ -4332,7 +4335,7 @@ test('提交只核对真正选入的时间项；零依赖及未选项变化放�
     const result = await harness.runtime.intercept(harness.chat, 12000, value => { if (value === true) abortCalls += 1; }, 'normal');
     const allowed = scenario !== 'externalUnknown';
     assert.equal(result.lastRecall.status, allowed ? 'ready' : 'stale', scenario);
-    assert.equal(abortCalls, 0, '引用变化沿用放弃旧注入、正文继续的现有行为');
+    assert.equal(abortCalls, allowed ? 0 : 1, '仅在整轮失效时停止正文');
     if (!allowed) { assert.ok(result.lastRecall.skipReasons.includes('selectedRefsChanged'), scenario); assert.equal(latestPromptValue(harness.prompts, RECALL_PROMPT_SLOT), '', scenario); }
     if (allowed) {
       const receipt = harness.userMessage.extra[RECALL_RECEIPT_KEY];
@@ -4887,7 +4890,7 @@ test('未选尾楼的 foreign marker 不全局阻断；已选远期楼删除/换
       harness.userMessage,
     );
     const result = await harness.runtime.intercept([structuredClone(harness.userMessage)], 12000, value => { aborted = value === true; }, 'normal');
-    assert.equal(aborted, false, scenario);
+    assert.equal(aborted, ['duplicate', 'selectedForeign', 'selectedDeleted', 'hidden'].includes(scenario), scenario);
     if (['duplicate', 'selectedForeign', 'selectedDeleted', 'hidden'].includes(scenario)) {
       assert.equal(result.lastRecall.status, 'stale', scenario);
       if (scenario !== 'hidden') assert.deepEqual(result.lastRecall.skipReasons, ['selectedRefsChanged']);
@@ -6186,7 +6189,7 @@ test('runtime LLM持续返回坏JSON时只调用utility两次，清槽并阻止�
   assert.ok(harness.prompts.every(call => call[1] === ''));
   assert.equal(notifications.length, 2);
   assert.equal(notifications[0].text, '记忆召回未完成，正在重试。');
-  assert.match(notifications[1].text, /召回失败，已停止正文生成/);
+  assert.match(notifications[1].text, /召回失败，已请求停止正文生成/);
 });
 
 test('runtime经真实utility路由与compact client遇到HTTP500时使用默认三次共同额度', async () => {
@@ -6314,7 +6317,7 @@ test('待摘要可见或隐藏缺口均不阻断已有同聊天记忆召回', as
   }
 });
 
-test('宽松就绪覆盖后 live 尾楼在选材期间变化会丢弃记忆注入但不停止正文', async () => {
+test('宽松就绪覆盖后 live 尾楼在选材期间变化会丢弃记忆注入并停止正文', async () => {
   const raw = await singleFloorReachable({ text: '已经保存的前楼。', summary: '钟楼旧约已保存。' });
   let selectorCalls = 0, aborted = false;
   const harness = createRuntimeHarness({
@@ -6339,7 +6342,7 @@ test('宽松就绪覆盖后 live 尾楼在选材期间变化会丢弃记忆注�
     { ...harness.userMessage },
   ], 12000, value => { aborted = value === true; }, 'normal');
   assert.equal(selectorCalls, 1);
-  assert.equal(aborted, false);
+  assert.equal(aborted, true);
   assert.equal(result.lastRecall.status, 'stale');
   assert.deepEqual(result.lastRecall.skipReasons, ['narrativeChanged']);
   assert.ok(harness.prompts.every(call => call[1] === ''));
@@ -6607,7 +6610,7 @@ test('root 变化后 fresh winner 已删除选中楼时拒绝旧选择，正常�
     assert.equal(selectorCalls, 1, String(removed));
     assert.equal(prepareCalls, 2, String(removed));
     assert.equal(result.lastRecall.status, removed ? 'stale' : 'ready', String(removed));
-    assert.equal(abortCalls, 0, String(removed));
+    assert.equal(abortCalls, Number(removed), String(removed));
     assert.equal(notifications.length, removed ? 1 : 0, String(removed));
     if (removed) {
       assert.deepEqual(result.lastRecall.skipReasons, ['selectedRefsChanged']);
@@ -6621,6 +6624,74 @@ test('root 变化后 fresh winner 已删除选中楼时拒绝旧选择，正常�
       assert.equal(result.lastRecall.sourceVerification.checkedRoot.revision, 2);
     }
   }
+});
+
+test('.31 后台根推进后只接续同楼同内容的唯一自动状态，复核再变化则阻断，选材不重发', async t => {
+  for (const mode of ['unrelated', 'id', 'text', 'visibility', 'reason', 'ambiguous', 'manual', 'quantity', 'unverified', 'advancedAgain', 'noCallback', 'brokenCallback']) await t.test(mode, async () => {
+    const initial = reachable(), updated = reachable({ revision: initial.rootRevision + 1, head: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa' });
+    const id = '77777777-8888-4777-8777-777777777777';
+    const after = updated.stateDeltas[0].subjectSnapshots[0].situational[0];
+    if (!['unrelated', 'quantity'].includes(mode)) after.id = id;
+    if (mode === 'text' || mode.endsWith('Callback')) after.text = '已经改变的合成承诺';
+    if (mode === 'visibility') after.visibility = 'observable';
+    if (mode === 'reason') after.reason = '改变原因';
+    if (mode === 'quantity') after.quantification = { expression: 35 };
+    if (mode === 'manual') after.origin = 'manual';
+    updated.stateDeltas[0].fixedChanges[0].items[0].after = structuredClone(after);
+    let reads = 0, roots = 0, selections = 0;
+    const stops = [], notices = [];
+    const h = createRuntimeHarness({
+      notifyUser: value => notices.push(value.text),
+      rootReader: mode === 'unverified' ? undefined : async () => {
+        roots++;
+        return { status: 'ready', revision: updated.rootRevision + Number(roots > 1 && mode === 'advancedAgain'), data: structuredClone(updated.root) };
+      },
+      sourceReader: async () => {
+        const raw = ++reads === 1 ? initial : updated;
+        const source = await readRecallSource({ store: { readReachable: async () => structuredClone(raw) }, now: () => new Date(NOW) });
+        if (mode !== 'ambiguous' || reads === 1) return source;
+        const copy = structuredClone(source);
+        const items = copy.currentState[0].situational;
+        items.push({ ...items[0], stateId: '88888888-9999-4999-8999-888888888888' });
+        return copy;
+      },
+      selector: input => {
+        selections++;
+        const selected = selectRecall(input);
+        const state = input.source.currentState[0].situational[0];
+        return { ...selected, injectionText: state.text, states: [{ ...state, subjectEntityId: PERSON,
+          subject: '裴晚生', layer: 'situational', toward: null, storylineId: '88888888-9999-4999-8999-888888888888' }] };
+      },
+    });
+    const stop = mode === 'noCallback' ? null : flag => { stops.push(flag); if (mode === 'brokenCallback') throw new Error('host'); };
+    const { lastRecall: record, lastTerminated } = await h.runtime.intercept(h.chat, 12000, stop, 'normal');
+    assert.equal(reads, 2); assert.equal(selections, 1);
+    assert.equal(roots, mode === 'unverified' ? 0 : ['id', 'advancedAgain'].includes(mode) ? 2 : 1);
+    if (mode === 'id' || mode === 'unrelated') {
+      assert.equal(record.status, 'ready');
+      assert.deepEqual(stops, []);
+      const saved = h.userMessage.extra[RECALL_RECEIPT_KEY];
+      assert.equal(record.reboundStates, mode === 'id' ? 1 : 0);
+      assert.equal(saved.selectedStates[0].stateId, after.id);
+      assert.equal(saved.receiptFingerprint, await receiptFingerprint(saved));
+      if (mode === 'id') {
+        assert.equal(saved.rootRevision, updated.rootRevision);
+        assert.equal(saved.headCheckpointId, updated.root.headCheckpointId);
+      }
+      assert.equal(latestPromptValue(h.prompts, RECALL_PROMPT_SLOT), saved.injectionText);
+    } else {
+      assert.equal(record.status, 'stale');
+      assert.equal(record.pendingStep, 'commitVerification');
+      assert.equal(record.hostStop, mode === 'noCallback' ? 'unavailable' : mode === 'brokenCallback' ? 'failed' : 'requested');
+      assert.equal(lastTerminated.hostStop, record.hostStop);
+      assert.deepEqual(stops, mode === 'noCallback' ? [] : [true]);
+      assert.match(notices.at(-1), mode.endsWith('Callback') ? /手动停止/u : /已请求停止/u);
+      assert.ok(h.prompts.every(call => !call[1]));
+      assert.equal(h.saves, 0); assert.equal(h.userMessage.extra?.[RECALL_RECEIPT_KEY], undefined);
+      if (mode === 'advancedAgain') assert.equal(record.finalVerification.failure.reason, 'recheckFailed');
+      else assert.equal(record.finalVerification.failure.reference.kind, 'state');
+    }
+  });
 });
 
 test('最终来源核验记录同文状态换ID的准确失败引用，不记录状态正文或reason', async () => {
@@ -6764,11 +6835,11 @@ test('fresh来源明确stale时保留来源版本、root核验阶段与sourceSta
   assert.equal(result.lastRecall.finalVerification.failure.step, 'sourcePreparation');
   assert.equal(result.lastRecall.finalVerification.failure.reason, 'sourceStale');
   assert.ok(harness.prompts.every(call => call[1] === ''));
-  assert.match(notifications[0].text, /本次读取的记忆来源已失效/u);
+  assert.match(notifications[0].text, /读取的记忆已失效.*手动停止/u);
   assert.doesNotMatch(notifications[0].text, /正在更新/u);
 });
 
-test('root 变化后的 fresh 准备失败会丢弃旧注入但正文继续', async () => {
+test('root 变化后的 fresh 准备失败会丢弃旧注入并停止正文', async () => {
   const initial = await singleFloorReachable();
   let prepareCalls = 0, abortCalls = 0;
   const notifications = [];
@@ -6780,7 +6851,7 @@ test('root 变化后的 fresh 准备失败会丢弃旧注入但正文继续', as
   const result = await harness.runtime.intercept([structuredClone(harness.userMessage)], 12000, value => { if (value === true) abortCalls += 1; }, 'normal');
   assert.equal(result.lastRecall.status, 'stale');
   assert.deepEqual(result.lastRecall.skipReasons, ['sourceUnavailable']);
-  assert.equal(abortCalls, 0);
+  assert.equal(abortCalls, 1);
   assert.equal(notifications.length, 1);
   assert.ok(harness.prompts.every(call => call[1] === ''));
 });
@@ -6835,7 +6906,7 @@ test('runtime 在LLM选材等待中STOP/ENDED/切聊会留最后步骤且不以f
     assert.equal(harness.runtime.getState().lastTerminated.pendingStep, 'utilityTask', event);
     assert.equal(harness.runtime.getState().lastTerminated.lastCompletedStep, 'candidateBuild', event);
     assert.equal(harness.saves, 0, event);
-    assert.equal(hostAborts, 0, event); assert.deepEqual(notifications, [], event);
+    assert.equal(hostAborts, event === 'chat-changed' ? 1 : 0, event); assert.deepEqual(notifications, [], event);
   }
 });
 
@@ -7669,10 +7740,10 @@ test('runtime disabled/quiet/impersonate/无 user 均安全清槽跳过，且从
   assert.ok(harness.prompts.every(call => call[1] === ''));
 });
 
-test('runtime 对真实 sourceUnavailable 重试后停止，sourceStale 仍按来源变化放行', async () => {
+test('runtime 对真实 sourceUnavailable 重试后停止，sourceStale 立即停止', async () => {
   for (const [status, reason, expectedCalls, expectedAborts] of [
     ['unavailable', 'error', 2, 1],
-    ['stale', 'sourceStale', 1, 0],
+    ['stale', 'sourceStale', 1, 1],
   ]) {
     let selectorCalls = 0, sourceCalls = 0, abortCalls = 0;
     const attempts = sourceAttempts(status === 'stale' ? 'stale' : 'unavailable');
@@ -9891,7 +9962,7 @@ test('底层fetch与SSE中断在operation有效时停止正文，零次与四次
     assert.equal(result.lastRecallError.code, 'AbortError'); assert.equal(result.lastRecall.error.code, 'AbortError');
     assert.equal(h.saves, 0); assert.equal(h.userMessage.extra?.[RECALL_RECEIPT_KEY], undefined);
     assert.equal(latestPromptValue(h.prompts, RECALL_PROMPT_SLOT), '');
-    assert.equal(notifications.length, 1); assert.match(notifications[0].text, /已停止正文生成/u);
+    assert.equal(notifications.length, 1); assert.match(notifications[0].text, /已请求停止正文生成/u);
   });
 });
 
@@ -9911,7 +9982,7 @@ test('选材成功后本地提交AbortError停止正文且不重试提交或选�
   assert.equal(result.lastRecall.selectionStatus, 'completed'); assert.equal(result.lastRecall.injectionText, '');
   assert.equal(latestPromptValue(h.prompts, RECALL_PROMPT_SLOT), '');
   assert.equal(h.saves, 0); assert.equal(h.userMessage.extra?.[RECALL_RECEIPT_KEY], undefined);
-  assert.equal(notifications.length, 1); assert.match(notifications[0].text, /已停止正文生成/u);
+  assert.equal(notifications.length, 1); assert.match(notifications[0].text, /已请求停止正文生成/u);
 });
 
 test('普通召回不独立追加正文与已选旧楼地点标注，不占名额或字符且保摘要地点及档案',()=>{

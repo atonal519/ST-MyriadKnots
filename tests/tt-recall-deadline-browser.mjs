@@ -1,5 +1,6 @@
 // Offline, optional paired browser regression. Supply TT_FIXTURES_V1 and a
 // clean .26 source directory via QQJ_BASELINE. No host profile or live service.
+// QQJ_GUARD_ONLY=1 pairs .30 and .31 on the same invalidated selections.
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
@@ -18,7 +19,8 @@ for (const n of [24, 360]) {
   assert.equal(chat[18].swipes.length, 3);
   fixtures[n] = chat;
 }
-const stress = process.env.QQJ_STRESS === '1';
+const guardOnly = process.env.QQJ_GUARD_ONLY === '1';
+const stress = !guardOnly && process.env.QQJ_STRESS === '1';
 
 async function bundle(root, version) {
   const manifest = JSON.parse(await readFile(resolve(root, 'manifest.json'), 'utf8'));
@@ -38,14 +40,14 @@ async function bundle(root, version) {
   return output[0].code;
 }
 
-async function measure({ fixtures, mode, version, stress }) {
+async function measure({ fixtures, mode, version, stress, guardOnly }) {
   const api = await import('/qa.js');
   if (mode !== 'ST') globalThis.__TAURITAVERN__ = { api: { extension: { store: {} } } };
   const chatId = '00000001-0000-4000-8000-000000000000', generation = '00000002-0000-4000-8000-000000000000';
   const intervals = new Set(), originalSet = window.setInterval, originalClear = window.clearInterval;
   window.setInterval = (...args) => { const id = originalSet(...args); intervals.add(id); return id; };
   window.clearInterval = id => { intervals.delete(id); originalClear(id); };
-  const result = { samples: [], intervals: 0, stopped: false, copied: false };
+  const result = { guards: [], bodyStarts: 0, samples: [], intervals: 0, stopped: false, copied: false };
   for (const count of stress ? [4607 * 2] : [24, 360]) {
     const chat = stress ? Array.from({ length: count }, (_, i) => {
       const message = structuredClone(fixtures[360][i % 360]);
@@ -105,6 +107,50 @@ async function measure({ fixtures, mode, version, stress }) {
       continue;
     }
     const before = JSON.stringify(chat[18]);
+    if (guardOnly) {
+      // 按宿主语义等待拦截器。只有 abort(true) 才拦住当前请求，返回的状态仅供断言。
+      const holds = [];
+      for (const type of ['normal', 'regenerate', 'swipe', 'continue']) {
+        let sources = 0, selections = 0, stops = 0, forced = false;
+        const runtime = api.createV3RecallRuntime({
+          store: { readRoot: async () => ({ status: 'ready', revision: 2, data: root }), readReachable: async () => graph },
+          hostAdapter, pluginVersion: '1.3.10-tt-studio.' + version,
+          sourceReader: async () => ++sources === 1 ? structuredClone(source) : { ...structuredClone(source), rootRevision: 2, floorMemories: [] },
+          selector(input) {
+            selections++;
+            const selection = api.selectRecall(input);
+            if (!selection.floors.length) throw Error('expected selected floors');
+            return selection;
+          },
+        });
+        const state = await runtime.intercept(chat, 12000, force => { stops++; forced = force === true; }, type);
+        const receipt = state.lastRecall;
+        if (!forced) result.bodyStarts++;
+        if (selections !== 1 || sources !== 2 || stops !== Number(version >= 31) || forced !== (version >= 31)
+          || receipt?.status !== 'stale' || receipt.finalVerification?.failure?.reference?.kind !== 'floor'
+          || context.injected || receipt.injectionText || receipt.receiptPersistence !== 'none') {
+          throw Error(JSON.stringify({ type, count, version, sources, selections, stops, forced, status: receipt?.status, reason: receipt?.skipReasons }));
+        }
+        holds.push(forced);
+        if (version >= 31 && type === 'normal') {
+          const base = { status: 'ready', pluginEnabled: true, chatId, foundationStatus: 'ready', stableCount: 0, rememberedCount: 0, memorySyncStatus: 'idle', floors: [] };
+          const view = api.createV3FoundationView({ runtime: { getState: () => base, refreshStatus: () => base, confirmLatest: () => base },
+            recallRuntime: runtime, navigatorRef: { clipboard: { writeText: async text => {
+              result.copied = text.includes('记忆版本 1 → 2') && text.includes('旧楼第 1 条') && text.includes('已请求宿主停止本轮正文')
+                && text.includes('实际注入：无') && !text.includes('TTQA-F');
+            } } } });
+          view.mount(document.querySelector('main'));
+          await globalThis.testCopyButton();
+          if (!result.copied) throw Error('stale receipt diagnostics');
+          view.deactivate();
+          document.querySelector('main').replaceChildren();
+        }
+        runtime.invalidate();
+        if (intervals.size || original !== JSON.stringify(chat)) throw Error('timer leak or changed chat');
+      }
+      result.guards.push({ count, stops: holds.filter(Boolean).length });
+      continue;
+    }
     async function send(kind, budget = 40) {
       const handlers = new Map();
       const late = Promise.withResolvers();
@@ -189,7 +235,8 @@ async function measure({ fixtures, mode, version, stress }) {
   return result;
 }
 
-const codes = { 26: await bundle(QQJ_BASELINE, 26), 30: await bundle('.', 30) };
+const previous = guardOnly ? 30 : 26;
+const codes = { [previous]: await bundle(QQJ_BASELINE, previous), 31: await bundle('.', 31) };
 const browser = await chromium.launch({ headless: true, executablePath: process.env.CHROMIUM_PATH,
   args: ['--disable-background-networking', '--disable-sync', '--no-first-run'] });
 const median = values => [...values].sort((a, b) => a - b)[Math.floor(values.length / 2)];
@@ -198,7 +245,7 @@ try {
   for (const mode of stress ? ['Windows', 'Android'] : ['Windows', 'Android', 'ST']) {
     const mobile = mode === 'Android';
     let baseline;
-    for (const version of stress ? [26, 30, 30, 26] : [26, 30]) {
+    for (const version of stress ? [26, 31, 31, 26] : [previous, 31]) {
       const context = await browser.newContext({ isMobile: mobile, hasTouch: mobile, colorScheme: mobile ? 'dark' : 'light',
         viewport: mobile ? { width: 360, height: 751 } : { width: 1280, height: 720 } });
       const page = await context.newPage(), errors = [];
@@ -218,9 +265,16 @@ try {
         await page.setViewportSize(mobile ? { width: 414, height: 800 } : { width: 1024, height: 600 });
         await button.click({ timeout: 3000 });
       });
-      const data = await page.evaluate(measure, { fixtures, mode, version, stress });
+      const data = await page.evaluate(measure, { fixtures, mode, version, stress, guardOnly });
       assert.deepEqual(errors, []);
       assert.equal(data.intervals, 0);
+      if (guardOnly) {
+        assert.equal(data.bodyStarts, version >= 31 ? 0 : 8);
+        assert.equal(data.copied, version >= 31);
+        console.log(JSON.stringify({ mode, version, guards: data.guards, bodyStarts: data.bodyStarts, copied: data.copied, timers: data.intervals }));
+        await context.close();
+        continue;
+      }
       if (!baseline) baseline = data.samples.map(row => row.ordinary);
       else {
         assert.deepEqual(data.samples.map(row => row.ordinary), baseline);

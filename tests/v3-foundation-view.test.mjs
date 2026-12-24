@@ -2474,6 +2474,27 @@ test('复制回执仅诊断，独立fallback不切抽屉或重绘草稿，失败
   const container = new Node('main'); createV3FoundationView({ runtime, documentRef }).mount(container); assert.equal(flatten(container).some(node => node.textContent === '复制回执'), false);
 });
 
+test('.31 回执和状态诊断标明失效材料、版本和宿主拦截结果，排除内部引用和正文', async () => {
+  const foundation = { status: 'ready', pluginEnabled: true, chatId: CHAT, foundationStatus: 'ready', stableCount: 0, rememberedCount: 0, memorySyncStatus: 'idle', floors: [] };
+  const record = { status: 'stale', hostStop: 'requested', userMessageIndex: 4, createdAt: '2026-10-02T11:46:51Z', generationType: 'normal',
+    receiptPersistence: 'none', selectedFloors: [], selectedStates: [], timings: {}, skipReasons: ['selectedRefsChanged'], injectionText: '',
+    sourceVerification: { selectedSource: { revision: 19, chatId: 'PRIVATE_SOURCE' }, checkedRoot: { revision: 20 }, rootVerified: true },
+    finalVerification: { failure: { step: 'selectedReference', reason: 'changed', reference: { kind: 'state', index: 1, stateId: 'PRIVATE_ID', text: 'PRIVATE_TEXT' } } } };
+  const copied = [], container = new Node('main');
+  createV3FoundationView({ runtime: { getState: () => foundation, refreshStatus: async () => foundation, confirmLatest: async () => foundation },
+    recallRuntime: { getState: () => ({ recallStatus: 'stale', lastRecall: record }) }, documentRef,
+    navigatorRef: { clipboard: { writeText: async text => copied.push(text) } } }).mount(container);
+  for (const action of ['复制回执', '复制状态诊断']) {
+    await flatten(container).find(node => node.textContent === action).click();
+    await new Promise(resolve => setImmediate(resolve));
+  }
+  assert.match(copied[0], /提交核验详情.*记忆版本 19 → 20.*人物当前态第 2 条.*已请求宿主停止本轮正文/u);
+  assert.match(copied[0], /实际注入：无/u);
+  assert.deepEqual(JSON.parse(copied[1]).recall.verification, { selectedRevision: 19, checkedRevision: 20, rootVerified: true,
+    step: 'selectedReference', reason: 'changed', reference: 'state', index: 1, reboundStates: 0, hostStop: 'requested' });
+  assert.doesNotMatch(copied.join(''), /PRIVATE_/u);
+});
+
 test('复制回执附核验保存计时及最新本轮请求，不混入新轮或响应正文', async () => {
   const foundation = { status: 'ready', pluginEnabled: true, chatId: CHAT, foundationStatus: 'ready', stableCount: 0, rememberedCount: 0, memorySyncStatus: 'idle', floors: [] };
   const record = { status: 'ready', requestDiagnosticId: 7, userMessageIndex: 4, createdAt: '2026-10-02T11:46:51Z', generationType: 'normal', receiptPersistence: 'saveUnconfirmed',

@@ -206,6 +206,36 @@ const VECTOR_REQUEST_STAGE = new Set(['request_prepared', 'fetch_call_start', 'f
 const STANDARD_ERROR_NAMES = new Set(['Error', 'TypeError', 'RangeError', 'ReferenceError', 'SyntaxError', 'URIError', 'AggregateError', 'AbortError', 'DOMException', 'TimeoutError']);
 const DIAGNOSTIC_PREPARE_STEP = new Set(['synchronizing', 'snapshotClone', 'sourceSelection', 'sourceSanitization', 'timeSources', 'identityDirectory', 'qianshiCandidates', 'extractorEnvelope', 'dependencySnapshot', 'rootCheck', 'extractorHandoff']);
 const AUTOMATION_DETAILS = new Set(['Graphology 检测到重复图边。', '结构化复制失败。', '类型检查失败。', '插件内部错误码已记录。', '未分类错误。']);
+const VERIFY_STEP = { selectedReference: '已选材料', shape: '材料格式', sourcePreparation: '来源准备', rootVerification: '记忆版本',
+  sourceBodyGuard: '来源楼正文', coveredBodyGuard: '覆盖正文', finalSync: '注入前复核', timeDependencies: '时间依赖', timeBodyWitness: '时间来源正文' };
+const VERIFY_REFERENCE = { floor: '旧楼', state: '人物当前态', cseChange: '人物历史变化', rawWitness: '原文见证', summaryWitness: '摘要见证' };
+const VERIFY_REASON = { changed: '发生变化', timeout: '超时', invalid: '无效', recheckFailed: '新版本复核未通过',
+  sourceStale: '来源已失效', sourceUnavailable: '版本未核实', selectedSourceChanged: '来源楼变化', narrativeChanged: '正文变化' };
+const HOST_STOP = { requested: '已请求宿主停止本轮正文', unavailable: '宿主未提供停止回调，请手动停止', failed: '停止回调失败，请手动停止' };
+
+// 复制状态和回执共用同一份白名单。内部引用含标识，不把原对象、名称或正文带出。
+function recallVerificationDiagnostic(record) {
+  const source = record?.sourceVerification;
+  const failure = record?.finalVerification?.failure;
+  if (!failure && !record?.hostStop && !record?.reboundStates && !source) return null;
+  const key = (map, value) => typeof value === 'string' && Object.hasOwn(map, value) ? value : null;
+  const count = value => Number.isSafeInteger(value) && value >= 0 ? value : null;
+  const reference = key(VERIFY_REFERENCE, failure?.reference?.kind);
+  return { selectedRevision: count(source?.selectedSource?.revision), checkedRevision: count(source?.checkedRoot?.revision),
+    rootVerified: typeof source?.rootVerified === 'boolean' ? source.rootVerified : null,
+    step: key(VERIFY_STEP, failure?.step), reason: key(VERIFY_REASON, failure?.reason), reference,
+    index: reference ? count(failure.reference.index) : null, reboundStates: count(record.reboundStates) ?? 0,
+    hostStop: key(HOST_STOP, record.hostStop) };
+}
+
+function recallVerificationCopy(value) {
+  if (!value) return '';
+  const { selectedRevision, checkedRevision, rootVerified, step, reason, reference, index, reboundStates, hostStop } = value;
+  return [selectedRevision != null && checkedRevision != null ? `记忆版本 ${selectedRevision} → ${checkedRevision}` : '',
+    rootVerified === false ? '版本核验未通过' : '', VERIFY_STEP[step], VERIFY_REFERENCE[reference] && VERIFY_REFERENCE[reference] + (index == null ? '' : `第 ${index + 1} 条`),
+    VERIFY_REASON[reason], reboundStates ? `已核实同楼同内容的人物状态 ${reboundStates} 条，已更新引用` : '', HOST_STOP[hostStop]].filter(Boolean).join(' · ');
+}
+
 const enumDiagnostic = (value, allowed) => allowed.has(value) ? value : 'unknown';
 const booleanDiagnostic = value => typeof value === 'boolean' ? value : 'unknown';
 const countDiagnostic = value => Number.isSafeInteger(value) && value >= 0 ? value : 'unknown';
@@ -893,6 +923,7 @@ export function createV3FoundationView({ runtime, recallRuntime = null, vectorRu
         status: recallKnown ? enumDiagnostic(recall.recallStatus, DIAGNOSTIC_STATUS) : 'unknown',
         active: recallKnown ? operationDiagnostic(recall.activeRecall) : { present: 'unknown', phase: 'unknown' },
         lastError: errorDiagnostic(recall?.lastRecallError, recallKnown),
+        ...(recall?.lastRecall ? { verification: recallVerificationDiagnostic(recall.lastRecall) } : {}),
       },
       vector: (() => {
         const build = vector?.buildDiagnostic;
@@ -2375,6 +2406,8 @@ export function createV3FoundationView({ runtime, recallRuntime = null, vectorRu
     const selectorMetadataCopy = selector?.code ? `${selectorFailureCopy(selector.code)}${selector.httpStatus ? ` · HTTP ${selector.httpStatus}` : ''}${selector.formatStage ? ` · 格式阶段 ${selector.formatStage}` : ''}${selector.sourceStage ? ` · 阶段 ${selector.sourceStage}` : ''}${selector.finishReason ? ` · 结束原因 ${selector.finishReason}` : ''}${selector.sourceLabel && selector.sourceLabel !== '未命名 API' ? ` · 来源 ${selector.sourceLabel}` : ''}${selector.model && selector.model !== 'unknown' ? ` · 模型 ${selector.model}` : ''}${Number.isSafeInteger(selector.transportAttempts) ? ` · 网络尝试 ${selector.transportAttempts}` : ''}${Number.isSafeInteger(selector.requestCharacters) ? ` · 请求约 ${selector.requestCharacters} 字符 / ${selector.requestEstimatedTokens} token` : ''}` : '';
     const errorMetadataCopy = record.error ? `${record.error.code}${record.error.httpStatus ? ` · HTTP ${record.error.httpStatus}` : ''}${record.error.formatStage ? ` · 格式阶段 ${record.error.formatStage}` : ''}${record.error.sourceStage ? ` · 阶段 ${record.error.sourceStage}` : ''}${record.error.finishReason ? ` · 结束原因 ${record.error.finishReason}` : ''}${record.error.sourceLabel && record.error.sourceLabel !== '未命名 API' ? ` · 来源 ${record.error.sourceLabel}` : ''}${record.error.model && record.error.model !== 'unknown' ? ` · 模型 ${record.error.model}` : ''}${Number.isSafeInteger(record.error.transportAttempts) ? ` · 网络尝试 ${record.error.transportAttempts}` : ''}` : '';
     const details = element('dl', 'v3-foundation-grid'); details.append(row('触发用户楼', userFloorCopy(record.userMessageIndex)), row('生成时间', localTimeCopy(record.createdAt)), row('生成类型', generationTypeCopy(record.generationType)), row('收据', record.legacyReadOnly ? '旧版只读记录' : record.restoredReceipt ? '从聊天记录读取 · 本次仅恢复显示' : `${record.reusedReceipt ? '复用' : '新算'} · ${persistenceCopy[record.receiptPersistence] ?? record.receiptPersistence ?? '未知'}`), row('召回旧楼', floors), row('当前人物状态', states), row('人物状态历史变化', changes), row('覆盖范围', coverage ? `记忆 ${coverage.rememberedAiFloors}/${coverage.stableAiFloors} · ${coverage.cseThroughAssistantSeq ? `CSE 到${floorCopy(foundationState, { assistantSeq: coverage.cseThroughAssistantSeq }, '终点楼号未提供')}` : 'CSE 尚未覆盖'}` : '本轮未读取'), stageRow('筛选阶段', stageCopy), row('选材方式', selector?.code ? '智能选材失败' : selectorModeCopy(selector?.mode)), row('智能选材计数', selectorCountCopy), ...(selectorMetadataCopy ? [row('选材失败诊断', selectorMetadataCopy)] : []), ...(errorMetadataCopy ? [row('失败诊断', errorMetadataCopy)] : []), row('耗时', timingCopy), row('来源读取', sourceReadCopy), row('普通过滤说明', filterReasons.join('、') || '无'));
+    const verification = recallVerificationCopy(recallVerificationDiagnostic(record));
+    if (verification) details.append(row('提交核验详情', verification));
     if (record.diagnosticPhase) details.append(row('所示诊断阶段', `${record.diagnosticAttempt ? `第 ${record.diagnosticAttempt} 次尝试 · ` : ''}${phaseCopy(record.diagnosticPhase)} · ${selectionCopy(record.selectionStatus)}${record.pendingStep ? ` · ${terminationStatus ? '终止时步骤' : '正在'} ${stepCopy(record.pendingStep)}` : ''}${record.lastCompletedStep ? ` · 上一步 ${stepCopy(record.lastCompletedStep)}` : ''}${uncommitted ? ' · 本轮未注入' : ''}`));
     const appendProjection = (value, prefix = '') => {
       const data = projectionDiagnostic(value);

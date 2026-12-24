@@ -344,6 +344,7 @@ const timeRuntime = createTimeRuntime({
   onInvalidate: reason => { if (['manualTimeEdited', 'manualTimeDeleted'].includes(reason)) v3RecallRuntime?.invalidate('timeManuallyEdited'); },
 });
 const v3MemoryRuntime = createV3MemoryRuntime({
+  getRecallRuntime: () => v3RecallRuntime,
   ttTiming,
   storyCalendarProvider,
   foundationRuntime,

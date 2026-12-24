@@ -639,6 +639,57 @@ test('实时自动 CSE 提交后只核验root，不重复读取整图', async ()
   assert.equal(h.readReachableModes.length, readsAtCse, '提交图已采用；后处理只读root并复用匹配图');
 });
 
+test('.31 召回占用时暂缓自动摘要，已发出的摘要可收尾，释放后只补一次，停用清退', async t => {
+  for (const mode of ['beforeSummary', 'afterDispatch', 'disable']) await t.test(mode, async () => {
+    const listeners = new Set(), finish = Promise.withResolvers();
+    let busy = false, measuring = false, summaries = 0, analyses = 0;
+    const recall = {
+      getActivityState: () => ({ busy }),
+      subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener); },
+    };
+    const h = harness({
+      memoryRuntimeFactory: options => createV3MemoryRuntime({ ...options, getRecallRuntime: () => recall }),
+      initialChat: [user('开始'), assistant('已归档的旧楼。'), assistant('等待确认的回复。')],
+      automation: { enabled: true, batchSize: 1 },
+      utility: async options => {
+        if (options.systemPrompt === EXTRACTOR_SYSTEM_PROMPT) {
+          if (measuring) { summaries++; if (mode === 'afterDispatch') await finish.promise; }
+          return { jsonData: { summary: '合成摘要。' } };
+        }
+        if (measuring) analyses++;
+        return { jsonData: reviewedCsePacket(options) };
+      },
+    });
+    await primeRealtimeTail(h);
+    measuring = true;
+    busy = mode !== 'afterDispatch';
+    h.context.chat.push(user('确认上一楼'));
+    h.emit('MESSAGE_SENT', h.context.chat.length - 1);
+    if (mode === 'afterDispatch') {
+      await waitFor(() => summaries === 1);
+      busy = true;
+      finish.resolve();
+    }
+    await waitFor(() => listeners.size === 1 && !h.runtime.getState().memoryWorkBusy, '等待让出后台工作');
+    for (const onChange of listeners) onChange({ activeRecall: { phase: 'commit' } });
+    assert.equal(summaries, mode === 'afterDispatch' ? 1 : 0);
+    assert.equal(analyses, 0);
+    if (mode === 'disable') {
+      h.setEnabled(false);
+      await h.runtime.setEnabled(false);
+      assert.equal(listeners.size, 0);
+    }
+    busy = false;
+    for (const onChange of listeners) { onChange({ activeRecall: null }); onChange({ activeRecall: null }); }
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(listeners.size, 0);
+    if (mode === 'disable') { assert.equal(summaries + analyses, 0); return; }
+    await waitFor(() => analyses >= 1 && !h.runtime.getState().memoryWorkBusy, '召回结束后应恢复分析');
+    assert.equal(summaries, 1); assert.equal(analyses, 1);
+    assert.equal(h.runtime.getState().floors.at(-1).cse.status, 'noChange');
+  });
+});
+
 test('Studio 占用普通回复时让已开始的摘要保存完成并在成稿后续做自动人物分析', async t => {
   const studio = Symbol.for('st.auto-rewrite-studio.runtime');
   const events = new EventTarget();

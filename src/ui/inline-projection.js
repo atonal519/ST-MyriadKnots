@@ -739,7 +739,8 @@ export function projectInlineRecallReceipt(receipt) {
   const statusText = receipt.legacyReadOnly && !protocolRecognized ? '旧版只读记录'
     : status === 'skipped' && receipt.skipReasons?.includes('recentBodyOnly') ? '近期正文已覆盖，无需召回'
     : status === 'ready' || status === 'empty' ? countText || (protocolRecognized?'无召回内容':'召回记录')
-        : status === 'stale' ? terminationText ?? '本轮结果已失效'
+         : status === 'stale' ? terminationText ?? (receipt.hostStop === 'requested' ? '召回已失效，已请求停止正文'
+           : ['unavailable', 'failed'].includes(receipt.hostStop) ? '召回已失效，请手动停止正文' : '本轮结果已失效')
           : status === 'error' ? '本轮召回失败' : '本轮已跳过';
   const phaseCopy = { input: '输入准备', source: '来源读取', selecting: '选材', commit: '提交前核验', receipt: '回执保存' };
   const stepCopy = { input: '输入准备', source: '来源读取', identity: '身份读取', root: '根版本读取', prepare: '准备缓存', read: '独立来源读取', projection: '来源投影', timeProjection: '时间投影', bodyWitness: '正文关联核验', qianshiProgress: '千事进度准备', queryContext: '查询上下文', prequelSelection: '前情选择', receiptValidation: '已有回执校验', receiptSourceVerification: '回执来源核验', semanticQuery: '语义查询', candidateBuild: '候选构建', utilityTask: '模型选材', responseParse: '结果解析', localSelection: '本地选材', qianshiSeal: '千事结果校验', commitVerification: '提交前核验', deletionWitness: '删除状态核验', receiptSeal: '回执封签', receiptSaveCall: '回执保存请求', receiptSaveWait: '等待回执保存', receiptSaveReturned: '回执保存返回', receiptSaveFailed: '回执保存失败', complete: '完成' };

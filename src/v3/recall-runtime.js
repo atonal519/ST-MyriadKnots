@@ -165,7 +165,36 @@ function studioLocationScope(receipt, userIndex, messageId) {
   return userIndex;
 }
 
-async function sourceRefsValid(receipt, source, onInvalid = () => {}, selectedFloorsForValidation = null) {
+// 仅对当前新算的一轮，在已核实的新根上认领同楼、同义且唯一的自动状态。
+// 不跨楼、不替换已变化的内容，不处理手工状态、历史变化或冻结回执。
+function equivalentStateRebinder(original, current, verification, time) {
+  if (verification?.rootVerified !== true || !Number.isSafeInteger(original.rootRevision)
+    || !Number.isSafeInteger(current.rootRevision) || current.rootRevision <= original.rootRevision
+    || current.chatId !== original.chatId || current.narrativeGeneration !== original.narrativeGeneration) return null;
+  let previousSubjects, oldNames, newNames;
+  return (value, items) => {
+    if (!value.stateId || !value.sourceFloorId || !value.sourceDeltaId || !Number.isSafeInteger(value.sourceAssistantSeq)
+      || !['floor', 'reasonableProgression'].includes(value.origin) || !Array.isArray(items)) return null;
+    if (time?.corrections?.some(item => item.key.startsWith(value.stateId + '|'))) return null;
+    previousSubjects ??= new Map(original.currentState.map(subject => [subject.subjectEntityId, subject]));
+    oldNames ??= new Map(original.entities.map(entity => [entity.entityId, entity.displayName]));
+    newNames ??= new Map(current.entities.map(entity => [entity.entityId, entity.displayName]));
+    const named = (id, name) => name && oldNames.get(id) === name && newNames.get(id) === name;
+    if (!named(value.subjectEntityId, value.subject) || (value.towardEntityId && !named(value.towardEntityId, value.toward))) return null;
+    const same = item => item.sourceFloorId === value.sourceFloorId && item.origin === value.origin
+      && item.sourceAssistantSeq === value.sourceAssistantSeq && item.towardEntityId === (value.towardEntityId ?? null)
+      && item.text === value.text && item.visibility === value.visibility && item.reason === value.reason
+      && JSON.stringify(item.quantification ?? null) === JSON.stringify(value.quantification ?? null);
+    const previous = previousSubjects.get(value.subjectEntityId)?.[value.layer]?.filter(same);
+    const next = items.filter(same);
+    if (previous?.length !== 1 || next.length !== 1 || previous[0].stateId !== value.stateId
+      || previous[0].sourceDeltaId !== value.sourceDeltaId || !next[0].stateId || !next[0].sourceDeltaId
+      || items.some(item => item !== next[0] && (item.stateId === value.stateId || item.stateId === next[0].stateId))) return null;
+    return { ...value, stateId: next[0].stateId, sourceDeltaId: next[0].sourceDeltaId };
+  };
+}
+
+async function sourceRefsValid(receipt, source, onInvalid = () => {}, selectedFloorsForValidation = null, rebindState = null) {
   // 失败回调只附带首个可定位引用，不参与下面的布尔判定或读取链。
   const fail = reference => { try { onInvalid(reference); } catch { /* 诊断不能改变来源校验结果。 */ } return false; };
   if (!Array.isArray(source?.floorMemories) || !Array.isArray(source?.currentState) || !Array.isArray(receipt?.selectedFloors) || !Array.isArray(receipt?.selectedStates) || !Array.isArray(receipt?.selectedCseChanges)) return fail({ step: 'shape' });
@@ -208,8 +237,13 @@ async function sourceRefsValid(receipt, source, onInvalid = () => {}, selectedFl
       item.text === value.text && item.visibility === value.visibility && item.reason === value.reason
       && (value.origin === undefined || item.origin === value.origin)
       && item.towardEntityId === (value.towardEntityId ?? null) && item.sourceAssistantSeq === (value.sourceAssistantSeq ?? null)
+      && (!(value.quantification || item.quantification) || JSON.stringify(value.quantification ?? null) === JSON.stringify(item.quantification ?? null))
       && (!value.stateId || (item.stateId === value.stateId && (item.sourceFloorId ?? null) === (value.sourceFloorId ?? null) && (item.sourceDeltaId ?? null) === (value.sourceDeltaId ?? null)))
     ));
+    if (!valid && value && rebindState) {
+      const replacement = rebindState(value, subject?.[value.layer]);
+      if (replacement) { receipt.selectedStates[index] = replacement; valid = true; }
+    }
     if (!valid) return fail({ step: 'selectedReference', kind: 'state', index, subjectEntityId: value?.subjectEntityId, layer: value?.layer,
       stateId: value?.stateId, sourceFloorId: value?.sourceFloorId, sourceDeltaId: value?.sourceDeltaId, sourceAssistantSeq: value?.sourceAssistantSeq });
   }
@@ -1974,8 +2008,26 @@ export function createV3RecallRuntime({ store, hostAdapter, generateUtilityTask 
       requestDiagnosticId: operation.requestDiagnosticId ?? null, roundStartedAt: new Date(operation.started).toISOString(),
       sourceVerification: operation.sourceVerification ? clone(operation.sourceVerification) : null,
       finalVerification: operation.finalVerification ? clone(operation.finalVerification) : null,
+      hostStop: operation.hostStop ?? null, reboundStates: operation.reboundStates ?? 0,
       timings, attempts: Object.freeze(attempts) });
   }
+  // 只有更换了引用才补读一次轻量根。取消、超时、再变更都不能交付这份候选。
+  async function confirmReboundRoot(source, operation) {
+    const signal = operation.controller.signal;
+    if (signal.aborted || operation.token !== epoch) return false;
+    let timer, cancel;
+    try {
+      const expired = new Promise(resolve => {
+        cancel = () => resolve(null);
+        signal.addEventListener('abort', cancel, { once: true });
+        timer = setTimeout(cancel, Math.min(DEFAULT_COMMIT_TIME_TIMEOUT_MS, preparationTimeoutMs || DEFAULT_PREPARATION_TIMEOUT_MS));
+      });
+      const root = await Promise.race([store.readRoot(), expired]);
+      return matchesSourceRoot(source, root);
+    } catch { return false; }
+    finally { clearTimeout(timer); signal.removeEventListener('abort', cancel); }
+  }
+
 
   function getState() {
     return Object.freeze({
@@ -2448,6 +2500,8 @@ export function createV3RecallRuntime({ store, hostAdapter, generateUtilityTask 
         finalReceipt = withoutStaleTime(finalReceipt, currentSource, liveTime, operation.commitTimeExpired ? 'timeProjectionTimeout' : undefined);
         if (!finalReceipt) { markVerificationFailure('timeDependencies', 'changed'); return { ok: false, reason: 'selectedRefsChanged' }; }
         injectionText = finalReceipt.injectionText;
+        // 时间重排可能裁掉材料，后续只对实际保留的状态更新引用。
+        selectedStates = finalReceipt.selectedStates;
       }
     }
     advanceOperation(operation, 'qianshiProgress');
@@ -2463,10 +2517,18 @@ export function createV3RecallRuntime({ store, hostAdapter, generateUtilityTask 
         completionStatus: injectionText ? 'ready' : 'empty',
         skipReasons: [...new Set([...(finalReceipt.skipReasons ?? []), 'optionalQianshiChanged'])] };
     }
+    advanceOperation(operation, 'commitVerification');
+    const rebind = equivalentStateRebinder(source, currentSource, operation.sourceVerification, finalReceipt.timeDependencies);
+    const checkedStates = rebind ? selectedStates.slice() : selectedStates;
     let failedReference = null;
-    if (!await sourceRefsValid({ selectedFloors, selectedStates, selectedCseChanges }, currentSource, reference => { failedReference = reference; }, selectedFloorsForValidation)) {
+    if (!await sourceRefsValid({ selectedFloors, selectedStates: checkedStates, selectedCseChanges }, currentSource, reference => { failedReference = reference; }, selectedFloorsForValidation, rebind)) {
       markVerificationFailure(failedReference?.step ?? 'selectedReference', 'changed', failedReference);
       return { ok: false, reason: 'selectedRefsChanged' };
+    }
+    const rebound = rebind ? checkedStates.filter((item, index) => item !== selectedStates[index]).length : 0;
+    if (rebound) {
+      selectedStates = checkedStates;
+      finalReceipt = { ...finalReceipt, selectedStates, rootRevision: currentSource.rootRevision, headCheckpointId: currentSource.headCheckpointId };
     }
     const bodyGuardSanitizer = operation.sanitizerOptions;
     const selectedSourceGuards = await captureSelectedSourceGuards({ selectedFloors, selectedStates, selectedCseChanges }, currentSource, before);
@@ -2474,6 +2536,11 @@ export function createV3RecallRuntime({ store, hostAdapter, generateUtilityTask 
     const coveredBodyGuards = await captureCoveredBodyGuards(source, currentSource, before, bodyGuardSanitizer, fingerprint);
     if (coveredBodyGuards === null) { markVerificationFailure('coveredBodyGuard', 'changed'); return { ok: false, reason: 'narrativeChanged' }; }
     if (operation.token !== epoch || operation.controller.signal.aborted) return { ok: false, reason: abortReason(operation) };
+    if (rebound) {
+      const verified = await confirmReboundRoot(currentSource, operation);
+      if (operation.token !== epoch || operation.controller.signal.aborted) return { ok: false, reason: abortReason(operation) };
+      if (!verified) { markVerificationFailure('rootVerification', 'recheckFailed'); return { ok: false, reason: 'sourceUnavailable' }; }
+    }
     // This is the final synchronous commit point. No promise/microtask boundary may be
     // inserted between the host-visible snapshot checks and setExtensionPrompt.
     const after = hostAdapter.snapshot();
@@ -2514,6 +2581,7 @@ export function createV3RecallRuntime({ store, hostAdapter, generateUtilityTask 
       promptPrequel(operation.prequelSelection.injectionText, operation.token, after.context, binding);
       operation.prequelCommitted = true;
     }
+    operation.reboundStates = rebound;
     return { ok: true, snapshot: after, user: afterUser, receipt: finalReceipt };
   }
 
@@ -2529,6 +2597,7 @@ export function createV3RecallRuntime({ store, hostAdapter, generateUtilityTask 
       requestDiagnosticId: operation.requestDiagnosticId, roundStartedAt: new Date(operation.started).toISOString(),
       sourceVerification: operation.sourceVerification ? clone(operation.sourceVerification) : null,
       finalVerification: operation.finalVerification ? clone(operation.finalVerification) : null,
+      hostStop: operation.hostStop ?? null, reboundStates: operation.reboundStates ?? 0,
       attemptDiagnostics: Object.freeze(attempts.map(value => Object.freeze({ attempt: value.attempt, phase: value.phase, selectionStatus: value.selectionStatus,
         pendingStep: diagnosticSteps.includes(value.pendingStep) ? value.pendingStep : null,
         lastCompletedStep: diagnosticSteps.includes(value.lastCompletedStep) ? value.lastCompletedStep : null,
@@ -2583,6 +2652,23 @@ export function createV3RecallRuntime({ store, hostAdapter, generateUtilityTask 
     return true;
   }
 
+  // TT 与 ST 都读取本次拦截器的 abort 标志，返回 stale 或抛错均不能代替它。
+  function stopHostOnce(operation) {
+    if (!operation || operation.hostStop || !SUPPORTED_TYPES.has(operation.type)) return;
+    operation.hostStop = operation.hostAbort ? 'requested' : 'unavailable';
+    try { operation.hostAbort?.(true); }
+    catch { operation.hostStop = 'failed'; }
+  }
+
+  function warnStale(operation, reason) {
+    if (!operation.hostStop) return;
+    const cause = operation.finalVerification?.failure?.reason === 'timeout' ? '时间核验超时且无法单独移除时间材料'
+      : ({ sourceUnavailable: '无法核实记忆版本', sourceStale: '读取的记忆已失效', narrativeChanged: '正文已变化',
+        selectedRefsChanged: '已选材料发生变化', userChanged: '用户输入已变化', chatChanged: '聊天已切换' })[reason] ?? '召回条件已变化';
+    const action = operation.hostStop === 'requested' ? '已请求停止本轮正文，请重试。' : '无法通知宿主停止，请手动停止正文后重试。';
+    try { notifyUser?.({ kind: 'warning', text: `${cause}，本轮未注入记忆。${action}` }); } catch { /* 通知失败不能改变拦截结果。 */ }
+  }
+
   async function intercept(coreChat, contextSize, abort, rawType) {
     const type = SUPPORTED_TYPES.has(rawType) ? rawType : rawType === undefined ? 'normal' : String(rawType ?? 'normal');
     const lifecycle = generationQueue.find(value => value.token === null && value.type === type);
@@ -2594,16 +2680,16 @@ export function createV3RecallRuntime({ store, hostAdapter, generateUtilityTask 
     const token = ++epoch;
     if (active) {
       const previous = active;
-      retainTerminated(previous, 'superseded', 'interceptorSuperseded');
-      if (previous.phase === 'selecting' && SUPPORTED_TYPES.has(previous.type)
-        && !previous.controller.signal.aborted && !previous.hostGenerationStopped) {
-        previous.hostGenerationStopped = true;
+      active = null;
+      if (SUPPORTED_TYPES.has(previous.type)
+        && !previous.controller.signal.aborted && !previous.hostStop) {
         const previousLifecycle = generationQueue.find(value => value.token === previous.token);
         // 旧正文退出会发 ENDED；接管选材的 continue 必须保留自己的结束归属。
         if (lifecycle && previousLifecycle?.chainId === lifecycle.chainId) lifecycle.chainId = ++generationSerial;
-        try { previous.hostAbort?.(true); } catch { /* 宿主停止回调失败不阻断后继生成。 */ }
+        stopHostOnce(previous);
         try { notifyUser?.({ kind: 'warning', text: '本轮召回被另一笔生成打断，请重试' }); } catch { /* notification must not affect recall */ }
       }
+      retainTerminated(previous, 'superseded', 'interceptorSuperseded');
       previous.controller.abort('superseded');
     }
     clearSlot();
@@ -2620,9 +2706,6 @@ export function createV3RecallRuntime({ store, hostAdapter, generateUtilityTask 
     const stopForFinalSafety = reason => {
       if (!['chatChanged', 'userChanged', 'stopped', 'superseded', 'disabled'].includes(reason)) {
         if (operation.queryContext && !operation.queryContext.latestUserText) throw missingQueryError();
-        const reasonCopy = operation.finalVerification?.failure?.reason === 'timeout' ? '时间核验超时，无法单独移除未核实的时间材料'
-          : ({ sourceUnavailable: '生成前未能核实当前记忆版本', sourceStale: '本次读取的记忆来源已失效', narrativeChanged: '生成前正文已变化', selectedRefsChanged: '生成前已选材料已变化' })[reason] ?? '生成前召回条件已变化';
-        try { notifyUser?.({ kind: 'warning', text: `${reasonCopy}，本轮已放弃普通记忆注入，正文继续生成。` }); } catch { /* notification must not affect recall */ }
       }
       return finishStale(operation, timings, reason);
     };
@@ -2781,6 +2864,7 @@ export function createV3RecallRuntime({ store, hostAdapter, generateUtilityTask 
             : source.status === 'stale' ? 'sourceStale' : 'sourceUnavailable';
         const sourceError = technicalSourceError(source);
         if (sourceError) throw sourceError;
+        if (reason === 'sourceStale') return finishStale(operation, timings, reason);
         const prequelCommit = commitPrequelIfCurrent(operation);
         if (!prequelCommit.ok) return finishStale(operation, timings, prequelCommit.reason);
         operation.prequelCommitted = prequelCommit.committed;
@@ -3013,11 +3097,11 @@ export function createV3RecallRuntime({ store, hostAdapter, generateUtilityTask 
         continue;
       }
       lastError = safe;
+      active = null;
+      stopHostOnce(operation);
       lastRecall = Object.freeze({ status: 'error', userMessageIndex: operation.user?.index ?? null, generationType: type, coverage: null, selectedFloors: Object.freeze([]), selectedStates: Object.freeze([]), selectedCseChanges: Object.freeze([]), selectorDiagnostic: null, injectionText: '', reusedReceipt: false, restoredReceipt: false, receiptPersistence: 'none', stages: null, ...runtimeDiagnostic(operation, timings, true), skipReasons: Object.freeze(['error']), error: safe, createdAt: nowIso(now) });
       bindOperationRecall(operation);
-      try { notifyUser?.({ kind: 'warning', text: `记忆召回失败，已停止正文生成：${publicErrorMessage({ code: safe.code, message: safe.message }, { fallback: '记忆召回失败，请稍后重试。' })}` }); } catch { /* notification must not affect recall */ }
-      active = null;
-      if (typeof abort === 'function') abort(true);
+      try { notifyUser?.({ kind: 'warning', text: `记忆召回失败，${operation.hostStop === 'requested' ? '已请求停止正文生成' : '请手动停止正文生成'}：${publicErrorMessage({ code: safe.code, message: safe.message }, { fallback: '记忆召回失败，请稍后重试。' })}` }); } catch { /* notification must not affect recall */ }
       logger?.warn?.('[qianqianjie] V3 recall failed after retry', { code: safe.code }); notify(); return getState();
       } finally { monitor?.end(); }
     }
@@ -3039,21 +3123,31 @@ export function createV3RecallRuntime({ store, hostAdapter, generateUtilityTask 
 
   function finishStale(operation, timings, reason = abortReason(operation)) {
     operation.monitor?.end();
-    if (active === operation && ['chatChanged', 'userChanged', 'narrativeChanged', 'selectedRefsChanged', 'sourceStale', 'sourceUnavailable', 'stopped', 'superseded', 'disabled'].includes(reason)) retainTerminated(operation, reason, 'finalSafetyGuard');
-    if (active === operation) active = null;
-    if (operation.token === epoch) {
+    if (active === operation) {
+      active = null;
       clearSlot(operation.token);
+      if (!['stopped', 'disabled'].includes(reason)) stopHostOnce(operation);
+      retainTerminated(operation, reason, 'finalSafetyGuard');
+    }
+    if (operation.token === epoch) {
       lastRecall = Object.freeze({ status: 'stale', userMessageIndex: operation.user?.index ?? null, generationType: operation.type, coverage: null, selectedFloors: Object.freeze([]), selectedStates: Object.freeze([]), selectedCseChanges: Object.freeze([]), selectorDiagnostic: null, injectionText: '', reusedReceipt: false, restoredReceipt: false, receiptPersistence: 'none', stages: null, ...runtimeDiagnostic(operation, timings), skipReasons: Object.freeze([FINAL_REASONS.has(reason) ? reason : 'narrativeChanged']), error: null, createdAt: nowIso(now) }); lastPrequel = null;
       bindOperationRecall(operation);
+      warnStale(operation, reason);
       notify();
     }
     return getState();
   }
 
   function invalidate(reason = 'invalidated', sourceEvent = 'runtimeInvalidate') {
-    if (active) retainTerminated(active, reason, sourceEvent);
+    const interrupted = active;
+    active = null;
     requestDiagnostic.clear();
-    epoch += 1; active?.controller.abort(FINAL_REASONS.has(reason) ? reason : 'superseded'); active = null;
+    epoch += 1;
+    if (interrupted) {
+      if (!['stopped', 'disabled'].includes(reason)) stopHostOnce(interrupted);
+      retainTerminated(interrupted, reason, sourceEvent);
+      interrupted.controller.abort(FINAL_REASONS.has(reason) ? reason : 'superseded');
+    }
     // 人工删除撤在途注入，但保留首次选材回执；下一次重生只剔除明确删除材料。
     if (!['qianshiManuallyDeleted', 'timeManuallyEdited'].includes(reason)) sessionReceipt = null;
     generationQueue.length = 0; stoppedEndDebt = 0; sentStudioFeedback = null; legacyStudioGeneration = null; clearSlot();
@@ -3187,11 +3281,13 @@ export function createV3RecallRuntime({ store, hostAdapter, generateUtilityTask 
         else if (liveRecallFrameKey(current, active.sanitizerOptions) !== active.liveFrameKey) activeReason = 'narrativeChanged';
       }
       if (!parentChanged && !activeReason) return;
-      if (active && activeReason) retainTerminated(active, activeReason, name);
       epoch += 1;
       if (activeReason) {
-        active.controller.abort(activeReason);
+        const interrupted = active;
         active = null;
+        stopHostOnce(interrupted);
+        retainTerminated(interrupted, activeReason, name);
+        interrupted.controller.abort(activeReason);
         sessionReceipt = null;
       }
       clearSlot();

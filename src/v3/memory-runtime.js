@@ -449,7 +449,7 @@ export function createQianshiEventLookup(readSnapshot = createQianshiSnapshotMem
   };
 }
 
-export function createV3MemoryRuntime({ foundationRuntime, ttTiming = null, store, hostAdapter, generateAnalysisTask, generateUtilityTask, isEnabled = true, automationSettings = () => ({ enabled: false, batchSize: 1 }), notifyUser = null, isMainGenerationActive = () => false, readMainGenerationState = null, onQianshiEventDeleted = () => {}, historyTimeRuntime = null, onHistoryReplaced = () => {}, extractorPromptGuidance = () => '', csePromptGuidance = () => '', processingPrompt = () => '', storyClockReferenceTags = () => '', storyCalendarProvider = () => null, filterWorldInfoSources = sources => sources, sanitizerOptions = () => ({}), persistAnchors = null, identityProjectionProvider = null, placeWorkspaceStore = null, placeWorldInfoProvider = null, onPlaceChanged = () => {}, qianshiExternalReferenceProvider = () => [], captureBusinessIdentity = null, storeForIdentity = null, qianshiCandidatePreparer = prepareQianshiCandidates, qianshiCandidateIndexFactory = createQianshiCandidateIndex, qianshiGraphProjector = projectQianshiGraph, failureStorage = undefined, now = () => new Date(), newUuid = newIdentityUuid, logger = console } = {}) {
+export function createV3MemoryRuntime({ foundationRuntime, getRecallRuntime = null, ttTiming = null, store, hostAdapter, generateAnalysisTask, generateUtilityTask, isEnabled = true, automationSettings = () => ({ enabled: false, batchSize: 1 }), notifyUser = null, isMainGenerationActive = () => false, readMainGenerationState = null, onQianshiEventDeleted = () => {}, historyTimeRuntime = null, onHistoryReplaced = () => {}, extractorPromptGuidance = () => '', csePromptGuidance = () => '', processingPrompt = () => '', storyClockReferenceTags = () => '', storyCalendarProvider = () => null, filterWorldInfoSources = sources => sources, sanitizerOptions = () => ({}), persistAnchors = null, identityProjectionProvider = null, placeWorkspaceStore = null, placeWorldInfoProvider = null, onPlaceChanged = () => {}, qianshiExternalReferenceProvider = () => [], captureBusinessIdentity = null, storeForIdentity = null, qianshiCandidatePreparer = prepareQianshiCandidates, qianshiCandidateIndexFactory = createQianshiCandidateIndex, qianshiGraphProjector = projectQianshiGraph, failureStorage = undefined, now = () => new Date(), newUuid = newIdentityUuid, logger = console } = {}) {
   if (!foundationRuntime || ['start', 'refreshStatus', 'confirmLatest', 'setEnabled', 'bind', 'getState'].some(name => typeof foundationRuntime[name] !== 'function')) throw new TypeError('V3 memory foundation runtime 无效');
   if (!store || ['readReachable', 'readRecord', 'putRecord', 'commitRoot', 'recordKey', 'invalidate'].some(name => typeof store[name] !== 'function')) throw new TypeError('V3 memory store 无效');
   if (typeof generateAnalysisTask !== 'function') throw new TypeError('V3 memory analysis route 无效');
@@ -520,6 +520,7 @@ export function createV3MemoryRuntime({ foundationRuntime, ttTiming = null, stor
   let autoTriggerReason = null;
   let autoTriggerAuthorization = null;
   let deferredStudioCse = null;
+  let deferredRecallWork = null;
   let lastAutoRun = null;
   let historicalAuthorization = null;
   let historicalAggregate = false;
@@ -1415,6 +1416,7 @@ export function createV3MemoryRuntime({ foundationRuntime, ttTiming = null, stor
     autoTriggerReason = null;
     autoTriggerAuthorization = null;
     if (['automationCancelled', 'memoryInvalidated', 'CHAT_CHANGED'].includes(reason)) deferredStudioCse = null;
+    clearDeferredRecallWork();
     historicalAuthorization = null;
     historicalAggregate = false;
     if (workRun?.kind === 'auto') {
@@ -3994,6 +3996,7 @@ export function createV3MemoryRuntime({ foundationRuntime, ttTiming = null, stor
               if (!allowed()) return getState();
               const memory = currentMemoryMap(reachable).get(floor.id);
               let preparationError = null;
+              if (memory?.recordStatus !== 'active' && deferForRecall(reason, eventAuthorization)) return getState();
               try {
                 if (memory?.recordStatus !== 'active') await awaitStudioWork(operation, 'studioWait', 'summary', () => extractFloorInternal(floor.id, { analyzeState: false }));
               } catch (error) {
@@ -4073,9 +4076,14 @@ export function createV3MemoryRuntime({ foundationRuntime, ttTiming = null, stor
             const before = getState().floors.find(item => item.floorId === floor.id);
             try {
               if (!['ready', 'noChange'].includes(before?.cse?.status)) {
-                const deferBeforeDispatch = reason === 'manualRetry' ? undefined : shouldDeferAutomaticCse;
+                let heldForRecall = false;
+                const deferBeforeDispatch = reason === 'manualRetry' ? undefined : () => {
+                  heldForRecall = deferForRecall(reason, eventAuthorization);
+                  return heldForRecall || shouldDeferAutomaticCse();
+                };
                 const result = await awaitStudioWork(operation, 'studioWait', 'cse',
                   () => cseRuntime.analyzeFloor(floor.id, { deferBeforeDispatch }));
+                if (result === null && heldForRecall) return getState();
                 if (result === null && allowed()) {
                   const startedAt = Date.now(), targetFloor = floor.hostLocator?.messageIndex;
                   deferredStudioCse = { chatId: currentHostChatId(), reason, authorization: eventAuthorization, startedAt, floor: targetFloor };
@@ -4206,6 +4214,37 @@ export function createV3MemoryRuntime({ foundationRuntime, ttTiming = null, stor
     return automation().enabled && lastAutoRun?.status !== 'paused';
   }
 
+  // 只合并还未发出的自动工作。让出执行权，不占用存储锁，也不让召回等待本批。
+  function clearDeferredRecallWork() {
+    deferredRecallWork?.unsubscribe?.();
+    deferredRecallWork = null;
+  }
+
+  function deferForRecall(reason, authorization) {
+    if (reason === MANUAL_HISTORY_REASON || reason === 'manualRetry') return false;
+    const recall = getRecallRuntime?.();
+    if (!recall?.getActivityState().busy) return false;
+    const chatId = currentHostChatId();
+    if (!chatId) return false;
+    if (deferredRecallWork?.chatId === chatId) {
+      if (authorization) deferredRecallWork.authorization = authorization;
+      return true;
+    }
+    clearDeferredRecallWork();
+    const pending = { chatId, reason, authorization };
+    deferredRecallWork = pending;
+    pending.unsubscribe = recall.subscribe(state => {
+      if (state.activeRecall || deferredRecallWork !== pending || pending.releasing) return;
+      pending.releasing = true;
+      queueMicrotask(() => {
+        if (deferredRecallWork !== pending) return;
+        clearDeferredRecallWork();
+        if (currentHostChatId() === chatId && scheduleAllowed(reason)) void scheduleAutomation(reason, pending.authorization);
+      });
+    });
+    return true;
+  }
+
   function shouldDeferAutomaticCse() {
     return studioDefersAutomaticCse(hostAdapter.snapshot().chat);
   }
@@ -4241,6 +4280,7 @@ export function createV3MemoryRuntime({ foundationRuntime, ttTiming = null, stor
       const nextAuthorization = autoTriggerAuthorization;
       autoTriggerReason = null;
       autoTriggerAuthorization = null;
+      if (deferForRecall(nextReason, nextAuthorization)) return getState();
       return runAutomationBatch(nextReason, nextAuthorization);
     }).finally(() => {
       autoScheduled = null;
@@ -4256,6 +4296,7 @@ export function createV3MemoryRuntime({ foundationRuntime, ttTiming = null, stor
     }
     if (!automation().enabled) {
       deferredStudioCse = null;
+      clearDeferredRecallWork();
       if (autoTriggerReason !== MANUAL_HISTORY_REASON) autoTriggerReason = null;
       if (workRun?.kind === 'auto' && workRun.mode === 'realtime') {
         autoEpoch += 1;
