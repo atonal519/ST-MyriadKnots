@@ -4252,3 +4252,46 @@ test('冻结楼的单次校验证据不跨正文、指纹或聊天身份复用',
   await verifyFrozenFloorContent(source);
   await assert.rejects(validateFoundationFloorContent(source, { expectedChatId: OTHER_CHAT }));
 });
+
+for (const platform of ['Android', 'Windows']) test(platform + ' TT 冻结楼清单缺项按首批决定重排，保留全部命中和原序', async t => {
+  mockWindowsTt(t).navigator.userAgentData = { platform };
+  const h = harness(Array.from({ length: 193 }, (_, i) => [assistant('旧正文' + i), user('继续' + i)]).flat(), { modernAnchors: true });
+  await h.runtime.start();
+  const original = await h.store.readReachable();
+  const id = 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee';
+  const descriptor = createMigrationDescriptor({ id, chatId: CHAT, createdAt: '2026-12-23T00:00:00Z',
+    source: { chatId: OTHER_CHAT, hostChatId: 'old', characterLocator: 'test.png', personaLocator: 'user.png' },
+    reachable: { ...original, floors: original.floors.slice(0, 191) } });
+  const coll = 'chat-' + CHAT;
+  await h.backend.client.put(coll, 'v3-migration-' + id, descriptor, 0);
+  await h.backend.client.put(coll, 'v3-root', { ...original.root, migrationDescriptorId: id }, original.rootRevision);
+  assert.ok(selectChat(CHAT));
+  const keys = original.checkpoint.producedRefs.floors.map(key => 'v3-floor-' + key);
+  const rows = new Map(await Promise.all(keys.map(async key => [key, await h.backend.client.get(coll, key)])));
+  const address = key => createHash('sha256').update(key).digest('hex');
+  for (const misses of [0, 31, 32, 64]) {
+    const expected = keys.filter((_, i) => i % 64 < misses);
+    const fetched = [], cached = [];
+    const client = { ...h.backend.client, async getMany(collection, ids) {
+      assert.ok(ids.length <= 64);
+      fetched.push(...ids.filter(key => rows.has(key)));
+      return Promise.all(ids.map(async recordId => ({ recordId, status: 200, envelope: await h.backend.client.get(collection, recordId) })));
+    } };
+    const cache = {
+      scopeFor: async () => 'scope',
+      readManifest: async () => ({ recordRefs: { floor: keys } }),
+      async readRecords(_scope, _witness, type, ids) {
+        if (type !== 'floor') return ids.map(() => null);
+        cached.push(...ids);
+        return ids.map(key => expected.includes(key) ? null : structuredClone(rows.get(key)));
+      },
+    };
+    const state = await createFoundationStore({ client, contextProvider: () => ({ chatId: CHAT }), coreRecordCache: cache })
+      .readReachable({ mode: 'projection' });
+    assert.deepEqual(state.floors, original.floors);
+    assert.deepEqual(cached.slice(0, 64), keys.slice(0, 64));
+    assert.deepEqual([...cached].sort(), [...keys].sort());
+    assert.deepEqual(fetched, misses < 32 ? expected : [...expected.slice(0, misses),
+      ...expected.slice(misses).sort((a, b) => address(a).localeCompare(address(b)))]);
+  }
+});

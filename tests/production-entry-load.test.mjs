@@ -1260,9 +1260,9 @@ test('manifest 唯一登记主入口，生产分包依赖完整、内容哈希�
   const cacheDate = new Date(Date.UTC(Number(year), Number(month) - 1, Number(day)));
   assert.equal(cacheDate.toISOString().slice(0, 10), `${year}-${month}-${day}`, 'cache key 必须包含合法日期');
   assert.equal(manifest.generate_interceptor, 'qqj_v3_recall_interceptor');
-  assert.equal(manifest.version, '1.3.10-tt-studio.25');
+  assert.equal(manifest.version, '1.3.10-tt-studio.26');
   const notice = await readFile(resolve(dirname(manifestPath), manifest.update_notice), 'utf8');
-  assert.deepEqual([...notice.matchAll(/^## (\S+?)（\d{4}-\d{2}-\d{2}）$/gm)].map(m => m[1]), [manifest.version, '1.3.10-tt-studio.24']);
+  assert.deepEqual([...notice.matchAll(/^## (\S+?)（\d{4}-\d{2}-\d{2}）$/gm)].map(m => m[1]), [manifest.version, '1.3.10-tt-studio.25']);
   assert.equal(typeof manifest.author, 'string', 'TT 2.2.0 installer requires author');
   assert.ok(manifest.author.length > 0);
   const bundlePath = resolve(process.env.QQJ_TEST_BUNDLE ?? resolve(root, manifest.js.split('?')[0]));
@@ -1488,6 +1488,7 @@ test('生产入口行为接线：V3 memory 区分分析与摘要 API，session/l
   define('./src/plugin-updates.js', { createPluginUpdates });
   const backendSnapshot = { sinceClientCreatedRequestCounts: { get: 3, put: 1, delete: 0 }, latestRead: null, latestWrite: null, lastFailure: null };
   const backendClient = { getDiagnosticSnapshot: () => backendSnapshot };
+  define('./src/tt-timing.js', { createTtTiming: () => assert.fail('非 TT 不应启用计时') });
   define('./src/backend-client.js', { createBackendClient: () => backendClient });
   define('./src/v3/place-workspace.js', { createPlaceWorkspaceStore: options => { placeStoreOptions = options; return placeStore; } });
   define('./src/plugin-activity.js', { createPluginActivity: sources => { pluginActivitySources = sources; return ({ getState: () => ({ busy: false }), subscribe: () => () => {} }); } });
@@ -2471,6 +2472,7 @@ test('可选时间戳：实际refresh封装失败仍启动核心，所有停止�
     const calls = []; let release;
     const stop = name => () => { calls.push(name); if (name === 'time' && failure === 'sync-stop') throw new Error('stop failed'); if (name === 'time' && failure === 'pending-stop') return new Promise(resolve => { release = resolve; }); return name; };
     const ctx = createContext({ console: { warn() {} }, globalThis: {}, pluginLifecycleFailureRevision: 0,
+      ttTiming: { bind(enabled) { assert.equal(enabled, false); } },
       projectStoryClockStatus() { calls.push('clock'); if (failure === 'clock') throw new Error('clock failed'); }, announceStoryClockChange() {},
       checkpoints: { dispose: stop('checkpoints') },
       inlineRenderer: { setEnabled: stop('inline') }, autoHideController: { stop: stop('hide') }, timeRuntime: { stop: stop('time') },

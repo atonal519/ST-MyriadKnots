@@ -1,3 +1,4 @@
+import { monotonic } from '../tt-timing.js';
 import { ttDaily, clockPass } from '../tt-daily.js';
 import { readCombinedPacket } from './combined-task.js';
 import { buildMemoryParticipantDirectory } from './memory-participants.js';
@@ -448,7 +449,7 @@ export function createQianshiEventLookup(readSnapshot = createQianshiSnapshotMem
   };
 }
 
-export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, generateAnalysisTask, generateUtilityTask, isEnabled = true, automationSettings = () => ({ enabled: false, batchSize: 1 }), notifyUser = null, isMainGenerationActive = () => false, readMainGenerationState = null, onQianshiEventDeleted = () => {}, historyTimeRuntime = null, onHistoryReplaced = () => {}, extractorPromptGuidance = () => '', csePromptGuidance = () => '', processingPrompt = () => '', storyClockReferenceTags = () => '', storyCalendarProvider = () => null, filterWorldInfoSources = sources => sources, sanitizerOptions = () => ({}), persistAnchors = null, identityProjectionProvider = null, placeWorkspaceStore = null, placeWorldInfoProvider = null, onPlaceChanged = () => {}, qianshiExternalReferenceProvider = () => [], captureBusinessIdentity = null, storeForIdentity = null, qianshiCandidatePreparer = prepareQianshiCandidates, qianshiCandidateIndexFactory = createQianshiCandidateIndex, qianshiGraphProjector = projectQianshiGraph, failureStorage = undefined, now = () => new Date(), newUuid = newIdentityUuid, logger = console } = {}) {
+export function createV3MemoryRuntime({ foundationRuntime, ttTiming = null, store, hostAdapter, generateAnalysisTask, generateUtilityTask, isEnabled = true, automationSettings = () => ({ enabled: false, batchSize: 1 }), notifyUser = null, isMainGenerationActive = () => false, readMainGenerationState = null, onQianshiEventDeleted = () => {}, historyTimeRuntime = null, onHistoryReplaced = () => {}, extractorPromptGuidance = () => '', csePromptGuidance = () => '', processingPrompt = () => '', storyClockReferenceTags = () => '', storyCalendarProvider = () => null, filterWorldInfoSources = sources => sources, sanitizerOptions = () => ({}), persistAnchors = null, identityProjectionProvider = null, placeWorkspaceStore = null, placeWorldInfoProvider = null, onPlaceChanged = () => {}, qianshiExternalReferenceProvider = () => [], captureBusinessIdentity = null, storeForIdentity = null, qianshiCandidatePreparer = prepareQianshiCandidates, qianshiCandidateIndexFactory = createQianshiCandidateIndex, qianshiGraphProjector = projectQianshiGraph, failureStorage = undefined, now = () => new Date(), newUuid = newIdentityUuid, logger = console } = {}) {
   if (!foundationRuntime || ['start', 'refreshStatus', 'confirmLatest', 'setEnabled', 'bind', 'getState'].some(name => typeof foundationRuntime[name] !== 'function')) throw new TypeError('V3 memory foundation runtime 无效');
   if (!store || ['readReachable', 'readRecord', 'putRecord', 'commitRoot', 'recordKey', 'invalidate'].some(name => typeof store[name] !== 'function')) throw new TypeError('V3 memory store 无效');
   if (typeof generateAnalysisTask !== 'function') throw new TypeError('V3 memory analysis route 无效');
@@ -561,9 +562,11 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
   const currentClockSignature = floor => clockEvidence(currentRawSelection(hostAdapter, floor), currentReferenceTags(), storyCalendarProvider(floor.chatId)).signature;
   let commitTail = Promise.resolve();
   let pendingCommits = 0;
-  const commitGate = task => {
+  const commitGate = (task, kind = 'cse') => {
+    const trace = ttTiming?.commit(kind, pendingCommits);
     pendingCommits += 1;
-    const pending = commitTail.then(task).finally(() => {
+    const pending = commitTail.then(() => { trace?.start(); return task(trace); }).finally(() => {
+      trace?.end();
       pendingCommits -= 1;
       if (!pendingCommits) activity.notifyActivity();
     });
@@ -1421,7 +1424,7 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
     }
   };
   const cancelEarlyStabilization = reason => { try { foundationRuntime.cancelEarlyStabilization?.(reason); } catch { /* foundation cancellation is best-effort */ } };
-  const invalidate = ({ deletedChatId = null } = {}) => { cancelContentIssueSettlement(); lastContentIssueNoticeKey = null; lastExtractorRequest = null; if (deletedChatId) clearChatFailures(deletedChatId); placeWorkspaceStore?.invalidate?.(deletedChatId); releaseUnstartedQianshiPlans(); cancelEarlyStabilization('memoryInvalidated'); cancelAutomation('memoryInvalidated'); qianshiHistoryRun?.controller.abort('memoryInvalidated'); qianshiHistoryRun = null; qianshiHistoryPlan = null; qianshiRejudgePlan = null; qianshiHistoryState = Object.freeze({ status: 'idle', jobId: null, processedFloors: 0, totalFloors: 0, calls: 0, message: '', request: null }); qianshiCandidateIndex?.invalidate(); epoch += 1; lastCseCommit = null; active?.controller.abort('memoryInvalidated'); active = null; workRun?.controller?.abort('memoryInvalidated'); workRun = null; cseRebuildPlan = null; reachable = null; memorySnapshotStatus = 'unavailable'; memorySyncStatus = 'idle'; memorySyncError = null; backgroundSync = null; backgroundSyncKey = null; timeFallbackByFloor = new Map(); displayClocks = null; failureScope = null; coverage = unknownCoverage(0); emptyRealtimeOrigin = null; pendingExplicitInitializations.clear(); formalGenerationActive = false; generationArm = null; generationLifecycle = null; stoppedGenerationFinal = null; observedHostChatLength = 0; establishedMemoryChatId = null; grantedEventKeys.clear(); suffixGenerationContext = null; lastFailure = null; lastAutoRun = null; lastAutomaticInputKey = null; lastNoticeKey = null; awaitingFoundation = false; historicalAggregate = false; sessionCandidates.clear(); pendingResults.clear(); cseRuntime.invalidate(); notify(); };
+  const invalidate = ({ deletedChatId = null } = {}) => { ttTiming?.cancel(); cancelContentIssueSettlement(); lastContentIssueNoticeKey = null; lastExtractorRequest = null; if (deletedChatId) clearChatFailures(deletedChatId); placeWorkspaceStore?.invalidate?.(deletedChatId); releaseUnstartedQianshiPlans(); cancelEarlyStabilization('memoryInvalidated'); cancelAutomation('memoryInvalidated'); qianshiHistoryRun?.controller.abort('memoryInvalidated'); qianshiHistoryRun = null; qianshiHistoryPlan = null; qianshiRejudgePlan = null; qianshiHistoryState = Object.freeze({ status: 'idle', jobId: null, processedFloors: 0, totalFloors: 0, calls: 0, message: '', request: null }); qianshiCandidateIndex?.invalidate(); epoch += 1; lastCseCommit = null; active?.controller.abort('memoryInvalidated'); active = null; workRun?.controller?.abort('memoryInvalidated'); workRun = null; cseRebuildPlan = null; reachable = null; memorySnapshotStatus = 'unavailable'; memorySyncStatus = 'idle'; memorySyncError = null; backgroundSync = null; backgroundSyncKey = null; timeFallbackByFloor = new Map(); displayClocks = null; failureScope = null; coverage = unknownCoverage(0); emptyRealtimeOrigin = null; pendingExplicitInitializations.clear(); formalGenerationActive = false; generationArm = null; generationLifecycle = null; stoppedGenerationFinal = null; observedHostChatLength = 0; establishedMemoryChatId = null; grantedEventKeys.clear(); suffixGenerationContext = null; lastFailure = null; lastAutoRun = null; lastAutomaticInputKey = null; lastNoticeKey = null; awaitingFoundation = false; historicalAggregate = false; sessionCandidates.clear(); pendingResults.clear(); cseRuntime.invalidate(); notify(); };
   cseRuntime.subscribe(state => notify(state));
   function runManualWork(reason, task) {
     if (workRun) return ['revising', 'revisingCse'].includes(reason)
@@ -1723,14 +1726,16 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
     }
     return next;
   }
-  async function synchronizeMemoryView(source, expectedEpoch, { readOnlyReview = false, skipSavedAnchors = false, skipCoverage = false, revision = syncRevision } = {}) {
+  async function synchronizeMemoryView(source, expectedEpoch, { ttOpen, readOnlyReview = false, skipSavedAnchors = false, skipCoverage = false, revision = syncRevision } = {}) {
     let syncFailure = null;
-    const steps = [() => cseRuntime.load(source),
-      ...(!readOnlyReview && !skipSavedAnchors ? [() => ensureSavedAnchors(source, expectedEpoch)] : []),
-      ...(!skipCoverage ? [() => refreshCoverage(expectedEpoch)] : [])];
-    for (const step of steps) {
+    const steps = [['cseMs', () => cseRuntime.load(source)],
+      ...(!readOnlyReview && !skipSavedAnchors ? [['anchorsMs', () => ensureSavedAnchors(source, expectedEpoch)]] : []),
+      ...(!skipCoverage ? [['coverageMs', () => refreshCoverage(expectedEpoch)]] : [])];
+    for (const [label, step] of steps) {
       if (expectedEpoch !== epoch || reachable !== source || revision !== syncRevision) return false;
+      const begin = ttOpen && monotonic();
       try { await step(); } catch (error) { syncFailure ??= error; }
+      ttOpen?.stage(label, begin);
     }
     if (expectedEpoch !== epoch || reachable !== source || revision !== syncRevision) return false;
     if (syncFailure) {
@@ -1751,11 +1756,11 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
     return true;
   }
 
-  async function load(expectedEpoch = epoch, providedReachable = null, { readOnlyReview = false, skipSavedAnchors = false, skipCoverage = false, forceClocks = false } = {}) {
+  async function load(expectedEpoch = epoch, providedReachable = null, { ttOpen, readOnlyReview = false, skipSavedAnchors = false, skipCoverage = false, forceClocks = false } = {}) {
     const supplied = providedReachable && !providedReachable.status
       ? { ...providedReachable, status: providedReachable.root ? 'ready' : 'uninitialized' }
       : providedReachable;
-    const result = await annotateQianshiFollowingReviews(supplied ?? await store.readReachable({ mode: 'projection' }));
+    const result = await annotateQianshiFollowingReviews(supplied ?? await store.readReachable({ mode: 'projection', ...(ttOpen && { ttOpen }) }));
     if (expectedEpoch !== epoch) return getState();
     let nextReachable = null;
     if (['ready', 'needsReseal'].includes(result.status)) nextReachable = result;
@@ -1778,6 +1783,7 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
       ? `${nextReachable.root.chatId}:${nextReachable.rootRevision}:${nextReachable.root.headCheckpointId}:${readOnlyReview ? 'review' : 'ready'}:${skipSavedAnchors ? 'skipAnchors' : 'anchors'}:${skipCoverage ? 'skipCoverage' : 'coverage'}`
       : null;
     if (backgroundSync && backgroundSyncKey === syncKey) return getState();
+    const displayStart = ttOpen && monotonic();
     const previousInputKey = currentInputKey();
     reachable = nextReachable;
     setIdentityProjection(identityProjection, nextReachable);
@@ -1835,6 +1841,8 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
       try { observedHostChatLength = hostAdapter.snapshot()?.chat?.length ?? observedHostChatLength; } catch { /* keep prior observation */ }
     }
     notify();
+    ttOpen?.stage('displayMs', displayStart);
+    ttOpen?.snapshot();
     if (!nextReachable) {
       cseRuntime.clearView?.();
       backgroundSync = null;
@@ -1845,7 +1853,8 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
     backgroundSyncKey = syncKey;
     const source = nextReachable;
     const settlement = Promise.resolve().then(async () => {
-      const synchronized = await synchronizeMemoryView(source, expectedEpoch, { readOnlyReview, skipSavedAnchors, skipCoverage, revision });
+      const synchronized = await synchronizeMemoryView(source, expectedEpoch, { ttOpen, readOnlyReview, skipSavedAnchors, skipCoverage, revision });
+      ttOpen?.finish(revision === syncRevision && expectedEpoch === epoch ? memorySyncStatus : 'superseded');
       if (synchronized && !readOnlyReview && !workRun && !autoTriggerReason && hasAutomaticCatchupWork()
         && ['caughtUp', 'completed', 'waiting'].includes(lastAutoRun?.status)
         && previousInputKey !== currentInputKey() && lastAutomaticInputKey !== currentInputKey()) {
@@ -1892,7 +1901,7 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
       : stored;
     return load(expectedEpoch, merged);
   }
-  async function performRefreshStatus({ deferProjectionCache, preferCached = false, recoverTailDeletion = false, reconcileFoundation = false } = {}, expectedEpoch = epoch, expectedChatId = currentHostChatId(), recoveryTarget = null) {
+  async function performRefreshStatus({ ttOpen, deferProjectionCache, preferCached = false, recoverTailDeletion = false, reconcileFoundation = false } = {}, expectedEpoch = epoch, expectedChatId = currentHostChatId(), recoveryTarget = null) {
     const recoveryRequested = recoveryTarget && recoverTailDeletion && reconcileFoundation;
     const stillCurrent = () => expectedEpoch === epoch && expectedChatId === currentHostChatId();
     if (!recoveryRequested && !stillCurrent()) return getState();
@@ -1902,6 +1911,7 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
       memorySyncError = null;
       if (!reachable) memorySnapshotStatus = 'syncing';
     }
+    const foundationStart = ttOpen && monotonic();
     const foundationRead = recoveryRequested
       ? (async () => {
         const excluded = stillCurrent() ? await foundationRuntime.recoverExcludedFloors?.(null, recoveryTarget) : null;
@@ -1911,12 +1921,13 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
       : !recoverTailDeletion && reconcileFoundation && typeof foundationRuntime.refreshStatus === 'function'
       ? foundationRuntime.refreshStatus('manualRefresh', { verifyRoot: true })
       : typeof foundationRuntime.inspect === 'function'
-      ? foundationRuntime.inspect('memoryRefresh', { allowCached: preferCached, ...(deferProjectionCache ? { deferProjectionCache } : {}) })
+      ? foundationRuntime.inspect('memoryRefresh', { allowCached: preferCached, ...(ttOpen && { ttOpen }), ...(deferProjectionCache ? { deferProjectionCache } : {}) })
       : foundationRuntime.refreshStatus();
     // inspect enters its existing queue in a microtask before this projection.
     await Promise.resolve();
     if (stillCurrent()) notify();
     let foundation = await foundationRead;
+    ttOpen?.stage('foundationMs', foundationStart);
     if (recoverTailDeletion && reconcileFoundation && foundation.status === 'error') {
       if (!stillCurrent()) return getState();
       memorySyncStatus = 'error';
@@ -1945,7 +1956,7 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
       && foundation.chatId === expectedChatId
       && foundationReachable?.root?.chatId === expectedChatId;
     const forceClocks = recoverTailDeletion || reconcileFoundation;
-    if (reviewReadable) return load(expectedEpoch, foundationReachable, { readOnlyReview: true, forceClocks });
+    if (reviewReadable) return load(expectedEpoch, foundationReachable, { ttOpen, readOnlyReview: true, forceClocks });
     if (!['ready', 'uninitialized'].includes(foundation.status)) {
       memorySyncStatus = foundation.status === 'error' ? 'error' : 'needsReview';
       memorySyncError = foundation.lastError ? Object.freeze({ code: 'V3_FOUNDATION_NOT_READY', message: safeErrorMessage(foundation.lastError) }) : null;
@@ -1958,12 +1969,12 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
       ? foundationReachable
       : null;
     return load(expectedEpoch, foundation.status === 'uninitialized' ? { status: 'uninitialized' } : reusable,
-      { skipSavedAnchors: recoverTailDeletion && !retryRecoveredAnchors, forceClocks });
+      { ttOpen, skipSavedAnchors: recoverTailDeletion && !retryRecoveredAnchors, forceClocks });
   }
   function refreshStatus(options = {}) {
     const expectedEpoch = epoch;
     const expectedChatId = currentHostChatId();
-    const requested = { preferCached: options.preferCached === true, recoverTailDeletion: options.recoverTailDeletion === true, reconcileFoundation: options.reconcileFoundation === true };
+    const requested = { ttOpen: options.ttOpen, preferCached: options.preferCached === true, recoverTailDeletion: options.recoverTailDeletion === true, reconcileFoundation: options.reconcileFoundation === true };
     let targetKey = expectedChatId;
     try {
       const host = hostAdapter.snapshot(), context = host.context ?? {};
@@ -2249,25 +2260,25 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
     return clone({ request: candidates.request, bindings: candidates.bindings });
   }
 
-  async function latestReachableForCommit(operation, preparedReachable = null) {
+  async function latestReachableForCommit(operation, preparedReachable = null, ttCommit) {
     const operationStore = operation.store ?? store;
     let current = null;
     if (preparedReachable?.root && typeof operationStore.readRoot === 'function') {
-      const rootResult = await operationStore.readRoot();
+      const rootResult = await (ttCommit ? operationStore.readRoot(null, ttCommit) : operationStore.readRoot());
       if (samePreparedRoot(preparedReachable, rootResult)) current = preparedReachable;
       // CSE hands back the complete graph validated by commitRoot, not a UI projection.
       else if (operation.dependencySnapshot && !operation.extractionTarget && !operation.pinnedTarget
         && operationStore === store && lastCseCommit?.root.chatId === preparedReachable.root.chatId
         && samePreparedRoot(lastCseCommit, rootResult)) current = lastCseCommit;
     }
-    current ??= await operationStore.readReachable({ mode: 'runtime' });
+    current ??= await operationStore.readReachable({ mode: 'runtime', ...(ttCommit && { ttCommit }) });
     if (current.status !== 'ready') throw errorWith('V3_MEMORY_PREFIX_CHANGED', '记忆尚未完成核对，请刷新状态后重试。');
     if (!operation.pinnedTarget && operation.epoch !== epoch || operation.controller?.signal?.aborted) throw errorWith('V3_MEMORY_CANCELLED', '操作已取消。');
     return annotateQianshiFollowingReviews(current);
   }
 
-  async function latestCompatibleReachable(operation, preparedReachable = null) {
-    const current = await latestReachableForCommit(operation, preparedReachable);
+  async function latestCompatibleReachable(operation, preparedReachable = null, ttCommit) {
+    const current = await latestReachableForCommit(operation, preparedReachable, ttCommit);
     if (operation.bulkText || operation.manualRevision || operation.pinnedTarget || operation.qianshiHistory || operation.qianshiTextEdit || operation.qianshiCreate || operation.qianshiRejudge) return current;
     let unavailable = null;
     const dependency = await extractorDependencySnapshot(current, operation.floorId, {
@@ -2434,10 +2445,10 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
   }
 
   async function commitRevision(operation, { oldReachable, replacement, replacements = null, newEntities = [], provenanceEntry, action, validationErrors = [] }) {
-    return commitGate(() => commitRevisionUnlocked(operation, { oldReachable, replacement, replacements, newEntities, provenanceEntry, action, validationErrors }));
+    return commitGate(trace => commitRevisionUnlocked(operation, { oldReachable, replacement, replacements, newEntities, provenanceEntry, action, validationErrors }, trace), 'memory');
   }
 
-  async function commitRevisionUnlocked(operation, { oldReachable, replacement, replacements = null, newEntities, provenanceEntry, action, validationErrors }) {
+  async function commitRevisionUnlocked(operation, { oldReachable, replacement, replacements = null, newEntities, provenanceEntry, action, validationErrors }, ttCommit) {
     const operationStore = operation.store ?? store;
     const requestedReplacements = Array.isArray(replacements) ? replacements : [replacement];
     if (!requestedReplacements.length || requestedReplacements.some(value => !value?.floorId)
@@ -2445,7 +2456,7 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
       throw errorWith('V3_MEMORY_REPLACEMENT_INVALID', '记忆提交目标无效。');
     }
     replacement = requestedReplacements[0];
-    let current = await latestCompatibleReachable(operation, oldReachable);
+    let current = await latestCompatibleReachable(operation, oldReachable, ttCommit);
     if (operation.bulkText) assertReplacementTarget(operation.bulkText, current);
     if (!operation.manualRevision && !operation.qianshiCreate && !operation.qianshiHistory && !operation.qianshiTextEdit && current.rootRevision !== oldReachable.rootRevision
       && current.root.headCheckpointId === oldReachable.root.headCheckpointId
@@ -4592,7 +4603,11 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
       const eventName = eventTypes[name]; if (!eventName) continue;
       eventSource.on(eventName, (...args) => {
         const finalType = args[1];
-        if (name === 'CHAT_CHANGED') { cancelContentIssueSettlement(); lastContentIssueNoticeKey = null; }
+        if (name === 'CHAT_CHANGED') {
+          if (ttTiming && enabled()) {
+            try { ttTiming.change(hostAdapter.snapshot()?.chatId); } catch { ttTiming.cancel(); }
+          }
+          cancelContentIssueSettlement(); lastContentIssueNoticeKey = null; }
         let eventSnapshot = null;
         if (['MESSAGE_SENT', 'MESSAGE_RECEIVED', 'MESSAGE_SWIPED', 'MESSAGE_EDITED', 'MESSAGE_DELETED', 'MESSAGE_SWIPE_DELETED'].includes(name)) {
           try { eventSnapshot = hostAdapter.snapshot(); } catch { /* Handle missing context below as before. */ }
@@ -4791,7 +4806,8 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
     const currentIdentity = captureTargetIdentity();
     const explicitTarget = [...pendingExplicitInitializations.values()].find(target => sameTargetIdentity(target, currentIdentity));
     if (pendingExplicitInitializations.size && !explicitTarget && explicitEnable) return notify();
-    await refreshStatus({ preferCached: false, reconcileFoundation });
+    const ttOpen = ttTiming?.begin();
+    await refreshStatus({ preferCached: false, reconcileFoundation, ttOpen });
     if (explicitTarget && !sameTargetIdentity(explicitTarget, captureTargetIdentity())) return notify();
     if (explicitTarget && automation().enabled && !reachable?.root) {
       const foundation = foundationRuntime.getState();
@@ -4814,6 +4830,7 @@ export function createV3MemoryRuntime({ foundationRuntime, store, hostAdapter, g
     }
     const initialSettlement = backgroundSync;
     if (initialSettlement) await initialSettlement;
+    ttOpen?.finish(memorySyncStatus);
     if (preparationEvent && sameTargetIdentity(preparedIdentity, captureTargetIdentity())) {
       grantEventCatchup(preparationEvent.reason, preparationEvent.eventId, generationIdentity(hostAdapter.snapshot()));
       void scheduleAutomation(preparationEvent.reason, autoTriggerAuthorization);

@@ -42,10 +42,10 @@ export function rankRecallDocuments(options = {}) {
 const queryTerms = text => [...new Set(tokenizeRecallText(text))];
 const emptyTokens = Object.freeze([]);
 
-// Owned by one synchronous scoring pass. Only queries and entity labels are
+// Owned by one scoring pass. Only queries and entity labels are
 // reused. Each corpus retains empty documents and computes its own statistics.
-export function createRecallRanker() {
-  if (!ttDaily()) return rankRecallDocuments;
+export function createRecallRanker(reuseTerms = ttDaily()) {
+  if (!reuseTerms) return rankRecallDocuments;
   const queries = new Map(), entities = new Map();
   function terms(text) {
     if (queries.has(text)) return queries.get(text);
@@ -69,17 +69,33 @@ export function createRecallRanker() {
     used += size;
     return tokens;
   }
-  return (options, field) => rankDocuments(options, field === 'entity' ? entityTokens : tokenizeRecallText, terms);
+  const tokensFor = field => field === 'entity' ? entityTokens : tokenizeRecallText;
+  const rank = (options, field) => rankDocuments(options, tokensFor(field), terms);
+  rank.steps = (options, field) => rankSteps(options, tokensFor(field), terms, true);
+  return rank;
 }
 
-function rankDocuments({ documents = [], queries = [], k1 = BM25_DEFAULTS.k1, b = BM25_DEFAULTS.b } = {}, tokenize, terms = queryTerms) {
-  const corpus = (Array.isArray(documents) ? documents : []).map((document, index) => {
+function rankDocuments(options, tokenize, terms = queryTerms) {
+  return rankSteps(options, tokenize, terms, false).next().value;
+}
+
+// Slices share one corpus and one set of complete branch statistics.
+// A boundary is a scheduling point only, never an independent BM25 query.
+function* rankSteps({ documents = [], queries = [], k1 = BM25_DEFAULTS.k1, b = BM25_DEFAULTS.b } = {}, tokenize, terms, sliced) {
+  const corpus = [];
+  const input = Array.isArray(documents) ? documents : [];
+  for (let index = 0; index < input.length; index++) {
+    if (sliced && index % 64 === 0) yield;
+    const document = input[index];
     const tokens = tokenize(document?.text);
-    return { id: document?.id ?? index, index, length: tokens.length, frequencies: termFrequency(tokens) };
-  });
+    corpus.push({ id: document?.id ?? index, index, length: tokens.length, frequencies: termFrequency(tokens) });
+  }
   if (!corpus.length) return [];
   const documentFrequency = new Map();
-  for (const document of corpus) for (const token of document.frequencies.keys()) documentFrequency.set(token, (documentFrequency.get(token) ?? 0) + 1);
+  for (const document of corpus) {
+    if (sliced && document.index % 128 === 0) yield;
+    for (const token of document.frequencies.keys()) documentFrequency.set(token, (documentFrequency.get(token) ?? 0) + 1);
+  }
   const averageLength = corpus.reduce((sum, document) => sum + document.length, 0) / corpus.length || 1;
   const safeK1 = Number.isFinite(Number(k1)) && Number(k1) >= 0 ? Number(k1) : BM25_DEFAULTS.k1;
   const safeB = Number.isFinite(Number(b)) ? Math.max(0, Math.min(1, Number(b))) : BM25_DEFAULTS.b;
@@ -95,7 +111,9 @@ function rankDocuments({ documents = [], queries = [], k1 = BM25_DEFAULTS.k1, b 
   const matchesByBranch = new Map();
   for (const query of activeQueries) {
     const matches = [];
-    const raw = corpus.map(document => {
+    const raw = [];
+    for (const document of corpus) {
+      if (sliced && document.index % 256 === 0) yield;
       let score = 0;
       let matched = 0;
       for (const token of query.terms) {
@@ -108,8 +126,8 @@ function rankDocuments({ documents = [], queries = [], k1 = BM25_DEFAULTS.k1, b 
         score += idf * ((frequency * (safeK1 + 1)) / denominator);
       }
       matches.push(matched);
-      return score;
-    });
+      raw.push(score);
+    }
     const maximum = Math.max(0, ...raw);
     rawByBranch.set(query.key, raw);
     // Do not promote a corpus-wide, low-IDF overlap to a perfect branch hit.
@@ -120,7 +138,10 @@ function rankDocuments({ documents = [], queries = [], k1 = BM25_DEFAULTS.k1, b 
     matchesByBranch.set(query.key, matches);
   }
 
-  return corpus.map((document, index) => {
+  const result = [];
+  for (const document of corpus) {
+    const index = document.index;
+    if (sliced && index % 256 === 0) yield;
     const branchScores = {}, branchRawScores = {}, branchMatchCounts = {};
     let score = 0;
     for (const query of activeQueries) {
@@ -130,6 +151,7 @@ function rankDocuments({ documents = [], queries = [], k1 = BM25_DEFAULTS.k1, b 
       branchMatchCounts[query.key] = matchesByBranch.get(query.key)[index];
       score += normalized * (query.weight / weightTotal);
     }
-    return { id: document.id, score, branchScores: Object.freeze(branchScores), branchRawScores: Object.freeze(branchRawScores), branchMatchCounts: Object.freeze(branchMatchCounts), documentLength: document.length };
-  });
+    result.push({ id: document.id, score, branchScores: Object.freeze(branchScores), branchRawScores: Object.freeze(branchRawScores), branchMatchCounts: Object.freeze(branchMatchCounts), documentLength: document.length });
+  }
+  return result;
 }

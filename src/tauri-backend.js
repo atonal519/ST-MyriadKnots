@@ -1,3 +1,4 @@
+import { monotonic } from './tt-timing.js';
 import { isUuid, sha256 } from './identity.js';
 import { selectedCollection } from './solo-target.js';
 import { API_BASE, NAMESPACE } from './constants.js';
@@ -71,15 +72,57 @@ function envelope(value) {
   return value;
 }
 
-async function locked(globalRef, name, action) {
-  // Share queues between all clients (including a second copy of the bundle).
+// The FIFO remains shared across clients. Keep just the outstanding operation
+// classes and their phase, never request bodies, table names or record keys.
+const queueTrace = Symbol.for('qqj.bainiao.tt.queueTrace.v1');
+function trackQueue(queues, name, kind, mark) {
+  const all = queues[queueTrace] ??= new Map();
+  if (!all.has(name)) all.set(name, new Set());
+  const line = all.get(name);
+  const entry = { kind, phase: 'queued', at: monotonic() };
+  const ahead = () => {
+    const counts = {};
+    let first = null;
+    for (const item of line) {
+      if (item === entry) break;
+      counts[item.kind] = (counts[item.kind] ?? 0) + 1;
+      first ??= { kind: item.kind, phase: item.phase, phaseMs: Math.round(monotonic() - item.at) };
+    }
+    return { counts, first };
+  };
+  line.add(entry);
+  mark?.('queued', ahead);
+  return {
+    phase(phase) {
+      entry.phase = phase;
+      entry.at = monotonic();
+      mark?.(phase);
+    },
+    done() {
+      line.delete(entry);
+      if (!line.size) all.delete(name);
+    },
+  };
+}
+async function locked(globalRef, name, action, kind = 'maintenance', mark, readSignal) {
   const queues = globalRef[LOCKS] ??= new Map();
+  const trace = trackQueue(queues, name, kind, mark);
+  const run = async () => {
+    trace.phase('entered');
+    try { return await action(); } finally { trace.phase('leaving'); }
+  };
   const previous = queues.get(name) ?? Promise.resolve();
   const pending = previous.catch(() => {}).then(() => {
-    if (globalRef.navigator?.locks?.request) return globalRef.navigator.locks.request(name, action);
-    return action();
+    trace.phase('dequeued');
+    if (readSignal) abort(readSignal);
+    if (globalRef.navigator?.locks?.request) {
+      trace.phase('webLock');
+      return globalRef.navigator.locks.request(name, run);
+    }
+    return run();
   });
   const settled = pending.then(() => {}, () => {}).finally(() => {
+    trace.done();
     if (queues.get(name) === settled) queues.delete(name);
   });
   queues.set(name, settled);
@@ -150,13 +193,18 @@ export function createTauriBackendFetch({ globalRef = globalThis, writePages = t
     }
     return slot;
   };
-  const read = async (store, table, key, namespace, collection, recordId, readWindow) => {
+  const read = async (store, table, key, namespace, collection, recordId, readWindow, mark, meter, readSignal) => {
     // A root is always a standalone publication marker. Never read an
     // unrelated page or enumerate a directory to check its revision.
     const source = recordId === 'v3-root' && store.direct ? store.direct : store;
-    const result = readWindow && source === store
-      ? await source.tryGetJson(options(table, key), readWindow)
-      : await source.tryGetJson(options(table, key));
+    let result;
+    mark?.('nativeStart');
+    try {
+      result = (readWindow || meter) && source === store
+        ? await source.tryGetJson(options(table, key), readWindow, meter)
+        : await source.tryGetJson(options(table, key));
+    } finally { mark?.('nativeEnd'); }
+    if (readSignal) abort(readSignal);
     if (result?.found === false) return null;
     if (result?.found !== true) throw error(500, 'Invalid storage response');
     return unpack(result.value, namespace, collection, recordId);
@@ -311,7 +359,7 @@ export function createTauriBackendFetch({ globalRef = globalThis, writePages = t
             }
           }
           return results;
-        });
+        }, 'batchPut');
       }
       if (method !== 'POST') throw error(405, 'Unsupported method');
       let body;
@@ -322,9 +370,13 @@ export function createTauriBackendFetch({ globalRef = globalThis, writePages = t
       const fast = namespace === NAMESPACE && selectedCollection(collection);
       const order = ids.map((_, i) => i);
       const hashes = fast ? await Promise.all(ids.map(keyFor)) : null;
-      if (fast) order.sort((a, b) => compareText(hashes[a], hashes[b]));
+      if (fast) {
+        order.sort((a, b) => compareText(hashes[a], hashes[b]));
+        store.groupReadWindow?.(STORAGE_NAMESPACE, table, hashes, order);
+      }
       for (let start = 0; start < ids.length; start += 8) {
         abort(signal);
+        const meter = init.ttBatch?.window();
         // Let queued roots/writes run between groups, never during native reads.
         await locked(globalRef, lockName, async () => {
           abort(signal);
@@ -335,7 +387,7 @@ export function createTauriBackendFetch({ globalRef = globalThis, writePages = t
             try {
               const key = hashes?.[index] ?? await keyFor(recordId);
               abort(signal);
-              const slot = await read(store, table, key, namespace, collection, recordId, readWindow);
+              const slot = await read(store, table, key, namespace, collection, recordId, readWindow, null, meter, signal);
               abort(signal);
               results[index] = slot?.current ? { recordId, status: 200, envelope: slot.current }
                 : { recordId, status: 404, error: 'not_found', message: 'Record not found' };
@@ -348,7 +400,7 @@ export function createTauriBackendFetch({ globalRef = globalThis, writePages = t
           abort(signal);
           const failed = workers.find(worker => worker.status === 'rejected');
           if (failed) throw failed.reason;
-        });
+        }, 'batchRead', meter?.mark, signal);
       }
       return results;
     }
@@ -527,7 +579,8 @@ export function createTauriBackendFetch({ globalRef = globalThis, writePages = t
         const table = await tableFor(namespace, collection);
         const recordId = segment(parts[3]);
         const key = await keyFor(recordId);
-        const slot = await read(store, table, key, namespace, collection, recordId);
+        if (method === 'GET') abort(signal);
+        const slot = await read(store, table, key, namespace, collection, recordId, null, init.ttRootMark, null, method === 'GET' ? signal : null);
         if (method === 'GET') {
           if (!slot?.current) throw error(404, 'Record not found');
           return slot.current;
@@ -607,7 +660,8 @@ export function createTauriBackendFetch({ globalRef = globalThis, writePages = t
         return slot.current;
       }
       throw error(404, 'Unsupported local backend route');
-    });
+    }, init.ttRootMark ? 'rootRead' : method === 'GET' ? 'read' : method === 'PUT' ? 'put' : 'maintenance',
+      init.ttRootMark, method === 'GET' ? signal : null);
   };
   const fetch = async (url, init = {}) => {
     try {

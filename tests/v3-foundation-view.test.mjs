@@ -5036,3 +5036,35 @@ test('稳定未登记与待前楼确认的列表原因分开，待登记总数�
   assert.match(text, /2 楼待登记/); assert.match(text, /等待登记楼层/); assert.match(text, /已符合稳定条件/);
   assert.match(text, /等待前面楼层处理/); view.deactivate();
 });
+
+test('TT 双端可单独复制加载与存储计时，不复制聊天、错误明文或其余运行状态', async t => {
+  const key = '__TAURITAVERN__';
+  const previous = Object.getOwnPropertyDescriptor(globalThis, key);
+  t.after(() => previous ? Object.defineProperty(globalThis, key, previous) : delete globalThis[key]);
+  for (const platform of ['Android', 'Windows', 'SillyTavern']) {
+    const tt = platform !== 'SillyTavern';
+    Object.defineProperty(globalThis, key, { configurable: true, value: tt ? { api: { extension: { store: {} } } } : undefined });
+    const copies = [];
+    const state = { pluginEnabled: true, status: 'ready', foundationStatus: 'ready', chatId: 'private-chat',
+      memorySnapshotStatus: 'ready', memorySyncStatus: 'idle', rememberedCount: 1, stableCount: 1, floors: [] };
+    const runtime = { getState: () => state, confirmLatest: () => state, refreshStatus: () => assert.fail('不应发起刷新') };
+    const timing = { open: { totalMs: 401, origin: 'recentClick' }, previous: { totalMs: 1250 } };
+    const root = { requestId: 13, budgetMs: 15000, timerMs: 15200 };
+    const backend = { timing, timedOutRootRead: root, latestRootRead: root, lastFailure: { message: 'private-error' },
+      coreCache: { enabled: true, available: true, writeFailures: 0, key: 'private-cache' } };
+    const container = new Node('main');
+    const view = createV3FoundationView({ runtime, documentRef, backendDiagnosticProvider: () => backend,
+      pluginVersion: 'trial', navigatorRef: { userAgentData: { platform }, clipboard: { writeText: async value => copies.push(JSON.parse(value)) } } });
+    view.setPage('management');
+    view.mount(container);
+    const button = flatten(container).find(node => node.textContent === '复制加载与存储计时');
+    assert.equal(Boolean(button), tt);
+    if (tt) {
+      await button.click();
+      await new Promise(resolve => setImmediate(resolve));
+      assert.deepEqual(copies, [{ pluginVersion: 'trial', timing, timedOutRootRead: root,
+        cache: { enabled: true, available: true, writeFailures: 0 } }]);
+    }
+    view.deactivate();
+  }
+});

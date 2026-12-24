@@ -637,6 +637,10 @@ function scoreCandidates(candidates, queries, { summaryAssist = false, keepUnmat
   const ranked = rank({ documents, queries });
   const entityRanked = rank({ documents: candidates.map((value, index) => ({ id: index, text: value._entityText })), queries }, 'entity');
   const summaries = summaryAssist ? rank({ documents: candidates.map((value, index) => ({ id: index, text: value._summary })), queries }) : [];
+  return finishScores(candidates, queries, keepUnmatched, summaryAssist, ranked, entityRanked, summaries);
+}
+
+function finishScores(candidates, queries, keepUnmatched, summaryAssist, ranked, entityRanked, summaries) {
   return candidates.map((value, index) => {
     const ranking = ranked[index], entityRanking = entityRanked[index], summary = summaries[index];
     const branchScores = {}, entityBranchScores = {}, summaryScores = {};
@@ -944,6 +948,53 @@ export function projectSelectedRecallPlaces(source, selectedPlaceIds) {
 }
 
 export function historySelectionContext(source, queryContext) {
+  const steps = historySelectionSteps(source, queryContext);
+  let step = steps.next();
+  while (!step.done) step = steps.next(scoreCandidates(...step.value));
+  return step.value;
+}
+
+async function scoreHistoryGroup([candidates, queries, scoring], pause) {
+  if (!candidates.length) return [];
+  if (!scoring.rank.steps) return scoreCandidates(candidates, queries, scoring);
+  const results = [];
+  for (const field of ['text', 'entity']) {
+    const documents = candidates.map((value, id) => ({ id, text: field === 'entity' ? value._entityText : value._rankText }));
+    const it = scoring.rank.steps({ documents, queries }, field);
+    let step = it.next();
+    while (!step.done) {
+      const pending = pause();
+      if (pending) await pending;
+      step = it.next();
+    }
+    results.push(step.value);
+  }
+  return finishScores(candidates, queries, scoring.keepUnmatched, false, ...results, []);
+}
+
+export async function scheduledHistorySelection(source, queryContext, signal) {
+  const now = () => globalThis.performance?.now?.() ?? Date.now();
+  let start = now();
+  const check = () => {
+    if (signal?.aborted) throw signal.reason ?? new DOMException('Aborted', 'AbortError');
+  };
+  const pause = () => {
+    check();
+    if (now() - start < 6) return;
+    const turn = globalThis.scheduler?.yield?.() ?? new Promise(resolve => setTimeout(resolve, 0));
+    return turn.then(() => { check(); start = now(); });
+  };
+  const steps = historySelectionSteps(source, queryContext);
+  let step = steps.next();
+  while (!step.done) {
+    const result = await scoreHistoryGroup(step.value, pause);
+    check();
+    step = steps.next(result);
+  }
+  return step.value;
+}
+
+function* historySelectionSteps(source, queryContext) {
   const query = clean(queryContext?.text, MAX_QUERY_CHARACTERS);
   if (source?.status !== 'ready' || !query) return null;
   const queries = recallQueries(queryContext, query);
@@ -978,7 +1029,8 @@ export function historySelectionContext(source, queryContext) {
     } catch { placesUnavailable = true; }
   }
   const historyMemories = placesUnavailable ? oldMemories.map(memory => ({ ...memory, locations: [], spatialFacts: null })) : oldMemories;
-  const facts = [...scoreCandidates(historyMemories.flatMap(memory => historyFacts(memory, entityById)), queries, scoring), ...placeCandidates];
+  const rankedFacts = yield [historyMemories.flatMap(memory => historyFacts(memory, entityById)), queries, scoring];
+  const facts = [...rankedFacts, ...placeCandidates];
   const artifactMemories = floorMemories.filter(memory => memory.assistantSeq <= source.coverage.stableThroughAssistantSeq);
   const manualNames = source.manualEntityNames ?? {};
   const manualEntityById = new Map([...entityById, ...Object.entries(manualNames).map(([entityId, displayName]) =>
@@ -1005,8 +1057,8 @@ export function historySelectionContext(source, queryContext) {
     texts.add(compact(fact._coreText));
     compactFactTextsByFloor.set(fact.floorId, texts);
   }
-  const summaries = scoreCandidates(oldMemories.map(memory => historySummary(memory)).filter(Boolean)
-    .filter(summary => !compactFactTextsByFloor.get(summary.floorId)?.has(compact(summary._coreText))), queries, scoring);
+  const summaries = yield [oldMemories.map(memory => historySummary(memory)).filter(Boolean)
+    .filter(summary => !compactFactTextsByFloor.get(summary.floorId)?.has(compact(summary._coreText))), queries, scoring];
   const direct = [...facts, ...summaries].filter(value => value.score > 0)
     .sort((a, b) => b.score - a.score || b.priority - a.priority || b.assistantSeq - a.assistantSeq || String(a.floorId ?? '').localeCompare(String(b.floorId ?? '')) || a._sourceOrder - b._sourceOrder);
   const summaryByFloor = new Map(summaries.map(value => [value.floorId, value]));
@@ -1226,14 +1278,19 @@ function buildStorylinePlan({ context, history, states, changes }) {
     if (value && typeof value === 'object') recordsByValue.set(value, record);
     return record;
   };
-  const historyRecords = new Map(history.map(value => [historyStableKey(value), recordFor(value)]));
+  const keys = new Map();
+  const keyFor = value => {
+    if (!keys.has(value)) keys.set(value, historyStableKey(value));
+    return keys.get(value);
+  };
+  const historyRecords = new Map(history.map(value => [keyFor(value), recordFor(value)]));
   const queryRelationTokens = relationTokens(context.query, entityTokens);
   const documentFrequency = new Map();
   for (const record of historyRecords.values()) for (const token of record.tokens) documentFrequency.set(token, (documentFrequency.get(token) ?? 0) + 1);
   const rareLimit = Math.max(2, Math.ceil(Math.max(1, history.length) * 0.25));
   const topicTerms = (left, right) => {
-    const leftRecord = historyRecords.get(historyStableKey(left)) ?? recordFor(left);
-    const rightRecord = historyRecords.get(historyStableKey(right)) ?? recordFor(right);
+    const leftRecord = historyRecords.get(keyFor(left)) ?? recordFor(left);
+    const rightRecord = historyRecords.get(keyFor(right)) ?? recordFor(right);
     const sharedPeople = setIntersection(leftRecord.participants, rightRecord.participants);
     const shared = setIntersection(leftRecord.tokens, rightRecord.tokens)
       .filter(token => token.length >= 2 && (documentFrequency.get(token) ?? Number.MAX_SAFE_INTEGER) <= rareLimit);
@@ -1252,12 +1309,12 @@ function buildStorylinePlan({ context, history, states, changes }) {
   const lines = [];
   const assignedHistory = new Set();
   const addHistory = (line, value, terms = []) => {
-    const key = historyStableKey(value);
+    const key = keyFor(value);
     if (assignedHistory.has(key)) return false;
     line.history.push(value); line.historyTerms.set(key, terms); terms.forEach(term => line.terms.set(term, (line.terms.get(term) ?? 0) + 1)); assignedHistory.add(key); return true;
   };
   const newLine = (anchor, kind = 'direct') => {
-    const line = { storylineId: `line-${lines.length + 1}`, kind, anchorKey: historyStableKey(anchor), history: [], states: [], changes: [], terms: new Map(), historyTerms: new Map() };
+    const line = { storylineId: `line-${lines.length + 1}`, kind, anchorKey: keyFor(anchor), history: [], states: [], changes: [], terms: new Map(), historyTerms: new Map() };
     lines.push(line); addHistory(line, anchor, anchor._relationTerms ?? []); return line;
   };
   const direct = history.filter(value => !value._relationEvidence).sort(relationAnchorOrder);
@@ -1265,8 +1322,8 @@ function buildStorylinePlan({ context, history, states, changes }) {
   const candidateLines = storylineAnchors.map((anchor, order) => {
     const members = [], evidenceByKey = new Map();
     for (const value of history) {
-      const key = historyStableKey(value);
-      const exactLink = value._relationAnchorStableKey === historyStableKey(anchor);
+      const key = keyFor(value);
+      const exactLink = value._relationAnchorStableKey === keyFor(anchor);
       const same = sameMaterial(anchor, value);
       const evidence = value === anchor ? [] : (exactLink && value._relationTerms?.length ? value._relationTerms : topicTerms(anchor, value));
       if (value === anchor || exactLink || same || evidence.length) {
@@ -1291,24 +1348,24 @@ function buildStorylinePlan({ context, history, states, changes }) {
     || Number(b.floorCount >= 2) - Number(a.floorCount >= 2) || b.score - a.score || b.floorCount - a.floorCount || a.order - b.order);
   for (const candidate of candidateLines) {
     if (lines.some(line => {
-      const existingAnchor = line.history.find(value => historyStableKey(value) === line.anchorKey);
+      const existingAnchor = line.history.find(value => keyFor(value) === line.anchorKey);
       return existingAnchor && (sameMaterial(candidate.anchor, existingAnchor) || topicTerms(candidate.anchor, existingAnchor).length);
     })) continue;
-    const available = candidate.members.filter(value => !assignedHistory.has(historyStableKey(value)));
+    const available = candidate.members.filter(value => !assignedHistory.has(keyFor(value)));
     if (new Set(available.map(value => value.floorId)).size < 2) continue;
     const anchor = available.includes(candidate.anchor) ? candidate.anchor : available.slice().sort(relationAnchorOrder)[0];
     const kind = available.some(value => ['commitment', 'openLoop'].includes(value.kind)) ? 'continuity' : 'direct';
     const line = newLine(anchor, kind);
     if (!line) break;
-    for (const value of available) if (value !== anchor) addHistory(line, value, candidate.evidenceByKey.get(historyStableKey(value)) ?? []);
+    for (const value of available) if (value !== anchor) addHistory(line, value, candidate.evidenceByKey.get(keyFor(value)) ?? []);
   }
   // Attach remaining material only when an existing line has explicit source or topic evidence.
   for (const value of history) {
-    if (assignedHistory.has(historyStableKey(value))) continue;
-    let match = value._relationAnchorStableKey ? lines.find(line => line.history.some(itemValue => historyStableKey(itemValue) === value._relationAnchorStableKey)) : null;
+    if (assignedHistory.has(keyFor(value))) continue;
+    let match = value._relationAnchorStableKey ? lines.find(line => line.history.some(itemValue => keyFor(itemValue) === value._relationAnchorStableKey)) : null;
     let terms = value._relationTerms ?? [];
     if (!match) for (const line of lines) {
-      const anchor = line.history.find(existing => historyStableKey(existing) === line.anchorKey);
+      const anchor = line.history.find(existing => keyFor(existing) === line.anchorKey);
       if (!anchor) continue;
       if (sameMaterial(value, anchor)) { match = line; break; }
       const evidence = topicTerms(value, anchor);
@@ -1319,22 +1376,22 @@ function buildStorylinePlan({ context, history, states, changes }) {
   // Keep one directly relevant unresolved item when the multi-node lines did not already retain one.
   for (const value of direct.filter(value => ['commitment', 'openLoop'].includes(value.kind))) {
     if (lines.some(line => line.history.some(itemValue => ['commitment', 'openLoop'].includes(itemValue.kind)))) break;
-    if (assignedHistory.has(historyStableKey(value))) continue;
+    if (assignedHistory.has(keyFor(value))) continue;
     const line = newLine(value, 'continuity');
     if (!line) break;
     for (const related of direct) {
-      if (assignedHistory.has(historyStableKey(related))) continue;
+      if (assignedHistory.has(keyFor(related))) continue;
       const evidence = topicTerms(value, related);
       if (sameMaterial(value, related) || evidence.length) addHistory(line, related, evidence);
     }
   }
   for (const value of history) {
-    if (assignedHistory.has(historyStableKey(value))) continue;
+    if (assignedHistory.has(keyFor(value))) continue;
     const line = newLine(value, value._relationEvidence === 'source' ? 'source' : value._relationEvidence === 'topic' ? 'topic' : ['commitment', 'openLoop'].includes(value.kind) ? 'continuity' : 'direct');
     if (!line) break;
     for (const related of history) {
-      if (assignedHistory.has(historyStableKey(related))) continue;
-      const exactLink = related._relationAnchorStableKey === historyStableKey(value);
+      if (assignedHistory.has(keyFor(related))) continue;
+      const exactLink = related._relationAnchorStableKey === keyFor(value);
       const evidence = exactLink && related._relationTerms?.length ? related._relationTerms : topicTerms(value, related);
       if (sameMaterial(value, related) || evidence.length) addHistory(line, related, evidence);
     }
@@ -1361,7 +1418,7 @@ function buildStorylinePlan({ context, history, states, changes }) {
         if (relatedCse) return line;
       }
       for (const itemValue of line.history) {
-        const itemRecord = historyRecords.get(historyStableKey(itemValue));
+        const itemRecord = historyRecords.get(keyFor(itemValue));
         if (!itemRecord) continue;
         if (sourceFloors.has(itemValue.floorId) && itemValue._relationEvidence === 'source' && itemValue._relationAnchorFloorId === itemValue.floorId) return line;
         const sharedPeople = setIntersection(cseRecord.participants, itemRecord.participants);
@@ -1421,7 +1478,7 @@ function buildStorylinePlan({ context, history, states, changes }) {
   const decorate = (value, line) => ({ ...value, _storylineId: line.storylineId });
   const historySelectionOrder = line => {
     const chronological = [...line.history].sort((a, b) => a.assistantSeq - b.assistantSeq || a._sourceOrder - b._sourceOrder);
-    const anchor = line.history.find(value => historyStableKey(value) === line.anchorKey);
+    const anchor = line.history.find(value => keyFor(value) === line.anchorKey);
     return [...new Set([anchor, chronological.at(-1), chronological[0], ...[...line.history].sort(relationAnchorOrder)].filter(Boolean))];
   };
   return {
@@ -1651,7 +1708,8 @@ export function selectRecall({ source, queryContext, historyContext: providedHis
   const oldMemories = historyContext.oldMemories;
   const entityById = historyContext.entityById;
   const explicitHistorySelection = Array.isArray(selectedHistoryCandidates);
-  const historicalByStableKey = new Map([...historyContext.direct, ...historyContext.adjacent, ...(historyContext.manualArtifacts ?? [])].map(value => [historyStableKey(value), value]));
+  const historicalByStableKey = explicitHistorySelection && selectedHistoryCandidates.length
+    ? new Map([...historyContext.direct, ...historyContext.adjacent, ...(historyContext.manualArtifacts ?? [])].map(value => [historyStableKey(value), value])) : null;
   const historical = (explicitHistorySelection
     ? selectedHistoryCandidates.map(candidate => {
       const value = historicalByStableKey.get(candidate?.stableKey ?? historyStableKey(candidate?.value ?? candidate));

@@ -664,7 +664,7 @@ export function createFoundationRuntime({
     return graphMatchesCandidates(cache, candidates);
   }
 
-  async function performInspect(reason = 'inspect', { allowCached = false, deferProjectionCache } = {}) {
+  async function performInspect(reason = 'inspect', { allowCached = false, deferProjectionCache, ttOpen } = {}) {
     if (!enabled()) return publish('disabled');
     const inspectEpoch = sessionEpoch;
     const controller = new AbortController();
@@ -700,7 +700,7 @@ export function createFoundationRuntime({
         }
       }
       const loaded = await store.readReachable({ mode: 'projection', signal: controller.signal,
-        ...(deferProjectionCache ? { deferProjectionCache } : {}) });
+        ...(ttOpen && { ttOpen }), ...(deferProjectionCache ? { deferProjectionCache } : {}) });
       if (inspectEpoch !== sessionEpoch) return publicState;
       inspectedStableCount = stableCountFor(candidates, loaded?.floors ?? []);
       if (['ready', 'needsReseal'].includes(loaded.status)) {

@@ -101,7 +101,7 @@ export function pagedStore(native) {
     if (members.size >= 512) members.delete(members.keys().next().value);
     members.set(o.key, new Set(value.rows.map(([key]) => key)));
   }
-  async function route(o, readWindow) {
+  async function route(o, readWindow, meter) {
     if (!eligible(o.namespace, o.key)) return;
     const names = await directory(o);
     if (!names.size) return;
@@ -116,8 +116,8 @@ export function pagedStore(native) {
       const cached = names.members?.get(name);
       if (cached && !cached.has(o.key)) continue;
       // The caller owns this map only while the eight-read lock is held.
-      if (readWindow && !readWindow.has(name)) readWindow.set(name, page(address(o, name)));
-      const value = await (readWindow?.get(name) ?? page(address(o, name)));
+      if (readWindow && !readWindow.has(name)) readWindow.set(name, page(address(o, name), meter));
+      const value = await (readWindow?.get(name) ?? page(address(o, name), meter));
       const entry = value.rows.find(([key]) => key === o.key);
       if (!entry) continue;
       if (found) invalid();
@@ -125,9 +125,11 @@ export function pagedStore(native) {
     }
     return found;
   }
-  async function page(o) {
+  async function page(o, meter) {
     const id = tableId(o) + '/' + o.key;
+    if (!pending.has(id)) meter?.issue(o.key);
     if (!pending.has(id)) pending.set(id, physical(native, o).then(value => {
+      meter?.returned(value);
       entriesOf(o, value);
       rememberPage(o, value);
       return value;
@@ -231,7 +233,40 @@ export function pagedStore(native) {
     check();
     return failures;
   }
+  // Hint only. Do not read or retain page payloads here. Routing and conflict
+  // checks still run inside each lock, even if these hints are out of date.
+  function groupReadWindow(namespace, table, keys, order) {
+    const names = tables.get(tableId({ namespace, table }));
+    if (!names?.members?.size || order.length <= 8) return;
+    const groups = new Map(), spare = [];
+    for (const index of order) {
+      const key = keys[index], path = lane(key);
+      let name = pageFor(names, key);
+      if (!name || !names.members.get(name)?.has(key)) {
+        name = null;
+        for (let length = 1; length <= path.length; length++) {
+          const candidate = 'w-' + path.slice(0, length);
+          if (names.members.get(candidate)?.has(key)) { name = candidate; break; }
+        }
+      }
+      if (!name) { spare.push(index); continue; }
+      if (!groups.has(name)) groups.set(name, []);
+      groups.get(name).push(index);
+    }
+    if (!groups.size) return;
+    const windows = [];
+    for (const group of [...groups.values()].sort((a, b) => b.length - a.length)) {
+      while (group.length >= 8) windows.push(group.splice(0, 8));
+      if (!group.length) continue;
+      const available = windows.find(window => window.length + group.length <= 8);
+      if (available) available.push(...group);
+      else windows.push(group);
+    }
+    for (const window of windows) window.push(...spare.splice(0, 8 - window.length));
+    order.splice(0, order.length, ...windows.flat(), ...spare);
+  }
   const adapter = {
+    groupReadWindow,
     insert,
     // Non-chat operations never need to enumerate record files. Expiry
     // pointers are shared across collections and still use their packed view.
@@ -263,13 +298,17 @@ export function pagedStore(native) {
       }
       return [...result];
     },
-    async tryGetJson(o, readWindow) {
-      const match = await route(o, readWindow);
+    async tryGetJson(o, readWindow, meter) {
+      const match = await route(o, readWindow, meter);
       if (match) {
         await checkCollision(o, o.key, match.entry[1]);
         return { found: true, value: match.entry[1] };
       }
-      return native.tryGetJson(o);
+      if (!meter) return native.tryGetJson(o);
+      meter.issue();
+      const result = await native.tryGetJson(o);
+      meter.returned(result?.value);
+      return result;
     },
     setJson: o => mutate(o, false),
     deleteJson: o => mutate(o, true),

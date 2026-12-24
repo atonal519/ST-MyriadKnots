@@ -20,6 +20,7 @@ import { localforage, showdown, DOMPurify } from '/lib.js';
 import { getCurrentUserHandle } from '/scripts/user.js';
 import { download as hostDownload } from '/scripts/utils.js';
 import { version as pluginVersion, update_notice as updateNoticePath } from './manifest.json';
+import { createTtTiming } from './src/tt-timing.js';
 import { createBackendClient } from './src/backend-client.js';
 import { createPrivateRecallDiagnostics } from './src/private-recall-diagnostics.js';
 import { createPluginUpdates } from './src/plugin-updates.js';
@@ -129,6 +130,7 @@ globalThis.addEventListener?.(STORY_CLOCK_COORDINATION_EVENT, event => { if (eve
 const sanitizerOptions = () => ({ ...settings.wrappers() });
 
 const backendClient = createBackendClient({ headers: () => hostContext()?.getRequestHeaders?.() ?? {} });
+const ttTiming = backendClient.maintenance ? createTtTiming() : null;
 let ui;
 let lifecycle;
 let pluginLifecycleFailure = null;
@@ -342,6 +344,7 @@ const timeRuntime = createTimeRuntime({
   onInvalidate: reason => { if (['manualTimeEdited', 'manualTimeDeleted'].includes(reason)) v3RecallRuntime?.invalidate('timeManuallyEdited'); },
 });
 const v3MemoryRuntime = createV3MemoryRuntime({
+  ttTiming,
   storyCalendarProvider,
   foundationRuntime,
   store: foundationStore,
@@ -682,6 +685,7 @@ const startQianchuangMaps = () => startQianchuangMapCatalog({ genericAssets: QIA
   sanitizeSvg: svg => DOMPurify.sanitize(svg, { USE_PROFILES: { svg: true, svgFilters: true } }),
 });
 const setAllEnabled = async enabled => {
+  ttTiming?.bind(enabled);
   const diagnosticRevisionAtStart = pluginLifecycleFailureRevision;
   refreshStoryClock({ announce: true });
   if (!enabled) {
@@ -790,7 +794,7 @@ ui = bootstrap({
   sessionStateProvider: () => session.getState(),
   pluginDiagnosticProvider: () => pluginLifecycleFailure,
   prepareSession: () => session.prepare({ entryPoint: 'memoryManagement' }),
-  backendDiagnosticProvider: () => ({ ...backendClient.getDiagnosticSnapshot(), coreCache: {
+  backendDiagnosticProvider: () => ({ ...backendClient.getDiagnosticSnapshot(), ...(ttTiming && { timing: ttTiming.snapshot() }), coreCache: {
     ...(coreRecordCache?.getStats?.() ?? { available: false }), enabled: Boolean(coreRecordCache),
   } }),
   pluginVersion,
@@ -826,6 +830,7 @@ void (async () => {
         messageIndex:index,
       }));
     }
+    ttTiming?.bind(settings.isEnabled());
     lifecycle.bind({ eventSource: host?.eventSource, eventTypes: host?.eventTypes });
     if (settings.isEnabled()) checkpoints?.bind();
     v3MemoryRuntime.bind({ eventSource: host?.eventSource, eventTypes: host?.eventTypes });

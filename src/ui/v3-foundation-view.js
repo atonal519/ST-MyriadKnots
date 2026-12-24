@@ -1,3 +1,4 @@
+import { ttDaily } from '../tt-daily.js';
 import { peoplePickerProjection } from './people-visibility.js';
 import { memoryParticipantsForDisplay, parseMemoryParticipantNames } from '../v3/memory-participants.js';
 import { sanitizeSensitiveText } from '../v3/safe-metadata.js';
@@ -954,8 +955,14 @@ export function createV3FoundationView({ runtime, recallRuntime = null, vectorRu
       },
     };
   };
-  const copyStateDiagnostic = async () => {
-    const value = JSON.stringify(stateDiagnostic(), null, 2);
+  const copyStateDiagnostic = async (timingOnly = false) => {
+    let value;
+    if (timingOnly) {
+      const { timing, latestRootRead, timedOutRootRead, coreCache } = readDiagnosticState(backendDiagnosticProvider) ?? {};
+      value = JSON.stringify({ pluginVersion, timing, timedOutRootRead,
+        latestRootRead: latestRootRead && latestRootRead.requestId !== timedOutRootRead?.requestId ? latestRootRead : undefined,
+        cache: { enabled: coreCache?.enabled, available: coreCache?.available, writeFailures: coreCache?.writeFailures } });
+    } else value = JSON.stringify(stateDiagnostic(), null, 2);
     refreshFeedback = null;
     feedback = await copy(value);
     if (active && container) {
@@ -2509,6 +2516,14 @@ export function createV3FoundationView({ runtime, recallRuntime = null, vectorRu
     copyState.addEventListener('click', () => { void copyStateDiagnostic(); });
     stateDiagnosticAction.append(copyState, element('span', 'settings-hint', '包含运行状态、错误代码、变化类别与相关 AI 楼序；CSE 失败时附当次分析人物姓名、别名与拒收原因。不含聊天正文、请求头或 API 配置。'));
     body.append(stateDiagnosticAction);
+    if (ttDaily() && typeof backendDiagnosticProvider === 'function') {
+      const timingAction = element('div', 'qqj-ui-diagnostic-action');
+      const timingButton = element('button', 'secondary-action', '复制加载与存储计时');
+      timingButton.type = 'button';
+      timingButton.addEventListener('click', () => { void copyStateDiagnostic(true); });
+      timingAction.append(timingButton, element('span', 'settings-hint', '仅含本次页面的加载、缓存和根记录读取计时，不含聊天编号、正文或人物信息。'));
+      body.append(timingAction);
+    }
 
     if (typeof runtime.copySafeDiagnostic === 'function' && typeof runtime.copyFullDiagnostic === 'function' && state.floors?.length) {
       const floorDrawer = setDetailsState(element('details', 'qqj-management-drawer qqj-floor-diagnostics'), 'floor-diagnostics', false);

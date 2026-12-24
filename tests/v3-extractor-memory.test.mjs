@@ -5765,6 +5765,29 @@ test('单楼摘要提交只做 root 版本复核并复用 commitRoot 真回读�
   assert.equal(h.backend.calls.filter(call => call[0] === 'put' && call[2].startsWith('v3-index-')).length, 0);
 });
 
+test('原聊天模型返回后 GET root 超时，仅手动继续才保存同一结果', async () => {
+  const h = harness();
+  await h.runtime.start();
+  const floorId = h.runtime.getState().floors[0].floorId;
+  const modelCalls = () => h.calls.filter(call => call.systemPrompt === EXTRACTOR_SYSTEM_PROMPT).length;
+  let timedOut = 0;
+  h.backend.setBeforeGet(({ key }) => {
+    if (key !== 'v3-root' || !modelCalls()) return;
+    timedOut++;
+    throw Object.assign(new Error('root timeout'), { code: 'BACKEND_TIMEOUT' });
+  });
+  const failed = await h.runtime.extractFloor(floorId, { analyzeState: false });
+  assert.equal(failed.rememberedCount, 0);
+  assert.equal(failed.lastExtractorError?.phase, 'retryableError');
+  assert.equal(failed.lastExtractorError?.code, 'BACKEND_TIMEOUT');
+  assert.equal(timedOut, 1);
+  assert.equal(modelCalls(), 1);
+  h.backend.setBeforeGet(null);
+  const saved = await h.runtime.extractFloor(floorId, { analyzeState: false });
+  assert.equal(saved.rememberedCount, 1);
+  assert.equal(modelCalls(), 1);
+});
+
 test('memory extraction retries a failed checkpoint write without another model call', async () => {
   let clockTick = 0;
   const h = harness({ now: () => new Date(Date.parse(NOW) + clockTick++ * 1000) });

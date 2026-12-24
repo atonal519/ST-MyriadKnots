@@ -825,7 +825,9 @@ function refreshAuxiliaryReceipt(receipt, source, queryContext) {
   const scopedPlaceItems = plan?.floors.flatMap(floor => floor.items.filter(item => !placeItemCurrent(item, floor.floorId))) ?? [];
   const scopedPlaceChanged = scopedPlaceItems.length > 0;
   const placeIds = new Set([...oldPlaces, ...scopedPlaceItems].map(place => place.placeEntityId));
-  const facts = queryContext?.latestUserText
+  // With no scoped or selected place, the ID filter below cannot retain a
+  // fact. Still check deletions, legacy scopes and the receipt as usual.
+  const facts = placeIds.size && queryContext?.latestUserText
     ? historySelectionContext(source, queryContext).facts.flatMap(item => item._placeMembers ?? [item])
     : projectSelectedRecallPlaces(source, placeIds);
   if (facts === null) placesUnavailable = true;
