@@ -721,6 +721,15 @@ test('query 按最近 assistant turn 划窗，包含其间 user/assistant；N=0 
   assert.equal(continued.text, one.text, 'continue/regenerate 的 user 楼之后 assistant 内容不得让查询漂移');
 });
 
+test('召回分词保留扩展汉字、连续双字顺序和独立的拉丁数字词', () => {
+  assert.deepEqual(tokenizeRecallText('Ａ_7 𠀀 甲𠀀乙 𠀀𠀀𠀀 １２３ café'), [
+    '𠀀', '甲𠀀', '𠀀乙', '𠀀𠀀', '𠀀𠀀', 'a_7', '123', 'café',
+  ]);
+  assert.deepEqual(tokenizeRecallText('乙a甲\ud800丙\udc00丁'), ['乙', '甲', '丙', '丁', 'a']);
+  assert.deepEqual(tokenizeRecallText('。🌲'), []);
+  assert.deepEqual(tokenizeRecallText(null), []);
+});
+
 test('BM25 使用中文双字与英文数字词，并且不会把全库泛词的低 IDF 命中放大到满分', () => {
   assert.deepEqual(tokenizeRecallText('铁皮盒 Alpha_7 2048'), ['铁皮', '皮盒', 'alpha_7', '2048']);
   const ranked = rankRecallDocuments({
@@ -1765,22 +1774,25 @@ for (const platform of ['Android', 'Windows']) test(platform + ' TT 05 同次召
   source.coverage.stableThroughAssistantSeq = 48;
   const queryContext = { ...llmQuery, recentAssistantText: '左佐去院子', previousUserText: 'ABC123' };
   const measure = () => {
-    const matchAll = String.prototype.matchAll;
     let calls = 0;
-    const spy = t.mock.method(String.prototype, 'matchAll', function (pattern) {
-      if (pattern.source.includes('Script=Han')) {
-        const text = String(this);
-        if (text === '钟楼钥匙 abc123') calls++;
-        if (text === '左佐去院子') counts.queries++;
-        if (text.includes('左先生')) counts.entities++;
-        if (!text) counts.empty++;
-      }
-      return matchAll.call(this, pattern);
-    });
     const counts = { queries: 0, entities: 0, empty: 0 };
+    // Count Han passes with either whole-run or iterator-based matching.
+    const spies = ['match', 'matchAll'].map(method => {
+      const original = String.prototype[method];
+      return t.mock.method(String.prototype, method, function (pattern) {
+        if (pattern?.source?.includes('Script=Han')) {
+          const text = String(this);
+          if (text === '钟楼钥匙 abc123') calls++;
+          if (text === '左佐去院子') counts.queries++;
+          if (text.includes('左先生')) counts.entities++;
+          if (!text) counts.empty++;
+        }
+        return original.call(this, pattern);
+      });
+    });
     let history;
     try { history = historySelectionContext(source, queryContext); }
-    finally { spy.mock.restore(); }
+    finally { for (const spy of spies) spy.mock.restore(); }
     const cse = cseSelectionContext(source, queryContext);
     const pool = buildRecallHistoryCandidatePool({ source, queryContext, historyContext: history });
     const selection = selectRecall({ source, queryContext, contextSize: 2048 });
@@ -6627,9 +6639,30 @@ test('root 变化后 fresh winner 已删除选中楼时拒绝旧选择，正常�
 });
 
 test('.31 后台根推进后只接续同楼同内容的唯一自动状态，复核再变化则阻断，选材不重发', async t => {
-  for (const mode of ['unrelated', 'id', 'text', 'visibility', 'reason', 'ambiguous', 'manual', 'quantity', 'unverified', 'advancedAgain', 'noCallback', 'brokenCallback']) await t.test(mode, async () => {
+  for (const mode of ['unrelated', 'id', 'text', 'visibility', 'reason', 'ambiguous', 'manual', 'quantity', 'unverified', 'advancedAgain', 'noCallback', 'brokenCallback',
+    'baseline','baselineAgain','identity','migrated','excluded','inactive','missing','memoryReplaced','swipe','raw','canonical',
+    'excludedDuringRoot','swipeDuringRoot','unverifiedFloor','bodyMismatch','multipleRevisions']) await t.test(mode, async () => {
     const initial = reachable(), updated = reachable({ revision: initial.rootRevision + 1, head: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa' });
     const id = '77777777-8888-4777-8777-777777777777';
+    const body = '街上已经安静。';
+    const fp = 'sha256:' + await sha256(body);
+    const different = 'sha256:' + await sha256('改写后的街道');
+    for (const graph of [initial, updated]) {
+      graph.root.baselineId = BASELINE;
+      Object.assign(graph.floors[0], { recordStatus: 'active', hostLocator: { messageIndex: 0, swipeId: null, selectedSwipeIndex: null },
+        content: { canonicalContent: body, rawFingerprint: fp, canonicalFingerprint: fp } });
+    }
+    if (mode === 'multipleRevisions') updated.rootRevision += 3;
+    if (mode === 'baseline') updated.root.baselineId = updated.baseline.id = id;
+    if (mode === 'excluded') updated.checkpoint.inputFingerprints = [{floorId:FLOOR1,memoryExcluded:true}];
+    if (mode === 'inactive') updated.floors[0].recordStatus = 'invalidated';
+    if (mode === 'unverifiedFloor') delete updated.floors[0].hostLocator;
+    if (mode === 'swipe') updated.floors[0].hostLocator.swipeId = 1;
+    if (mode === 'raw') updated.floors[0].content.rawFingerprint = different;
+    if (mode === 'canonical') updated.floors[0].content.canonicalFingerprint = different;
+    if (mode === 'bodyMismatch') initial.floors[0].content.rawFingerprint = updated.floors[0].content.rawFingerprint = different;
+    if (mode === 'memoryReplaced') updated.floorMemories[0].id = updated.stateDeltas[0].floorMemoryId = id;
+    if (mode === 'missing') updated.floorMemories[0].recordStatus = 'invalidated';
     const after = updated.stateDeltas[0].subjectSnapshots[0].situational[0];
     if (!['unrelated', 'quantity'].includes(mode)) after.id = id;
     if (mode === 'text' || mode.endsWith('Callback')) after.text = '已经改变的合成承诺';
@@ -6644,13 +6677,19 @@ test('.31 后台根推进后只接续同楼同内容的唯一自动状态，复�
       notifyUser: value => notices.push(value.text),
       rootReader: mode === 'unverified' ? undefined : async () => {
         roots++;
-        return { status: 'ready', revision: updated.rootRevision + Number(roots > 1 && mode === 'advancedAgain'), data: structuredClone(updated.root) };
+        const data = structuredClone(updated.root);
+        if (roots === 2 && mode === 'baselineAgain') data.baselineId = id;
+        if (roots === 2 && mode === 'excludedDuringRoot') h.chat[0].extra = { qianqianjie_memory_excluded:true };
+        if (roots === 2 && mode === 'swipeDuringRoot') h.chat[0].swipe_id = 1;
+        return { status: 'ready', revision: updated.rootRevision + Number(roots > 1 && mode === 'advancedAgain'), data };
       },
       sourceReader: async () => {
         const raw = ++reads === 1 ? initial : updated;
         const source = await readRecallSource({ store: { readReachable: async () => structuredClone(raw) }, now: () => new Date(NOW) });
+        if (reads > 1 && mode === 'identity') return { ...source, identityProjection: { ...source.identityProjection, identityRedirectsByEntityId: { [id]: PERSON } } };
+        if (reads > 1 && mode === 'migrated') return { ...source, migrationDescriptor: { id, frozenFloorIds: [FLOOR1], carriedAliases: [] } };
         if (mode !== 'ambiguous' || reads === 1) return source;
-        const copy = structuredClone(source);
+        const copy = { ...source, currentState: structuredClone(source.currentState) };
         const items = copy.currentState[0].situational;
         items.push({ ...items[0], stateId: '88888888-9999-4999-8999-888888888888' });
         return copy;
@@ -6666,15 +6705,17 @@ test('.31 后台根推进后只接续同楼同内容的唯一自动状态，复�
     const stop = mode === 'noCallback' ? null : flag => { stops.push(flag); if (mode === 'brokenCallback') throw new Error('host'); };
     const { lastRecall: record, lastTerminated } = await h.runtime.intercept(h.chat, 12000, stop, 'normal');
     assert.equal(reads, 2); assert.equal(selections, 1);
-    assert.equal(roots, mode === 'unverified' ? 0 : ['id', 'advancedAgain'].includes(mode) ? 2 : 1);
-    if (mode === 'id' || mode === 'unrelated') {
+    const allowedId = mode === 'id' || mode === 'multipleRevisions';
+    const recheck = ['advancedAgain','baselineAgain','excludedDuringRoot','swipeDuringRoot'].includes(mode);
+    assert.equal(roots, mode === 'unverified' ? 0 : allowedId || recheck ? 2 : 1, JSON.stringify(record.finalVerification));
+    if (allowedId || mode === 'unrelated') {
       assert.equal(record.status, 'ready');
       assert.deepEqual(stops, []);
       const saved = h.userMessage.extra[RECALL_RECEIPT_KEY];
-      assert.equal(record.reboundStates, mode === 'id' ? 1 : 0);
+      assert.equal(record.reboundStates, allowedId ? 1 : 0);
       assert.equal(saved.selectedStates[0].stateId, after.id);
       assert.equal(saved.receiptFingerprint, await receiptFingerprint(saved));
-      if (mode === 'id') {
+      if (allowedId) {
         assert.equal(saved.rootRevision, updated.rootRevision);
         assert.equal(saved.headCheckpointId, updated.root.headCheckpointId);
       }
@@ -6688,8 +6729,8 @@ test('.31 后台根推进后只接续同楼同内容的唯一自动状态，复�
       assert.match(notices.at(-1), mode.endsWith('Callback') ? /手动停止/u : /已请求停止/u);
       assert.ok(h.prompts.every(call => !call[1]));
       assert.equal(h.saves, 0); assert.equal(h.userMessage.extra?.[RECALL_RECEIPT_KEY], undefined);
-      if (mode === 'advancedAgain') assert.equal(record.finalVerification.failure.reason, 'recheckFailed');
-      else assert.equal(record.finalVerification.failure.reference.kind, 'state');
+      if (mode === 'advancedAgain' || mode === 'baselineAgain') assert.equal(record.finalVerification.failure.reason, 'recheckFailed');
+      else if (!recheck && mode !== 'memoryReplaced' && mode !== 'missing') assert.equal(record.finalVerification.failure.reference.kind, 'state');
     }
   });
 });

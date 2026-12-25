@@ -1,13 +1,13 @@
 import { cseQuantificationFields } from './cse-quantification.js';
 import { createProjectionCheck, observeRecallWork } from './recall-time-check.js';
 import { ttDaily } from '../tt-daily.js';
-import { resolveIdentityEntityId, isIdentityDeleted } from './entity-identity.js';
+import { identityProjectionMembers, resolveIdentityEntityId, isIdentityDeleted } from './entity-identity.js';
 import { filterPlaceMemory } from './place-workspace.js';
 import { readManualArtifactBlocks, RECALL_KNOWLEDGE_GUIDANCE, RECALL_COMPACT_KNOWLEDGE_GUIDANCE } from './recall-text.js';
 import { sha256 } from '../identity.js';
 import { rawWitnessShape, rawWitnessValid, summaryCandidateText, summaryWitnessShape, summaryWitnessValid } from './vector-source.js';
 import { sanitizeSensitiveText, sanitizeTaskMetadata } from './safe-metadata.js';
-import { projectRecallSource, readRecallSource, isolateRecallAuxiliarySources, stateDto, cseChangesDto } from './recall-source.js';
+import { projectRecallSource, readRecallSource, stateSourceProof, isolateRecallAuxiliarySources, stateDto, cseChangesDto } from './recall-source.js';
 import { buildRecallQueryContext, buildRecallQueryFrame, formatRecallInjection, estimateRecallTokens, recallBudget, groupRecallPlaces, recallPlaceFacts, projectSelectedRecallPlaces, placeRecallBlocks, CSE_RECALL_KNOWLEDGE_BOUNDARY, LEGACY_CSE_RECALL_KNOWLEDGE_BOUNDARY } from './recall-selector.js';
 import { selectRecallWithLlm } from './recall-llm-selector.js';
 import { selectAssistantMessage } from './foundation-domain.js';
@@ -167,19 +167,30 @@ function studioLocationScope(receipt, userIndex, messageId) {
 
 // 仅对当前新算的一轮，在已核实的新根上认领同楼、同义且唯一的自动状态。
 // 不跨楼、不替换已变化的内容，不处理手工状态、历史变化或冻结回执。
-function equivalentStateRebinder(original, current, verification, time) {
+function equivalentStateRebinder(original, current, verification, time, snapshot, guards) {
   if (verification?.rootVerified !== true || !Number.isSafeInteger(original.rootRevision)
     || !Number.isSafeInteger(current.rootRevision) || current.rootRevision <= original.rootRevision
     || current.chatId !== original.chatId || current.narrativeGeneration !== original.narrativeGeneration) return null;
-  let previousSubjects, oldNames, newNames;
-  return (value, items) => {
+  const before = stateSourceProof(original), after = stateSourceProof(current);
+  if (!before || before.baselineId !== after?.baselineId || original.migrationDescriptor || current.migrationDescriptor) return null;
+  let previousSubjects, oldNames, newNames, refsBefore, refsAfter;
+  const sameIdentity = id => {
+    const left = original.identityProjection, right = current.identityProjection;
+    if (isIdentityDeleted(id, left) || isIdentityDeleted(id, right)
+      || resolveIdentityEntityId(id, left) !== id || resolveIdentityEntityId(id, right) !== id) return false;
+    const oldIds = new Set(identityProjectionMembers(id, left));
+    const newIds = identityProjectionMembers(id, right);
+    return oldIds.size === newIds.length && newIds.every(item => oldIds.has(item)
+      && left?.identityRedirectsByEntityId?.[item] === right?.identityRedirectsByEntityId?.[item]);
+  };
+  return async (value, items) => {
     if (!value.stateId || !value.sourceFloorId || !value.sourceDeltaId || !Number.isSafeInteger(value.sourceAssistantSeq)
       || !['floor', 'reasonableProgression'].includes(value.origin) || !Array.isArray(items)) return null;
     if (time?.corrections?.some(item => item.key.startsWith(value.stateId + '|'))) return null;
     previousSubjects ??= new Map(original.currentState.map(subject => [subject.subjectEntityId, subject]));
     oldNames ??= new Map(original.entities.map(entity => [entity.entityId, entity.displayName]));
     newNames ??= new Map(current.entities.map(entity => [entity.entityId, entity.displayName]));
-    const named = (id, name) => name && oldNames.get(id) === name && newNames.get(id) === name;
+    const named = (id, name) => name && oldNames.get(id) === name && newNames.get(id) === name && sameIdentity(id);
     if (!named(value.subjectEntityId, value.subject) || (value.towardEntityId && !named(value.towardEntityId, value.toward))) return null;
     const same = item => item.sourceFloorId === value.sourceFloorId && item.origin === value.origin
       && item.sourceAssistantSeq === value.sourceAssistantSeq && item.towardEntityId === (value.towardEntityId ?? null)
@@ -190,8 +201,37 @@ function equivalentStateRebinder(original, current, verification, time) {
     if (previous?.length !== 1 || next.length !== 1 || previous[0].stateId !== value.stateId
       || previous[0].sourceDeltaId !== value.sourceDeltaId || !next[0].stateId || !next[0].sourceDeltaId
       || items.some(item => item !== next[0] && (item.stateId === value.stateId || item.stateId === next[0].stateId))) return null;
+    const id = value.sourceFloorId;
+    if (before.blockedFloors.has(id) || after.blockedFloors.has(id)) return null;
+    refsBefore ??= new Map(original.bodyMatchRefs.map(ref => [ref.floorId, ref]));
+    refsAfter ??= new Map(current.bodyMatchRefs.map(ref => [ref.floorId, ref]));
+    const old = refsBefore.get(id), ref = refsAfter.get(id);
+    if (!sameBodyRef(old, ref) || old.frozen || ref.frozen || ref.assistantSeq !== value.sourceAssistantSeq
+      || !ref.floorMemoryId || ref.floorMemoryId !== old.floorMemoryId) return null;
+    if (!guards.has(id)) {
+      const locator = ref.hostLocator;
+      const message = snapshot.chat?.[locator.messageIndex], selected = selectAssistantMessage(message);
+      const anchor = inspectMessageFloorAnchor(message, current.chatId);
+      if (!selected || isMemoryExcludedMessage(message) || selected.swipeId !== locator.swipeId
+        || selected.selectedSwipeIndex !== locator.selectedSwipeIndex
+        || !(anchor.status === 'none' || (anchor.status === 'valid' && anchor.anchor.floorId === id))
+        || await hashText(selected.rawContent) !== ref.rawFingerprint) return null;
+      guards.set(id, { message, locator, body: selected.rawContent, marker: anchor.status });
+    }
     return { ...value, stateId: next[0].stateId, sourceDeltaId: next[0].sourceDeltaId };
   };
+}
+
+function reboundFloorsCurrent(guards, chatId, snapshot) {
+  for (const [id, row] of guards) {
+    const message = snapshot.chat?.[row.locator.messageIndex], selected = selectAssistantMessage(message);
+    const anchor = inspectMessageFloorAnchor(message, chatId);
+    if (message !== row.message || !selected || isMemoryExcludedMessage(message)
+      || selected.rawContent !== row.body || selected.swipeId !== row.locator.swipeId
+      || selected.selectedSwipeIndex !== row.locator.selectedSwipeIndex || anchor.status !== row.marker
+      || (anchor.status === 'valid' && anchor.anchor.floorId !== id)) return false;
+  }
+  return true;
 }
 
 async function sourceRefsValid(receipt, source, onInvalid = () => {}, selectedFloorsForValidation = null, rebindState = null) {
@@ -241,7 +281,7 @@ async function sourceRefsValid(receipt, source, onInvalid = () => {}, selectedFl
       && (!value.stateId || (item.stateId === value.stateId && (item.sourceFloorId ?? null) === (value.sourceFloorId ?? null) && (item.sourceDeltaId ?? null) === (value.sourceDeltaId ?? null)))
     ));
     if (!valid && value && rebindState) {
-      const replacement = rebindState(value, subject?.[value.layer]);
+      const replacement = await rebindState(value, subject?.[value.layer]);
       if (replacement) { receipt.selectedStates[index] = replacement; valid = true; }
     }
     if (!valid) return fail({ step: 'selectedReference', kind: 'state', index, subjectEntityId: value?.subjectEntityId, layer: value?.layer,
@@ -2023,7 +2063,8 @@ export function createV3RecallRuntime({ store, hostAdapter, generateUtilityTask 
         timer = setTimeout(cancel, Math.min(DEFAULT_COMMIT_TIME_TIMEOUT_MS, preparationTimeoutMs || DEFAULT_PREPARATION_TIMEOUT_MS));
       });
       const root = await Promise.race([store.readRoot(), expired]);
-      return matchesSourceRoot(source, root);
+      return matchesSourceRoot(source, root) && !root.data.migrationDescriptorId
+        && root.data.baselineId === stateSourceProof(source)?.baselineId;
     } catch { return false; }
     finally { clearTimeout(timer); signal.removeEventListener('abort', cancel); }
   }
@@ -2518,7 +2559,8 @@ export function createV3RecallRuntime({ store, hostAdapter, generateUtilityTask 
         skipReasons: [...new Set([...(finalReceipt.skipReasons ?? []), 'optionalQianshiChanged'])] };
     }
     advanceOperation(operation, 'commitVerification');
-    const rebind = equivalentStateRebinder(source, currentSource, operation.sourceVerification, finalReceipt.timeDependencies);
+    const reboundGuards = new Map();
+    const rebind = equivalentStateRebinder(source, currentSource, operation.sourceVerification, finalReceipt.timeDependencies, before, reboundGuards);
     const checkedStates = rebind ? selectedStates.slice() : selectedStates;
     let failedReference = null;
     if (!await sourceRefsValid({ selectedFloors, selectedStates: checkedStates, selectedCseChanges }, currentSource, reference => { failedReference = reference; }, selectedFloorsForValidation, rebind)) {
@@ -2545,7 +2587,8 @@ export function createV3RecallRuntime({ store, hostAdapter, generateUtilityTask 
     // inserted between the host-visible snapshot checks and setExtensionPrompt.
     const after = hostAdapter.snapshot();
     const afterUser = latestUser(after);
-    const selectedSourcesCurrent = selectedSourceGuardsCurrent(selectedSourceGuards, source.chatId, after);
+    const selectedSourcesCurrent = selectedSourceGuardsCurrent(selectedSourceGuards, source.chatId, after)
+      && reboundFloorsCurrent(reboundGuards, source.chatId, after);
     const current = operation.token === epoch
       && !operation.controller.signal.aborted
       && currentHostChatId(after) === operation.hostChatId

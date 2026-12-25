@@ -1,4 +1,4 @@
-// Offline comparison using the same TT tables for .29 and .31. The two
+// Offline comparison using the same TT tables for .29 and .32. The two
 // receivers use separate local scopes. No chat, model or sync service access.
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
@@ -89,7 +89,7 @@ async function exercise({ platform, size, input }) {
     async saveMetadata() {}, async saveChat() { return true; }, getRequestHeaders() { return {}; } };
   const identity = () => ({ hostChatId: context.chatId, chatId: context.chatMetadata.qianqianjie.chatId,
     characterLocator: 'character.png', personaLocator: 'persona.png' });
-  const qa = globalThis.qa31;
+  const qa = globalThis.qa32;
   const host = qa.createHostAdapter({ globalRef: { SillyTavern: { getContext: () => context } } });
   const make = (lib, account) => {
     activate();
@@ -189,7 +189,7 @@ async function exercise({ platform, size, input }) {
       repeats: io.repeatAcrossBatches + io.repeatAcrossTypes + io.repeatWithinBatch, mixed: !!io.mixedWindows,
       bytes: io.estimatedBytes, writes: stats.writes, cacheBytes: stats.estimatedBytes, failures: stats.writeFailures, proof });
   }
-  const versions = platform === 'Windows' ? [29, 31] : [31, 29];
+  const versions = platform === 'Windows' ? [29, 32] : [32, 29];
   for (const v of versions) await measure(v, 'cold');
   const tail = await summary(floors.at(-1), '修订后的合成记忆');
   memories[memories.length - 1] = tail;
@@ -208,7 +208,7 @@ async function exercise({ platform, size, input }) {
   return { size, platform, metadataBytes, measures };
 }
 
-const codes = { 29: await bundle(QQJ_BASELINE, 29), 31: await bundle('.', 31) };
+const codes = { 29: await bundle(QQJ_BASELINE, 29), 32: await bundle('.', 32) };
 const browser = await chromium.launch({ headless: true, executablePath: CHROMIUM_PATH,
   args: ['--disable-background-networking', '--disable-sync', '--no-first-run'] });
 try {
@@ -231,19 +231,19 @@ try {
       assert.ok(data.metadataBytes < 100);
       const get = (version, phase) => data.measures.find(m => m.version === version && m.phase === phase);
       for (const phase of ['cold', 'sync', 'hot']) {
-        assert.equal(get(29, phase).proof, get(31, phase).proof);
-        assert.equal(get(31, phase).failures, 0);
+        assert.equal(get(29, phase).proof, get(32, phase).proof);
+        assert.equal(get(32, phase).failures, 0);
       }
-      assert.equal(get(31, 'sync').reuse.status, 'verified');
-      assert.ok(get(31, 'sync').reads < get(29, 'sync').reads);
-      assert.equal(get(31, 'hot').proof, get(31, 'sync').proof);
-      assert.notEqual(get(31, 'hot').proof, get(31, 'cold').proof);
-      assert.equal(get(31, 'hot').reuse.status, 'exact');
+      assert.equal(get(32, 'sync').reuse.status, 'verified');
+      assert.ok(get(32, 'sync').reads < get(29, 'sync').reads);
+      assert.equal(get(32, 'hot').proof, get(32, 'sync').proof);
+      assert.notEqual(get(32, 'hot').proof, get(32, 'cold').proof);
+      assert.equal(get(32, 'hot').reuse.status, 'exact');
       if (size >= 360) {
-        assert.ok(get(31, 'cold').mixed);
-        assert.ok(get(31, 'cold').reads < get(29, 'cold').reads);
-        assert.ok(get(31, 'sync').frames > 1);
-        assert.ok(get(31, 'sync').moved > 1);
+        assert.ok(get(32, 'cold').mixed);
+        assert.ok(get(32, 'cold').reads < get(29, 'cold').reads);
+        assert.ok(get(32, 'sync').frames > 1);
+        assert.ok(get(32, 'sync').moved > 1);
       }
       await context.close();
     }

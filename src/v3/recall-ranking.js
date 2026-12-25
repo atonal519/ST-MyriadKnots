@@ -15,12 +15,17 @@ export const BM25_DEFAULTS = Object.freeze({ k1: 1.2, b: 0.75 });
 export function tokenizeRecallText(value) {
   const normalized = String(value ?? '').normalize('NFKC').toLocaleLowerCase('zh-CN');
   const tokens = [];
-  for (const match of normalized.matchAll(HAN_RUN)) {
-    const characters = [...match[0]];
-    if (characters.length === 1) tokens.push(characters[0]);
-    else for (let index = 0; index + 1 < characters.length; index += 1) tokens.push(`${characters[index]}${characters[index + 1]}`);
+  // Whole runs avoid match metadata. Iterate by code point so supplementary
+  // Han characters stay intact, including a run of just one character.
+  for (const run of normalized.match(HAN_RUN) ?? []) {
+    let previous = '';
+    for (const character of run) {
+      if (previous) tokens.push(previous + character);
+      previous = character;
+    }
+    if (previous === run) tokens.push(run);
   }
-  for (const match of normalized.matchAll(LATIN_NUMBER_WORD)) tokens.push(match[0]);
+  for (const word of normalized.match(LATIN_NUMBER_WORD) ?? []) tokens.push(word);
   return tokens;
 }
 
