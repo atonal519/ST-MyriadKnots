@@ -1,4 +1,5 @@
 import { createActivitySignal } from '../plugin-activity.js';
+import { preparedFloorBatchSizes, persistFloorBatches } from './prepared-floor-batches.js';
 import { isUuid, newIdentityUuid, sha256 } from '../identity.js';
 import { readHostState } from '../host-context.js';
 import {
@@ -1410,7 +1411,14 @@ export function createFoundationRuntime({
       validation: { ...actualValidation, stateFingerprint },
     }, { expectedChatId: operation.chatId });
     run = await persistRunPhase(operation, 'sealing');
-    await persistPreparedRecords(operation, [...newFloors, ...newStateDeltas, ...(currentState ? [currentState] : []), ...newIndexes]);
+    const floorBatch = !recoveredRun && newFloors.length > 1 && preparedFloorBatchSizes.get(store);
+    if (floorBatch) {
+      await persistFloorBatches(store, newFloors, floorBatch, operation.controller.signal, () => {
+        const state = current(operation);
+        if (state !== 'current') throw statusError(state);
+      });
+    }
+    await persistPreparedRecords(operation, [...(floorBatch ? [] : newFloors), ...newStateDeltas, ...(currentState ? [currentState] : []), ...newIndexes]);
     const checkpointResult = await persistPreparedRecord(operation, checkpoint);
     if (checkpointResult.status === 'conflict') throw Object.assign(new Error('待提交的记忆快照发生冲突。'), { code: 'V3_STAGED_CONFLICT' });
     if (!['saved', 'reused'].includes(checkpointResult.status)) throw statusError(checkpointResult.status, '保存聊天记忆失败。请到“记忆管理”页点击“复制状态诊断”反馈。');
