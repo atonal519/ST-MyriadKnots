@@ -38322,7 +38322,7 @@ async function iF({ store: e, targetIdentity: t, cachedReachable: n = null, getR
 }
 //#endregion
 //#region manifest.json
-var aF = "1.3.10", oF = "CHANGELOG.md", sF = [
+var aF = "2.0.0", oF = "CHANGELOG.md", sF = [
 	"key",
 	"annual",
 	"publication",
