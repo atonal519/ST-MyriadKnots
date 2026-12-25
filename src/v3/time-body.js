@@ -60,7 +60,7 @@ export async function readRecentBodyStoryTimes(host, { reachable = null, sanitiz
   const candidates = (await scanAssistantCandidates(chat.slice(startIndex), { sanitizerOptions, chatId: reachable?.root?.chatId ?? '', captureRawContent: true }))
     .map(candidate => ({ ...candidate, hostLocator: { ...candidate.hostLocator, messageIndex: candidate.hostLocator.messageIndex + startIndex } }));
   const binding = matchFloorCandidates(reachable?.floors ?? [], candidates);
-  const memories = storyTimes(reachable?.floorMemories ?? [], reachable?.floors ?? [], (raw, anchor) => projectTime(raw, anchor, { calendar }));
+  let memories;
   const memoryByFloor = new Map((reachable?.floorMemories ?? []).filter(memory => memory.recordStatus === 'active').map(memory => [memory.floorId, memory]));
   const provenance = floorProvenanceForReachable(reachable);
   const visibleCandidates = candidates.map((candidate, index) => ({ candidate, match: binding.candidateMatches.get(index) }))
@@ -76,6 +76,8 @@ export async function readRecentBodyStoryTimes(host, { reachable = null, sanitiz
     const messageIndex = candidate.hostLocator.messageIndex;
     const floorId = match?.floor.id;
     if (floorId && provenance[floorId]?.timeEdited === true) {
+      // 人工校准可能引用窗口外的相对时间锚点，按需回放一次完整时间线。
+      memories ??= storyTimes(reachable?.floorMemories ?? [], reachable?.floors ?? [], (raw, anchor) => projectTime(raw, anchor, { calendar }));
       const observationTime = memories.get(floorId) ?? projectTime('');
       previous = observationTime.date || Number.isInteger(observationTime.minute) ? observationTime : null;
       reliable.push({ messageIndex, floorId, observationTime, manual: true });
@@ -101,7 +103,7 @@ export async function readRecentBodyStoryTimes(host, { reachable = null, sanitiz
 }
 
 // Private projection: current selected body witnesses never rewrite foundation records.
-export async function readTimeBody(reachable, host, { sanitizerOptions = {}, storyClockReferenceTags = '', calendar = null } = {}) {
+export async function readTimeBody(reachable, host, { sanitizerOptions = {}, storyClockReferenceTags = '', calendar = null, timeCheck } = {}) {
   host = { ...host, chat: (host.chat ?? []).map(message => {
     if (!message || typeof message !== 'object') return message;
     const selectedIndex = Number.isSafeInteger(message.swipe_id) ? message.swipe_id : 0;
@@ -118,7 +120,12 @@ export async function readTimeBody(reachable, host, { sanitizerOptions = {}, sto
   }), context: { chatMetadata: { qianqianjie: { chatId: host.context?.chatMetadata?.qianqianjie?.chatId } } } };
   const partition = migrationPartition(reachable);
   const frozenFloors = partition.frozenFloors;
-  const scanned = await scanAssistantCandidates(host.chat ?? [], { sanitizerOptions, chatId: reachable.root.chatId, captureRawContent: true });
+  const scanned = await scanAssistantCandidates(host.chat ?? [], { sanitizerOptions, chatId: reachable.root.chatId, captureRawContent: true,
+    ...(timeCheck && { yieldControl: async () => {
+      if (timeCheck.cancelled()) throw new DOMException('Time projection cancelled', 'AbortError');
+      await new Promise(resolve => setTimeout(resolve, 0));
+    } }) });
+  if (timeCheck?.cancelled()) return null;
   const candidates = partitionScannedCandidates(reachable, host.chat ?? [], reachable.root.chatId, scanned).live;
   const binding = matchFloorCandidates(partition.liveFloors, candidates);
   if (binding.issue) throw Object.assign(new Error('正文楼绑定不唯一，未完成检查。'), { code: 'QQJ_TIME_BINDING' });
@@ -131,6 +138,7 @@ export async function readTimeBody(reachable, host, { sanitizerOptions = {}, sto
   const bodies = [], floors = [];
   let previousHistory = null, previousVisible = null, previousHistorySource = null, previousVisibleSource = null;
   for (const [index, candidate] of candidates.entries()) {
+    if (timeCheck && index % 32 === 0 && timeCheck.cancelled()) return null;
     const match = binding.candidateMatches.get(index);
     const message = host.chat?.[candidate.hostLocator?.messageIndex];
     if (candidate.memoryExcluded === true || isMemoryExcludedMessage(message)) continue;

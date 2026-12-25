@@ -1,6 +1,9 @@
 import { timeRecallProjection } from './time-recall-projection.js';
 import { storyIdentityKey } from './entity-identity.js';
 import { calendarKey } from './calendar-rules.js';
+import { createTimeReadTrace } from './recall-time-check.js';
+import { monotonic } from '../tt-timing.js';
+import { ttDaily } from '../tt-daily.js';
 import { stableJson } from '../memory-transfer-json.js';
 import { createActivitySignal } from '../plugin-activity.js';
 import { withBaseProcessingPrompt } from '../internal-processing-prompt.js';
@@ -23,16 +26,21 @@ const channelUnavailable = error => ['QQJ_DISABLED', 'QQJ_CONFIG', 'QQJ_PRESET_I
 
 export function createTimeStore({ client }) {
   const BATCH_READ_CONCURRENCY = 16;
-  let cachedSnapshot = null, readEpoch = 0;
-  const pendingReads = new Map();
+  let cachedSnapshot = null, readEpoch = 0, readSequence = 0, invalidatedAt = null;
+  const pendingReads = new Map(), publishing = new Map();
+  const readVersion = chatId => ttDaily() ? (publishing.has(chatId) ? null : readEpoch) : 0;
   const collection = chatId => `chat-${chatId}`;
-  const readRecord = async (chatId, id) => {
-    try { return await client.get(collection(chatId), id); }
+  const readRecord = async (chatId, id, timeRead) => {
+    try { return await client.get(collection(chatId), id, timeRead ? { timeRead } : undefined); }
     catch (error) { if (error?.status === 404) return { data: null, revision: 0 }; throw error; }
   };
-  async function readSnapshot(chatId) {
+  async function readSnapshot(chatId, trace) {
     const token = readEpoch;
-    const head = await readRecord(chatId, TIME_HEAD_ID);
+    const superseded = () => token !== readEpoch && trace.obsoleteRecall() && ttDaily();
+    const head = await readRecord(chatId, TIME_HEAD_ID, trace);
+    // Never enqueue a fresh batch for a superseded, unshared projection.
+    // Already issued work and any other consumers keep their original lock.
+    if (superseded()) return null;
     if (!head.data) {
       if (cachedSnapshot?.chatId === chatId && token === readEpoch) cachedSnapshot = null;
       return { head: null, revision: 0, batches: [] };
@@ -41,16 +49,25 @@ export function createTimeStore({ client }) {
     // Every read confirms the mutable head. Supported edits append new batches,
     // and permanent deletion publishes replacement IDs before deleting old ones;
     // an unchanged head revision therefore owns the same confirmed batch snapshot.
-    if (cachedSnapshot?.chatId === chatId && cachedSnapshot.value.revision === head.revision && token === readEpoch
-      && JSON.stringify(cachedSnapshot.value.head.batchIds) === JSON.stringify(head.data.batchIds)) {
-      return { ...cachedSnapshot.value, head: head.data };
+    const confirmed = cachedSnapshot?.chatId === chatId && cachedSnapshot.value.revision === head.revision
+      && cachedSnapshot.generationId === head.generationId && token === readEpoch
+      && JSON.stringify(cachedSnapshot.value.head.batchIds) === JSON.stringify(head.data.batchIds)
+      ? cachedSnapshot.value : null;
+    const reused = confirmed?.batchRecords.length ?? 0;
+    if (confirmed && reused === head.data.batchIds.length) {
+      trace.hit();
+      return { ...confirmed, head: head.data };
     }
+    if (reused) trace.reuse(reused);
     const batches = [], batchRecords = [];
     const envelopes = new Array(head.data.batchIds.length);
+    for (let i = 0; i < reused; i++) envelopes[i] = confirmed.batchRecords[i];
     if (typeof client.getMany === 'function') {
-      for (let offset = 0; offset < envelopes.length; offset += 64) {
+      for (let offset = reused; offset < envelopes.length; offset += 64) {
+        if (superseded()) return null;
         const ids = head.data.batchIds.slice(offset, offset + 64);
-        const loaded = await client.getMany(collection(chatId), ids);
+        trace.batch();
+        const loaded = await client.getMany(collection(chatId), ids, { ttBatch: trace, timeRead: trace });
         if (!Array.isArray(loaded) || loaded.length !== ids.length) throw new Error('时间增量记录无效。');
         for (let index = 0; index < ids.length; index++) {
           const item = loaded[index];
@@ -60,7 +77,7 @@ export function createTimeStore({ client }) {
         }
       }
     } else {
-      let cursor = 0, firstError = null;
+      let cursor = reused, firstError = null;
       async function worker() {
         while (!firstError) {
           const index = cursor++;
@@ -77,16 +94,36 @@ export function createTimeStore({ client }) {
       batches.push(envelope.data); batchRecords.push({ id: head.data.batchIds[index], revision: envelope.revision, data: envelope.data });
     }
     const value = { head: head.data, revision: head.revision, batches, batchRecords };
-    if (token === readEpoch) cachedSnapshot = { chatId, value: structuredClone(value) };
+    if (token === readEpoch) cachedSnapshot = { chatId, generationId: head.generationId, value: structuredClone(value) };
     return value;
   }
-  async function read(chatId) {
+  async function read(chatId, { timeCheck, onVersion } = {}) {
+    // A check behind our own write would otherwise start on a known-invalid
+    // cache, then enqueue every old batch. Its original deadline keeps running.
+    const fence = timeCheck && publishing.get(chatId);
+    if (fence) {
+      timeCheck.step?.('publication');
+      await fence.done;
+      if (fence.cancelled || timeCheck.cancelled() || publishing.has(chatId)) return null;
+      timeCheck.step?.('read');
+    }
+    const version = readVersion(chatId);
+    onVersion?.(version);
     let pending = pendingReads.get(chatId);
+    const shared = Boolean(pending);
     if (!pending) {
-      pending = readSnapshot(chatId);
+      const trace = createTimeReadTrace(++readSequence, timeCheck?.phase ?? 'time', readEpoch, invalidatedAt);
+      pending = { trace, promise: readSnapshot(chatId, trace) };
       pendingReads.set(chatId, pending);
     }
-    try { return structuredClone(await pending); }
+    pending.trace.observe(timeCheck, shared);
+    try {
+      const value = await pending.promise;
+      // The shared snapshot may still be needed by another consumer. Avoid
+      // copying a large graph for a foreground consumer which already left.
+      if (timeCheck && (timeCheck.cancelled() || version !== readVersion(chatId))) return null;
+      return structuredClone(value);
+    }
     finally { if (pendingReads.get(chatId) === pending) pendingReads.delete(chatId); }
   }
   const refsFloor = (refs, floorId, fields = ['floorId']) => Array.isArray(refs)
@@ -115,17 +152,66 @@ export function createTimeStore({ client }) {
         || refsFloor(attempt?.fragments, floorId))) return true;
     return snapshot.batches.some(batch => batchReferencesFloor(batch, floorId));
   }
-  function invalidate(chatId) {
+  function invalidateReads(chatId) {
     readEpoch += 1;
+    invalidatedAt = monotonic();
+    if (chatId) pendingReads.get(chatId)?.trace.invalidate();
+    else for (const pending of pendingReads.values()) pending.trace.invalidate();
     if (!chatId || cachedSnapshot?.chatId === chatId) cachedSnapshot = null;
     if (chatId) pendingReads.delete(chatId); else pendingReads.clear();
   }
-  async function write(chatId, operation) {
-    // Invalidate on both sides, including failed/aborted writes. A late pre-write
-    // reader must neither refill the cache nor be shared by post-write consumers.
-    invalidate(chatId);
-    try { return await operation(); }
-    finally { invalidate(chatId); }
+  // Keep only the confirmed immutable prefix after our own successful TT
+  // publication. This is not a cache hit until the next native head GET agrees.
+  function publishedPrefix(previous, change, saved) {
+    if (!previous?.generationId || !saved?.data) return null;
+    const { value, chatId, generationId } = previous;
+    if (change.batchId) {
+      return saved.revision === 1 && saved.data.id === change.batchId && saved.data.chatId === chatId
+        && !value.head.batchIds.includes(change.batchId) ? previous : null;
+    }
+    const head = saved.data;
+    if (change.revision !== value.revision || saved.revision !== value.revision + 1
+      || saved.generationId !== generationId || head.schemaVersion !== 1 || head.chatId !== chatId
+      || !Array.isArray(head.batchIds) || head.batchIds.length < value.head.batchIds.length
+      || !value.head.batchIds.every((id, i) => head.batchIds[i] === id)) return null;
+    return { chatId, generationId, value: { ...value, revision: saved.revision, head: { batchIds: head.batchIds.slice() } } };
+  }
+
+  async function write(chatId, operation, change = null) {
+    const local = ttDaily(), prior = local && change && cachedSnapshot?.chatId === chatId ? cachedSnapshot : null;
+    invalidateReads(chatId);
+    const ticket = readEpoch;
+    let fence;
+    if (local) {
+      fence = publishing.get(chatId);
+      if (!fence) {
+        fence = { writers: 0 };
+        fence.done = new Promise(resolve => { fence.finish = resolve; });
+        publishing.set(chatId, fence);
+      }
+      fence.writers++;
+    }
+    let next = null;
+    try {
+      const saved = await operation();
+      if (prior && ticket === readEpoch) next = publishedPrefix(prior, change, saved);
+      return saved;
+    } finally {
+      invalidateReads(chatId);
+      if (next && !cachedSnapshot) cachedSnapshot = next;
+      if (fence && --fence.writers === 0) {
+        if (publishing.get(chatId) === fence) publishing.delete(chatId);
+        fence.finish();
+      }
+    }
+  }
+  function invalidate(chatId) {
+    invalidateReads(chatId);
+    for (const [id, fence] of publishing) if (!chatId || id === chatId) {
+      publishing.delete(id);
+      fence.cancelled = true;
+      fence.finish();
+    }
   }
   const putHead = (chatId, data, revision, signal) => write(chatId, async () => {
     try { return await client.put(collection(chatId), TIME_HEAD_ID, data, revision, { signal }); }
@@ -138,8 +224,8 @@ export function createTimeStore({ client }) {
       } catch { /* The original write remains unconfirmed. */ }
       throw error;
     }
-  });
-  const putBatch = (chatId, data, signal) => write(chatId, () => client.put(collection(chatId), data.id, data, 0, { signal }));
+  }, { revision });
+  const putBatch = (chatId, data, signal) => write(chatId, () => client.put(collection(chatId), data.id, data, 0, { signal }), { batchId: data.id });
   async function requirePermanentDelete() {
     let health;
     try { health = await client.health?.(); }
@@ -192,7 +278,7 @@ export function createTimeStore({ client }) {
     return migration ? Object.freeze({ batchIds: Object.freeze(ids), sourceHeadSnapshot: structuredClone(source.head) })
       : Object.freeze(ids);
   }
-  return Object.freeze({ read, hasFloorReference, putHead, putBatch, requirePermanentDelete, removePermanent, copyPrefix, invalidate });
+  return Object.freeze({ read, readVersion, hasFloorReference, putHead, putBatch, requirePermanentDelete, removePermanent, copyPrefix, invalidate });
 }
 
 export async function prepareTimeRequest(reachable, batches = [], options = {}) {
@@ -295,7 +381,7 @@ export function createTimeRuntime({ store, foundationStore, hostAdapter, session
         memory.sourceFloorSnapshots?.map(snapshot => [snapshot.floorId, snapshot.sourceUserInputSnapshot ?? null]) ?? null]),
       hostKey]);
   };
-  async function bodySource(base = getReachable()) {
+  async function bodySource(base = getReachable(), timeCheck) {
     const owner = identity(), host = hostAdapter.snapshot();
     if (!owner.chatId || owner.hostChatId && owner.hostChatId !== host.chatId || host.context?.chatMetadata?.qianqianjie?.chatId && host.context.chatMetadata.qianqianjie.chatId !== owner.chatId) throw new Error('当前聊天身份已变化。');
     const options = { sanitizerOptions: sanitizerOptions(), storyClockReferenceTags: storyClockReferenceTags(), calendar: storyCalendarProvider() };
@@ -309,7 +395,7 @@ export function createTimeRuntime({ store, foundationStore, hostAdapter, session
       timeBodyCache.checkpoint = checkpoint;
       return { ...base, ...(options.calendar ? { calendar: options.calendar } : {}), ...timeBodyCache.body };
     }
-    const source = await readTimeBody(base ?? { root: { chatId: owner.chatId }, floors: [], floorMemories: [], entities: [] }, host, options);
+    const source = await readTimeBody(base ?? { root: { chatId: owner.chatId }, floors: [], floorMemories: [], entities: [] }, host, { ...options, timeCheck });
     if (hostKey && checkpoint && base === getReachable() && hostKey === timeHostKey(hostAdapter.snapshot())) {
       const { floors, liveFloors, bodyFloors, bodyTimes, bodySignature } = source;
       timeBodyCache = { sourceToken, hostKey, optionsKey, checkpoint, body: { floors, liveFloors, bodyFloors, bodyTimes, bodySignature } };
@@ -1197,17 +1283,27 @@ export function createTimeRuntime({ store, foundationStore, hostAdapter, session
     historyAuthorization = through ? { chatId: identity().chatId, through, reviewAuthorization: newUuid() } : null;
     return runBatch();
   }
-  async function recallProjection(source, { readOnly = false } = {}) {
-    if (!enabled() || source?.status !== 'ready' || identity().chatId !== source.chatId) return null;
+  async function recallProjection(source, { readOnly = false, timeCheck } = {}) {
+    if (timeCheck?.cancelled() || !enabled() || source?.status !== 'ready' || identity().chatId !== source.chatId) return null;
     const token = epoch, bodyKey = sourceKey(getReachable());
-    if (!bodyKey) return null;
+    if (!bodyKey || timeCheck?.cancelled()) return null;
+    timeCheck?.step('annual');
     const annual = await optionalAnnualSnapshot();
-    const key = JSON.stringify([source.chatId, source.headCheckpointId, source.rootRevision,
-      storyIdentityKey(source.identityProjection), annual.ready, annual.fingerprint]);
-    if (projectionCache?.key === key && projectionCache.bodyKey === bodyKey) return projectionCache.value;
+    if (timeCheck?.cancelled()) return null;
+    // Compare the whole body witness separately. Escaping it a second time in
+    // the metadata key duplicates the entire chat even on a projection hit.
+    const key = JSON.stringify([source.chatId, source.headCheckpointId, source.rootRevision, storyIdentityKey(source.identityProjection), annual.ready, annual.fingerprint]);
+    if (timeCheck?.cancelled()) return null;
+    const currentVersion = () => store.readVersion ? store.readVersion(source.chatId) : 0;
+    let version = currentVersion();
+    if (version !== null && projectionCache?.version === version && projectionCache.key === key && projectionCache.bodyKey === bodyKey) {
+      timeCheck?.hit(); return projectionCache.value;
+    }
     try {
-      const stored = await store.read(source.chatId);
-      if (!enabled() || token !== epoch || identity().chatId !== source.chatId) return null;
+      timeCheck?.step('read');
+      const stored = await store.read(source.chatId, { timeCheck, onVersion: value => { version = value; } });
+      if (!stored || version === null || version !== currentVersion() || timeCheck?.cancelled() || !enabled() || token !== epoch || identity().chatId !== source.chatId) return null;
+      timeCheck?.step('body');
       // Recall already validated this narrow source; no second foundation graph read is needed.
       const cached = getReachable();
       if (cached?.root?.chatId !== source.chatId) return null;
@@ -1218,7 +1314,9 @@ export function createTimeRuntime({ store, foundationStore, hostAdapter, session
           sourceUserInputSnapshot: saved?.sourceUserInputSnapshot, sourceFloorSnapshots: saved?.sourceFloorSnapshots };
       });
       const reachable = await bodySource({ root: cached.root, floorMemories: memories,
-        floors: cached.floors, run: cached.run, entities: [] });
+        floors: cached.floors, run: cached.run, entities: [] }, timeCheck);
+      if (timeCheck?.cancelled()) return null;
+      timeCheck?.step('replay');
       const { items, deadlineObservations } = evaluateTimeBatches(stored.batches, reachable);
       const host = hostAdapter.snapshot();
       const visibleBodies = reachable.bodyFloors.filter(body => {
@@ -1227,9 +1325,13 @@ export function createTimeRuntime({ store, foundationStore, hostAdapter, session
       });
       const currentBody = visibleBodies.at(-1);
       const currentTime = stableCurrentTime(reachable);
+      if (timeCheck?.cancelled()) return null;
+      timeCheck?.step('qianshi');
       let qianshiProjection = null;
       try { qianshiProjection = projectQianshiGraph(cached, { identityProjection: source.identityProjection, calendar: storyCalendarProvider() }); }
       catch { /* Optional associations never suppress the ordinary time projection. */ }
+      if (timeCheck?.cancelled()) return null;
+      timeCheck?.step('compute');
       const edits = manualTimeEdits(stored.batches);
       const projection = timeRecallProjection(items, { ...source, floors: reachable.floors, deadlineObservations }, currentTime, currentAnnualRecords(stored.head, annual), qianshiProjection, edits);
       Object.assign(projection, lastKnownClock(visibleBodies, cached.floors));
@@ -1243,12 +1345,16 @@ export function createTimeRuntime({ store, foundationStore, hostAdapter, session
         { revision: edit.revision, revisionsByObservation: edit.revisionsByObservation }]));
       const value = { ...projection, manualTimeItems: manualItems, presentItemIds: [...new Set(stored.batches.flatMap(batch => (batch.changes ?? []).map(item => item.id)))],
         fingerprint: await timeFingerprint([stored.head?.batchIds ?? [], annual.fingerprint, projection]) };
+      if (timeCheck?.cancelled()) return null;
+      timeCheck?.step('verify');
       const freshAnnual = await optionalAnnualSnapshot();
-      if (!enabled() || token !== epoch || identity().chatId !== source.chatId || sourceKey(getReachable()) !== bodyKey
-        || freshAnnual.ready !== annual.ready || freshAnnual.fingerprint !== annual.fingerprint) return null;
-      if (!readOnly) projectionCache = { key, bodyKey, value };
+      if (timeCheck?.cancelled() || !enabled() || token !== epoch || identity().chatId !== source.chatId || sourceKey(getReachable()) !== bodyKey
+        || freshAnnual.ready !== annual.ready || freshAnnual.fingerprint !== annual.fingerprint || timeCheck?.cancelled()) return null;
+      if (version !== currentVersion()) return null;
+      if (!readOnly) projectionCache = { key, bodyKey, value, version };
       return value;
     } catch (error) {
+      if (timeCheck?.cancelled()) return null;
       if (!readOnly && token === epoch) { last = { status: 'failed', message: '时间记录暂时无法读取；本轮继续使用原记忆召回。' }; notify(); }
       logger?.warn?.('[qianqianjie] time projection unavailable', { code: error?.code ?? error?.name ?? 'QQJ_TIME_READ_FAILED' });
       return null;

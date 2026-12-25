@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createStorageManagementView } from '../src/ui/storage-management-view.js';
+import { mockWindowsTt } from './helpers/windows-tt-solo.mjs';
+import { selectedChat } from '../src/solo-target.js';
 
 class Node {
   constructor(tag) { this.tag = tag; this.children = []; this.listeners = {}; this.className = ''; this._text = ''; this.hidden = false; this.disabled = false; this.checked = false; }
@@ -36,6 +38,195 @@ function fixture() {
   };
   return { manager, calls, setState(patch) { state = { ...state, ...patch }; publish(); } };
 }
+
+test('Android TT 记忆层数仅作建议，统计中可切换本机加速，危险操作仍锁定', async t => {
+  mockWindowsTt(t).navigator.userAgentData = { platform: 'Android' };
+  const f = fixture(), container = new Node('div');
+  f.manager.maintenance = () => assert.fail('选择加速不能启动维护操作');
+  const id = '12345678-1234-4123-8123-123456789012';
+  f.setState({ chatId: id, rememberedFloors: 510 });
+  const view = createStorageManagementView({ manager: f.manager, documentRef });
+  view.mount(container); await view.activate();
+  const button = label => flatten(container).find(n => n.tag === 'button' && n.textContent.startsWith(label));
+  assert.match(container.textContent, /当前聊天已记忆 510 层/);
+  assert.equal(selectedChat(), null);
+  f.setState({ status: 'scanning', rememberedFloors: 120 });
+  assert.match(container.textContent, /当前聊天已记忆 120 层/);
+  assert.equal(button('整理同步文件').disabled, true);
+  assert.equal(button('加速当前聊天及新分支').disabled, false);
+  assert.equal(button('加速当前聊天及新分支').className, button('刷新统计').className);
+  assert.equal(button('永久删除所选').className, button('清理旧版本').className);
+  await button('加速当前聊天及新分支').fire('click');
+  assert.equal(selectedChat(), id);
+  assert.equal(button('加速当前聊天及新分支').disabled, true);
+  await button('关闭聊天加速').fire('click');
+  assert.equal(selectedChat(), null);
+  assert.deepEqual(f.calls, []);
+  f.setState({ status:'idle' });
+  for (let i=0;i<20;i++) { view.deactivate(); await view.activate(); }
+  assert.deepEqual(f.calls, []);
+  await button('刷新统计').fire('click');
+  assert.deepEqual(f.calls, ['scan']);
+  view.deactivate();
+});
+
+test('TT 首页回收站和记忆任务忙时仍可查看概览和明细，整理与删除入口保持受限', async () => {
+  const f = fixture(), container = new Node('div'), calls = [];
+  f.setState({ ttHome: true, chatId: null, busy: true, trashGc: { status: 'running' } });
+  f.manager.maintenance = async (action, { summaryOnly }) => {
+    calls.push([action, summaryOnly]);
+    return { files: 12, pages: 3, expiryFiles: 2, usageOnly: true, summaryOnly, manifest: 4096, rows: [] };
+  };
+  const view = createStorageManagementView({ manager: f.manager, documentRef, confirmImpl: async () => true });
+  view.mount(container); await view.activate();
+  const button = label => flatten(container).find(node => node.tag === 'button' && node.textContent.startsWith(label));
+  assert.equal(button('查看本机占用').disabled, false);
+  assert.equal(button('整理同步文件').disabled, true);
+  assert.equal(button('查看各聊天明细').hidden, true);
+  await button('整理同步文件').fire('click');
+  await button('查看本机占用').fire('click');
+  assert.match(container.textContent, /按文件名估算/);
+  assert.equal(button('查看各聊天明细').hidden, false);
+  await button('查看各聊天明细').fire('click');
+  assert.equal(button('永久删除所选').hidden, true);
+  assert.deepEqual(calls, [['scan', true], ['scan', false]]);
+  f.setState({ ttHome: false, chatId: 'chat-a', trashGc: { status: 'idle' } });
+  assert.equal(button('核对聊天与占用').disabled, true);
+  assert.equal(button('查看各聊天明细').hidden, true);
+  view.deactivate();
+});
+
+test('TT 首页重置要求两次确认，输入不匹配、取消、离开和聊天内均不清除', async () => {
+  const f = fixture(), container = new Node('div');
+  f.setState({ ttHome: true, chatId: null });
+  let first = false, answer = '重置', prompts = 0, deleted = 0, leave = false;
+  f.manager.maintenance = async (action, { confirmReset }) => {
+    assert.equal(action, 'reset');
+    for (const step of [1, 2]) if (!await confirmReset({ step, chats: 2, files: 123, preserved: 2 })) return { cancelled: true };
+    deleted++;
+    return { cleared: 123, preserved: 2 };
+  };
+  const view = createStorageManagementView({ manager: f.manager, documentRef,
+    confirmImpl: ({ body }) => {
+      assert.match(body, /2 个聊天存档，共 123 个文件/);
+      assert.match(body, /另有 2 个非聊天文件将保留/);
+      assert.match(body, /同步配对/);
+      return first;
+    },
+    promptImpl: ({ validate }) => {
+      prompts++;
+      assert.ok(validate('错误'));
+      assert.equal(validate('重置'), '');
+      if (leave) view.deactivate();
+      return answer;
+    },
+  });
+  view.mount(container); await view.activate();
+  const button = flatten(container).find(n => n.tag === 'button' && n.textContent === '重置本机千千结存储');
+  assert.equal(button.hidden, false);
+  await button.fire('click');
+  assert.equal(prompts, 0);
+  first = true;
+  for (answer of [null, '错误']) await button.fire('click');
+  assert.match(container.textContent, /已取消重置/);
+  answer = '重置'; leave = true;
+  await button.fire('click');
+  assert.equal(deleted, 0);
+  leave = false;
+  await view.activate();
+  await button.fire('click');
+  assert.match(container.textContent, /重置完成，已清除 123 个文件。已保留 2 个非聊天文件/);
+  f.setState({ ttHome: false, chatId: 'chat-a' });
+  assert.equal(button.hidden, true);
+  await button.fire('click');
+  assert.equal(deleted, 1);
+  view.deactivate();
+});
+
+test('TT 重置失败只显示步骤编号，不泄露聊天内容或将部分删除误报为未删除', async () => {
+  const f = fixture(), container = new Node('div');
+  f.setState({ ttHome: true, chatId: null });
+  let code;
+  f.manager.maintenance = async () => { throw Object.assign(Error('sensitive'), { code }); };
+  const view = createStorageManagementView({ manager: f.manager, documentRef });
+  view.mount(container); await view.activate();
+  const button = flatten(container).find(n => n.tag === 'button' && n.textContent === '重置本机千千结存储');
+  for (const [i, suffix] of ['TABLES', 'BLOBS', 'KEYS', 'HASH', 'OWNER', 'MARKER', 'DIALOG', 'UNVERIFIED', 'UNKNOWN'].entries()) {
+    code = 'QQJ_TT_RESET_' + suffix;
+    await button.fire('click');
+    assert.match(container.textContent, new RegExp('R0' + (i + 1) + '.*未删除文件'));
+    assert.doesNotMatch(container.textContent, /sensitive/);
+  }
+  code = 'QQJ_TT_RESET_INCOMPLETE';
+  await button.fire('click');
+  assert.match(container.textContent, /部分文件可能已删除/);
+  assert.doesNotMatch(container.textContent, /未删除文件/);
+  view.deactivate();
+});
+
+test('TT 首页不启动聊天统计，支持整理、查看本机占用并区分忙碌提示', async () => {
+  const f = fixture(), container = new Node('div');
+  f.setState({ ttHome: true, chatId: null });
+  const calls = [];
+  f.manager.maintenance = async action => {
+    calls.push(action);
+    if (calls.length === 1) throw Object.assign(new Error(), { code: 'QQJ_STORAGE_BUSY' });
+    if (action === 'compact') return { reduced: 123 };
+    return { files: 6, pages: 2, expiryFiles: 1, usageOnly: true, verified: false, manifest: 2048, rows: [] };
+  };
+  const view = createStorageManagementView({ manager: f.manager, documentRef, confirmImpl: async () => true });
+  view.mount(container); await view.activate();
+  const button = label => flatten(container).find(node => node.tag === 'button' && node.textContent.startsWith(label));
+  assert.deepEqual(f.calls, []);
+  assert.equal(button('清理旧版本'), undefined);
+  await button('整理同步文件').fire('click');
+  assert.match(container.textContent, /其他任务正在运行/);
+  await button('整理同步文件').fire('click');
+  assert.match(container.textContent, /减少 123/);
+  await button('查看本机占用').fire('click');
+  assert.match(container.textContent, /首页仅统计/);
+  assert.equal(button('永久删除所选').hidden, true);
+  f.setState({ ttHome: false, chatId: 'chat-a' });
+  assert.ok(button('核对聊天与占用'));
+  assert.doesNotMatch(container.textContent, /首页仅统计/);
+  assert.deepEqual(calls, ['compact', 'compact', 'scan']);
+  view.deactivate();
+});
+
+test('TT 废弃聊天默认不选，现存聊天禁选，取消与离开面板都不删除，确认只传所选身份', async () => {
+  const f = fixture(), container = new Node('div'), calls = [];
+  const active = { id: 'a', name: '现存', count: 8, bytes: 4096, files: 3, entryBytes: 800, reason: '现存聊天', selectable: false };
+  f.manager.maintenance = async (action, options) => {
+    calls.push([action, options.selected]);
+    if (action === 'scan') return { files: 6, pages: 2, expiryFiles: 1, verified: true, manifest: 2048,
+      rows: [active, { ...active, id: 'b', name: '旧档', reason: '', selectable: true }] };
+    return { deleted: 1 };
+  };
+  let answer = false;
+  const view = createStorageManagementView({ manager: f.manager, documentRef, confirmImpl: options => {
+    assert.match(options.body, /旧档/); assert.doesNotMatch(options.body, /现存/); return answer;
+  } });
+  const button = title => flatten(container).find(node => node.tag === 'button' && node.textContent.startsWith(title));
+  const choose = async () => {
+    await button('核对聊天与占用').fire('click');
+    const [candidate, live] = flatten(container).filter(n => n.className === 'qqj-maintenance-item').map(n => n.children[0]);
+    assert.equal(live.disabled, true); assert.equal(candidate.checked, false); assert.equal(button('永久删除所选').disabled, true);
+    candidate.checked = true; candidate.fire('change');
+  };
+  view.mount(container); await view.activate();
+  assert.deepEqual(calls, []);
+  await choose(); await button('永久删除所选').fire('click');
+  assert.deepEqual(calls, [['scan', []]]);
+  let finish;
+  answer = new Promise(resolve => { finish = resolve; });
+  const pending = button('永久删除所选').fire('click');
+  view.deactivate(); finish(true); await pending;
+  assert.equal(calls.length, 1);
+  await view.activate(); answer = true; await choose(); await button('永久删除所选').fire('click');
+  assert.deepEqual(calls.at(-1), ['delete', ['b']]);
+  assert.match(container.textContent, /已永久删除 1/);
+  view.deactivate();
+});
 
 test('存储面板渲染约数、刷新、自动开关和危险清理确认；忙碌时按钮禁用', async () => {
   const f = fixture(); let confirm = false, confirmOptions = null;

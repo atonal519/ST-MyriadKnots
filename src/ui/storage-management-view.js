@@ -1,10 +1,13 @@
+import { refreshSoloPreference, watchSoloPreference } from '../solo-target.js';
 import { publicErrorMessage } from '../public-error.js';
+import { createMaintenanceView } from './tt-maintenance-view.js';
 
 const mib = bytes => `${(Math.max(0, Number(bytes) || 0) / (1024 * 1024)).toFixed(2)} MiB`;
 const countAndSize = value => `${value?.count ?? 0} 条 · 约 ${mib(value?.bytes)}`;
 
 export function createStorageManagementView({
   manager,
+  promptImpl = () => null,
   documentRef = globalThis.document,
   confirmImpl = options => globalThis.confirm?.(`${options?.title ?? '请确认'}\n\n${options?.body ?? ''}`) === true,
 } = {}) {
@@ -19,23 +22,31 @@ export function createStorageManagementView({
     if (value !== '') node.textContent = value;
     return node;
   };
+  const maintenance = createMaintenanceView({ manager, element, confirmImpl, promptImpl });
   const metric = (label, value) => {
     const row = element('div', 'qqj-storage-row');
     row.append(element('span', '', label), element('strong', '', value));
     return row;
   };
   const statusCopy = state => {
-    if (state.status === 'scanning') return '正在读取当前聊天的后端记录…';
+    if (state.status === 'scanning') return state.scanned
+      ? `正在读取当前聊天的后端记录，已处理 ${state.scanned} 条…` : '正在读取当前聊天的后端记录…';
     if (state.status === 'cleaning') return '正在安全清理旧版本，请勿切换聊天…';
     if (state.status === 'uninitialized') return '当前聊天尚未建立千千结基础数据，没有可清理的旧版本。';
     if (state.status === 'notReady') return '当前存档暂不能核对，请稍后刷新。';
     if (state.error) return publicErrorMessage(state.error, { fallback: '存储统计或清理暂时未完成，请稍后刷新。' });
-    if (!state.stats) return '展开后读取存储统计，不修改数据。';
+    if (!state.stats) return maintenance ? '需要查看当前聊天的详细统计时，请点「刷新统计」。切换加速无需读取全部记忆。' : '展开后读取存储统计，不修改数据。';
     return '统计已刷新，占用大小为估算值。';
   };
   function render(state = manager.getState()) {
     if (!active || !container) return;
     const page = element('div', 'qqj-storage-management');
+    if (maintenance && state.ttHome) {
+      page.append(element('p', 'settings-hint', '首页可查看本机占用、整理同步文件。若要永久删除废弃记忆，请打开已有记忆的单人聊天并重新核对。'));
+      maintenance.mount(page, state, ['checking', 'running'].includes(state.trashGc?.status));
+      container.replaceChildren(page);
+      return;
+    }
     page.append(element('p', 'settings-hint', '旧版本清理仅针对本聊天；回收站记录保留 30 天，到期后在空闲时自动分批清理，完整检查后 24 小时内不重扫。'));
     const trashGc = state.trashGc ?? {};
     const trashActive = state.status === 'trashGc' || ['checking', 'running'].includes(trashGc.status);
@@ -92,7 +103,7 @@ export function createStorageManagementView({
     trashClean.disabled = refresh.disabled || state.busy;
     refresh.addEventListener('click', async () => {
       feedback = ''; feedbackTone = '';
-      try { await manager.scan(); }
+      try { await manager.scan({ panel:true }); }
       catch (error) { feedback = publicErrorMessage(error, { fallback: '刷新统计失败，请稍后重试。' }); feedbackTone = 'error'; }
       render(manager.getState());
     });
@@ -142,18 +153,30 @@ export function createStorageManagementView({
     actions.append(refresh, clean, trashClean); page.append(actions);
     const result = element('p', `settings-result${state.error ? ' error' : feedback && feedbackTone ? ` ${feedbackTone}` : ''}`, feedback);
     result.setAttribute?.('role', 'status'); page.append(result);
+    if (state.status === 'maintenance') input.disabled = refresh.disabled = true;
+    maintenance?.mount(page, state, refresh.disabled);
     container.replaceChildren(page);
   }
   function mount(target) { container = target; render(manager.getState()); return target; }
+  let stopChoice;
   async function activate() {
     active = true; const mine = ++epoch;
     unsubscribe?.(); unsubscribe = manager.subscribe(state => render(state));
     render(manager.getState());
-    try { await manager.scan(); }
+    if (maintenance) {
+      stopChoice?.();
+      stopChoice = watchSoloPreference(() => maintenance.refreshChoice());
+      void refreshSoloPreference();
+      return manager.getState();
+    }
+    try { if (!manager.getState().ttHome) await manager.scan(); }
     catch { /* manager state contains the public failure */ }
-    if (active && mine === epoch) render(manager.getState());
+    if (active && mine === epoch) {
+      manager.requestDuplicateCheck?.();
+      render(manager.getState());
+    }
     return manager.getState();
   }
-  function deactivate() { active = false; epoch += 1; unsubscribe?.(); unsubscribe = null; }
+  function deactivate() { manager.stopPanelScan?.(); stopChoice?.(); stopChoice = null; active = false; epoch += 1; maintenance?.reset(); unsubscribe?.(); unsubscribe = null; }
   return Object.freeze({ mount, activate, deactivate });
 }

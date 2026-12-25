@@ -261,6 +261,19 @@ test('自动记录页面前后台切换与连接阶段，销毁后移除监听�
   h.channel.dispose(); assert.equal(callbacks.size, 0);
 });
 
+test('时间投影只记录分段数字和读取归属，不记录正文、缓存键或原始错误', () => {
+  const state = fixture();
+  const item = { phase: 'commit', stage: 'read', status: 'timeout', totalMs: 15005, bodyKey: 'SECRET', bodyMs: 'SECRET',
+    read: { id: 4, shared: true, owner: 'time', joins: 1, nativeMs: 440, raw: 'SECRET' } };
+  state.lastRecall.timings.timeProjections = [item, { ...item, phase: 'SECRET', read: { owner: 'SECRET' } }, item, item];
+  const rows = projectPrivateRecallDiagnostic(state, null).last.timings.timeProjections;
+  assert.equal(rows.length, 3);
+  assert.equal(rows[0].read.nativeMs, 440);
+  assert.equal(rows[0].read.owner, 'time');
+  assert.equal(rows[1].phase, null);
+  assert.doesNotMatch(JSON.stringify(rows), /SECRET/);
+});
+
 test('准备诊断只保有限子阶段枚举和数字，每attempt最多两条且不泄漏私密字段', () => {
   const state = fixture();
   const record = { phase: 'commit', mode: 'fresh', stage: 'prepare', status: 'timeout', totalMs: 5123, budgetMs: 5000,

@@ -43,7 +43,7 @@ export async function* createMemoryVolumes(entries, { archiveId, source, exporte
 
 // Files remain on disk. Only the current volume/record is decoded; the catalog
 // contains byte ranges, never copies of record bodies.
-export async function openMemoryVolumes(files, { onRecord = async () => {} } = {}) {
+export async function openMemoryVolumes(files, { onRecord = async () => {}, windowed = false } = {}) {
   const selected = Array.from(files), manifests = selected.filter(file => file.name.endsWith('.qqj-memory.index.json'));
   check(manifests.length === 1, '请同时选择一份分卷清单和它的全部记忆卷。');
   check(manifests[0].size <= MEMORY_VOLUME_BYTES, '分卷清单过大。');
@@ -91,20 +91,74 @@ export async function openMemoryVolumes(files, { onRecord = async () => {} } = {
     total += bytes.length;
   }
   check(pending === 0 && total === manifest.totalBytes && header && records.size > 0, '记忆分卷未完整结束，请重新选择完整导出。');
+  // A maximum of 64 x 256 KiB per active preview. The import verifier still
+  // reads fresh bytes directly from every file and drops the preview cache.
+  const blocks = windowed ? new Map() : null, blockSize = 256 * 1024;
+  let previousEnd = -1;
+  async function readRange(range, from, to) {
+    const nearby = previousEnd >= 0 && Math.abs(range.start + from - previousEnd) <= 16384;
+    previousEnd = range.start + to;
+    // Don't amplify random seeks when the archive is larger than the cache.
+    const cached = blocks.has(range.start + Math.floor(from / blockSize) * blockSize);
+    if (to - from >= blockSize || (!cached && !nearby))
+      return new Uint8Array(await range.file.slice(from, to).arrayBuffer());
+    const pieces = [];
+    for (let pos = from; pos < to;) {
+      const offset = Math.floor(pos / blockSize) * blockSize, key = range.start + offset;
+      let pending = blocks.get(key);
+      if (!pending) pending = range.file.slice(offset, Math.min(range.file.size, offset + blockSize)).arrayBuffer();
+      blocks.delete(key);
+      if (blocks.size >= 64) blocks.delete(blocks.keys().next().value);
+      blocks.set(key, pending);
+      const block = new Uint8Array(await pending);
+      const end = Math.min(to, offset + block.length);
+      check(end > pos, '记忆卷读取不完整，请重新选择文件。');
+      pieces.push(block.subarray(pos - offset, end - offset));
+      pos = end;
+    }
+    return join(pieces, to - from);
+  }
   const readEntry = async location => {
     const pieces = []; let length = 0;
-    for (const range of ranges) {
+    let first = 0, hi = ranges.length;
+    if (windowed) while (first < hi) {
+      const mid = (first + hi) >>> 1;
+      if (ranges[mid].end <= location.start) first = mid + 1;
+      else hi = mid;
+    }
+    for (let i = first; i < ranges.length; i++) {
+      const range = ranges[i];
       if (range.end <= location.start) continue;
       if (range.start >= location.end) break;
-      const bytes = new Uint8Array(await range.file.slice(Math.max(0, location.start - range.start), Math.min(range.file.size, location.end - range.start)).arrayBuffer());
+      const from = Math.max(0, location.start - range.start), to = Math.min(range.file.size, location.end - range.start);
+      const bytes = windowed ? await readRange(range, from, to)
+        : new Uint8Array(await range.file.slice(from, to).arrayBuffer());
       pieces.push(bytes); length += bytes.length;
     }
     return JSON.parse(decoder.decode(join(pieces, length)));
   };
+  async function* readRecords(ids) {
+    let group = [], size = 0;
+    for (const id of ids) {
+      const location = records.get(id);
+      check(location, '记忆分卷缺少关联记录。');
+      const bytes = location.end - location.start;
+      if (group.length && (group.length === 6 || size + bytes > 1024 * 1024)) {
+        for (const item of await Promise.all(group.map(readEntry))) yield item.data;
+        group = []; size = 0;
+      }
+      group.push(location);
+      size += bytes;
+    }
+    for (const item of await Promise.all(group.map(readEntry))) yield item.data;
+  }
   return Object.freeze({ header, manifest, recordIds: [...records.keys()], avatarPaths: [...avatars.keys()],
+    ...(windowed ? { readRecords, releaseBlocks() { blocks.clear(); previousEnd = -1; } } : {}),
     async readRecord(id) { check(records.has(id), `记忆分卷缺少关联记录：${id}。`); return (await readEntry(records.get(id))).data; },
     async readAvatar(path) { check(avatars.has(path), '分卷缺少头像原图。'); return readEntry(avatars.get(path)); },
     async verify() {
+      blocks?.clear();
+      previousEnd = -1;
       for (const [index, range] of ranges.entries()) check(await hashBytes(await range.file.arrayBuffer()) === manifest.parts[index].checksum,
         `记忆卷已变化：${range.file.name}。请重新选择分卷。`);
     },

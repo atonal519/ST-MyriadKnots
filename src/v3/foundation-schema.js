@@ -161,8 +161,24 @@ export function validateFoundationFloor(input, { expectedChatId } = {}) {
   return Object.freeze(value);
 }
 
+// The store has already validated the envelope and shape. Only the exact
+// content object can carry its digest into the following graph check.
+const checkedFrozenContent = new WeakMap();
+export async function verifyFrozenFloorContent(floor) {
+  const { content } = floor;
+  const { canonicalContent, canonicalFingerprint } = content;
+  if (canonicalFingerprint !== 'sha256:' + await sha256(canonicalContent)) fail('V3_GRAPH_FLOOR_CANONICAL_FINGERPRINT_INVALID');
+  checkedFrozenContent.set(content, { canonicalContent, canonicalFingerprint });
+}
+
 export async function validateFoundationFloorContent(input, { expectedChatId } = {}) {
   const floor = validateFoundationFloor(input, { expectedChatId });
+  const checked = checkedFrozenContent.get(input.content);
+  if (checked) {
+    checkedFrozenContent.delete(input.content);
+    if (checked.canonicalContent === floor.content.canonicalContent
+      && checked.canonicalFingerprint === floor.content.canonicalFingerprint) return floor;
+  }
   const canonicalFingerprint = `sha256:${await sha256(floor.content.canonicalContent)}`;
   if (floor.content.canonicalFingerprint !== canonicalFingerprint) fail('V3_GRAPH_FLOOR_CANONICAL_FINGERPRINT_INVALID');
   return floor;
@@ -283,13 +299,27 @@ const shardParts = shard => {
   return match ? { prefix: match[1], overflow: Number(match[2]) } : null;
 };
 
-export async function validateFoundationGraph({ root = null, checkpoint, run = null, floors = [], indexes = [], indexKeys = [], entityIds = [], allowMissingIndexes = false, allowLegacySnapshot = false } = {}) {
+// During a long TT open, bound the amount of synchronous shape validation
+// (and the number of pending digest jobs) before giving input a turn.
+// The same validators run in order, including every reference check.
+export async function validateGraphRows(rows, validate, pause) {
+  if (!pause) return validateRecordBatches(rows, batch => Promise.all(batch.map(validate)));
+  const checked = [];
+  for (let i = 0; i < rows.length; i += 64) {
+    checked.push(...await Promise.all(rows.slice(i, i + 64).map(validate)));
+    await pause();
+  }
+  return checked;
+}
+
+export async function validateFoundationGraph({ root = null, checkpoint, run = null, floors = [], indexes = [], indexKeys = [], entityIds = [], allowMissingIndexes = false, allowLegacySnapshot = false, pauseValidation = null } = {}) {
   const chatId = root?.chatId ?? checkpoint?.chatId;
   const safeRoot = root ? validateFoundationRoot(root, { expectedChatId: chatId }) : null;
   const safeCheckpoint = validateFoundationCheckpoint(checkpoint, { expectedChatId: chatId });
+  if (pauseValidation) await pauseValidation();
   const safeRun = run ? validateFoundationRun(run, { expectedChatId: chatId }) : null;
-  const safeFloors = await validateRecordBatches(floors, batch => Promise.all(batch.map(floor => validateFoundationFloorContent(floor, { expectedChatId: chatId }))));
-  const safeIndexes = await validateRecordBatches(indexes, batch => batch.map(index => validateFoundationIndex(index, { expectedChatId: chatId })));
+  const safeFloors = await validateGraphRows(floors, floor => validateFoundationFloorContent(floor, { expectedChatId: chatId }), pauseValidation);
+  const safeIndexes = await validateGraphRows(indexes, index => validateFoundationIndex(index, { expectedChatId: chatId }), pauseValidation);
   return validateFoundationGraphReferences({ root: safeRoot, checkpoint: safeCheckpoint, run: safeRun,
     floors: safeFloors, indexes: safeIndexes, indexKeys, entityIds, allowMissingIndexes, allowLegacySnapshot });
 }

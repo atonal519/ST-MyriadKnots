@@ -408,15 +408,15 @@ export function createCseRuntime({ store, hostAdapter, generateAnalysisTask, isE
     : identityValue && typeof store?.forIdentity === 'function' ? store.forIdentity(identityValue) : store;
   const captureTargetIdentity = () => { try { return typeof captureBusinessIdentity === 'function' ? captureBusinessIdentity() : null; } catch { return null; } };
   const currentIdentityProjection = () => identityProjection;
-  const readTargetReachable = async (targetStore, targetIdentity, source = null) => {
+  const readTargetReachable = async (targetStore, targetIdentity, source = null, ttCommit) => {
     const chatId = targetIdentity?.chatId ?? source?.root?.chatId;
     const matchesTarget = value => value?.root && (!chatId || value.root.chatId === chatId);
     if (typeof targetStore.readRoot === 'function' && (matchesTarget(reachable) || matchesTarget(source))) {
-      const rootResult = await targetStore.readRoot();
+      const rootResult = await (ttCommit ? targetStore.readRoot(null, ttCommit) : targetStore.readRoot());
       if (matchesTarget(reachable) && sameReachableRoot(reachable, rootResult)) return reachable;
       if (source !== reachable && matchesTarget(source) && sameReachableRoot(source, rootResult)) return source;
     }
-    return targetStore.readReachable({ mode: 'runtime' });
+    return targetStore.readReachable({ mode: 'runtime', ...(ttCommit && { ttCommit }) });
   };
   const readCseIdentityProjection = async (targetIdentity, fallback) => {
     if (typeof identityProjectionProvider !== 'function') return normalizeIdentityProjection(fallback);
@@ -779,8 +779,8 @@ export function createCseRuntime({ store, hostAdapter, generateAnalysisTask, isE
   async function ensureBaseline(value, operation) {
     if (value.baseline) return value;
     const targetStore = operation.store ?? store;
-    return commitGate(async () => {
-      const latest = await readTargetReachable(targetStore, operation.targetIdentity, value);
+    return commitGate(async trace => {
+      const latest = await readTargetReachable(targetStore, operation.targetIdentity, value, trace);
       if ((!operation.pinnedTarget && operation.epoch !== epoch) || operation.controller.signal.aborted || latest.status !== 'ready' || !sameNarrative(latest, value)) throw errorWith('V3_CSE_STALE', '人物状态资料已变化，请刷新状态后重新分析。');
       value = latest;
       if (value.baseline) return value;
@@ -868,12 +868,12 @@ export function createCseRuntime({ store, hostAdapter, generateAnalysisTask, isE
   }
 
   async function commitDelta(operation, result, roleEntities) {
-    return commitGate(() => commitDeltaUnlocked(operation, result, roleEntities));
+    return commitGate(trace => commitDeltaUnlocked(operation, result, roleEntities, trace));
   }
 
-  async function commitDeltaUnlocked(operation, result, roleEntities) {
+  async function commitDeltaUnlocked(operation, result, roleEntities, trace) {
     const targetStore = operation.store ?? store;
-    const current = await readTargetReachable(targetStore, operation.targetIdentity, operation.sourceReachable);
+    const current = await readTargetReachable(targetStore, operation.targetIdentity, operation.sourceReachable, trace);
     if (current.status !== 'ready' || !sameNarrative(current, operation.sourceReachable) || (!operation.pinnedTarget && operation.epoch !== epoch) || operation.controller.signal.aborted) throw errorWith('V3_CSE_STALE', '相关人物状态资料已变化，请刷新后重新分析。');
     const floor = current.floors.find(item => item.id === operation.floorId);
     const memory = current.floorMemories.find(item => item.id === operation.floorMemoryId && item.floorId === operation.floorId && item.recordStatus === 'active');
@@ -1179,9 +1179,9 @@ export function createCseRuntime({ store, hostAdapter, generateAnalysisTask, isE
     active = operation;
     notify();
     try {
-      return await commitGate(async () => {
+      return await commitGate(async trace => {
         for (let attempt = 0; attempt < 2; attempt += 1) {
-          const current = await readTargetReachable(targetStore, targetIdentity);
+          const current = await readTargetReachable(targetStore, targetIdentity, null, trace);
           if (current.status !== 'ready' || !current.baseline || (expectedChatId && current.root.chatId !== expectedChatId)
             || (sourceReachable?.root && (current.root.chatId !== sourceReachable.root.chatId || current.root.narrativeGeneration !== sourceReachable.root.narrativeGeneration))) {
             throw errorWith('V3_CSE_MANUAL_TARGET_INVALID', '当前人物状态目标不可用，本次修改未保存。');

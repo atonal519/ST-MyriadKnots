@@ -2474,6 +2474,27 @@ test('复制回执仅诊断，独立fallback不切抽屉或重绘草稿，失败
   const container = new Node('main'); createV3FoundationView({ runtime, documentRef }).mount(container); assert.equal(flatten(container).some(node => node.textContent === '复制回执'), false);
 });
 
+test('.31 回执和状态诊断标明失效材料、版本和宿主拦截结果，排除内部引用和正文', async () => {
+  const foundation = { status: 'ready', pluginEnabled: true, chatId: CHAT, foundationStatus: 'ready', stableCount: 0, rememberedCount: 0, memorySyncStatus: 'idle', floors: [] };
+  const record = { status: 'stale', hostStop: 'requested', userMessageIndex: 4, createdAt: '2026-10-02T11:46:51Z', generationType: 'normal',
+    receiptPersistence: 'none', selectedFloors: [], selectedStates: [], timings: {}, skipReasons: ['selectedRefsChanged'], injectionText: '',
+    sourceVerification: { selectedSource: { revision: 19, chatId: 'PRIVATE_SOURCE' }, checkedRoot: { revision: 20 }, rootVerified: true },
+    finalVerification: { failure: { step: 'selectedReference', reason: 'changed', reference: { kind: 'state', index: 1, stateId: 'PRIVATE_ID', text: 'PRIVATE_TEXT' } } } };
+  const copied = [], container = new Node('main');
+  createV3FoundationView({ runtime: { getState: () => foundation, refreshStatus: async () => foundation, confirmLatest: async () => foundation },
+    recallRuntime: { getState: () => ({ recallStatus: 'stale', lastRecall: record }) }, documentRef,
+    navigatorRef: { clipboard: { writeText: async text => copied.push(text) } } }).mount(container);
+  for (const action of ['复制回执', '复制状态诊断']) {
+    await flatten(container).find(node => node.textContent === action).click();
+    await new Promise(resolve => setImmediate(resolve));
+  }
+  assert.match(copied[0], /提交核验详情.*记忆版本 19 → 20.*人物当前态第 2 条.*已请求宿主停止本轮正文/u);
+  assert.match(copied[0], /实际注入：无/u);
+  assert.deepEqual(JSON.parse(copied[1]).recall.verification, { selectedRevision: 19, checkedRevision: 20, rootVerified: true,
+    step: 'selectedReference', reason: 'changed', reference: 'state', index: 1, reboundStates: 0, hostStop: 'requested' });
+  assert.doesNotMatch(copied.join(''), /PRIVATE_/u);
+});
+
 test('复制回执附核验保存计时及最新本轮请求，不混入新轮或响应正文', async () => {
   const foundation = { status: 'ready', pluginEnabled: true, chatId: CHAT, foundationStatus: 'ready', stableCount: 0, rememberedCount: 0, memorySyncStatus: 'idle', floors: [] };
   const record = { status: 'ready', requestDiagnosticId: 7, userMessageIndex: 4, createdAt: '2026-10-02T11:46:51Z', generationType: 'normal', receiptPersistence: 'saveUnconfirmed',
@@ -2494,6 +2515,26 @@ test('复制回执附核验保存计时及最新本轮请求，不混入新轮�
   state = { ...state, lastRecall: { ...record, requestDiagnosticId: 8 }, requestDiagnostic: { status: 'recording', requests: [{ label: '另一轮请求' }] } };
   await button.click();
   assert.match(copied[1], /请求计时：未记录/u); assert.doesNotMatch(copied[1], /另一轮请求/u);
+});
+
+test('.27 复制回执展示两次投影、手停等待及共享读取，不展示原文', async () => {
+  const foundation = { status: 'ready', pluginEnabled: true, chatId: CHAT, foundationStatus: 'ready', stableCount: 0, rememberedCount: 0, memorySyncStatus: 'idle', floors: [] };
+  const timings = { totalMs: 17880, pendingStepMs: 15001, commitBodyMatchMs: 30, commitAuxiliaryMs: 20,
+    timeProjections: [{ phase: 'source', status: 'ready', totalMs: 30, cacheHit: true, keyMs: 20, annualMs: 10 },
+      { phase: 'commit', status: 'stopped', totalMs: 15001, stage: 'read', readMs: 14999,
+        read: { id: 3, owner: 'time', joins: 1, joinedMs: 500, shared: true, epoch: 1, windows: 3, batches: 2, queueMs: 100, nativeMs: 14222, reads: 5, text: 'PRIVATE_BODY' } }] };
+  const record = { status: 'stale', userMessageIndex: 4, generationType: 'normal', terminationEvent: 'GENERATION_STOPPED', receiptPersistence: 'none',
+    selectedFloors: [], selectedStates: [], timings, skipReasons: ['stopped'], attemptDiagnostics: [{ attempt: 1, phase: 'commit', timings }] };
+  const copied = [], container = new Node('main');
+  const view = createV3FoundationView({ runtime: { getState: () => foundation, refreshStatus: async () => foundation, confirmLatest: () => foundation },
+    recallRuntime: { getState: () => ({ recallStatus: 'stale', lastRecall: record }) }, documentRef,
+    navigatorRef: { clipboard: { writeText: async text => copied.push(text) } } });
+  view.mount(container);
+  await flatten(container).find(node => node.textContent === '复制回执').click();
+  assert.match(copied[0], /选材前时间投影.*投影缓存命中.*提交前时间投影.*停在读取/su);
+  assert.match(copied[0], /已等待 15001 ms.*时间模块发起 #3.*桥往返 14222 ms/su);
+  assert.doesNotMatch(copied[0], /PRIVATE_BODY|undefined/);
+  view.deactivate();
 });
 
 test('后台保存更新现有回执小字，等待与保存耗时分列，失败仍保留可用材料', async () => {
@@ -5047,4 +5088,36 @@ test('稳定未登记与待前楼确认的列表原因分开，待登记总数�
   const text = flatten(container).map(node => node.textContent).join('|');
   assert.match(text, /2 楼待登记/); assert.match(text, /等待登记楼层/); assert.match(text, /已符合稳定条件/);
   assert.match(text, /等待前面楼层处理/); view.deactivate();
+});
+
+test('TT 双端可单独复制加载与存储计时，不复制聊天、错误明文或其余运行状态', async t => {
+  const key = '__TAURITAVERN__';
+  const previous = Object.getOwnPropertyDescriptor(globalThis, key);
+  t.after(() => previous ? Object.defineProperty(globalThis, key, previous) : delete globalThis[key]);
+  for (const platform of ['Android', 'Windows', 'SillyTavern']) {
+    const tt = platform !== 'SillyTavern';
+    Object.defineProperty(globalThis, key, { configurable: true, value: tt ? { api: { extension: { store: {} } } } : undefined });
+    const copies = [];
+    const state = { pluginEnabled: true, status: 'ready', foundationStatus: 'ready', chatId: 'private-chat',
+      memorySnapshotStatus: 'ready', memorySyncStatus: 'idle', rememberedCount: 1, stableCount: 1, floors: [] };
+    const runtime = { getState: () => state, confirmLatest: () => state, refreshStatus: () => assert.fail('不应发起刷新') };
+    const timing = { open: { totalMs: 401, origin: 'recentClick' }, previous: { totalMs: 1250 } };
+    const root = { requestId: 13, budgetMs: 15000, timerMs: 15200 };
+    const backend = { timing, timedOutRootRead: root, latestRootRead: root, lastFailure: { message: 'private-error' },
+      coreCache: { enabled: true, available: true, writeFailures: 0, key: 'private-cache' } };
+    const container = new Node('main');
+    const view = createV3FoundationView({ runtime, documentRef, backendDiagnosticProvider: () => backend,
+      pluginVersion: 'trial', navigatorRef: { userAgentData: { platform }, clipboard: { writeText: async value => copies.push(JSON.parse(value)) } } });
+    view.setPage('management');
+    view.mount(container);
+    const button = flatten(container).find(node => node.textContent === '复制加载与存储计时');
+    assert.equal(Boolean(button), tt);
+    if (tt) {
+      await button.click();
+      await new Promise(resolve => setImmediate(resolve));
+      assert.deepEqual(copies, [{ pluginVersion: 'trial', timing, timedOutRootRead: root,
+        cache: { enabled: true, available: true, writeFailures: 0 } }]);
+    }
+    view.deactivate();
+  }
 });

@@ -90,7 +90,7 @@ export async function qianshiDeletionWitness(receipt, deletedEvents, fingerprint
 const boundedString = (value, maximum, { empty = false } = {}) => typeof value === 'string' && value.length <= maximum && (empty || value.length > 0);
 const optionalBoundedString = (value, maximum) => value === null || boundedString(value, maximum);
 const optionalSwipeId = value => value === null || nonNegativeInteger(value) || boundedString(value, 500, { empty: true });
-const nonNegativeInteger = value => Number.isSafeInteger(value) && value >= 0;
+export const nonNegativeInteger = value => Number.isSafeInteger(value) && value >= 0;
 const optionalPositiveInteger = value => value === null || (Number.isSafeInteger(value) && value > 0);
 const finiteDuration = value => Number.isFinite(value) && value >= 0;
 export function timeDependenciesValid(value, { correctionLimit = MAX_RECEIPT_STATES } = {}) {

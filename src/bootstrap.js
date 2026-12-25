@@ -97,7 +97,8 @@ export function bootstrap({
   const qianshiTimelineView = qianshiTimelineViewFactory({ runtime: v3FoundationRuntime, documentRef, dialog, calendarContextProvider });
   const qianchuangView = qianchuangViewFactory({ runtime: v3FoundationRuntime, settings, sessionStateProvider, prepareSession, dialog, moduleUrl, userAvatarProvider, sanitizeMapSvg, documentRef });
   const qianyuView = qianyuRuntime ? qianyuViewFactory({ runtime: qianyuRuntime, renderAssistantMarkdown, documentRef, confirmImpl: options=>dialog.confirm(options) }) : null;
-  const storageManagementView = storageManagementViewFactory({ manager: storageManagement, documentRef, confirmImpl: options => dialog.confirm(options) });
+  const storageManagementView = storageManagementViewFactory({ manager: storageManagement, documentRef,
+    confirmImpl: options => dialog.confirm(options), promptImpl: options => dialog.prompt(options) });
   const syncAppearance = value => {
     fab?.setAppearance?.(value); inlineRenderer?.setAppearance?.(value);
     const current = settings?.get?.();

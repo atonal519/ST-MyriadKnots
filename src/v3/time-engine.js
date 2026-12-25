@@ -245,6 +245,7 @@ export function effectiveTime(value, calendar = value?.calendar) {
   return value && !value.date && value.raw ? { ...value, ...projectTime(value.raw) } : value;
 }
 export function projectTime(value, anchor = null, { allowShortGregorianYear = false, calendar = anchor?.calendar ?? null, includeMonthName = false, legacySource = false } = {}) {
+  if (value === '' && anchor == null && calendar == null) return unknownProjectedTime('时间未知');
   const raw = text(value, 500), normalized = normalizeDateDigits(raw);
   anchor = effectiveTime(anchor);
   const approximateParentheticals = [];

@@ -20,6 +20,7 @@ import { localforage, showdown, DOMPurify } from '/lib.js';
 import { getCurrentUserHandle } from '/scripts/user.js';
 import { download as hostDownload } from '/scripts/utils.js';
 import { version as pluginVersion, update_notice as updateNoticePath } from './manifest.json';
+import { createTtTiming } from './src/tt-timing.js';
 import { createBackendClient } from './src/backend-client.js';
 import { createPrivateRecallDiagnostics } from './src/private-recall-diagnostics.js';
 import { createPluginUpdates } from './src/plugin-updates.js';
@@ -52,11 +53,13 @@ import { createAutoHideController } from './src/v3/auto-hide.js';
 import { createPeopleWorkspaceStore, createPeopleWorkspaceRuntime, projectAnnualPeople } from './src/v3/people-workspace.js';
 import { createAvatarGenerator } from './src/avatar-generation.js';
 import { createAvatarImageStore } from './src/avatar-image-store.js';
-import { createChatBranchInitializer } from './src/v3/chat-branch-inheritance.js';
+import { createChatBranchInitializer, projectSavedBranchMetadata } from './src/v3/chat-branch-inheritance.js';
+import { createCheckpointWorker } from './src/tt-checkpoint.js';
+import { connectSoloPreference, inheritChat, isSoloChat, selectedChat } from './src/solo-target.js';
 import { copyLatestPeople } from './src/v3/chat-branch-inheritance.js';
 import { createChatMemoryMigration } from './src/chat-memory-migration.js';
 import { installPublicMemoryBridge } from './src/v3/public-memory-bridge.js';
-import { readStudioRewriteBlocker } from './src/v3/studio-rewrite-blocker.js';
+import { createTuiqiaoActivity, readStudioRewriteBlocker } from './src/v3/studio-rewrite-blocker.js';
 import { timeStudioKnotsStep } from './src/v3/studio-message.js';
 import { scanWorldInfo, createWorldInfoSourceCandidates } from './src/world-info-scanner.js';
 import { installPublicQianshiBridge } from './src/v3/public-qianshi-bridge.js';
@@ -128,6 +131,7 @@ globalThis.addEventListener?.(STORY_CLOCK_COORDINATION_EVENT, event => { if (eve
 const sanitizerOptions = () => ({ ...settings.wrappers() });
 
 const backendClient = createBackendClient({ headers: () => hostContext()?.getRequestHeaders?.() ?? {} });
+const ttTiming = backendClient.maintenance ? createTtTiming() : null;
 let ui;
 let lifecycle;
 let pluginLifecycleFailure = null;
@@ -160,8 +164,13 @@ const initializeChatBranch = createChatBranchInitializer({ client: backendClient
   persistCalendar: (chatId, calendar) => persistStoryCalendar(chatId, calendar),
 });
 const identityCoordinator = createChatIdentityCoordinator({ client: backendClient, freshUuid: newUuid, listHostChats, initializeBranch: initializeChatBranch,
+  branchHooks: backendClient.maintenance ? {
+    inherit: inheritChat,
+    needsParent: id => !!selectedChat() && !isSoloChat(id),
+    project: (raw, host, captured, file, id) => projectSavedBranchMetadata(raw, hostAdapter, host.hostChatId, captured, file, id),
+  } : null,
   readTargetFile: (raw, host, { signal }) => {
-    const target = captureTargetChatCoordinates({ context: raw }, { hostChatId: host.hostChatId, characterLocator: host.characterAvatar });
+    const target = captureTargetChatCoordinates({ context: raw, chatId: host.hostChatId }, { hostChatId: host.hostChatId, characterLocator: host.characterAvatar });
     const original = target.avatarUrl !== host.characterAvatar;
     const card = original && Object.values(raw.characters ?? {}).find(item => item?.avatar === host.characterAvatar);
     return readTargetChatFile(original ? { ...target, avatarUrl: host.characterAvatar, characterName: card?.name || host.characterAvatar } : target,
@@ -308,12 +317,13 @@ const identityProjectionProvider = async (identityValue, { includePlaces = true,
 
 const vectorApi = createVectorApiClient({ headers: () => hostContext()?.getRequestHeaders?.() ?? {} });
 const vectorIndex = createVectorIndex({
+  ttTiming,
   client: backendClient, api: vectorApi, configProvider: () => resolveVectorConfig(settings),
   identityProvider: () => session.identity(),
   accountHandleProvider: getCurrentUserHandle, vectorCache,
   isEnabled: settings.isEnabled,
   newUuid, sanitizerOptions,
-  sourceProvider: ({ targetIdentity, currentBody, incremental, stage }) => readVectorSource({
+  sourceProvider: ({ targetIdentity, currentBody, incremental, stage, trace }) => readVectorSource({ trace,
     store: createFoundationStore({ client: backendClient, contextProvider: () => targetIdentity, isEnabled: settings.isEnabled, coreRecordCache }),
     targetIdentity, getReachable: () => foundationRuntime.getReachable(),
     currentBody, getHostSnapshot: () => hostAdapter.snapshot(), sanitizerOptions: currentBody ? sanitizerOptions() : {},
@@ -344,6 +354,8 @@ const timeRuntime = createTimeRuntime({
   onInvalidate: reason => { if (['manualTimeEdited', 'manualTimeDeleted'].includes(reason)) v3RecallRuntime?.invalidate('timeManuallyEdited'); },
 });
 const v3MemoryRuntime = createV3MemoryRuntime({
+  getRecallRuntime: () => v3RecallRuntime,
+  ttTiming,
   storyCalendarProvider,
   foundationRuntime,
   store: foundationStore,
@@ -393,7 +405,7 @@ const v3MemoryRuntime = createV3MemoryRuntime({
   },
   newUuid,
 });
-const vectorAutoUpdater = createVectorAutoUpdater({ memoryRuntime: v3MemoryRuntime, vectorRuntime: vectorIndex,
+const vectorAutoUpdater = createVectorAutoUpdater({ ttTiming, memoryRuntime: v3MemoryRuntime, vectorRuntime: vectorIndex,
   accountHandleProvider: getCurrentUserHandle, configProvider: () => resolveVectorConfig(settings), isEnabled: settings.isEnabled, isMainGenerationActive: isMemoryWorkBlocked });
 const vectorWakeListeners = [];
 const vectorWakeHost = hostContext();
@@ -404,6 +416,7 @@ for (const name of ['GENERATION_STOPPED', 'GENERATION_ENDED', 'GROUP_WRAPPER_FIN
   if (!eventName || !eventSource?.on) continue;
   // Some host paths unblock generation after awaiting STOPPED handlers; defer one tick and coalesce both terminal events.
   const handler = () => {
+    ttTiming?.endGeneration(name === 'GENERATION_STOPPED');
     if (vectorWakeDisposed || vectorWakeTimer !== null) return;
     vectorWakeTimer = globalThis.setTimeout(() => {
       vectorWakeTimer = null;
@@ -579,6 +592,7 @@ const chatMemoryManagement = createChatMemoryManagement({
   isMainGenerationActive: isMemoryWorkBlocked,
 });
 const trashGcProgressStore = createTauriTrashGcProgressStore();
+const tuiqiaoActivity = createTuiqiaoActivity(() => hostAdapter.snapshot());
 const studioRewriteActivity = {
   subscribeActivity(listener) {
     const event = 'auto-rewrite-studio:rewrite-activity';
@@ -586,12 +600,20 @@ const studioRewriteActivity = {
     return () => globalThis.removeEventListener?.(event, listener);
   },
 };
+const checkpoints = backendClient.maintenance ? createCheckpointWorker({
+  context: contextProvider, session, coordinator: identityCoordinator, enabled: settings.isEnabled,
+  blocked: () => storageManagement.getActivityState().busy || session.getActivityState().busy
+    || isGenerating() || v3MemoryRuntime.hasForegroundStorageActivity() || foundationRuntime.hasStudioBlockingActivity()
+    || globalThis[Symbol.for('st.auto-rewrite-studio.runtime')]?.hasRewriteWork?.(contextProvider().chat) || tuiqiaoActivity.probe(),
+}) : null;
 const storageManagement = createStorageManagement({
+  isMaintenanceBusy: () => isGenerating() || v3RecallRuntime.getActivityState().busy
+    || v3MemoryRuntime.getActivityState().busy || peopleWorkspaceRuntime.getActivityState().busy,
   trashGcProgressStore,
   isTrashGcForegroundBusy: () => Boolean(trashGcProgressStore && (session.getActivityState().busy
     || foundationRuntime.hasStudioBlockingActivity() || v3MemoryRuntime.hasForegroundStorageActivity())),
   isStudioRewriteBusy: () => Boolean(globalThis.__TAURITAVERN__ &&
-    globalThis[Symbol.for('st.auto-rewrite-studio.runtime')]?.hasRewriteWork?.(contextProvider().chat)),
+    (globalThis[Symbol.for('st.auto-rewrite-studio.runtime')]?.hasRewriteWork?.(contextProvider().chat) || tuiqiaoActivity.probe())),
   client: backendClient,
   store: foundationStore,
   session,
@@ -600,11 +622,11 @@ const storageManagement = createStorageManagement({
   memoryRuntime: v3MemoryRuntime,
   foundationRuntime,
   vectorRuntime: vectorIndex,
-  activitySources: [session, vectorIndex, foundationRuntime, v3RecallRuntime, peopleWorkspaceRuntime, timeRuntime, chatMemoryManagement, studioRewriteActivity],
+  activitySources: [checkpoints, session, vectorIndex, foundationRuntime, v3RecallRuntime, peopleWorkspaceRuntime, timeRuntime, chatMemoryManagement, studioRewriteActivity, tuiqiaoActivity],
   isEnabled: () => settings.isEnabled(),
   isBusy: () => {
     const memory = v3MemoryRuntime.getActivityState(), management = chatMemoryManagement.getState();
-    return Boolean(memoryTransfer?.getState().active || vectorIndex.getState().active || management.workBusy || management.status === 'deleting' || timeRuntime.getActivityState().active || memory.qianshiHistoryActive);
+    return Boolean(checkpoints?.busy() || memoryTransfer?.getState().active || vectorIndex.getState().active || management.workBusy || management.status === 'deleting' || timeRuntime.getActivityState().active || memory.qianshiHistoryActive);
   },
 });
 memoryTransfer = createMemoryTransfer({
@@ -656,8 +678,13 @@ const publicMemoryBridgeMount = installPublicMemoryBridge({
     currentHost: hostAdapter.snapshot(),
     memoryRuntime: v3MemoryRuntime,
     compactClient,
-    otherActivity: () => studioActivitySources.find(([, source]) => source.hasStudioBlockingActivity?.()
-      ?? source.getActivityState?.().busy === true)?.[0],
+    otherActivity: () => {
+      tuiqiaoActivity.probe(target);
+      return studioActivitySources.find(([, source]) => {
+        if ((source === vectorIndex || source === vectorApi) && vectorIndex.isIncrementalOnly?.() === true) return false;
+        return source.hasStudioBlockingActivity?.() ?? source.getActivityState?.().busy === true;
+      })?.[0];
+    },
   }),
   isEnabled: settings.isEnabled,
   sanitizerOptions,
@@ -687,11 +714,18 @@ globalThis.addEventListener?.('beforeunload', autoHideController.dispose, { once
 globalThis.addEventListener?.('beforeunload', inlineRenderer.destroy, { once: true });
 globalThis.addEventListener?.('beforeunload', storageManagement.dispose, { once: true });
 globalThis.qqj_v3_recall_interceptor = (coreChat, contextSize, abort, type) => timeStudioKnotsStep(contextProvider().chat,
-  'recall', () => v3RecallRuntime.intercept(coreChat, contextSize, abort, type), { generationType: type });
+  'recall', () => {
+    const end = ttTiming?.intercept(type);
+    const result = v3RecallRuntime.intercept(coreChat, contextSize, abort, type);
+    if (end) void result.then(end, end);
+    return result;
+  }, { generationType: type });
 const setAllEnabled = async enabled => {
+  ttTiming?.bind(enabled);
   const diagnosticRevisionAtStart = pluginLifecycleFailureRevision;
   refreshStoryClock({ announce: true });
   if (!enabled) {
+    checkpoints?.dispose();
     const stopped = await Promise.allSettled([
       () => inlineRenderer.setEnabled(false), () => autoHideController.stop(), () => timeRuntime.stop(),
       () => peopleWorkspaceRuntime.setEnabled(false), () => v3RecallRuntime.setEnabled(false),
@@ -701,6 +735,7 @@ const setAllEnabled = async enabled => {
     clearPluginLifecycleFailureIfUnchanged(diagnosticRevisionAtStart);
     return stopped[5].value ?? stopped[6].value;
   }
+  checkpoints?.bind();
   inlineRenderer.setEnabled(true);
   if (localRecallDiagnosticsAvailable) void privateRecallDiagnostics.start();
   const lifecycleResult = await lifecycle?.setEnabled(enabled);
@@ -795,7 +830,7 @@ ui = bootstrap({
   sessionStateProvider: () => session.getState(),
   pluginDiagnosticProvider: () => pluginLifecycleFailure,
   prepareSession: () => session.prepare({ entryPoint: 'memoryManagement' }),
-  backendDiagnosticProvider: () => ({ ...backendClient.getDiagnosticSnapshot(), coreCache: {
+  backendDiagnosticProvider: () => ({ ...backendClient.getDiagnosticSnapshot(), ...(ttTiming && { timing: ttTiming.snapshot() }), coreCache: {
     ...(coreRecordCache?.getStats?.() ?? { available: false }), enabled: Boolean(coreRecordCache),
   } }),
   pluginVersion,
@@ -831,7 +866,9 @@ void (async () => {
         messageIndex:index,
       }));
     }
+    ttTiming?.bind(settings.isEnabled());
     lifecycle.bind({ eventSource: host?.eventSource, eventTypes: host?.eventTypes });
+    if (settings.isEnabled()) checkpoints?.bind();
     v3MemoryRuntime.bind({ eventSource: host?.eventSource, eventTypes: host?.eventTypes });
     v3RecallRuntime.bind({ eventSource: host?.eventSource, eventTypes: host?.eventTypes });
     timeRuntime.bind({ eventSource: host?.eventSource, eventTypes: host?.eventTypes, foundationRuntime });
@@ -847,6 +884,12 @@ void (async () => {
     inlineRenderer.setEnabled(settings.isEnabled());
     const start = async () => {
       try {
+        const preference = connectSoloPreference();
+        if (preference) {
+          globalThis.addEventListener?.('beforeunload', preference.dispose, { once:true });
+          void preference.refresh();
+        }
+        storageManagement.requestDuplicateCheck?.();
         await lifecycle.start();
         clearPluginLifecycleFailureIfUnchanged(diagnosticRevisionAtStart);
       } catch (error) {

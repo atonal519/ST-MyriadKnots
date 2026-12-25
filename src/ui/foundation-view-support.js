@@ -102,6 +102,8 @@ const selectorFailureCopy = value => ({
 })[value] ?? text(value, '无');
 
 const skipReasonCopy = value => ({
+  timeProjectionTimeout: '提交前时间核验超时，已移除未核实的时间材料',
+  optionalTimeChanged: '已移除发生变化的时间材料',
   recentBodyOnly: '近期正文已覆盖，无需召回',
   coreBodyDuplicate: '已排除当前正文完整覆盖的摘要', partialAggregateBodyOverlap: '部分聚合摘要与当前正文来源重叠；整条材料仍参与相关性和预算筛选，可能重复，未逐成员拆分',
   uninitialized: '尚未开始记录，本轮不注入普通记忆，正文继续生成',

@@ -1,4 +1,6 @@
+import { monotonic } from '../tt-timing.js';
 import { createActivitySignal } from '../plugin-activity.js';
+import { preparedFloorBatchSizes, persistFloorBatches } from './prepared-floor-batches.js';
 import { isUuid, newIdentityUuid, sha256 } from '../identity.js';
 import { readHostState } from '../host-context.js';
 import {
@@ -318,6 +320,7 @@ export function createFoundationRuntime({
   const candidateContentIssues = new WeakMap();
 
   async function scanGraphCandidates(chat, chatId, options = {}) {
+    const begin = options.ttOpen && monotonic();
     const issues = [];
     const excludedIds = new Set((cache?.checkpoint?.inputFingerprints ?? []).filter(item => item.memoryExcluded === true).map(item => item.floorId));
     const anchoredIds = new Set(excludedIds.size ? (chat ?? []).map(message => inspectMessageFloorAnchor(message, chatId)).filter(item => item.status === 'valid').map(item => item.anchor.floorId) : []);
@@ -330,6 +333,7 @@ export function createFoundationRuntime({
       descriptorId: prepared.descriptorId ?? cache?.migrationDescriptor?.id ?? null,
       aliasWitnesses: prepared.aliasWitnesses,
     }));
+    options.ttOpen?.stage?.('candidateScanMs', begin);
     return prepared.all;
   }
 
@@ -673,7 +677,7 @@ export function createFoundationRuntime({
     return graphMatchesCandidates(cache, candidates);
   }
 
-  async function performInspect(reason = 'inspect', { allowCached = false } = {}) {
+  async function performInspect(reason = 'inspect', { allowCached = false, deferProjectionCache, ttOpen } = {}) {
     if (!enabled()) return publish('disabled');
     const inspectEpoch = sessionEpoch;
     const controller = new AbortController();
@@ -685,7 +689,7 @@ export function createFoundationRuntime({
       lastError = null;
       if (hadError || !allowCached) publish('running');
       projectedChatId = captured.identity.chatId;
-      let candidates = await scanGraphCandidates(captured.host.chat, captured.identity.chatId);
+      let candidates = await scanGraphCandidates(captured.host.chat, captured.identity.chatId, { ttOpen });
       if (inspectEpoch !== sessionEpoch) return publicState;
       if (allowCached && !hadError && cacheMatchesCandidates(candidates)) {
         inspectedStableCount = cache.floors.length;
@@ -708,14 +712,15 @@ export function createFoundationRuntime({
           return publish(reviewReason ? 'needsReview' : 'ready');
         }
       }
-      const loaded = await store.readReachable({ mode: 'projection', signal: controller.signal });
+      const loaded = await store.readReachable({ mode: 'projection', signal: controller.signal,
+        ...(ttOpen && { ttOpen }), ...(deferProjectionCache ? { deferProjectionCache } : {}) });
       if (inspectEpoch !== sessionEpoch) return publicState;
       inspectedStableCount = stableCountFor(candidates, loaded?.floors ?? []);
       if (['ready', 'needsReseal'].includes(loaded.status)) {
         const orderedFloors = [...loaded.floors].sort((left, right) => left.assistantSeq - right.assistantSeq);
         cache = { ...loaded, floors: restoreActiveFloorViews(orderedFloors, loaded.indexes) };
         if (loaded.migrationDescriptor) {
-          candidates = await scanGraphCandidates(captured.host.chat, captured.identity.chatId);
+          candidates = await scanGraphCandidates(captured.host.chat, captured.identity.chatId, { ttOpen });
           inspectedStableCount = stableCountFor(candidates, cache.floors);
         }
         lastRun = runSummary(loaded.run, 'inspected');
@@ -1438,7 +1443,14 @@ export function createFoundationRuntime({
       validation: { ...actualValidation, stateFingerprint },
     }, { expectedChatId: operation.chatId });
     run = await persistRunPhase(operation, 'sealing');
-    await persistPreparedRecords(operation, [...newFloors, ...newStateDeltas, ...(currentState && !reusedState ? [currentState] : []), ...newIndexes]);
+    const floorBatch = !recoveredRun && newFloors.length > 1 && preparedFloorBatchSizes.get(store);
+    if (floorBatch) {
+      await persistFloorBatches(store, newFloors, floorBatch, operation.controller.signal, () => {
+        const state = current(operation);
+        if (state !== 'current') throw statusError(state);
+      });
+    }
+    await persistPreparedRecords(operation, [...(floorBatch ? [] : newFloors), ...newStateDeltas, ...(currentState && !reusedState ? [currentState] : []), ...newIndexes]);
     const checkpointResult = await persistPreparedRecord(operation, checkpoint);
     if (checkpointResult.status === 'conflict') throw Object.assign(new Error('待提交的记忆快照发生冲突。'), { code: 'V3_STAGED_CONFLICT' });
     if (!['saved', 'reused'].includes(checkpointResult.status)) throw statusError(checkpointResult.status, '保存聊天记忆失败。请到“记忆管理”页点击“复制状态诊断”反馈。');

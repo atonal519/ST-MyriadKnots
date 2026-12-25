@@ -491,7 +491,7 @@ async function actualCseReceipt() {
   return { chat, userMessage, receipt: userMessage.extra[RECALL_RECEIPT_KEY], floorIds };
 }
 
-function createHarness({ chat, memoryState, recallState = { recallStatus: 'idle', activeRecall: null, lastRecall: null }, projectReceipt, chatSurface, chatId = 'chat-a' } = {}) {
+function createHarness({ frames, chat, memoryState, recallState = { recallStatus: 'idle', activeRecall: null, lastRecall: null }, projectReceipt, chatSurface, chatId = 'chat-a' } = {}) {
   const documentRef = new FakeDocument(), chatRoot = new FakeNode('main'); chatRoot.id = 'chat'; chatRoot.setAttribute('id', 'chat'); documentRef.body.append(chatRoot);
   const handlers = new Map(), memorySubscribers = new Set(), recallSubscribers = new Set(), extractionCalls = [];
   let memoryStateReads = 0;
@@ -509,7 +509,7 @@ function createHarness({ chat, memoryState, recallState = { recallStatus: 'idle'
     trigger() { if (this.active) this.callback([]); }
   }
   const windowRef = {
-    MutationObserver: Observer,
+    ...frames, MutationObserver: Observer,
     setTimeout(handler, delay) { const id = ++timerId; timers.set(id, { handler, delay }); return id; },
     clearTimeout(id) { timers.delete(id); },
   };
@@ -2454,4 +2454,128 @@ test('TT 管理聊天投影按内容生命周期挂载、卸载及重新挂载�
   assert.equal(disposals, 1);
   h.renderer.destroy();
   assert.equal(disposals, 1);
+});
+
+import { mockWindowsTt } from './helpers/windows-tt-solo.mjs';
+import { createInlineMemoryLookup } from '../src/ui/inline-projection.js';
+
+test('TT 01 单次刷新索引保持首项、冻结迁移别名、继承和异常优先级', () => {
+  const row = readyState().floors[0];
+  const state = { ...readyState(), floors: [row, { ...row, summary:'后项' },
+    {...row, frozen:true, floorId:'frozen'}, {...row, inherited:true, messageIndex:2}],
+    migrationAliases:[{aliasId:'old',floorId:'frozen',targetMessageIndex:3}],
+    unregisteredCandidates:[{messageIndex:4, reason:'pendingRegistration'}],
+    contentIssues:[{messageIndex:4, reason:'emptyAfterSanitizing'}] };
+  for (const reviewReason of [null, {code:'changed'}]) {
+    state.reviewReason = reviewReason;
+    const lookup = createInlineMemoryLookup(state);
+    for (let i = 1; i <= 5; i++) {
+      const options = { migrationAliasId:'old' };
+      assert.deepEqual(projectInlineMemoryFloor(state,i,7,{...options,lookup}),projectInlineMemoryFloor(state,i,7,options));
+    }
+  }
+});
+
+for (const platform of ['Win32','Android']) test(platform+' TT 01 最新 AI 楼未登记时不遍历聊天，登记后更新原卡片', async t => {
+  mockWindowsTt(t).navigator.platform = platform;
+  const messages = Array.from({length:8000},(_,i)=>({is_user:i%2===0,mes:'正文'}));
+  let visits = 0;
+  const chat = new Proxy(messages,{get(target,key){ if(typeof key==='string' && /^\d+$/.test(key)) visits++; return target[key]; }});
+  const state = { ...readyState(), floors:[] };
+  const h = createHarness({chat,memoryState:state});
+  t.after(()=>h.renderer.destroy());
+  const element = messageElement(7999);
+  h.chatRoot.append(element);
+  h.renderer.start(); await h.flushMicrotasks();
+  const card = element.querySelector('[data-qqj-inline-host="true"]');
+  assert.ok(card);
+  for(let i=0;i<20;i++) h.renderer.refresh();
+  assert.ok(visits < 100,'unexpected traversal: '+visits);
+  h.setMemory({...readyState(),floors:[{...readyState().floors[0],messageIndex:7999,assistantSeq:4000}]});
+  h.renderer.refresh();
+  assert.equal(element.querySelector('[data-qqj-inline-host="true"]'),card);
+  assert.ok(card.shadowRoot.querySelector('.summary').textContent.includes('仍是纯文字'));
+});
+
+for(const platform of ['Android','Win32']) test(platform+' TT 02 异步通知每帧只绘制最新状态，切档和销毁取消旧帧',async t=>{
+  mockWindowsTt(t).navigator.platform = platform;
+  const queue = new Map();
+  let key = 0;
+  const frames = {requestAnimationFrame(fn){queue.set(++key,fn);return key;},cancelAnimationFrame(id){queue.delete(id);}};
+  const h = createHarness({frames,chat:[{is_user:true,mes:'开始'},{is_user:false,mes:'正文'}],memoryState:readyState()});
+  const el=messageElement(1);
+  h.chatRoot.append(el); h.renderer.start(); await h.flushMicrotasks();
+  const reads=h.memoryStateReads;
+  for(let i=0;i<100;i++){
+    for(const fn of [...h.memorySubscribers,...h.recallSubscribers]) fn();
+    await Promise.resolve();
+  }
+  assert.equal(queue.size,1); assert.equal(h.memoryStateReads,reads);
+  h.setMemory({...readyState(),floors:[{...readyState().floors[0],summary:'最新内容'}]});
+  const [run]=queue.values(); queue.clear(); run(); await h.flushMicrotasks();
+  assert.equal(h.memoryStateReads,reads+1);
+  assert.equal(el.querySelector('[data-qqj-inline-host="true"]').shadowRoot.querySelector('.summary').textContent,'最新内容');
+  for(const fn of h.memorySubscribers)fn();
+  h.emit('CHAT_CHANGED'); await h.flushMicrotasks(); assert.equal(queue.size,0);
+  for(const fn of h.recallSubscribers)fn();
+  assert.equal(queue.size,1); h.renderer.destroy(); assert.equal(queue.size,0);
+});
+
+// Adapted from atonal519/ST-MyriadKnots 7848e2c for the TT integration.
+test('万楼聊天仅投影当前十二楼，末楼未登记时也不读未显示原文', async t => {
+  mockWindowsTt(t);
+  const count = 10000, visible = 12;
+  const visibleIndices = Array.from({ length: visible }, (_, index) => count - visible + index);
+  const rawReads = new Set();
+  const chat = Array.from({ length: count }, (_, index) => ({
+    is_user: false,
+    get mes() { rawReads.add(index); return `正文${index}`; },
+  }));
+  const rows = chat.map((_, index) => ({ floorId: `floor-${index}`, messageIndex: index,
+    assistantSeq: index + 1, status: 'ready', summary: `摘要${index}` }));
+  let floorReads = 0;
+  const floors = new Proxy(rows, {
+    get(target, key, receiver) {
+      if (typeof key === 'string' && /^\d+$/u.test(key)) floorReads++;
+      return Reflect.get(target, key, receiver);
+    },
+  });
+  const memoryState = { chatId: 'chat-a', floors, memoryEntities: [] };
+  const h = createHarness({ chat, memoryState });
+  for (const index of visibleIndices) h.chatRoot.append(messageElement(index));
+
+  function assertVisibleProjection() {
+    const cards = h.chatRoot.querySelectorAll('[data-qqj-inline-host="true"]');
+    assert.deepEqual(cards.map(node => node.__qqjInlineCard.summary.textContent), visibleIndices.map(index => `摘要${index}`));
+    assert.deepEqual([...rawReads].sort((a,b) => a-b), visibleIndices, '已登记楼只查当前显示消息');
+    assert.ok(floorReads <= count + visible, `楼层索引应由整屏共享，实际访问 ${floorReads} 项`);
+  }
+  try {
+    h.renderer.start();
+    await h.flushMicrotasks();
+    assert.equal(h.memoryStateReads, 1);
+    assertVisibleProjection();
+    const last = rows.at(-1);
+    last.summary = '人工修订末楼';
+    rawReads.clear(); floorReads = 0;
+    h.memorySubscribers.values().next().value();
+    await h.flushMicrotasks();
+    assert.equal(h.memoryStateReads, 2);
+    assert.equal(h.chatRoot.querySelectorAll('[data-qqj-inline-host="true"]').at(-1).__qqjInlineCard.summary.textContent, last.summary);
+    assert.deepEqual([...rawReads].sort((a,b) => a-b), visibleIndices);
+    assert.ok(floorReads <= count + visible);
+    rows.pop();
+    memoryState.pending = { messageIndex: last.messageIndex };
+    rawReads.clear(); floorReads = 0;
+    h.memorySubscribers.values().next().value();
+    await h.flushMicrotasks();
+    const pending = h.chatRoot.querySelectorAll('[data-qqj-inline-host="true"]').at(-1).__qqjInlineCard;
+    assert.equal(pending.title.textContent, `第 ${last.messageIndex} 个结`);
+    assert.equal(pending.status.textContent, '等待下一条用户消息');
+    assert.equal(pending.extract.disabled, true);
+    assert.equal(rawReads.size, visible, '等待登记的末楼不得触发整档回扫');
+    assert.ok(floorReads <= count + visible);
+  } finally {
+    h.renderer.destroy();
+  }
 });

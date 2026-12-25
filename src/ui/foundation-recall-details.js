@@ -1,6 +1,38 @@
 import { publicErrorMessage } from '../public-error.js';
 import { statusCopy, generationTypeCopy, floorCopy, cseActionCopy, skipReasonCopy, selectorFailureCopy, userFloorCopy, localTimeCopy, selectorModeCopy, errorMessage } from './foundation-view-support.js';
 
+import { projectionDiagnostic } from '../v3/recall-time-check.js';
+
+const VERIFY_STEP = { selectedReference: '已选材料', shape: '材料格式', sourcePreparation: '来源准备', rootVerification: '记忆版本',
+  sourceBodyGuard: '来源楼正文', coveredBodyGuard: '覆盖正文', finalSync: '注入前复核', timeDependencies: '时间依赖', timeBodyWitness: '时间来源正文' };
+const VERIFY_REFERENCE = { floor: '旧楼', state: '人物当前态', cseChange: '人物历史变化', rawWitness: '原文见证', summaryWitness: '摘要见证' };
+const VERIFY_REASON = { changed: '发生变化', timeout: '超时', invalid: '无效', recheckFailed: '新版本复核未通过',
+  sourceStale: '来源已失效', sourceUnavailable: '版本未核实', selectedSourceChanged: '来源楼变化', narrativeChanged: '正文变化' };
+const HOST_STOP = { requested: '已请求宿主停止本轮正文', unavailable: '宿主未提供停止回调，请手动停止', failed: '停止回调失败，请手动停止' };
+
+// 复制状态和回执共用同一份白名单。内部引用含标识，不把原对象、名称或正文带出。
+export function recallVerificationDiagnostic(record) {
+  const source = record?.sourceVerification;
+  const failure = record?.finalVerification?.failure;
+  if (!failure && !record?.hostStop && !record?.reboundStates && !source) return null;
+  const key = (map, value) => typeof value === 'string' && Object.hasOwn(map, value) ? value : null;
+  const count = value => Number.isSafeInteger(value) && value >= 0 ? value : null;
+  const reference = key(VERIFY_REFERENCE, failure?.reference?.kind);
+  return { selectedRevision: count(source?.selectedSource?.revision), checkedRevision: count(source?.checkedRoot?.revision),
+    rootVerified: typeof source?.rootVerified === 'boolean' ? source.rootVerified : null,
+    step: key(VERIFY_STEP, failure?.step), reason: key(VERIFY_REASON, failure?.reason), reference,
+    index: reference ? count(failure.reference.index) : null, reboundStates: count(record.reboundStates) ?? 0,
+    hostStop: key(HOST_STOP, record.hostStop) };
+}
+
+function recallVerificationCopy(value) {
+  if (!value) return '';
+  const { selectedRevision, checkedRevision, rootVerified, step, reason, reference, index, reboundStates, hostStop } = value;
+  return [selectedRevision != null && checkedRevision != null ? `记忆版本 ${selectedRevision} → ${checkedRevision}` : '',
+    rootVerified === false ? '版本核验未通过' : '', VERIFY_STEP[step], VERIFY_REFERENCE[reference] && VERIFY_REFERENCE[reference] + (index == null ? '' : `第 ${index + 1} 条`),
+    VERIFY_REASON[reason], reboundStates ? `已核实同楼同内容的人物状态 ${reboundStates} 条，已更新引用` : '', HOST_STOP[hostStop]].filter(Boolean).join(' · ');
+}
+
 export function createFoundationRecallDetails({ element, row, stageRow, setDetailsState }, { copy, readRecallState }) {
   return function renderRecallDetails(state, foundationState, receiptFeedback) {
     const drawer = setDetailsState(element('details', 'qqj-management-drawer'), 'recall-details', false), record = state?.lastRecall ?? null, status = state?.recallStatus ?? 'idle';
@@ -71,8 +103,50 @@ export function createFoundationRecallDetails({ element, row, stageRow, setDetai
     const selectorMetadataCopy = selector?.code ? `${selectorFailureCopy(selector.code)}${selector.httpStatus ? ` · HTTP ${selector.httpStatus}` : ''}${selector.formatStage ? ` · 格式阶段 ${selector.formatStage}` : ''}${selector.sourceStage ? ` · 阶段 ${selector.sourceStage}` : ''}${selector.finishReason ? ` · 结束原因 ${selector.finishReason}` : ''}${selector.sourceLabel && selector.sourceLabel !== '未命名 API' ? ` · 来源 ${selector.sourceLabel}` : ''}${selector.model && selector.model !== 'unknown' ? ` · 模型 ${selector.model}` : ''}${Number.isSafeInteger(selector.transportAttempts) ? ` · 网络尝试 ${selector.transportAttempts}` : ''}${Number.isSafeInteger(selector.requestCharacters) ? ` · 请求约 ${selector.requestCharacters} 字符 / ${selector.requestEstimatedTokens} token` : ''}` : '';
     const errorMetadataCopy = record.error ? `${record.error.code}${record.error.httpStatus ? ` · HTTP ${record.error.httpStatus}` : ''}${record.error.formatStage ? ` · 格式阶段 ${record.error.formatStage}` : ''}${record.error.sourceStage ? ` · 阶段 ${record.error.sourceStage}` : ''}${record.error.finishReason ? ` · 结束原因 ${record.error.finishReason}` : ''}${record.error.sourceLabel && record.error.sourceLabel !== '未命名 API' ? ` · 来源 ${record.error.sourceLabel}` : ''}${record.error.model && record.error.model !== 'unknown' ? ` · 模型 ${record.error.model}` : ''}${Number.isSafeInteger(record.error.transportAttempts) ? ` · 网络尝试 ${record.error.transportAttempts}` : ''}` : '';
     const details = element('dl', 'v3-foundation-grid'); details.append(row('触发用户楼', userFloorCopy(record.userMessageIndex)), row('生成时间', localTimeCopy(record.createdAt)), row('生成类型', generationTypeCopy(record.generationType)), row('收据', record.legacyReadOnly ? '旧版只读记录' : record.restoredReceipt ? '从聊天记录读取 · 本次仅恢复显示' : `${record.reusedReceipt ? '复用' : '新算'} · ${persistenceCopy[record.receiptPersistence] ?? record.receiptPersistence ?? '未知'}`), row('召回旧楼', floors), row('当前人物状态', states), row('人物状态历史变化', changes), row('覆盖范围', coverage ? `记忆 ${coverage.rememberedAiFloors}/${coverage.stableAiFloors} · ${coverage.cseThroughAssistantSeq ? `CSE 到${floorCopy(foundationState, { assistantSeq: coverage.cseThroughAssistantSeq }, '终点楼号未提供')}` : 'CSE 尚未覆盖'}` : '本轮未读取'), stageRow('筛选阶段', stageCopy), row('选材方式', selector?.code ? '智能选材失败' : selectorModeCopy(selector?.mode)), row('智能选材计数', selectorCountCopy), ...(selectorMetadataCopy ? [row('选材失败诊断', selectorMetadataCopy)] : []), ...(errorMetadataCopy ? [row('失败诊断', errorMetadataCopy)] : []), row('耗时', timingCopy), row('来源读取', sourceReadCopy), row('普通过滤说明', filterReasons.join('、') || '无'));
+    const verification = recallVerificationCopy(recallVerificationDiagnostic(record));
+    if (verification) details.append(row('提交核验详情', verification));
     if (record.diagnosticPhase) details.append(row('所示诊断阶段', `${record.diagnosticAttempt ? `第 ${record.diagnosticAttempt} 次尝试 · ` : ''}${phaseCopy(record.diagnosticPhase)} · ${selectionCopy(record.selectionStatus)}${record.pendingStep ? ` · ${terminationStatus ? '终止时步骤' : '正在'} ${stepCopy(record.pendingStep)}` : ''}${record.lastCompletedStep ? ` · 上一步 ${stepCopy(record.lastCompletedStep)}` : ''}${uncommitted ? ' · 本轮未注入' : ''}`));
+    const appendProjection = (value, prefix = '') => {
+      const data = projectionDiagnostic(value);
+      if (data.recallWork) {
+        const { stages, maxHeartbeatGapMs, from, to, hidden } = data.recallWork;
+        const labels = { input: '输入', source: '来源', history: '历史评分', semantic: '向量查询', characters: '人物评分',
+          candidates: '候选准备', model: '选材接口', parse: '解析', selection: '选材排版', background: '跨线背景', verify: '提交核验' };
+        const parts = Object.entries(stages).map(([key, ms]) => labels[key] + ' ' + ms + ' ms');
+        if (parts.length) details.append(row(prefix + '召回分段', parts.join(' · ')));
+        if (maxHeartbeatGapMs != null) {
+          const interval = [labels[from], from === to ? null : labels[to]].filter(Boolean).join(' → ');
+          details.append(row(prefix + '召回最大心跳间隔', [maxHeartbeatGapMs + ' ms', interval, hidden ? '期间曾切到后台' : ''].filter(Boolean).join(' · ')));
+        }
+      }
+      const names = { key: '整档比对键', annual: '年度设定', publication: '等待本次时间写入', read: '读取', body: '正文', replay: '时间重放', qianshi: '千事投影', compute: '计算', verify: '末尾复核' };
+      if (data.pendingStepMs != null) details.append(row('终止时当前步骤', '已等待 ' + data.pendingStepMs + ' ms'));
+      if (data.commitAuxiliaryMs != null) details.append(row(prefix + '提交前准备',
+        (data.commitBodyMatchMs == null ? '沿用正文匹配' : '正文匹配 ' + data.commitBodyMatchMs + ' ms') + ' · 辅助材料 ' + data.commitAuxiliaryMs + ' ms'));
+      for (const item of data.timeProjections ?? []) {
+        const label = prefix + (item.phase === 'commit' ? '提交前' : '选材前') + '时间投影';
+        const status = { ready: '完成', unavailable: '未取得投影', timeout: '超时', stopped: '已停止', inProgress: '进行中' }[item.status];
+        const parts = [status, '共 ' + item.totalMs + ' ms'];
+        if (item.budgetMs != null) parts.push('上限 ' + item.budgetMs + ' ms');
+        if (item.cacheHit) parts.push('投影缓存命中');
+        if (['timeout', 'stopped'].includes(item.status)) parts.push('停在' + names[item.stage]);
+        for (const [key, name] of Object.entries(names)) if (item[key + 'Ms'] != null) parts.push(name + ' ' + item[key + 'Ms'] + ' ms');
+        if (item.maxHeartbeatGapMs != null) parts.push('最大心跳间隔 ' + item.maxHeartbeatGapMs + ' ms');
+        details.append(row(label, parts.join(' · ')));
+        const read = item.read;
+        if (!read) continue;
+        const owner = { source: '选材前', commit: '提交前', time: '时间模块' }[read.owner];
+        const io = [owner + '发起 #' + read.id, read.shared ? '第 ' + read.joinedMs + ' ms 加入' : '发起读取', '共用方 ' + read.joins,
+          '缓存代次 ' + read.epoch, read.snapshotHit ? '快照命中' : '批读 ' + read.batches + ' 批'];
+        if (read.reusedBatches) io.push('复用已核对的旧记录 ' + read.reusedBatches + ' 条');
+        if (read.sinceInvalidationMs != null) io.push('距上次失效 ' + read.sinceInvalidationMs + ' ms');
+        if (read.invalidatedMs != null) io.push('读取后第 ' + read.invalidatedMs + ' ms 失效');
+        if (read.windows) io.push('排队与等锁 ' + read.queueMs + ' ms', '桥往返 ' + read.nativeMs + ' ms', '原生读取 ' + read.reads + ' 次');
+        details.append(row(label + '读取', io.join(' · ')));
+      }
+    };
     // 准备子阶段只展示枚举与计时；历史回执没有尝试列表时沿已封签的可选计时恢复。
+    if (!record.attemptDiagnostics?.length) appendProjection(timings);
     if (!record.attemptDiagnostics?.length && timings?.preparationAttempts?.length) details.append(row('准备等待', preparationCopy(timings.preparationAttempts)));
     for (const attempt of record.attemptDiagnostics ?? []) {
       const attemptError = attempt.error;
@@ -80,6 +154,7 @@ export function createFoundationRecallDetails({ element, row, stageRow, setDetai
       const attemptMetadata = attemptError ? `${attemptError.code}${attemptError.httpStatus ? ` · HTTP ${attemptError.httpStatus}` : ''}${attemptError.formatStage ? ` · 格式阶段 ${attemptError.formatStage}` : ''}${attemptError.sourceStage ? ` · 阶段 ${attemptError.sourceStage}` : ''}${attemptError.finishReason ? ` · 结束原因 ${attemptError.finishReason}` : ''}${attemptError.sourceLabel && attemptError.sourceLabel !== '未命名 API' ? ` · 来源 ${attemptError.sourceLabel}` : ''}${attemptError.model && attemptError.model !== 'unknown' ? ` · 模型 ${attemptError.model}` : ''}${Number.isSafeInteger(attemptError.transportAttempts) ? ` · 网络尝试 ${attemptError.transportAttempts}` : ''}${Number.isSafeInteger(attemptSelector?.requestCharacters) ? ` · 请求约 ${attemptSelector.requestCharacters} 字符 / ${attemptSelector.requestEstimatedTokens} token` : ''}` : '';
       details.append(row(`第 ${attempt.attempt} 次尝试`, `${phaseCopy(attempt.phase)} · ${selectionCopy(attempt.selectionStatus)}${attemptMetadata ? ` · ${attemptMetadata}` : ''}${Number.isFinite(attempt.timings?.totalMs) ? ` · ${Number(attempt.timings.totalMs).toFixed(1)} ms` : ''}`));
       if (attempt.timings?.preparationAttempts?.length) details.append(row(`第 ${attempt.attempt} 次准备`, preparationCopy(attempt.timings.preparationAttempts)));
+      appendProjection(attempt.timings, record.attemptDiagnostics.length > 1 ? '第 ' + attempt.attempt + ' 次' : '');
     }
     const vectorRequest = selector?.semantic?.request;
     if (vectorRequest) {

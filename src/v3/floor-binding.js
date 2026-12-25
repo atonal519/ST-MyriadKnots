@@ -43,13 +43,16 @@ export function matchFloorCandidates(floors = [], candidates = []) {
   const floorsByLocator = new Map();
   const floorsByFingerprint = new Map();
   const candidatesByFingerprint = new Map();
-  floorList.forEach((floor, floorIndex) => {
-    addLocator(floorsByLocator, floor?.hostLocator, { floor, floorIndex });
-    addPair(floorsByFingerprint, contentOf(floor).rawFingerprint, contentOf(floor).canonicalFingerprint, { floor, floorIndex });
-  });
-  candidateList.forEach((candidate, candidateIndex) => {
-    addPair(candidatesByFingerprint, candidate?.rawFingerprint, candidate?.canonicalFingerprint, { candidate, candidateIndex });
-  });
+  // Only unmarked replies can use locator or body fallback.
+  if (candidateList.some(candidate => candidate?.messageAnchor?.status === 'none')) {
+    floorList.forEach((floor, floorIndex) => {
+      addLocator(floorsByLocator, floor?.hostLocator, { floor, floorIndex });
+      addPair(floorsByFingerprint, contentOf(floor).rawFingerprint, contentOf(floor).canonicalFingerprint, { floor, floorIndex });
+    });
+    candidateList.forEach((candidate, candidateIndex) => {
+      addPair(candidatesByFingerprint, candidate?.rawFingerprint, candidate?.canonicalFingerprint, { candidate, candidateIndex });
+    });
+  }
   const floorMatches = new Map();
   const candidateMatches = new Map();
   let issue = null;

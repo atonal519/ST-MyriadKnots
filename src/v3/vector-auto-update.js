@@ -10,7 +10,7 @@ const stableSnapshotKey = (state, config, getSourceKey, account) => {
 };
 
 // Keep only the committed target identity and source signature; the reader rechecks that target before use.
-export function createVectorAutoUpdater({ memoryRuntime, vectorRuntime,
+export function createVectorAutoUpdater({ memoryRuntime, vectorRuntime, ttTiming,
   configProvider, accountHandleProvider = () => '', isEnabled = () => true, isMainGenerationActive = () => false } = {}) {
   if (typeof memoryRuntime?.subscribe !== 'function' || typeof memoryRuntime.getVectorScheduleKey !== 'function'
     || typeof vectorRuntime?.updateIncrementally !== 'function') return Object.freeze({ dispose() {}, refresh() {} });
@@ -43,8 +43,10 @@ export function createVectorAutoUpdater({ memoryRuntime, vectorRuntime,
     if (disposed || !isEnabled()) return;
     let config;
     try { config = configProvider(); } catch { return; }
+    const finishScan = ttTiming?.vectorScan?.(state?.chatId);
     const task = stableSnapshotKey(state, config, getSourceKey, accountHandleProvider());
     if (!task) return;
+    finishScan?.();
     // 手动建立已经处理本轮来源和配置。只有后续不同的稳定快照才补齐。
     if (manual) {
       pending.delete(task.targetKey);

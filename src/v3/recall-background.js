@@ -11,25 +11,30 @@ const statuses = {
   unknown: "未确定"
 };
 const sourceIds = (memory) => memory.sourceFloorIds?.length ? memory.sourceFloorIds : [memory.floorId];
-function summaryLines(memories, entities) {
+function* summaryLines(memories, entities) {
   const names = new Set(entities.flatMap((entity) => [
     entity.displayName,
     ...entity.labels ?? [],
     ...entity.aliases ?? []
   ]).flatMap(tokenizeRecallText));
-  const records = memories.map((memory) => ({
+  const records = [];
+  for (const [index, memory] of memories.entries()) {
+    if (index % 64 === 0) yield;
+    records.push({
     memory,
     text: memory.summary,
     floorId: memory.floorId,
     assistantSeq: memory.assistantSeq,
     people: new Set((memory.participants ?? []).map((person) => person.entityId).filter(Boolean)),
     tokens: new Set([...relationTokens(memory.summary, names)].filter((token) => token.length >= 2))
-  }));
+    });
+  }
   const frequency = new Map();
   for (const row of records) for (const token of row.tokens) frequency.set(token, (frequency.get(token) ?? 0) + 1);
   const rareLimit = Math.max(3, Math.ceil(records.length * .2));
   const groups = [], postings = new Map(), groupByRecord = new WeakMap();
   for (const row of records.sort((a, b) => a.assistantSeq - b.assistantSeq)) {
+    yield;
     const candidates = new Map();
     for (const token of row.tokens) if (frequency.get(token) <= rareLimit) for (const other of postings.get(token) ?? []) candidates.set(other, (candidates.get(other) ?? 0) + 1);
     // 每行的词已去重，倒排表计数就是稀有词交集。同分沿用最先遇到的记录。
@@ -89,7 +94,13 @@ const usableMemories = (source, historyContext) => (historyContext?.floorMemorie
 const recentBodyIds = source => new Set(source.bodyMatch?.recentBodyFloorIds ?? source.bodyMatch?.coveredFloorIds ?? []);
 const preview = (text, limit) => String(text ?? '').replace(/\s+/gu, ' ').trim().slice(0, limit);
 
-export function buildRecallBackgroundCandidates({ source, historyContext, historyCandidates = [], qianshiCandidates = [], recentContinuation = [] }) {
+import { finishRecallWork } from './recall-work.js';
+
+export function buildRecallBackgroundCandidates(options) {
+  return finishRecallWork(backgroundCandidateSteps(options));
+}
+
+export function* backgroundCandidateSteps({ source, historyContext, historyCandidates = [], qianshiCandidates = [], recentContinuation = [] }) {
   if (source?.status !== 'ready') return [];
   const memories = usableMemories(source, historyContext);
   const memoryIds = new Set(memories.flatMap(sourceIds));
@@ -111,7 +122,7 @@ export function buildRecallBackgroundCandidates({ source, historyContext, histor
     .map(line => ({ ...line, kind: 'qianshi' }));
   const summaryMemories = memories.filter(memory => memory.summary?.trim() && !sourceIds(memory).every(id => bodyCovered.has(id))
     && !matchesKnown(excludedTexts, memory.summary));
-  const lines = [...qianshiLines, ...summaryLines(summaryMemories, source.entities ?? [])];
+  const lines = [...qianshiLines, ...yield* summaryLines(summaryMemories, source.entities ?? [])];
   const candidates = [];
   let characters = 0;
   for (const line of lines.sort((a, b) => b.records.at(-1).assistantSeq - a.records.at(-1).assistantSeq)) {
@@ -130,7 +141,11 @@ export function buildRecallBackgroundCandidates({ source, historyContext, histor
   return candidates;
 }
 
-export function appendRecallBackground({ source, selection, queryContext, historyContext = null, selectedBackgroundCandidates = [], qianshiProgress = source?.qianshiProgress, excludedHistoryCandidates = [], excludedQianshiCandidates = [], contextSize = 8192, recallTokenLimit = 8000, reservedTokens = 0, reservedCharacters = 0 } = {}) {
+export function appendRecallBackground(options) {
+  return finishRecallWork(backgroundSteps(options));
+}
+
+export function* backgroundSteps({ source, selection, queryContext, historyContext = null, selectedBackgroundCandidates = [], qianshiProgress = source?.qianshiProgress, excludedHistoryCandidates = [], excludedQianshiCandidates = [], contextSize = 8192, recallTokenLimit = 8000, reservedTokens = 0, reservedCharacters = 0 } = {}) {
   if (source?.status !== 'ready' || !selection || !queryContext?.latestUserText || !selectedBackgroundCandidates.length) return selection;
   const { characterLimit, tokenLimit } = recallBudget(contextSize, {
     reservedTokens,
@@ -275,6 +290,7 @@ export function appendRecallBackground({ source, selection, queryContext, histor
     return true;
   };
   for (const line of lines) {
+    yield;
     if (!line.records.length || storylines.length >= 256) continue;
     const storylineId = `background-${acceptedLines.length + 1}`;
     const rows = endpointsOf(line).map(([record, role]) => makeRow(line, record, role, storylineId)).filter(Boolean);

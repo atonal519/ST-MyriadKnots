@@ -1,3 +1,4 @@
+import { ttDaily, coveragePass } from '../tt-daily.js';
 import { sha256 } from '../identity.js';
 import { sanitizeMemoryContent } from '../memory-content-sanitizer.js';
 import { inspectMessageFloorAnchor } from './message-floor-anchor.js';
@@ -166,12 +167,14 @@ export async function scanAssistantCandidates(chat, {
   sanitizerOptions = {},
   chatId = '',
   captureRawContent = false,
+  coverageRoot = null,
   includeExcludedEmpty = false,
   excludedEmptyMessageIndexes = null,
   contentMemo = null,
   yieldEvery = 50,
   yieldControl = () => new Promise(resolve => setTimeout(resolve, 0)),
   metrics,
+  ttOpen,
   onContentIssue,
 } = {}) {
   const source = Array.isArray(chat) ? chat : [];
@@ -181,6 +184,8 @@ export async function scanAssistantCandidates(chat, {
     sanitizerOptions = { keepTags: String(sanitizerOptions.keepTags ?? 'content'), extraTags: String(sanitizerOptions.extraTags ?? '') };
     contentMemo.length = source.length;
   }
+  const tt = ttDaily();
+  const pass = tt && coverageRoot ? coveragePass(coverageRoot, chatId, sanitizerOptions) : null;
   const sanitizerHash = await sanitizerFingerprint(sanitizerOptions);
   let assistantSeq = 0;
   let lastYieldAt = globalThis.performance?.now?.() ?? Date.now();
@@ -192,9 +197,10 @@ export async function scanAssistantCandidates(chat, {
     if (afterStudioFeedback || isConfirmedGenerationPlaceholder(source, messageIndex)) continue;
     const selected = selectAssistantMessage(message);
     if (!selected) continue;
+    const cached = pass?.get(messageIndex, selected.rawContent);
     const prior = contentMemo?.[messageIndex];
     const sameBody = prior?.rawContent === selected.rawContent && prior.sanitizerHash === sanitizerHash;
-    const canonicalContent = sameBody ? prior.canonicalContent : sanitizeMemoryContent(selected.rawContent, sanitizerOptions);
+    const canonicalContent = sameBody ? prior.canonicalContent : cached?.canonical ?? sanitizeMemoryContent(selected.rawContent, sanitizerOptions);
     const messageAnchor = inspectMessageFloorAnchor(message, chatId);
     const memoryExcluded = isMemoryExcludedMessage(message);
     let issueRawFingerprint = null;
@@ -206,18 +212,25 @@ export async function scanAssistantCandidates(chat, {
     if (!canonicalContent && (!chatId || messageAnchor.status === 'none')
       && !((includeExcludedEmpty || excludedEmptyMessageIndexes?.has(messageIndex)) && memoryExcluded)) continue;
     assistantSeq += 1;
-    const [rawFingerprint, canonicalFingerprint] = sameBody ? [prior.rawFingerprint, prior.canonicalFingerprint] : await Promise.all([
-      issueRawFingerprint ?? prefixedHash(selected.rawContent),
-      prefixedHash(canonicalContent),
-    ]);
+    let rawFingerprint = sameBody ? prior.rawFingerprint : cached?.rawFingerprint, canonicalFingerprint = sameBody ? prior.canonicalFingerprint : cached?.canonicalFingerprint;
+    if (!cached && !sameBody) {
+      const rawDigest = issueRawFingerprint ?? prefixedHash(selected.rawContent);
+      [rawFingerprint, canonicalFingerprint] = await Promise.all([
+        rawDigest,
+        tt && selected.rawContent === canonicalContent ? rawDigest : prefixedHash(canonicalContent),
+      ]);
+    }
     const anchor = selectUserStabilityAnchor(source, messageIndex + 1);
-    const proofInput = anchor && canUseNextUserAnchor(source, messageIndex, selected.rawContent, memoryExcluded)
-      ? JSON.stringify(anchor.sentAt ? ['sendDate', anchor.sentAt] : ['position', messageIndex + 1, anchor.name, anchor.isSystem]) : null;
-    const stabilityProof = proofInput ? Object.freeze({
-      kind: 'nextUser',
-      messageIndex: messageIndex + 1,
-      fingerprint: prior?.proofInput === proofInput ? prior.proofFingerprint : await prefixedHash(proofInput),
-    }) : null;
+    let proofInput = null, stabilityProof = null;
+    if (anchor && canUseNextUserAnchor(source, messageIndex, selected.rawContent, memoryExcluded)) {
+      proofInput = JSON.stringify(anchor.sentAt
+        ? ['sendDate', anchor.sentAt]
+        : ['position', messageIndex + 1, anchor.name, anchor.isSystem]);
+      stabilityProof = cached?.proofInput === proofInput ? cached.proof : Object.freeze({
+        kind: 'nextUser', messageIndex: messageIndex + 1, fingerprint: prior?.proofInput === proofInput ? prior.proofFingerprint : await prefixedHash(proofInput),
+      });
+    }
+    pass?.save(messageIndex, selected.rawContent, canonicalContent, rawFingerprint, canonicalFingerprint, proofInput, stabilityProof);
     if (contentMemo) contentMemo[messageIndex] = { rawContent: selected.rawContent, sanitizerHash, canonicalContent,
       rawFingerprint, canonicalFingerprint, proofInput, proofFingerprint: stabilityProof?.fingerprint };
     candidates.push(Object.freeze({
@@ -241,11 +254,14 @@ export async function scanAssistantCandidates(chat, {
       maximumChunkMs = Math.max(maximumChunkMs, now - lastYieldAt);
       await yieldControl();
       lastYieldAt = globalThis.performance?.now?.() ?? Date.now();
+      ttOpen?.count?.('scanYields');
+      ttOpen?.stage?.('scanYieldMs', now);
     }
   }
   const finalNow = globalThis.performance?.now?.() ?? Date.now();
   maximumChunkMs = Math.max(maximumChunkMs, finalNow - lastYieldAt);
   if (metrics && typeof metrics === 'object') metrics.maximumChunkMs = maximumChunkMs;
+  pass?.finish();
   return Object.freeze(candidates);
 }
 

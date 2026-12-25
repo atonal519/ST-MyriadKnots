@@ -377,7 +377,8 @@ async function isolateBundle(hostGlobalName, { enabled = false, manualAliases = 
   const ttKey = ({ namespace, table = 'main', key }) => `${namespace}/${table}/${key}`;
   const ttMaintenance = new Map();
   const gcMayStart = Promise.withResolvers(), gcMayFinish = Promise.withResolvers();
-  let gcPageStarted = false;
+  const gcPageStarted = Promise.withResolvers();
+  let gcLockAcquired = false;
   const ttStore = {
     async tryGetJson(options) {
       const key = ttKey(options);
@@ -392,9 +393,10 @@ async function isolateBundle(hostGlobalName, { enabled = false, manualAliases = 
       ttWritesInFlight++; ttMaxWritesInFlight = Math.max(ttMaxWritesInFlight, ttWritesInFlight);
       try {
         await new Promise(resolve => setImmediate(resolve));
-        const slot = JSON.parse(options.value.serialized), data = slot.current?.data;
+        const slot = options.value.serialized ? JSON.parse(options.value.serialized) : null, data = slot?.current?.data;
         if (data?.recordType === 'root' && data.chatId !== branchSource?.chatId && data.headCheckpointId) {
-          const saved = new Map([...ttRecords.values()].map(value => JSON.parse(value.serialized))
+          const saved = new Map([...ttRecords.values()].flatMap(value => value.rows?.map(([, row]) => row) ?? [value])
+            .filter(value => value.serialized).map(value => JSON.parse(value.serialized))
             .filter(item => item.collection === slot.collection).map(item => [item.recordId, item.current?.data]));
           const checkpoint = saved.get(`v3-checkpoint-${data.headCheckpointId}`);
           assert.ok(checkpoint, 'TT root不能先于checkpoint保存');
@@ -408,7 +410,8 @@ async function isolateBundle(hostGlobalName, { enabled = false, manualAliases = 
       } finally { ttWritesInFlight--; }
     },
     async listKeys({ namespace, table = 'main' }) {
-      if (probeTtTrashStudio && namespace === 'qqj-bainiao-v1') { gcPageStarted = true; await gcMayFinish.promise; }
+      // Startup may enumerate the page directory. Only hold the actual GC listing.
+      if (probeTtTrashStudio && gcLockAcquired && namespace === 'qqj-bainiao-v1') { gcPageStarted.resolve(true); await gcMayFinish.promise; }
       const prefix = `${namespace}/${table}/`; return [...ttRecords.keys()].filter(key => key.startsWith(prefix)).map(key => key.slice(prefix.length)); },
     async listTables({ namespace }) { return [...new Set([...ttRecords.keys()].filter(key => key.startsWith(`${namespace}/`)).map(key => key.split('/')[1]))]; },
   };
@@ -503,6 +506,13 @@ async function isolateBundle(hostGlobalName, { enabled = false, manualAliases = 
     ? await projectHistoricalRecallReceipt(hostChat[1], { chatId: host.chatMetadata.qianqianjie.chatId, userMessageIndex: 1 }) : null;
   if (metadataProxy) host.chatMetadata = new Proxy(host.chatMetadata, {});
   let hostFile = { header: { chat_metadata: metadataWithUncloneableField ? JSON.parse(JSON.stringify(host.chatMetadata)) : structuredClone(host.chatMetadata) }, chat: structuredClone(firstIdentityChat?.saved ?? host.chat) };
+  const background = nativeBranch === 'background';
+  let click, observe, checkpointNotice;
+  const local = new Map();
+  if (background) {
+    host.chatId = 'source-chat';
+    local.set('qqj.local.single-chat.android.v1', branchSource.chatId);
+  }
   if (messagesWithUncloneableField) { host.chat[0].extra ??= {}; host.chat[0].extra.transient = () => 'live only'; }
   const initialAi0BodyReads = ai0BodyReads;
   if ((initializeWithoutSubtle || locationReferenceChat || legacyReceiptUi) && !withoutQqjIdentity) backendRecords.set('/api/plugins/st-bainiaodata/v1/records/qianqianjie/chat-identity-bindings/binding-aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', {
@@ -563,7 +573,7 @@ async function isolateBundle(hostGlobalName, { enabled = false, manualAliases = 
     ...(tauri ? { __TAURITAVERN__: { ready: Promise.resolve(), api: { extension: { store: ttStore }, ...(chatSurface ? { chatSurface } : {}) } },
       location: { origin: 'tauri://localhost' }, indexedDB: ttIdb.indexedDB, IDBKeyRange: ttIdb.keyRange } : {}),
     ...(probeTtTrashStudio ? { navigator: { locks: { async request(name, optionsOrTask, task) {
-      if (name === 'qqj-trash-gc-maintenance-v1') await gcMayStart.promise;
+      if (name === 'qqj-trash-gc-maintenance-v1') { await gcMayStart.promise; gcLockAcquired = true; }
       return (task ?? optionsOrTask)({ name });
     } } } } : {}),
     ...(recallOverlap ? { toastr: { warning(text) { overlapNotices.push(text); if (recallOverlap.notifyThrows) throw new Error('synthetic notification failure'); } } } : {}),
@@ -621,6 +631,8 @@ async function isolateBundle(hostGlobalName, { enabled = false, manualAliases = 
       }
       if (nativeBranch && String(url) === '/api/characters/chats') return { ok: true, status: 200,
         async json() { return [{ file_id: 'source-chat' }, { file_id: 'host-chat' }]; } };
+      if (background && String(url) === '/api/chats/get' && JSON.parse(options.body).file_name === 'source-chat')
+        return { ok: true, async json() { return [{ chat_metadata: structuredClone(host.chatMetadata) }, ...structuredClone(host.chat)]; } };
       if (String(url) === '/api/chats/get') { chatReadCalls++; return hostFile
         ? { ok: true, status: 200, async json() { return [structuredClone(hostFile.header), ...structuredClone(hostFile.chat)]; } }
         : { ok: true, status: 200, async json() { return { new_chat: true }; } }; }
@@ -631,6 +643,7 @@ async function isolateBundle(hostGlobalName, { enabled = false, manualAliases = 
           assert.equal(body.force, false);
           if (identityConflict) return { ok: false, status: 409, async json() { return { error: 'integrity' }; } };
         }
+        if (background) { assert.equal(body.file_name, 'host-chat'); assert.equal(body.force, false); }
         header.chat_metadata.integrity = 'host-integrity';
         hostFile = { header, chat };
         return { ok: true, status: 200, async json() { return { ok: true, integrity: 'host-integrity' }; } };
@@ -674,6 +687,17 @@ async function isolateBundle(hostGlobalName, { enabled = false, manualAliases = 
       throw new Error('disabled isolation must not fetch');
     },
     ...(documentRef ? { document: documentRef, MutationObserver: class { constructor() { observerInstances += 1; } observe() {} disconnect() {} } } : {}),
+    ...(background ? {
+      navigator: { userAgentData: { platform: 'Android' } },
+      localStorage: { getItem: key => local.get(key) ?? null, setItem: (key, value) => local.set(key, value) },
+      document: { ...documentRef, addEventListener(type, handler, capture) { if (type === 'click' && capture) click = handler; } },
+      MutationObserver: class {
+        constructor(fn) { this.fn = fn; }
+        observe(row, config) { if (config.attributeFilter?.[0] === 'bookmark_link') observe = this.fn; }
+        disconnect() {}
+      },
+      toastr: { info(text) { if (text.startsWith('检查点记忆')) checkpointNotice = text; } },
+    } : {}),
     [hostGlobalName]: {
       getContext: () => host,
       ...(initializeWithoutSubtle ? { libs: { sha256(bytes) { hostShaCalls += 1; hostShaInputs.push(new Uint8Array(bytes)); return createHash('sha256').update(bytes).digest('hex'); } } } : {}),
@@ -763,22 +787,51 @@ async function isolateBundle(hostGlobalName, { enabled = false, manualAliases = 
     // APP_READY starts the original asynchronous load without awaiting it.
     // Observe its real public terminal state without issuing another read.
     let snapshot;
-    for (let attempt = 0; attempt < (nativeBranch ? 1000 : 200); attempt++) {
+    // A fixed number of immediate turns can finish before pending host IO
+    // under concurrent test load. Keep the same terminal-state assertions.
+    const deadline = performance.now() + 3000;
+    do {
       snapshot = context.qqj_v3_public_bridge_v1?.getSnapshot?.();
       if (snapshot?.memory?.status === 'ready' && (nativeBranch ? snapshot.memory.syncStatus !== 'syncing' : snapshot.memory.syncStatus === 'idle')) break;
-      await new Promise(resolvePromise => setImmediate(resolvePromise));
-    }
+      await new Promise(resolvePromise => setTimeout(resolvePromise, 5));
+    } while (performance.now() < deadline);
     assert.equal(snapshot?.memory?.status, 'ready', JSON.stringify({ snapshot,
       startupWarnings: startupWarnings.map(args => args.map(value => value instanceof Error ? { message: value.message, code: value.code } : String(value))),
       backendDataRequestPaths }));
     assert.equal(snapshot?.identity?.qqjChatId, host.chatMetadata.qianqianjie.chatId);
     if (!nativeBranch) assert.equal(snapshot.memory.syncStatus, 'idle', JSON.stringify({ snapshot, startupWarnings: startupWarnings.map(args => args.map(value => value?.code ?? String(value))) }));
   }
+  if (background) {
+    const row = { getAttribute: name => name === 'mesid' ? '1' : 'host-chat' };
+    const button = { classList: { contains: () => false }, closest: () => row };
+    click({ target: { closest: () => button } });
+    assert.equal(chatSaveCalls, 0);
+    hostFile.chat = structuredClone(hostChat.slice(0, 2));
+    Object.assign(hostFile.header.chat_metadata, { main_chat: 'source-chat', integrity: 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee' });
+    hostChat[1].extra = { bookmark_link: 'host-chat' };
+    observe();
+    const until = performance.now() + 4000;
+    while (!checkpointNotice && performance.now() < until) await new Promise(resolve => setTimeout(resolve, 5));
+    assert.equal(checkpointNotice, '检查点记忆已复制完成。');
+    assert.equal(host.chatId, 'source-chat');
+    assert.equal(host.chatMetadata.qianqianjie.chatId, branchSource.chatId);
+    assert.equal(hostChat[0].extra.qianqianjie_floor.chatId, branchSource.chatId);
+    const child = hostFile.header.chat_metadata.qianqianjie.chatId;
+    assert.notEqual(child, branchSource.chatId);
+    assert.equal(hostFile.chat[0].extra.qianqianjie_floor.chatId, child);
+    assert.equal(hostFile.chat[0].extra.otherPlugin.kept, 1);
+    assert.deepEqual(JSON.parse(local.get('qqj.local.single-chat.android.v1.branches')).ids, [child]);
+    assert.deepEqual(ttRootChecks, [child]);
+  }
   if (probeTtTrashStudio) {
     try {
       gcMayStart.resolve();
-      for (let attempt = 0; attempt < 200 && !gcPageStarted; attempt += 1) await new Promise(resolve => setImmediate(resolve));
-      assert.equal(gcPageStarted, true, 'the real native storage route is inside an active GC page');
+      // Wait for the native mock to enter the page, not a machine-dependent number of event loop turns.
+      let timer;
+      try {
+        const timeout = new Promise(resolve => { timer = setTimeout(resolve, 5000, false); });
+        assert.equal(await Promise.race([gcPageStarted.promise, timeout]), true, 'the real native storage route is inside an active GC page');
+      } finally { clearTimeout(timer); }
       const messageId = hostChat.findIndex(message => message.is_user === false && message.is_system !== true);
       assert.equal(context.qqj_v3_public_bridge_v1.getStudioRewriteBlocker({ chat: hostChat, messageId, message: hostChat[messageId] }), '');
     } finally { gcMayFinish.resolve(); }

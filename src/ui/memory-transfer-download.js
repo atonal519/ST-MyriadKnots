@@ -14,8 +14,9 @@ function trackedWritable(stream) {
 export async function prepareMemoryBundleDownload(windowRef = globalThis, hostDownload) {
   if (typeof windowRef.showSaveFilePicker === 'function') {
     // Acquire the handle before any export work can consume the click's activation.
+    // The picker rejects hyphens in filter suffixes; keep the bundle suffix only in the name.
     const handle = await windowRef.showSaveFilePicker({ suggestedName: '千千结记忆.qqj-memory',
-      types: [{ description: '千千结记忆包', accept: { 'application/octet-stream': ['.qqj-memory'] } }] });
+      excludeAcceptAllOption: false });
     const writable = trackedWritable(await handle.createWritable());
     let stopped = false;
     return { mode: 'bundle', writable, finish: async () => stopped ? cancelled() : saved(),

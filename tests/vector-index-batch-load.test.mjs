@@ -1,4 +1,5 @@
 import test from 'node:test';
+import { createTtTiming } from '../src/tt-timing.js';
 import assert from 'node:assert/strict';
 import { sha256 } from '../src/identity.js';
 import { createBackendClient } from '../src/backend-client.js';
@@ -7,7 +8,7 @@ import { createVectorIndex, VECTOR_INDEX_ID, VECTOR_SHARD_PREFIX } from '../src/
 
 const config = { url: 'https://vector.invalid/v1', model: 'fixture-model', key: 'fixture-key', dimensions: null };
 const hash = async value => `sha256:${await sha256(value)}`;
-async function fixture({ capability = true, getMany = true } = {}) {
+async function fixture({ capability = true, getMany = true, ttTiming } = {}) {
   const source = { status: 'ready', chatId: 'vector-chat', narrativeGeneration: 'vector-generation', rawSources: [] };
   const records = new Map(), slots = new Map(), batches = [], requests = [], nativeReads = [];
   const modelKey = await hash(JSON.stringify([config.url, config.model, config.dimensions])), ids = [];
@@ -59,7 +60,7 @@ async function fixture({ capability = true, getMany = true } = {}) {
   } });
   for (const [id, data] of records) await client.put(`chat-${source.chatId}`, id, data, 0);
   requests.length = nativeReads.length = 0; maximum = 0;
-  const index = createVectorIndex({ client: getMany ? client : { get: (...args) => client.get(...args) },
+  const index = createVectorIndex({ ttTiming, client: getMany ? client : { get: (...args) => client.get(...args) },
     api: { async embed(_config, texts) { embeddings++; return texts.map(() => [1, 0]); } },
     configProvider: () => config, sourceProvider: async () => source, identityProvider: () => identity });
   return { source, ids, index, batches, requests, nativeReads, health: () => health, embeddings: () => embeddings, maximum: () => maximum,
@@ -73,6 +74,29 @@ function idle(index) {
     unsubscribe = index.subscribe(done); done();
   });
 }
+
+for (const capability of [true, false]) test('TT 增量核对区分逻辑分片、批读取与逐条回退 ' + capability, async t => {
+  const ttTiming = createTtTiming(), open = ttTiming.begin();
+  t.after(() => ttTiming.cancel());
+  const f = await fixture({ capability, ttTiming });
+  open.target = f.source.chatId;
+  assert.equal((await f.index.updateIncrementally()).status, 'unchanged');
+  open.finish('idle');
+  const v = ttTiming.snapshot().open.vector;
+  assert.equal(v.unchangedBy, 'chunkKeys');
+  assert.equal(v.chunks, 9);
+  assert.equal(v.reusedChunks, 9);
+  assert.equal(v.newChunks, 0);
+  assert.equal(v.embedCalls, 0);
+  assert.equal(v.manifestReads, 2);
+  assert.equal(v.shardReads, 9);
+  assert.equal(v.clientReads, 5);
+  assert.equal(v.storageReadCalls, capability ? 5 : 11);
+  assert.equal(v.storageWriteCalls, 0);
+  assert.ok(v.stages.oldIndexMs >= 0 && v.stages.compareMs >= 0 && v.overlapMs <= v.durationMs);
+  assert.ok(!JSON.stringify(v).includes(f.source.chatId));
+  assert.equal(f.embeddings(), 0);
+});
 
 test('TT向量冷读按4片真实批请求，保持候选顺序与暖缓存', async () => {
   const f = await fixture(), result = await query(f);

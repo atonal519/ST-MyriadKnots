@@ -1,4 +1,5 @@
 import { recordPersistenceDiagnostic } from './v3/safe-metadata.js';
+import { projectionDiagnostic } from './v3/recall-time-check.js';
 import { safePrefixDifference } from './v3/memory-prefix-diagnostic.js';
 import { storedPreparationDiagnostic } from './v3/preparation-diagnostic.js';
 import { REQUEST_CONNECTION_FIELDS, REQUEST_SIZE_FIELDS, requestProtocol } from './v3/recall-request-diagnostic.js';
@@ -22,7 +23,7 @@ const stageKeys = ['input', 'candidates', 'selected', 'recentSummaryCount', 'dis
 const timingKeys = ['inputMs', 'sourceMs', 'selectorMs', 'commitMs', 'receiptMs', 'totalMs'];
 const preparationStages = ['identity', 'root', 'prepare', 'read', 'projection'];
 function timingDiagnostic(value) {
-  return { ...counts(value, timingKeys), ...(Array.isArray(value?.preparationAttempts) ? {
+  return { ...counts(value, timingKeys), ...projectionDiagnostic(value), ...(Array.isArray(value?.preparationAttempts) ? {
     preparationAttempts: value.preparationAttempts.slice(0, 2).map(item => ({ phase: choose(item?.phase, ['source', 'commit']),
       mode: choose(item?.mode, ['cached', 'fresh']), stage: choose(item?.stage, preparationStages), status: choose(item?.status, ['ready', 'inProgress', 'timeout', 'stale', 'unavailable', 'disabled']),
       ...counts(item, ['totalMs', 'budgetMs', ...preparationStages.map(stage => `${stage}Ms`)]) })),

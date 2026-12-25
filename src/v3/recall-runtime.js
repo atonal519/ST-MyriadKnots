@@ -1,8 +1,11 @@
 import { cseQuantificationFields } from './cse-quantification.js';
+import { createProjectionCheck, observeRecallWork } from './recall-time-check.js';
+import { ttDaily } from '../tt-daily.js';
+import { identityProjectionMembers, resolveIdentityEntityId, isIdentityDeleted } from './entity-identity.js';
 import { readManualArtifactBlocks, RECALL_KNOWLEDGE_GUIDANCE, RECALL_COMPACT_KNOWLEDGE_GUIDANCE } from './recall-text.js';
 import { rawWitnessValid, summaryWitnessShape, summaryWitnessValid } from './vector-source.js';
 import { sanitizeTaskMetadata } from './safe-metadata.js';
-import { projectRecallSource, readRecallSource, isolateRecallAuxiliarySources, withFrozenPlaceCorrections,
+import { projectRecallSource, readRecallSource, stateSourceProof, isolateRecallAuxiliarySources, withFrozenPlaceCorrections,
   shouldRefreshRecallPlaceCorrections } from './recall-source.js';
 import { placeWorkspaceDependency } from './place-foundation.js';
 import { buildRecallQueryContext, buildRecallQueryFrame, estimateRecallTokens, recallBudget, CSE_RECALL_KNOWLEDGE_BOUNDARY, LEGACY_CSE_RECALL_KNOWLEDGE_BOUNDARY } from './recall-selector.js';
@@ -22,7 +25,7 @@ import { capturePrecedingUserInputFromSnapshot } from './user-input-source.js';
 import { clockContentWitness, currentBodyClock } from './time-body.js';
 import { hasLegacyStudioRewriteRuntime, hasStudioFeedbackTail, isStudioFeedbackMessage, isStudioRewriteEvent, studioUsesPreparedRecall, withoutStudioTemporaryMessages } from './studio-message.js';
 import { qianshiRecallPendingHeader, QIANSHI_RECALL_PENDING_HEADER, QIANSHI_RECALL_PROJECTION_VERSION } from './qianshi-domain.js';
-import { isPlayableUser, selectorDiagnosticSnapshot, receiptTimingSnapshot, clean, clone, hashText, recallReceiptSelectionLimits, RECALL_RECEIPT_KEY, receiptMaterial, persistedReceiptValid, qianshiDeletionWitness, timeDependenciesValid, SUPPORTED_TYPES, stateFromReceipt, RECALL_RECEIPT_SCHEMA_VERSION, RECALL_STRATEGY_VERSION, historicalSignedReceiptValid, legacyStateFromReceipt } from './recall-receipt.js';
+import { nonNegativeInteger, isPlayableUser, selectorDiagnosticSnapshot, receiptTimingSnapshot, clean, clone, hashText, recallReceiptSelectionLimits, RECALL_RECEIPT_KEY, receiptMaterial, persistedReceiptValid, qianshiDeletionWitness, timeDependenciesValid, SUPPORTED_TYPES, stateFromReceipt, RECALL_RECEIPT_SCHEMA_VERSION, RECALL_STRATEGY_VERSION, historicalSignedReceiptValid, legacyStateFromReceipt } from './recall-receipt.js';
 import { unchangedQianshiRows, removeQianshiProgress, filterFrozenQianshiText, qianshiProgressScopeLine, reservedQianshiTokenBudget, qianshiBlock, appendQianshiProgress, stagesWithQianshiBudget, stagesWithoutQianshi, qianshiProgressCurrent } from './recall-qianshi-material.js';
 import { withoutStaleTime, refreshAuxiliaryReceipt, refreshFrozenManualCse, refreshFrozenManualSummaries, selectedManualTimeScope, refreshFrozenManualTime, timeDependenciesCurrent, receiptFloorRef } from './recall-material-refresh.js';
 export { RECALL_RECEIPT_KEY, RECALL_RECEIPT_SCHEMA_VERSION, RECALL_STRATEGY_VERSION, projectHistoricalRecallReceipt, recallReceiptSelectionLimits } from './recall-receipt.js';
@@ -33,8 +36,8 @@ const RECALL_PROMPT_DEPTH = 2;
 const MAX_STOPPED_GENERATION_CHAINS = 16;
 // 单次来源准备共用一个期限覆盖身份、root、读取与投影；期限内结束仍须完成后续来源版本核验。
 const DEFAULT_PREPARATION_TIMEOUT_MS = 120000;
+const DEFAULT_COMMIT_TIME_TIMEOUT_MS = 15000;
 const AUXILIARY_PREPARATION_TIMEOUT_MS = 8000;
-const TIME_VERIFICATION_TIMEOUT_MS = 15000;
 const nowIso = now => { const value = now()?.toISOString?.() ?? String(now()); if (!Number.isFinite(Date.parse(value))) throw new TypeError('V3_RECALL_TIME_INVALID'); return value; };
 const currentChatId = snapshot => String(snapshot?.context?.chatMetadata?.qianqianjie?.chatId ?? '').trim();
 const currentHostChatId = snapshot => String(snapshot?.chatId ?? snapshot?.context?.chatId ?? snapshot?.context?.getCurrentChatId?.() ?? '').trim();
@@ -125,7 +128,76 @@ function studioLocationScope(receipt, userIndex, messageId) {
   return userIndex;
 }
 
-async function sourceRefsValid(receipt, source, onInvalid = () => {}, selectedFloorsForValidation = null) {
+// 仅对当前新算的一轮，在已核实的新根上认领同楼、同义且唯一的自动状态。
+// 不跨楼、不替换已变化的内容，不处理手工状态、历史变化或冻结回执。
+function equivalentStateRebinder(original, current, verification, time, snapshot, guards) {
+  if (verification?.rootVerified !== true || !Number.isSafeInteger(original.rootRevision)
+    || !Number.isSafeInteger(current.rootRevision) || current.rootRevision <= original.rootRevision
+    || current.chatId !== original.chatId || current.narrativeGeneration !== original.narrativeGeneration) return null;
+  const before = stateSourceProof(original), after = stateSourceProof(current);
+  if (!before || before.baselineId !== after?.baselineId || original.migrationDescriptor || current.migrationDescriptor) return null;
+  let previousSubjects, oldNames, newNames, refsBefore, refsAfter;
+  const sameIdentity = id => {
+    const left = original.identityProjection, right = current.identityProjection;
+    if (isIdentityDeleted(id, left) || isIdentityDeleted(id, right)
+      || resolveIdentityEntityId(id, left) !== id || resolveIdentityEntityId(id, right) !== id) return false;
+    const oldIds = new Set(identityProjectionMembers(id, left));
+    const newIds = identityProjectionMembers(id, right);
+    return oldIds.size === newIds.length && newIds.every(item => oldIds.has(item)
+      && left?.identityRedirectsByEntityId?.[item] === right?.identityRedirectsByEntityId?.[item]);
+  };
+  return async (value, items) => {
+    if (!value.stateId || !value.sourceFloorId || !value.sourceDeltaId || !Number.isSafeInteger(value.sourceAssistantSeq)
+      || !['floor', 'reasonableProgression'].includes(value.origin) || !Array.isArray(items)) return null;
+    if (time?.corrections?.some(item => item.key.startsWith(value.stateId + '|'))) return null;
+    previousSubjects ??= new Map(original.currentState.map(subject => [subject.subjectEntityId, subject]));
+    oldNames ??= new Map(original.entities.map(entity => [entity.entityId, entity.displayName]));
+    newNames ??= new Map(current.entities.map(entity => [entity.entityId, entity.displayName]));
+    const named = (id, name) => name && oldNames.get(id) === name && newNames.get(id) === name && sameIdentity(id);
+    if (!named(value.subjectEntityId, value.subject) || (value.towardEntityId && !named(value.towardEntityId, value.toward))) return null;
+    const same = item => item.sourceFloorId === value.sourceFloorId && item.origin === value.origin
+      && item.sourceAssistantSeq === value.sourceAssistantSeq && item.towardEntityId === (value.towardEntityId ?? null)
+      && item.text === value.text && item.visibility === value.visibility && item.reason === value.reason
+      && JSON.stringify(item.quantification ?? null) === JSON.stringify(value.quantification ?? null);
+    const previous = previousSubjects.get(value.subjectEntityId)?.[value.layer]?.filter(same);
+    const next = items.filter(same);
+    if (previous?.length !== 1 || next.length !== 1 || previous[0].stateId !== value.stateId
+      || previous[0].sourceDeltaId !== value.sourceDeltaId || !next[0].stateId || !next[0].sourceDeltaId
+      || items.some(item => item !== next[0] && (item.stateId === value.stateId || item.stateId === next[0].stateId))) return null;
+    const id = value.sourceFloorId;
+    if (before.blockedFloors.has(id) || after.blockedFloors.has(id)) return null;
+    refsBefore ??= new Map(original.bodyMatchRefs.map(ref => [ref.floorId, ref]));
+    refsAfter ??= new Map(current.bodyMatchRefs.map(ref => [ref.floorId, ref]));
+    const old = refsBefore.get(id), ref = refsAfter.get(id);
+    if (!sameBodyRef(old, ref) || old.frozen || ref.frozen || ref.assistantSeq !== value.sourceAssistantSeq
+      || !ref.floorMemoryId || ref.floorMemoryId !== old.floorMemoryId) return null;
+    if (!guards.has(id)) {
+      const locator = ref.hostLocator;
+      const message = snapshot.chat?.[locator.messageIndex], selected = selectAssistantMessage(message);
+      const anchor = inspectMessageFloorAnchor(message, current.chatId);
+      if (!selected || isMemoryExcludedMessage(message) || selected.swipeId !== locator.swipeId
+        || selected.selectedSwipeIndex !== locator.selectedSwipeIndex
+        || !(anchor.status === 'none' || (anchor.status === 'valid' && anchor.anchor.floorId === id))
+        || await hashText(selected.rawContent) !== ref.rawFingerprint) return null;
+      guards.set(id, { message, locator, body: selected.rawContent, marker: anchor.status });
+    }
+    return { ...value, stateId: next[0].stateId, sourceDeltaId: next[0].sourceDeltaId };
+  };
+}
+
+function reboundFloorsCurrent(guards, chatId, snapshot) {
+  for (const [id, row] of guards) {
+    const message = snapshot.chat?.[row.locator.messageIndex], selected = selectAssistantMessage(message);
+    const anchor = inspectMessageFloorAnchor(message, chatId);
+    if (message !== row.message || !selected || isMemoryExcludedMessage(message)
+      || selected.rawContent !== row.body || selected.swipeId !== row.locator.swipeId
+      || selected.selectedSwipeIndex !== row.locator.selectedSwipeIndex || anchor.status !== row.marker
+      || (anchor.status === 'valid' && anchor.anchor.floorId !== id)) return false;
+  }
+  return true;
+}
+
+async function sourceRefsValid(receipt, source, onInvalid = () => {}, selectedFloorsForValidation = null, rebindState = null) {
   // 失败回调只附带首个可定位引用，不参与下面的布尔判定或读取链。
   const fail = reference => { try { onInvalid(reference); } catch { /* 诊断不能改变来源校验结果。 */ } return false; };
   if (!Array.isArray(source?.floorMemories) || !Array.isArray(source?.currentState) || !Array.isArray(receipt?.selectedFloors) || !Array.isArray(receipt?.selectedStates) || !Array.isArray(receipt?.selectedCseChanges)) return fail({ step: 'shape' });
@@ -168,8 +240,13 @@ async function sourceRefsValid(receipt, source, onInvalid = () => {}, selectedFl
       item.text === value.text && item.visibility === value.visibility && item.reason === value.reason
       && (value.origin === undefined || item.origin === value.origin)
       && item.towardEntityId === (value.towardEntityId ?? null) && item.sourceAssistantSeq === (value.sourceAssistantSeq ?? null)
+      && (!(value.quantification || item.quantification) || JSON.stringify(value.quantification ?? null) === JSON.stringify(item.quantification ?? null))
       && (!value.stateId || (item.stateId === value.stateId && (item.sourceFloorId ?? null) === (value.sourceFloorId ?? null) && (item.sourceDeltaId ?? null) === (value.sourceDeltaId ?? null)))
     ));
+    if (!valid && value && rebindState) {
+      const replacement = await rebindState(value, subject?.[value.layer]);
+      if (replacement) { receipt.selectedStates[index] = replacement; valid = true; }
+    }
     if (!valid) return fail({ step: 'selectedReference', kind: 'state', index, subjectEntityId: value?.subjectEntityId, layer: value?.layer,
       stateId: value?.stateId, sourceFloorId: value?.sourceFloorId, sourceDeltaId: value?.sourceDeltaId, sourceAssistantSeq: value?.sourceAssistantSeq });
   }
@@ -586,7 +663,7 @@ function coveredBodyGuardsCurrent(guards, snapshot, sanitizerOptions) {
   });
 }
 
-export function createV3RecallRuntime({ store, hostAdapter, generateUtilityTask = null, processingPrompt = () => '', isEnabled = true, memoryStatus = () => null, manualMemorySnapshot = null, prepareMemory = null, preparationTimeoutMs = DEFAULT_PREPARATION_TIMEOUT_MS, realtimeOrigin = () => false, recentBodyFloorLimit = () => 3, recallTokenLimit = () => 8000, notifyUser = null, sourceReader = readRecallSource, selector = null, semanticProvider = null, queryBuilder = buildRecallQueryContext, fingerprint = hashText, sanitizerOptions = () => ({}), identityProjectionProvider = null, timeProjectionProvider = null, qianshiProgressProvider = null, qianshiDeletionProvider = null, now = () => new Date(), pluginVersion, logger = console } = {}) {
+export function createV3RecallRuntime({ store, hostAdapter, generateUtilityTask = null, processingPrompt = () => '', isEnabled = true, memoryStatus = () => null, manualMemorySnapshot = null, prepareMemory = null, preparationTimeoutMs = DEFAULT_PREPARATION_TIMEOUT_MS, commitTimeTimeoutMs = DEFAULT_COMMIT_TIME_TIMEOUT_MS, realtimeOrigin = () => false, recentBodyFloorLimit = () => 3, recallTokenLimit = () => 8000, notifyUser = null, sourceReader = readRecallSource, selector = null, semanticProvider = null, queryBuilder = buildRecallQueryContext, fingerprint = hashText, sanitizerOptions = () => ({}), identityProjectionProvider = null, timeProjectionProvider = null, qianshiProgressProvider = null, qianshiDeletionProvider = null, now = () => new Date(), pluginVersion, logger = console } = {}) {
   if (!store || typeof store.readReachable !== 'function') throw new TypeError('V3 recall store 无效');
   if (!hostAdapter || typeof hostAdapter.snapshot !== 'function') throw new TypeError('V3 recall host adapter 无效');
   if (typeof fingerprint !== 'function') throw new TypeError('V3 recall fingerprint 无效');
@@ -892,12 +969,53 @@ export function createV3RecallRuntime({ store, hostAdapter, generateUtilityTask 
     return { ...updated, injectionText, completionStatus: injectionText ? 'ready' : 'empty', stages: updated.stages
       ? { ...updated.stages, estimatedTokenCount: estimateRecallTokens(injectionText) } : null };
   }
+  async function projectTimeForRecall(source, operation, phase) {
+    if (typeof timeProjectionProvider !== 'function') return null;
+    if (phase === 'commit' && operation.commitTimeExpired) return null;
+    const signal = operation.controller.signal;
+    if (signal.aborted) throw new DOMException('Recall cancelled', 'AbortError');
+    const budgetMs = phase === 'commit' ? (Number.isSafeInteger(commitTimeTimeoutMs) && commitTimeTimeoutMs > 0
+      ? commitTimeTimeoutMs : DEFAULT_COMMIT_TIME_TIMEOUT_MS) : null;
+    const check = createProjectionCheck(phase, signal, budgetMs);
+    operation.currentTimeCheck = check;
+    let timer, status = 'unavailable';
+    const timeout = Symbol('commitTimeTimeout');
+    try {
+      const deadline = budgetMs === null ? null : new Promise(resolve => { timer = setTimeout(() => resolve(timeout), budgetMs); });
+      advanceOperation(operation, 'timeProjection');
+      if (signal.aborted) throw new DOMException('Recall cancelled', 'AbortError');
+      let result;
+      try {
+        const pending = timeProjectionProvider(source, { timeCheck: check });
+        result = await waitForRecallOperation(deadline ? Promise.race([pending, deadline]) : pending, operation);
+      } catch (error) {
+        if (signal.aborted) throw error;
+        if (!check.expired()) {
+          logger?.warn?.('[qianqianjie] optional time projection unavailable', { code: error?.code ?? error?.name ?? 'QQJ_TIME_READ_FAILED' });
+          return null;
+        }
+      }
+      if (signal.aborted) throw new DOMException('Recall cancelled', 'AbortError');
+      // A synchronous provider or a suspended WebView can return before the
+      // overdue timer fires. Never accept that result or restart its budget.
+      if (result === timeout || check.expired()) {
+        status = 'timeout';
+        operation.commitTimeExpired = true;
+        return null;
+      }
+      status = result ? 'ready' : 'unavailable';
+      return result ?? null;
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+      const timing = check.finish(signal.aborted ? 'stopped' : status);
+      operation.currentTimeCheck = null;
+      (operation.timings.timeProjections ??= []).push(timing);
+    }
+  }
   async function preparedSource(snapshot, sanitizerSnapshot, options = {}) {
     let source = options.preparedSource ?? await basePreparedSource(snapshot, sanitizerSnapshot, options);
     if (source?.status !== 'ready') return source;
-    let timeProjection = null;
-    if (typeof timeProjectionProvider === 'function') try { if (options.operation) advanceOperation(options.operation, 'timeProjection'); timeProjection = await waitForRecallOperation(timeProjectionProvider(source), options.operation); }
-    catch (error) { if (options.operation?.controller.signal.aborted) throw error; logger?.warn?.('[qianqianjie] optional time projection failed', { code: error?.code ?? error?.name ?? 'QQJ_TIME_READ_FAILED' }); }
+    const timeProjection = await projectTimeForRecall(source, options.operation, 'source');
     return Object.freeze({ ...source, timeProjection });
   }
   const notify = () => { const state = getState(); for (const listener of subscribers) { try { listener(state); } catch { /* listener isolation */ } } return state; };
@@ -968,7 +1086,10 @@ export function createV3RecallRuntime({ store, hostAdapter, generateUtilityTask 
   const safeTerminationReason = value => ['stopped', 'superseded', 'chatChanged', 'userChanged', 'narrativeChanged', 'disabled', 'invalidated', 'selectedRefsChanged', 'sourceStale', 'sourceUnavailable'].includes(value) ? value : 'invalidated';
   const safeTerminationEvent = value => ['GENERATION_STOPPED', 'GENERATION_ENDED', 'interceptorSuperseded', 'CHAT_CHANGED', 'CHAT_RENAMED', 'MESSAGE_EDITED', 'MESSAGE_DELETED', 'MESSAGE_SWIPED', 'MESSAGE_SWIPE_DELETED', 'runtimeDisabled', 'runtimeInvalidate', 'finalSafetyGuard'].includes(value) ? value : 'runtimeInvalidate';
   function terminatedTimings(operation) {
+    operation.monitor?.end();
     const timings = clone(operation.timings ?? {});
+    if (operation.stepStarted != null) timings.pendingStepMs = Math.max(0, Date.now() - operation.stepStarted);
+    if (operation.currentTimeCheck) (timings.timeProjections ??= []).push(operation.currentTimeCheck.snapshot('stopped'));
     if (operation.currentPreparation) {
       const preparation = clone(operation.currentPreparation), pendingMs = operation.stepStarted ? Math.max(0, Date.now() - operation.stepStarted) : 0;
       const stageKey = `${preparation.stage}Ms`;
@@ -999,15 +1120,36 @@ export function createV3RecallRuntime({ store, hostAdapter, generateUtilityTask 
       requestDiagnosticId: operation.requestDiagnosticId ?? null, roundStartedAt: new Date(operation.started).toISOString(),
       sourceVerification: operation.sourceVerification ? clone(operation.sourceVerification) : null,
       finalVerification: operation.finalVerification ? clone(operation.finalVerification) : null,
+      hostStop: operation.hostStop ?? null, reboundStates: operation.reboundStates ?? 0,
       timings, attempts: Object.freeze(attempts) });
   }
+  // 只有更换了引用才补读一次轻量根。取消、超时、再变更都不能交付这份候选。
+  async function confirmReboundRoot(source, operation) {
+    const signal = operation.controller.signal;
+    if (signal.aborted || operation.token !== epoch) return false;
+    let timer, cancel;
+    try {
+      const expired = new Promise(resolve => {
+        cancel = () => resolve(null);
+        signal.addEventListener('abort', cancel, { once: true });
+        timer = setTimeout(cancel, Math.min(DEFAULT_COMMIT_TIME_TIMEOUT_MS, preparationTimeoutMs || DEFAULT_PREPARATION_TIMEOUT_MS));
+      });
+      const root = await Promise.race([store.readRoot(), expired]);
+      return matchesSourceRoot(source, root) && !root.data.migrationDescriptorId
+        && root.data.baselineId === stateSourceProof(source)?.baselineId;
+    } catch { return false; }
+    finally { clearTimeout(timer); signal.removeEventListener('abort', cancel); }
+  }
+
 
   function getState() {
     return Object.freeze({
       recallStatus: active ? 'running' : lastRecall?.status ?? (lastError ? 'error' : 'idle'),
       activeRecall: active ? Object.freeze({ token: active.token, generationType: active.type, phase: active.phase, pendingStep: active.step ?? null,
         lastCompletedStep: active.lastCompletedStep ?? null, pendingStepMs: active.stepStarted ? Math.max(0, Date.now() - active.stepStarted) : null,
-        timings: clone(active.timings ?? {}), currentPreparation: active.currentPreparation ? clone(active.currentPreparation) : null,
+        timings: active.currentTimeCheck ? { ...clone(active.timings), timeProjections: [
+          ...clone(active.timings.timeProjections ?? []), active.currentTimeCheck.snapshot('inProgress')] } : clone(active.timings ?? {}),
+        currentPreparation: active.currentPreparation ? clone(active.currentPreparation) : null,
         selectorProgress: active.selectorProgress ? clone(active.selectorProgress) : null,
         chatId: active.chatId ?? null, userMessageIndex: active.user?.index ?? null }) : null,
       lastRecall,
@@ -1170,7 +1312,7 @@ export function createV3RecallRuntime({ store, hostAdapter, generateUtilityTask 
       const fresh = await basePreparedSource(before, operation.sanitizerOptions, { operation, auxiliarySource });
       if (fresh?.status === 'ready') {
         const source = withFrozenPlaceCorrections(fresh, manualSnapshot, candidate, before);
-        candidate = refreshAuxiliaryReceipt(candidate, source, queryContext);
+        candidate = await refreshAuxiliaryReceipt(candidate, source, queryContext, operation.controller?.signal);
       }
     }
     if (manualSnapshot) candidate = refreshFrozenManualCse(candidate, manualSnapshot);
@@ -1457,23 +1599,6 @@ export function createV3RecallRuntime({ store, hostAdapter, generateUtilityTask 
     return { ok: true, snapshot, user };
   }
 
-  async function verifyTimeProjection(source, operation) {
-    if (typeof timeProjectionProvider !== 'function') return source.timeProjection ?? null;
-    advanceOperation(operation, 'timeProjection');
-    const deadline = Date.now() + TIME_VERIFICATION_TIMEOUT_MS;
-    let timer;
-    try {
-      // 只结束本轮等待，其他消费者仍可使用共享读取。同步投影也计入同一期限。
-      const timeout = new Promise(resolve => { timer = setTimeout(() => resolve(null), TIME_VERIFICATION_TIMEOUT_MS); });
-      const result = await waitForRecallOperation(Promise.race([timeProjectionProvider(source), timeout]), operation);
-      return Date.now() < deadline ? result ?? null : null;
-    } catch (error) {
-      if (operation.controller.signal.aborted) throw error;
-      logger?.warn?.('[qianqianjie] optional time projection check failed', { code: error?.code ?? error?.name ?? 'QQJ_TIME_READ_FAILED' });
-      return null;
-    } finally { clearTimeout(timer); }
-  }
-
   async function commitPromptIfCurrent({ operation, source, receipt, selectedFloors, selectedFloorsForValidation, selectedStates, selectedCseChanges = [], timeDependencies, userIndex, userFingerprint, hostGuard, injectionText }) {
     let finalReceipt = receipt, liveTime;
     const markVerificationFailure = (step, reason, reference = null) => {
@@ -1502,12 +1627,17 @@ export function createV3RecallRuntime({ store, hostAdapter, generateUtilityTask 
       if (currentSource.rootVerified === false) { markVerificationFailure('rootVerification', 'sourceUnavailable'); return { ok: false, reason: 'sourceUnavailable' }; }
       if (currentSource.chatId !== source.chatId) return { ok: false, reason: 'chatChanged' };
       if (currentSource.narrativeGeneration !== source.narrativeGeneration) return { ok: false, reason: 'narrativeChanged' };
+      advanceOperation(operation, 'bodyWitness');
+      const matchStarted = Date.now();
       currentSource = Object.freeze({ ...currentSource, bodyMatch: await attachCoreBodyMatch(currentSource, operation.coreBodyWitness, before, operation.sanitizerOptions, fingerprint, recentBodyFloorLimit(), operation.locationReferenceSnapshot) });
+      operation.timings.commitBodyMatchMs = Date.now() - matchStarted;
     }
+    const auxiliaryStarted = Date.now();
     const placeSource = currentSource.placeCorrectionLinks === undefined && typeof manualMemorySnapshot === 'function'
       && shouldRefreshRecallPlaceCorrections(currentSource, finalReceipt)
       ? withFrozenPlaceCorrections(currentSource, manualMemorySnapshot(), finalReceipt, before) : currentSource;
-    const auxiliaryReceipt = refreshAuxiliaryReceipt(finalReceipt, placeSource, operation.queryContext);
+    const auxiliaryReceipt = await refreshAuxiliaryReceipt(finalReceipt, placeSource, operation.queryContext, operation.controller.signal);
+    operation.timings.commitAuxiliaryMs = Date.now() - auxiliaryStarted;
     if (auxiliaryReceipt !== finalReceipt) {
       finalReceipt = auxiliaryReceipt;
       injectionText = finalReceipt.injectionText;
@@ -1516,11 +1646,23 @@ export function createV3RecallRuntime({ store, hostAdapter, generateUtilityTask 
     if (!timeDependenciesValid(timeDependencies)) { markVerificationFailure('timeDependencies', 'invalid'); return { ok: false, reason: 'selectedRefsChanged' }; }
     const usesSchedule = finalReceipt.qianshiProgress?.matterIds?.some(id => source.timeProjection?.qianshiSchedules?.[id]);
     if (usesSchedule || timeDependencies.mode === 'projection' || timeDependencies.corrections.length || timeDependencies.reminders.length) {
-      liveTime = await verifyTimeProjection(currentSource, operation);
+      liveTime = typeof timeProjectionProvider === 'function'
+        ? await projectTimeForRecall(currentSource, operation, 'commit') : currentSource.timeProjection;
+      if (operation.token !== epoch || operation.controller.signal.aborted) return { ok: false, reason: abortReason(operation) };
       if (!timeDependenciesCurrent(timeDependencies, liveTime)) {
-        finalReceipt = withoutStaleTime(finalReceipt, currentSource, liveTime);
+        if (operation.commitTimeExpired) {
+          const plan = timeDependencies.renderPlan;
+          if (timeDependencies.mode !== 'selected' || !Array.isArray(plan?.floors)
+            || !nonNegativeInteger(plan.limits?.estimatedTokenBudget) || !nonNegativeInteger(plan.limits?.maxCharacters)) {
+            markVerificationFailure('timeDependencies', 'timeout');
+            return { ok: false, reason: 'selectedRefsChanged' };
+          }
+        }
+        finalReceipt = withoutStaleTime(finalReceipt, currentSource, liveTime, operation.commitTimeExpired ? 'timeProjectionTimeout' : undefined);
         if (!finalReceipt) { markVerificationFailure('timeDependencies', 'changed'); return { ok: false, reason: 'selectedRefsChanged' }; }
         injectionText = finalReceipt.injectionText;
+        // 时间重排可能裁掉材料，后续只对实际保留的状态更新引用。
+        selectedStates = finalReceipt.selectedStates;
       }
     }
     if (finalReceipt !== receipt) {
@@ -1544,10 +1686,19 @@ export function createV3RecallRuntime({ store, hostAdapter, generateUtilityTask 
         completionStatus: injectionText ? 'ready' : 'empty',
         skipReasons: [...new Set([...(finalReceipt.skipReasons ?? []), 'optionalQianshiChanged'])] };
     }
+    advanceOperation(operation, 'commitVerification');
+    const reboundGuards = new Map();
+    const rebind = equivalentStateRebinder(source, currentSource, operation.sourceVerification, finalReceipt.timeDependencies, before, reboundGuards);
+    const checkedStates = rebind ? selectedStates.slice() : selectedStates;
     let failedReference = null;
-    if (!await sourceRefsValid({ selectedFloors, selectedStates, selectedCseChanges }, currentSource, reference => { failedReference = reference; }, selectedFloorsForValidation)) {
+    if (!await sourceRefsValid({ selectedFloors, selectedStates: checkedStates, selectedCseChanges }, currentSource, reference => { failedReference = reference; }, selectedFloorsForValidation, rebind)) {
       markVerificationFailure(failedReference?.step ?? 'selectedReference', 'changed', failedReference);
       return { ok: false, reason: 'selectedRefsChanged' };
+    }
+    const rebound = rebind ? checkedStates.filter((item, index) => item !== selectedStates[index]).length : 0;
+    if (rebound) {
+      selectedStates = checkedStates;
+      finalReceipt = { ...finalReceipt, selectedStates, rootRevision: currentSource.rootRevision, headCheckpointId: currentSource.headCheckpointId };
     }
     const bodyGuardSanitizer = operation.sanitizerOptions;
     const selectedSourceGuards = await captureSelectedSourceGuards({ selectedFloors, selectedStates, selectedCseChanges }, currentSource, before);
@@ -1555,11 +1706,17 @@ export function createV3RecallRuntime({ store, hostAdapter, generateUtilityTask 
     const coveredBodyGuards = await captureCoveredBodyGuards(source, currentSource, before, bodyGuardSanitizer, fingerprint);
     if (coveredBodyGuards === null) { markVerificationFailure('coveredBodyGuard', 'changed'); return { ok: false, reason: 'narrativeChanged' }; }
     if (operation.token !== epoch || operation.controller.signal.aborted) return { ok: false, reason: abortReason(operation) };
+    if (rebound) {
+      const verified = await confirmReboundRoot(currentSource, operation);
+      if (operation.token !== epoch || operation.controller.signal.aborted) return { ok: false, reason: abortReason(operation) };
+      if (!verified) { markVerificationFailure('rootVerification', 'recheckFailed'); return { ok: false, reason: 'sourceUnavailable' }; }
+    }
     // This is the final synchronous commit point. No promise/microtask boundary may be
     // inserted between the host-visible snapshot checks and setExtensionPrompt.
     const after = hostAdapter.snapshot();
     const afterUser = latestUser(after);
-    const selectedSourcesCurrent = selectedSourceGuardsCurrent(selectedSourceGuards, source.chatId, after);
+    const selectedSourcesCurrent = selectedSourceGuardsCurrent(selectedSourceGuards, source.chatId, after)
+      && reboundFloorsCurrent(reboundGuards, source.chatId, after);
     const current = operation.token === epoch
       && !operation.controller.signal.aborted
       && currentHostChatId(after) === operation.hostChatId
@@ -1602,6 +1759,7 @@ export function createV3RecallRuntime({ store, hostAdapter, generateUtilityTask 
       promptPrequel(operation.prequelSelection.injectionText, operation.token, after.context, binding);
       operation.prequelCommitted = true;
     }
+    operation.reboundStates = rebound;
     return { ok: true, snapshot: after, user: afterUser, receipt: finalReceipt, deletedEvents: currentSource.qianshiDeletedEvents };
   }
 
@@ -1617,6 +1775,7 @@ export function createV3RecallRuntime({ store, hostAdapter, generateUtilityTask 
       requestDiagnosticId: operation.requestDiagnosticId, roundStartedAt: new Date(operation.started).toISOString(),
       sourceVerification: operation.sourceVerification ? clone(operation.sourceVerification) : null,
       finalVerification: operation.finalVerification ? clone(operation.finalVerification) : null,
+      hostStop: operation.hostStop ?? null, reboundStates: operation.reboundStates ?? 0,
       attemptDiagnostics: Object.freeze(attempts.map(value => Object.freeze({ attempt: value.attempt, phase: value.phase, selectionStatus: value.selectionStatus,
         pendingStep: diagnosticSteps.includes(value.pendingStep) ? value.pendingStep : null,
         lastCompletedStep: diagnosticSteps.includes(value.lastCompletedStep) ? value.lastCompletedStep : null,
@@ -1671,6 +1830,34 @@ export function createV3RecallRuntime({ store, hostAdapter, generateUtilityTask 
     return fresh ?? true;
   }
 
+  // TT 与 ST 都读取本次拦截器的 abort 标志，返回 stale 或抛错均不能代替它。
+  function stopHostOnce(operation) {
+    if (!operation || operation.hostStop || !SUPPORTED_TYPES.has(operation.type)) return;
+    operation.hostStop = operation.hostAbort ? 'requested' : 'unavailable';
+    try {
+      const result = operation.hostAbort?.(true);
+      if (result === false) operation.hostStop = 'failed';
+      if (typeof result?.then === 'function') {
+        operation.stopConfirmation = Promise.resolve(result);
+        void operation.stopConfirmation.catch(() => { operation.hostStop = 'failed'; });
+      }
+    }
+    catch { operation.hostStop = 'failed'; }
+  }
+
+  function warnStale(operation, reason) {
+    if (!operation.hostStop) return;
+    const cause = operation.finalVerification?.failure?.reason === 'timeout' ? '时间核验超时且无法单独移除时间材料'
+      : ({ sourceUnavailable: '无法核实记忆版本', sourceStale: '读取的记忆已失效', narrativeChanged: '正文已变化',
+        selectedRefsChanged: '已选材料发生变化', userChanged: '用户输入已变化', chatChanged: '聊天已切换' })[reason] ?? '召回条件已变化';
+    const report = requested => {
+      const action = requested ? '已请求停止本轮正文，请重试。' : '无法通知宿主停止，请手动停止正文后重试。';
+      try { notifyUser?.({ kind: 'warning', text: `${cause}，本轮未注入记忆。${action}` }); } catch { /* 通知失败不能改变拦截结果。 */ }
+    };
+    if (operation.stopConfirmation) operation.stopConfirmation.then(value => report(value !== false), () => report(false));
+    else report(operation.hostStop === 'requested');
+  }
+
   async function intercept(coreChat, contextSize, abort, rawType) {
     const type = SUPPORTED_TYPES.has(rawType) ? rawType : rawType === undefined ? 'normal' : String(rawType ?? 'normal');
     const lifecycle = generationQueue.find(value => value.token === null && value.type === type);
@@ -1682,16 +1869,16 @@ export function createV3RecallRuntime({ store, hostAdapter, generateUtilityTask 
     const token = ++epoch;
     if (active) {
       const previous = active;
-      retainTerminated(previous, 'superseded', 'interceptorSuperseded');
-      if (previous.phase === 'selecting' && SUPPORTED_TYPES.has(previous.type)
-        && !previous.controller.signal.aborted && !previous.hostGenerationStopped) {
-        previous.hostGenerationStopped = true;
+      active = null;
+      if ((ttDaily() || previous.phase === 'selecting') && SUPPORTED_TYPES.has(previous.type)
+        && !previous.controller.signal.aborted && !previous.hostStop) {
         const previousLifecycle = generationQueue.find(value => value.token === previous.token);
         // 旧正文退出会发 ENDED；接管选材的 continue 必须保留自己的结束归属。
         if (lifecycle && previousLifecycle?.chainId === lifecycle.chainId) lifecycle.chainId = ++generationSerial;
-        try { previous.hostAbort?.(true); } catch { /* 宿主停止回调失败不阻断后继生成。 */ }
+        stopHostOnce(previous);
         try { notifyUser?.({ kind: 'warning', text: '本轮召回被另一笔生成打断，请重试' }); } catch { /* notification must not affect recall */ }
       }
+      retainTerminated(previous, 'superseded', 'interceptorSuperseded');
       previous.controller.abort('superseded');
     }
     clearSlot();
@@ -1714,18 +1901,8 @@ export function createV3RecallRuntime({ store, hostAdapter, generateUtilityTask 
           const current = hostAdapter.snapshot(), user = latestUser(current);
           if (currentHostChatId(current) !== operation.hostChatId || currentChatId(current) !== operation.chatId) return finishStale(operation, timings, 'chatChanged');
           if (user?.message !== operation.user.message || user.index !== operation.user.index || user.message.mes !== operation.userText) return finishStale(operation, timings, 'userChanged');
-          const state = finishStale(operation, timings, reason);
-          if (token !== epoch || lifecycle?.stopped) return state;
-          const report = requested => {
-            const action = requested ? '已请求宿主停止本轮正文生成，请重试。' : '宿主未能接收停止请求，请手动停止正文生成后重试。';
-            try { notifyUser?.({ kind: 'warning', text: `${reasonCopy}，${action}` }); } catch { /* notification isolation */ }
-          };
-          try {
-            const result = operation.hostAbort ? operation.hostAbort(true) : false;
-            if (typeof result?.then === 'function') result.then(value => report(value !== false), () => report(false));
-            else report(result !== false);
-          } catch { report(false); }
-          return state;
+          stopHostOnce(operation);
+          return finishStale(operation, timings, reason);
         }
         try { notifyUser?.({ kind: 'warning', text: `${reasonCopy}，本轮已放弃普通记忆注入，正文继续生成。` }); } catch { /* notification must not affect recall */ }
       }
@@ -1738,6 +1915,7 @@ export function createV3RecallRuntime({ store, hostAdapter, generateUtilityTask 
       const diagnostic = { attempt: attempt + 1, phase: 'input', pendingStep: 'input', lastCompletedStep: operation.lastCompletedStep, selectionStatus: 'notStarted', coverage: null, stages: null, selectorDiagnostic: null, started: Date.now() };
       operation.phase = 'input';
       operation.diagnostics.push(diagnostic);
+      const monitor = operation.monitor = ttDaily() ? observeRecallWork(timings, operation.controller.signal) : null;
       try {
       if (lifecycle?.stopped) return finishStale(operation, timings, 'stopped');
       if (!enabled()) return finishSkipped(operation, 'disabled', timings);
@@ -1788,6 +1966,7 @@ export function createV3RecallRuntime({ store, hostAdapter, generateUtilityTask 
       let earlyPreparedSource = null, earlyBodyWitness = null, earlySourceMs = 0;
       if (earlyScope && (!candidate || candidate.coverage.stableThroughAssistantSeq <= earlyScope.maximumSourceSeq)) {
         operation.phase = diagnostic.phase = 'source';
+        monitor?.mark('source');
         advanceOperation(operation, 'source');
         const earlySourceStarted = Date.now();
         earlyPreparedSource = await basePreparedSource(before, operation.sanitizerOptions, { fresh: attempt > 0, operation });
@@ -1823,6 +2002,7 @@ export function createV3RecallRuntime({ store, hostAdapter, generateUtilityTask 
         }
         fitReusedPrequel(operation, candidate, contextSize);
         diagnostic.selectionStatus = 'receiptCandidate'; diagnostic.coverage = clone(candidate.coverage); diagnostic.stages = clone(candidate.stages); diagnostic.selectorDiagnostic = clone(candidate.selectorDiagnostic);
+        monitor?.mark('verify');
         operation.phase = diagnostic.phase = 'commit'; advanceOperation(operation, 'commitVerification');
         const committed = commitFrozenReceiptIfCurrent({ operation, receipt: candidate, userIndex: user.index, hostGuard });
         if (!committed.ok) return stopForFinalSafety(committed.reason, candidate);
@@ -1842,6 +2022,7 @@ export function createV3RecallRuntime({ store, hostAdapter, generateUtilityTask 
           }
         }
         timings.commitMs = Date.now() - commitStarted;
+        monitor?.end();
         timings.totalMs = Date.now() - operation.started;
         // 保存可能在复用核验的 await 中完成；读取同一 owner 的最新保存状态，避免重新显示 saving。
         if (candidateOwner && sessionReceipt?.owner === candidateOwner) {
@@ -1863,6 +2044,7 @@ export function createV3RecallRuntime({ store, hostAdapter, generateUtilityTask 
       ]);
       operation.coreBodyWitness = coreBodyWitness;
       operation.sanitizerOptions = sanitizerSnapshot;
+      monitor?.mark('source');
       operation.phase = diagnostic.phase = 'source'; notify();
       advanceOperation(operation, 'source');
       const sourceStarted = Date.now();
@@ -1884,6 +2066,7 @@ export function createV3RecallRuntime({ store, hostAdapter, generateUtilityTask 
             : source.status === 'stale' ? 'sourceStale' : 'sourceUnavailable';
         const sourceError = technicalSourceError(source);
         if (sourceError) throw sourceError;
+        if (reason === 'sourceStale') return finishStale(operation, timings, reason);
         const prequelCommit = commitPrequelIfCurrent(operation);
         if (!prequelCommit.ok) return finishStale(operation, timings, prequelCommit.reason);
         operation.prequelCommitted = prequelCommit.committed;
@@ -1926,7 +2109,9 @@ export function createV3RecallRuntime({ store, hostAdapter, generateUtilityTask 
       let selection;
       const initialQianshiCharacters = source.qianshiProgress?.text ? `\n\n${qianshiBlock(source.qianshiProgress)}`.length : 0;
       const initialQianshiTokens = reservedQianshiTokenBudget(source.qianshiProgress);
+      monitor?.mark('history');
       try { selection = await selectionRunner({ source, queryContext, contextSize, recallTokenLimit: operation.recallTokenLimit, signal: operation.controller.signal, transportBudget: operation.transportBudget,
+        onWorkPhase: monitor?.mark,
         recentBodyFloorCount: normalizeAutoHideKeepAiCount(recentBodyFloorLimit()),
         reservedTokens: operation.prequelSelection.estimatedTokens + initialQianshiTokens,
         reservedCharacters: operation.prequelSelection.estimatedCharacters + initialQianshiCharacters,
@@ -1937,6 +2122,7 @@ export function createV3RecallRuntime({ store, hostAdapter, generateUtilityTask 
           else { operation.lastCompletedStep = value.lastCompletedStep; operation.step = null; operation.stepStarted = null; notify(); }
         } }); }
       finally { timings.selectorMs = Date.now() - selectorStarted; }
+      monitor?.mark('verify');
       if (token !== epoch || operation.controller.signal.aborted) return finishStale(operation, timings);
       if (Object.hasOwn(selection, 'qianshiProgress')) {
         advanceOperation(operation, 'qianshiSeal');
@@ -2048,12 +2234,16 @@ export function createV3RecallRuntime({ store, hostAdapter, generateUtilityTask 
           if (commitAttempt === 1) throw error;
         } finally { timings.commitMs = Date.now() - commitStarted; }
       }
+      if (operation.commitTimeExpired && token === epoch && !operation.controller.signal.aborted) {
+        try { notifyUser?.({ kind: 'warning', text: '时间核验超时，本轮已移除未核实的时间提醒和校正，正文继续生成。' }); } catch { /* notification must not affect recall */ }
+      }
       if (partialReasons.length && !receiptBase.injectionText && !operation.prequelCommitted) {
         try { notifyUser?.({ kind: 'warning', text: '当前聊天仍有摘要或人物状态缺口；本轮没有找到可注入的已保存记忆，正文继续生成。' }); } catch { /* notification must not affect recall */ }
       }
       if (token !== epoch || operation.controller.signal.aborted) return finishStale(operation, timings);
       // 核验包括来源复核、删除见证和封签。准备完成立即放行，宿主原 saveChat 在后台完成。
       timings.commitMs = Date.now() - commitStarted;
+      monitor?.end();
       operation.phase = diagnostic.phase = 'receipt';
       const receiptPersistence = typeof committed.snapshot.context?.saveChat === 'function' ? 'saving' : 'sessionOnly';
       const owner = Object.freeze({ chatId: operation.chatId, hostChatId: operation.hostChatId,
@@ -2079,6 +2269,7 @@ export function createV3RecallRuntime({ store, hostAdapter, generateUtilityTask 
       }
       notify(); return getState();
       } catch (error) {
+      monitor?.end();
       if (token !== epoch || operation.controller.signal.aborted) return finishStale(operation, timings);
       if (error?.code === 'V3_RECALL_QUERY_EMPTY') {
         const current = hostAdapter.snapshot(), currentUser = latestUser(current);
@@ -2109,17 +2300,18 @@ export function createV3RecallRuntime({ store, hostAdapter, generateUtilityTask 
         continue;
       }
       lastError = safe;
+      active = null;
+      stopHostOnce(operation);
       lastRecall = Object.freeze({ status: 'error', userMessageIndex: operation.user?.index ?? null, generationType: type, coverage: null, selectedFloors: Object.freeze([]), selectedStates: Object.freeze([]), selectedCseChanges: Object.freeze([]), selectorDiagnostic: null, injectionText: '', reusedReceipt: false, restoredReceipt: false, receiptPersistence: 'none', stages: null, ...runtimeDiagnostic(operation, timings, true), skipReasons: Object.freeze(['error']), error: safe, createdAt: nowIso(now) });
       bindOperationRecall(operation);
-      try { notifyUser?.({ kind: 'warning', text: `记忆召回失败，已停止正文生成：${publicErrorMessage({ code: safe.code, message: safe.message }, { fallback: '记忆召回失败，请稍后重试。' })}` }); } catch { /* notification must not affect recall */ }
-      active = null;
-      if (typeof abort === 'function') abort(true);
+      try { notifyUser?.({ kind: 'warning', text: `记忆召回失败，${operation.hostStop === 'requested' ? '已请求停止正文生成' : '请手动停止正文生成'}：${publicErrorMessage({ code: safe.code, message: safe.message }, { fallback: '记忆召回失败，请稍后重试。' })}` }); } catch { /* notification must not affect recall */ }
       logger?.warn?.('[qianqianjie] V3 recall failed after retry', { code: safe.code }); notify(); return getState();
-      }
+      } finally { monitor?.end(); }
     }
   }
 
   function finishSkipped(operation, reason, timings) {
+    operation.monitor?.end();
     if (operation.token !== epoch) return finishStale(operation, timings);
     timings.totalMs = Date.now() - operation.started;
     const failedPreparation = timings.preparationAttempts?.at(-1)?.status !== 'ready'
@@ -2133,21 +2325,32 @@ export function createV3RecallRuntime({ store, hostAdapter, generateUtilityTask 
   }
 
   function finishStale(operation, timings, reason = abortReason(operation)) {
-    if (active === operation && ['chatChanged', 'userChanged', 'narrativeChanged', 'selectedRefsChanged', 'sourceStale', 'sourceUnavailable', 'stopped', 'superseded', 'disabled'].includes(reason)) retainTerminated(operation, reason, 'finalSafetyGuard');
-    if (active === operation) active = null;
-    if (operation.token === epoch) {
+    operation.monitor?.end();
+    if (active === operation) {
+      active = null;
       clearSlot(operation.token);
+      if (ttDaily() && (['chatChanged', 'userChanged'].includes(reason) || (reason === 'sourceStale' && !operation.finalVerification))) stopHostOnce(operation);
+      retainTerminated(operation, reason, 'finalSafetyGuard');
+    }
+    if (operation.token === epoch) {
       lastRecall = Object.freeze({ status: 'stale', userMessageIndex: operation.user?.index ?? null, generationType: operation.type, coverage: null, selectedFloors: Object.freeze([]), selectedStates: Object.freeze([]), selectedCseChanges: Object.freeze([]), selectorDiagnostic: null, injectionText: '', reusedReceipt: false, restoredReceipt: false, receiptPersistence: 'none', stages: null, ...runtimeDiagnostic(operation, timings), skipReasons: Object.freeze([FINAL_REASONS.has(reason) ? reason : 'narrativeChanged']), error: null, createdAt: nowIso(now) }); lastPrequel = null;
       bindOperationRecall(operation);
+      warnStale(operation, reason);
       notify();
     }
     return getState();
   }
 
   function invalidate(reason = 'invalidated', sourceEvent = 'runtimeInvalidate') {
-    if (active) retainTerminated(active, reason, sourceEvent);
+    const interrupted = active;
+    active = null;
     requestDiagnostic.clear();
-    epoch += 1; active?.controller.abort(FINAL_REASONS.has(reason) ? reason : 'superseded'); active = null;
+    epoch += 1;
+    if (interrupted) {
+      if (ttDaily() && !['stopped', 'disabled'].includes(reason)) stopHostOnce(interrupted);
+      retainTerminated(interrupted, reason, sourceEvent);
+      interrupted.controller.abort(FINAL_REASONS.has(reason) ? reason : 'superseded');
+    }
     // 人工删除撤在途注入，但保留首次选材回执；下一次重生只剔除明确删除材料。
     if (!['qianshiManuallyDeleted', 'timeManuallyEdited'].includes(reason)) sessionReceipt = null;
     generationQueue.length = 0; stoppedEndDebt = 0; sentStudioFeedback = null; legacyStudioGeneration = null; clearSlot();
@@ -2281,11 +2484,13 @@ export function createV3RecallRuntime({ store, hostAdapter, generateUtilityTask 
         else if (liveRecallFrameKey(current, active.sanitizerOptions) !== active.liveFrameKey) activeReason = 'narrativeChanged';
       }
       if (!parentChanged && !activeReason) return;
-      if (active && activeReason) retainTerminated(active, activeReason, name);
       epoch += 1;
       if (activeReason) {
-        active.controller.abort(activeReason);
+        const interrupted = active;
         active = null;
+        if (ttDaily()) stopHostOnce(interrupted);
+        retainTerminated(interrupted, activeReason, name);
+        interrupted.controller.abort(activeReason);
         sessionReceipt = null;
       }
       clearSlot();

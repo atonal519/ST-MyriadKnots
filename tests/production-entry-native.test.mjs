@@ -1,4 +1,5 @@
 import test from 'node:test';
+import { createHash } from 'node:crypto';
 import assert from 'node:assert/strict';
 import { root, isPublicMapCatalogUrl, nativeJson, isolateBundle } from './helpers/production-entry-fixture.mjs';
 
@@ -51,12 +52,35 @@ for (const host of ['SillyTavern', 'Luker']) {
   }
 }
 
+test('TT 创建检查点后留在原聊天，后台完成独立记忆、楼标记和本机加速继承', async () => {
+  const result = await isolateBundle('SillyTavern', { enabled: true, tauri: true, nativeBranch: 'background', coreCacheEnabled: false, withExistingPanel: true });
+  assert.equal(result.chatSaveCalls, 1);
+});
+
+for (const nativeBranch of ['full3', 'checkpoint1']) test('TT 分支与检查点自动合并新记录 ' + nativeBranch, async t => {
+  const result = await isolateBundle('SillyTavern', { enabled: true, tauri: true, nativeBranch, coreCacheEnabled: false });
+  const target = result.finalQqjMetadata.chatId;
+  const collection = 'chat-' + target;
+  const table = 'r-' + createHash('sha256').update(JSON.stringify(['qianqianjie', collection])).digest('hex');
+  const files = [...result.ttRecords].filter(([path]) => path.startsWith('qqj-bainiao-v1/' + table + '/'));
+  const pages = files.filter(([path]) => path.includes('/w-'));
+  const records = files.flatMap(([, value]) => value.rows?.map(([, raw]) => raw) ?? [value])
+    .map(raw => JSON.parse(raw.serialized));
+  assert.ok(records.every(slot => slot.collection === collection));
+  assert.ok(pages.length > 0 && files.length < records.length);
+  assert.ok(records.some(slot => slot.current?.data?.recordType === 'checkpoint'));
+  assert.equal(records.filter(slot => slot.current?.data?.recordType === 'floorMemory').length, nativeBranch === 'full3' ? 3 : 1);
+  assert.ok(result.ttRootChecks.includes(target));
+  t.diagnostic(JSON.stringify({ nativeBranch, records: records.length, files: files.length, pages: pages.length }));
+});
+
 test('TT生产默认路由分支批写四路并在全部引用保存后才发布root', async () => {
   const result = await isolateBundle('SillyTavern', { enabled: true, tauri: true, nativeBranch: 'full3', coreCacheEnabled: false });
   const snapshot = JSON.parse(JSON.stringify(result.getPublicSnapshot())), target = result.finalQqjMetadata.chatId;
   assert.equal(snapshot.status, 'ready'); assert.equal(snapshot.memory.syncStatus, 'idle');
   assert.equal(snapshot.identity.qqjChatId, target); assert.notEqual(target, result.branchSource.chatId);
   assert.deepEqual(snapshot.memory.floors.map(floor => floor.summary), ['源旧摘要1', '源旧摘要2', '源旧摘要3']);
+  assert.ok([...result.ttRecords.keys()].some(key => key.includes('/w-')), 'TT production writes native pages');
   assert.ok(result.ttMaxWritesInFlight > 1 && result.ttMaxWritesInFlight <= 4);
   assert.ok(result.ttRootChecks.length > 0 && result.ttRootChecks.every(chatId => chatId === target));
   assert.equal(result.fetchRequests.some(request => request.url.includes('/api/plugins/st-bainiaodata')), false, '默认TT保存走真实装配的native适配器');

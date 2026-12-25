@@ -1,3 +1,7 @@
+import { mockWindowsTt } from './helpers/windows-tt-solo.mjs';
+import { selectChat } from '../src/solo-target.js';
+import { createMigrationDescriptor } from '../src/v3/migration-prefix.js';
+import { validateFoundationFloorContent, verifyFrozenFloorContent } from '../src/v3/foundation-schema.js';
 import test from 'node:test';
 import { reviewedCsePacket } from './helpers/reviewed-cse-packet.mjs';
 import assert from 'node:assert/strict';
@@ -3494,7 +3498,7 @@ test('固定目标管理刷新外层在真实root读取中清旧错误并发布�
   assert.equal(h.runtime.getState().status, 'ready'); assert.equal(h.runtime.getState().lastError, null);
 });
 
-test('只读检查切换聊天后停止旧图的慢 TT 读取，新聊天仍能完成检查', { timeout: 15000 }, async () => {
+for (const writePages of [false, true]) test(`只读检查切换聊天后停止旧图的慢 TT 读取，新聊天仍能完成检查（${writePages ? '合并页' : '散文件'}）`, { timeout: 15000 }, async () => {
   const chatA = Array.from({ length: 70 }, (_, index) => [assistant(`原聊天第${index}楼`), user(`确认${index}`)]).flat();
   const sourceA = harness(chatA, { modernAnchors: true }); await sourceA.runtime.start();
   const sourceB = harness([assistant('新聊天正文'), user('确认新聊天')], { modernAnchors: true });
@@ -3508,8 +3512,10 @@ test('只读检查切换聊天后停止旧图的慢 TT 读取，新聊天仍能�
   const nativeStore = {
     async tryGetJson({ table: name, key }) {
       const value = table(name).get(key);
-      const slot = value?.format === 'qqj-tt-json-v2' ? JSON.parse(value.serialized) : value;
-      if (slot?.collection === `chat-${CHAT}` && slot.recordId.startsWith('v3-floor-')) {
+      const rows = value?.format === 'qqj-tt-page-v1' ? value.rows : [[key, value]];
+      const slot = rows.map(([, entry]) => entry?.format === 'qqj-tt-json-v2' ? JSON.parse(entry.serialized) : entry)
+        .find(row => row?.collection === `chat-${CHAT}` && row.recordId.startsWith('v3-floor-'));
+      if (slot) {
         readFloors.push(slot.recordId);
         if (delayed && readFloors.length === 1) { firstFloorResolve(); await readGate; }
       }
@@ -3520,7 +3526,7 @@ test('只读检查切换聊天后停止旧图的慢 TT 读取，新聊天仍能�
     async listKeys({ table: name }) { return [...table(name).keys()]; },
     async listTables() { return [...tables.keys()]; },
   };
-  const client = createBackendClient({ fetchImpl: createTauriBackendFetch({ globalRef: {
+  const client = createBackendClient({ fetchImpl: createTauriBackendFetch({ writePages, globalRef: {
     crypto: globalThis.crypto, __TAURITAVERN__: { ready: Promise.resolve(), api: { extension: { store: nativeStore } } },
   } }) });
   for (const source of [sourceA, sourceB]) for (const [key, record] of source.backend.records) {
@@ -3675,7 +3681,8 @@ test('部分缓存的TT图读取仅对miss批量回源，保留命中、深校�
     async listKeys() { assert.fail('已知引用不能扫描整集合'); }, async listTables() { return []; },
   };
   const globalRef = { crypto: globalThis.crypto, __TAURITAVERN__: { ready: Promise.resolve(), api: { extension: { store: native } } } };
-  const transport = createBackendClient({ fetchImpl: createTauriBackendFetch({ globalRef }) });
+  // Seed the loose TT format so the native read spy can identify individual cache misses.
+  const transport = createBackendClient({ fetchImpl: createTauriBackendFetch({ globalRef, writePages: false }) });
   for (const [key, record] of source.backend.records) {
     const split = key.indexOf('/'); await transport.put(key.slice(0, split), key.slice(split + 1), record.data, 0);
   }
@@ -4295,4 +4302,106 @@ test('弱刷新不捕获恢复目标，强意图只升级一次且不遍历任�
   assert.notEqual(strong, weak); assert.equal(duplicate, strong); assert.equal(captures, 1); assert.equal(recoveries, 0);
   release(); await strong;
   assert.equal(recoveries, 1); assert.equal(memory.getActivityState().busy, false);
+});
+
+for (const platform of ['Android', 'Windows']) test(platform + ' TT 冻结楼冷读按物理地址分组，返回顺序、逐楼校验与当前楼不变', async t => {
+  mockWindowsTt(t).navigator.userAgentData = { platform };
+  const h = harness(Array.from({ length: 129 }, (_, i) => [assistant('历史正文' + i), user('继续' + i)]).flat(), { modernAnchors: true });
+  await h.runtime.start();
+  const original = await h.store.readReachable();
+  assert.equal(original.floors.length, 129);
+  const id = 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee';
+  const descriptor = createMigrationDescriptor({ id, chatId: CHAT, createdAt: '2026-12-23T00:00:00Z',
+    source: { chatId: OTHER_CHAT, hostChatId: 'old', characterLocator: 'test.png', personaLocator: 'user.png' },
+    reachable: { ...original, floors: original.floors.slice(0, 127) } });
+  const coll = 'chat-' + CHAT;
+  await h.backend.client.put(coll, 'v3-migration-' + id, descriptor, 0);
+  await h.backend.client.put(coll, 'v3-root', { ...original.root, migrationDescriptorId: id }, original.rootRevision);
+  const reads = [];
+  const client = { ...h.backend.client, async getMany(collection, ids) {
+    assert.ok(ids.length <= 64);
+    reads.push(...ids.filter(k => k.startsWith('v3-floor-')));
+    return Promise.all(ids.map(async recordId => ({ recordId, status: 200, envelope: await h.backend.client.get(collection, recordId) })));
+  } };
+  const load = () => createFoundationStore({ client, contextProvider: () => ({ chatId: CHAT }) }).readReachable({ mode: 'projection' });
+  const off = await load();
+  const reference = reads.splice(0);
+  assert.equal(reference.length, 129);
+  assert.ok(selectChat(CHAT));
+  const digest = globalThis.crypto.subtle.digest.bind(globalThis.crypto.subtle);
+  let frozenHashes = 0, liveHashes = 0;
+  const spy = t.mock.method(globalThis.crypto.subtle, 'digest', (algorithm, data) => {
+    const raw = new TextDecoder().decode(data);
+    if (raw === '历史正文0') frozenHashes++;
+    if (raw === '历史正文128') liveHashes++;
+    return digest(algorithm, data);
+  });
+  const on = await load();
+  spy.mock.restore();
+  assert.deepEqual(on, off);
+  assert.equal(frozenHashes, 1);
+  assert.equal(liveHashes, 2);
+  assert.notDeepEqual(reads, reference);
+  const address = key => createHash('sha256').update(key).digest('hex');
+  assert.deepEqual(reads.map(address), reference.map(address).sort());
+  const saved = h.backend.records.get(coll + '/' + reference[0]);
+  saved.data.content.canonicalContent += '篡改';
+  await assert.rejects(load(), { code: 'V3_GRAPH_FLOOR_CANONICAL_FINGERPRINT_INVALID' });
+});
+
+test('冻结楼的单次校验证据不跨正文、指纹或聊天身份复用', async () => {
+  const h = harness();
+  await h.runtime.start();
+  const source = (await h.store.readReachable()).floors[0];
+  for (const key of ['canonicalContent', 'canonicalFingerprint']) {
+    const floor = structuredClone(source);
+    await verifyFrozenFloorContent(floor);
+    floor.content[key] = key === 'canonicalContent' ? '不同正文' : 'sha256:' + '0'.repeat(64);
+    await assert.rejects(validateFoundationFloorContent(floor, { expectedChatId: CHAT }), { code: 'V3_GRAPH_FLOOR_CANONICAL_FINGERPRINT_INVALID' });
+  }
+  await verifyFrozenFloorContent(source);
+  await assert.rejects(validateFoundationFloorContent(source, { expectedChatId: OTHER_CHAT }));
+});
+
+for (const platform of ['Android', 'Windows']) test(platform + ' TT 冻结楼清单缺项按首批决定重排，保留全部命中和原序', async t => {
+  mockWindowsTt(t).navigator.userAgentData = { platform };
+  const h = harness(Array.from({ length: 193 }, (_, i) => [assistant('旧正文' + i), user('继续' + i)]).flat(), { modernAnchors: true });
+  await h.runtime.start();
+  const original = await h.store.readReachable();
+  const id = 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee';
+  const descriptor = createMigrationDescriptor({ id, chatId: CHAT, createdAt: '2026-12-23T00:00:00Z',
+    source: { chatId: OTHER_CHAT, hostChatId: 'old', characterLocator: 'test.png', personaLocator: 'user.png' },
+    reachable: { ...original, floors: original.floors.slice(0, 191) } });
+  const coll = 'chat-' + CHAT;
+  await h.backend.client.put(coll, 'v3-migration-' + id, descriptor, 0);
+  await h.backend.client.put(coll, 'v3-root', { ...original.root, migrationDescriptorId: id }, original.rootRevision);
+  assert.ok(selectChat(CHAT));
+  const keys = original.checkpoint.producedRefs.floors.map(key => 'v3-floor-' + key);
+  const rows = new Map(await Promise.all(keys.map(async key => [key, await h.backend.client.get(coll, key)])));
+  const address = key => createHash('sha256').update(key).digest('hex');
+  for (const misses of [0, 31, 32, 64]) {
+    const expected = keys.filter((_, i) => i % 64 < misses);
+    const fetched = [], cached = [];
+    const client = { ...h.backend.client, async getMany(collection, ids) {
+      assert.ok(ids.length <= 64);
+      fetched.push(...ids.filter(key => rows.has(key)));
+      return Promise.all(ids.map(async recordId => ({ recordId, status: 200, envelope: await h.backend.client.get(collection, recordId) })));
+    } };
+    const cache = {
+      scopeFor: async () => 'scope',
+      readManifest: async () => ({ recordRefs: { floor: keys } }),
+      async readRecords(_scope, _witness, type, ids) {
+        if (type !== 'floor') return ids.map(() => null);
+        cached.push(...ids);
+        return ids.map(key => expected.includes(key) ? null : structuredClone(rows.get(key)));
+      },
+    };
+    const state = await createFoundationStore({ client, contextProvider: () => ({ chatId: CHAT }), coreRecordCache: cache })
+      .readReachable({ mode: 'projection' });
+    assert.deepEqual(state.floors, original.floors);
+    assert.deepEqual(cached.slice(0, 64), keys.slice(0, 64));
+    assert.deepEqual([...cached].sort(), [...keys].sort());
+    assert.deepEqual(fetched, misses < 32 ? expected : [...expected.slice(0, misses),
+      ...expected.slice(misses).sort((a, b) => address(a).localeCompare(address(b)))]);
+  }
 });

@@ -1,8 +1,7 @@
 import {validatePlaceSource} from './place-evidence.js';
 import { validateIdentityBriefSource, identityFactsText } from './identity-brief.js';
 import { isUuid, sha256 } from '../identity.js';
-import { validateFoundationGraph } from './foundation-schema.js';
-import { validateRecordBatches } from './record-batches.js';
+import { validateFoundationGraph, validateGraphRows } from './foundation-schema.js';
 import { copyFloorVariableReference } from './floor-variable-reference.js';
 import { validateQianshiDelta } from './qianshi-schema.js';
 import { normalizeLocationReference } from './location-reference.js';
@@ -483,12 +482,12 @@ export function projectEntityFloorBounds(entities = [], floors = [], floorMemori
   });
 }
 
-export async function validateMemoryGraph({ root = null, checkpoint, run = null, floors = [], floorMemories = [], entities = [], indexes = [], indexKeys = [], allowMissingIndexes = false, allowLegacySnapshot = false } = {}) {
+export async function validateMemoryGraph({ root = null, checkpoint, run = null, floors = [], floorMemories = [], entities = [], indexes = [], indexKeys = [], allowMissingIndexes = false, allowLegacySnapshot = false, pauseValidation = null } = {}) {
   const chatId = root?.chatId ?? checkpoint?.chatId;
-  const safeMemories = await validateRecordBatches(floorMemories, batch => batch.map(memory => validateFloorMemory(memory, { expectedChatId: chatId })));
-  const safeEntities = await validateRecordBatches(entities, batch => batch.map(entity => validateEntityRecord(entity, { expectedChatId: chatId })));
+  const safeMemories = await validateGraphRows(floorMemories, memory => validateFloorMemory(memory, { expectedChatId: chatId }), pauseValidation);
+  const safeEntities = await validateGraphRows(entities, entity => validateEntityRecord(entity, { expectedChatId: chatId }), pauseValidation);
   const entityIds = safeEntities.map(entity => entity.id);
-  await validateFoundationGraph({ root, checkpoint, run, floors, indexes, indexKeys, entityIds, allowMissingIndexes, allowLegacySnapshot });
+  await validateFoundationGraph({ root, checkpoint, run, floors, indexes, indexKeys, entityIds, allowMissingIndexes, allowLegacySnapshot, pauseValidation });
   if (checkpoint.producedRefs.floorMemories.length !== safeMemories.length || checkpoint.producedRefs.floorMemories.some((id, index) => id !== safeMemories[index]?.id)) fail('V3_MEMORY_GRAPH_MEMORY_LIST_INVALID');
   if (checkpoint.producedRefs.entities.length !== safeEntities.length || checkpoint.producedRefs.entities.some((id, index) => id !== safeEntities[index]?.id)) fail('V3_MEMORY_GRAPH_ENTITY_LIST_INVALID');
   const floorsById = new Map(floors.map(floor => [floor.id, floor]));
@@ -496,6 +495,7 @@ export async function validateMemoryGraph({ root = null, checkpoint, run = null,
   const entitiesById = new Map(safeEntities.map(entity => [entity.id, entity]));
   const seenFloors = new Set();
   for (const memory of safeMemories) {
+    if (pauseValidation && seenFloors.size % 64 === 0) await pauseValidation();
     const memoryFloor = floorsById.get(memory.floorId);
     if (!memoryFloor || memory.narrativeGeneration !== memoryFloor.narrativeGeneration || seenFloors.has(memory.floorId)) fail('V3_MEMORY_GRAPH_FLOOR_REF_INVALID');
     const sourceFloorIds = memorySourceFloorIds(memory);

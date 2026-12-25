@@ -341,3 +341,11 @@
 .qqj-qianyu-clear{white-space:nowrap;flex:none}
 .qqj-qianyu-clear[hidden]{display:none}
 @media(max-width:390px){.tabs>.tab{padding-inline:calc(7px * var(--qqj-button-scale,.85))}}
+.qqj-maintenance{display:grid;grid-template-columns:minmax(0,1fr);gap:9px;padding-block:12px;border-top:1px solid var(--line);color:var(--ink)}
+.qqj-maintenance [hidden]{display:none!important}
+.qqj-maintenance-list{max-height:min(44vh,420px);overflow:auto;overscroll-behavior:contain}
+.qqj-maintenance-item{display:grid;grid-template-columns:24px minmax(0,1fr);align-items:center;gap:8px;padding:10px 6px;border-bottom:1px solid var(--line);cursor:pointer}
+.qqj-maintenance-item input[type=checkbox]{width:20px;height:20px;margin:0;accent-color:var(--knot)}
+.qqj-maintenance-item span,.qqj-maintenance-item small{display:block;overflow-wrap:anywhere;white-space:normal}
+.qqj-maintenance-item small{color:var(--soft);font-size:var(--qqj-font-caption)}
+.qqj-maintenance-item:focus-within{outline:2px solid var(--blue);outline-offset:-2px}

@@ -268,6 +268,7 @@ test('生产入口行为接线：V3 memory 区分分析与摘要 API，session/l
   define('./src/plugin-updates.js', { createPluginUpdates });
   const backendSnapshot = { sinceClientCreatedRequestCounts: { get: 3, put: 1, delete: 0 }, latestRead: null, latestWrite: null, lastFailure: null };
   const backendClient = { getDiagnosticSnapshot: () => backendSnapshot };
+  define('./src/tt-timing.js', { createTtTiming: () => assert.fail('非 TT 不应启用计时') });
   define('./src/backend-client.js', { createBackendClient: () => backendClient });
   define('./src/v3/place-workspace.js', { createPlaceWorkspaceStore: options => { placeStoreOptions = options; return placeStore; } });
   define('./src/v3/thread-echo/workspace.js', { createEchoWorkspaceStore: options => { echoStoreOptions = options; return echoStore; } });
@@ -361,7 +362,9 @@ test('生产入口行为接线：V3 memory 区分分析与摘要 API，session/l
     isIdentityDeleted: (entityId, projection = {}) => (projection.deletedEntityIds ?? []).includes(entityId),
   });
   const branchInitializer = async () => ({ status: 'inherited' });
-  define('./src/v3/chat-branch-inheritance.js', { createChatBranchInitializer: options => { branchInitializerOptions = options; return branchInitializer; }, copyLatestPeople: async () => null });
+  define('./src/tt-checkpoint.js', { createCheckpointWorker: () => assert.fail('非 TT 不绑定检查点监听') });
+  define('./src/solo-target.js', { connectSoloPreference: () => undefined, inheritChat: () => false, isSoloChat: () => false, selectedChat: () => null });
+  define('./src/v3/chat-branch-inheritance.js', { projectSavedBranchMetadata: () => {}, createChatBranchInitializer: options => { branchInitializerOptions = options; return branchInitializer; }, copyLatestPeople: async () => null });
   let timeOptions, timeBindOptions, currentStoryContextReads = 0;
   let failStartupLifecycleStart = true;
   const startupBindingError = new TypeError('PRIVATE source startup binding detail');
@@ -403,7 +406,7 @@ test('生产入口行为接线：V3 memory 区分分析与摘要 API，session/l
     },
   });
   define('./src/v3/public-memory-bridge.js', { installPublicMemoryBridge: options => { publicMemoryBridgeOptions = options; return { bridge: {}, cleanup() {} }; } });
-  define('./src/v3/studio-rewrite-blocker.js', { readStudioRewriteBlocker: (_target, { otherActivity }) => otherActivity() ? 'busy' : '' });
+  define('./src/v3/studio-rewrite-blocker.js', { createTuiqiaoActivity: () => ({ probe: () => false }), readStudioRewriteBlocker: (_target, { otherActivity }) => otherActivity() ? 'busy' : '' });
   define('./src/v3/studio-message.js', { timeStudioKnotsStep: (_chat, _operation, task) => task() });
   define('./src/v3/public-qianshi-bridge.js', { installPublicQianshiBridge: options => { publicQianshiBridgeOptions = options; return { bridge: {}, cleanup() {} }; } });
   define('./src/story-clock.js', { createMyKnotsStoryClockController: () => ({ refresh: () => ({ status: 'closed' }), getState: () => ({ status: 'closed' }), clear() {} }), createStoryClockStatusProjection: ({ controller, labelFor }) => options => ({ ...controller.refresh(options), label: labelFor(controller.getState()) }), extensionStoryClockState: () => ({ active: false, custom: false }) });
@@ -831,8 +834,16 @@ test('生产入口行为接线：V3 memory 区分分析与摘要 API，session/l
   memoryWriting = false;
   storageBusy = true;
   assert.equal(publicMemoryBridgeOptions.studioRewriteBlocker({}), '');
+  vectorRuntime.getActivityState = vectorApi.getActivityState = () => ({ busy: true });
+  vectorRuntime.isIncrementalOnly = () => false;
+  assert.equal(publicMemoryBridgeOptions.studioRewriteBlocker({}), 'busy');
+  vectorRuntime.isIncrementalOnly = () => true;
+  assert.equal(publicMemoryBridgeOptions.studioRewriteBlocker({}), '', '仅增量向量入库和向量请求不占正文写入权');
   storageBlocksStudio = true;
   assert.equal(publicMemoryBridgeOptions.studioRewriteBlocker({}), 'busy');
+  delete vectorRuntime.getActivityState;
+  delete vectorRuntime.isIncrementalOnly;
+  delete vectorApi.getActivityState;
   storageBusy = false;
   storageBlocksStudio = false;
   assert.ok(storageManagementOptions.activitySources.includes(publicMemoryBridgeOptions.session));
@@ -1090,7 +1101,9 @@ test('可选时间戳：实际refresh封装失败仍启动核心，所有停止�
     const calls = []; let release;
     const stop = name => () => { calls.push(name); if (name === 'time' && failure === 'sync-stop') throw new Error('stop failed'); if (name === 'time' && failure === 'pending-stop') return new Promise(resolve => { release = resolve; }); return name; };
     const ctx = createContext({ console: { warn() {} }, globalThis: {}, pluginLifecycleFailureRevision: 0,
+      ttTiming: { bind(enabled) { assert.equal(enabled, false); } },
       projectStoryClockStatus() { calls.push('clock'); if (failure === 'clock') throw new Error('clock failed'); }, announceStoryClockChange() {},
+      checkpoints: { dispose: stop('checkpoints') },
       inlineRenderer: { setEnabled: stop('inline') }, autoHideController: { stop: stop('hide') }, timeRuntime: { stop: stop('time') },
       peopleWorkspaceRuntime: { setEnabled: stop('people') }, v3RecallRuntime: { setEnabled: stop('recall') }, v3MemoryRuntime: { setEnabled: stop('memory') },
       lifecycle: { setEnabled: stop('lifecycle') }, clearPluginLifecycleFailureIfUnchanged() {},
@@ -1102,7 +1115,7 @@ test('可选时间戳：实际refresh封装失败仍启动核心，所有停止�
     const beforeRelease = [...calls];
     if (failure === 'pending-stop') release?.();
     await observed;
-    assert.deepEqual(beforeRelease.filter(name => name !== 'clock'), ['inline', 'hide', 'time', 'people', 'recall', 'memory', 'lifecycle']);
+    assert.deepEqual(beforeRelease.filter(name => name !== 'clock'), ['checkpoints', 'inline', 'hide', 'time', 'people', 'recall', 'memory', 'lifecycle']);
     assert.equal(await task, 'memory');
   });
 });

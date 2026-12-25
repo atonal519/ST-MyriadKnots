@@ -1,5 +1,6 @@
 import { timeRecallProjection } from '../src/v3/time-recall-projection.js';
 import * as timeBodyDomain from '../src/v3/time-body.js';
+import { createProjectionCheck } from '../src/v3/recall-time-check.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
@@ -473,6 +474,34 @@ test('千事候选派生图异常局部降级为空，不阻断原刻度请求',
   const body=await h.body(), plan=planTimeBody(body,[],{history:true});
   const prepared=await prepareTimeRequest(body,[],{fragments:plan.groups[0]});
   assert.equal(prepared.request.observations.length,1); assert.deepEqual(prepared.request.qianshiCandidates,[]); assert.deepEqual(prepared.qianshiCandidateBindings,[]);
+});
+
+test('.27 实际时间投影分段，迟到读不回填投影缓存，命中后仍校验整档与选中回复', async () => {
+  const h = await harness({ count: 3, tags: 'Ti' });
+  const recall = { status: 'ready', chatId: CHAT, headCheckpointId: 'head', rootRevision: 1, floorMemories: [], entities: [], currentState: [], identityProjection: {} };
+  const gate = Promise.withResolvers(), entered = Promise.withResolvers();
+  const get = h.back.client.get;
+  let requests = 0;
+  h.back.client.get = async (...args) => { requests++; entered.resolve(); await gate.promise; return get(...args); };
+  const stopped = createProjectionCheck('commit', null, 1000);
+  const late = h.runtime.recallProjection(recall, { timeCheck: stopped });
+  await entered.promise;
+  assert.equal(stopped.finish('timeout').stage, 'read');
+  gate.resolve();
+  assert.equal(await late, null);
+  const first = createProjectionCheck('source');
+  const value = await h.runtime.recallProjection(recall, { timeCheck: first });
+  assert.ok(value?.fingerprint);
+  const measured = first.finish('ready');
+  for (const name of ['key', 'annual', 'read', 'body', 'replay', 'qianshi', 'compute', 'verify']) assert.ok(measured[name + 'Ms'] >= 0, name);
+  assert.equal(requests, 2);
+  const hit = createProjectionCheck('commit', null, 1000);
+  assert.equal(await h.runtime.recallProjection(recall, { timeCheck: hit }), value);
+  assert.equal(hit.finish('ready').cacheHit, true);
+  assert.equal(requests, 2);
+  h.chat[0].swipes = [h.chat[0].mes + '修改'];
+  assert.notEqual(await h.runtime.recallProjection(recall), value);
+  assert.equal(requests, 3);
 });
 
 test('召回时钟取未摘要可见正文；覆盖49变50不推进时间，同root正文或默认swipe变化不复用旧缓存', async () => {
@@ -3246,4 +3275,36 @@ test('文字期限以原观察日和本历法为准，不给时段加钟点或�
     assert.match(prompt, /保留明确否定.*不评论作者/u);
     assert.match(prompt, /触发条件完整保留/u);
   }
+});
+
+test('最近正文仅在选中人工校准楼时回查历史时间锚点', async () => {
+  const h = await harness({ count: 3 });
+  h.chat[4].mes = '<StatusBar>2026-01-02 10:20</StatusBar>继续前进。';
+  await h.seal();
+  const firstId = h.source.floors[0].id, lastId = h.source.floors.at(-1).id;
+  let reads = 0;
+  const reachable = { ...h.source, floorMemories: [
+    { floorId: firstId, recordStatus: 'active', get chronology() {
+      reads++;
+      return [{ time: { kind: 'absolute', sourceText: '2026-01-03 08:00' } }];
+    } },
+    { floorId: lastId, recordStatus: 'active', chronology: [
+      { time: { kind: 'relative', relativeToFloorId: firstId, sourceText: '次日 10:12' } },
+    ] },
+  ] };
+  const read = () => readRecentBodyStoryTimes(h.hostAdapter.snapshot(), { reachable, limit: 1 });
+  assert.equal((await read()).at(-1).observationTime.clock, '10:20');
+  assert.equal(reads, 0);
+  reachable.run = { diagnostics: { floorProvenance: { [lastId]: { timeEdited: true } } } };
+  const manual = (await read()).at(-1);
+  assert.equal(reads, 1);
+  assert.equal(manual.manual, true);
+  assert.equal(manual.observationTime.date, '2026-01-04');
+  assert.equal(manual.observationTime.clock, '10:12');
+});
+
+test('无锚点的空时间保留完整字段且每次返回独立对象', () => {
+  assert.deepEqual(projectTime(''), { raw: '时间未知', date: null, day: null, year: null, month: null,
+    monthDay: null, minute: null, clock: null });
+  assert.notEqual(projectTime(''), projectTime(''));
 });

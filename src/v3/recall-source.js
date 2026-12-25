@@ -43,6 +43,11 @@ export function readRecallSelectionTransfers(memory) {
   });
 }
 
+// Ephemeral provenance for automatic state replacement only. No extra keys in
+// persisted receipts or the public projection. A detached copy has no proof.
+const stateSources = new WeakMap();
+export const stateSourceProof = source => stateSources.get(source?.bodyMatchRefs);
+
 export function readRecallSelectionUserEvidence(memory, characterBudget = 300) {
   const source = selectionUserSources.get(memory);
   if (!source) return [];
@@ -389,7 +394,9 @@ export async function projectRecallSource(first, now, sourceReadAttempts = null,
     unavailableSources: [...new Set([...(identityProjection.unavailableSources ?? []), 'places'])] };
   const manualChangeTargets = new Set(trustedDeltas.flatMap(delta => (delta.source?.manualSubjectEntityIds ?? [])
     .map(id => `${delta.id}:${resolveIdentityEntityId(id, identityProjection)}`)));
-  return isolateRecallAuxiliarySources(Object.freeze({
+  const baselineId = first.baseline?.id;
+  const blockedFloors = new Set();
+  const projected = isolateRecallAuxiliarySources(Object.freeze({
     status: 'ready',
     chatId: first.root.chatId,
     ...(first.migrationDescriptor ? { migrationDescriptor: Object.freeze({
@@ -408,6 +415,9 @@ export async function projectRecallSource(first, now, sourceReadAttempts = null,
     bodyMatchRefs: Object.freeze([...confirmedFloors.filter(floor => eligibleFloorIds.has(floor.id)).map(floor => {
       const memory = (memoryGroups.get(floor.id) ?? []).find(value => activeMemoryIds.has(value.id)) ?? null;
       const locator = hostBindings?.candidateByFloorId.get(floor.id)?.hostLocator ?? floor.hostLocator;
+      if (baselineId && (floor.recordStatus !== 'active' || !memory || isMemoryExcludedFloor(floor, null, first.checkpoint))) {
+        blockedFloors.add(floor.id);
+      }
       if (!floor || !Number.isSafeInteger(locator?.messageIndex)
         || typeof floor.content?.rawFingerprint !== 'string' || typeof floor.content?.canonicalFingerprint !== 'string') return null;
       return Object.freeze({
@@ -438,6 +448,10 @@ export async function projectRecallSource(first, now, sourceReadAttempts = null,
     placeCorrectionLinks: view.byMemory,
     placeWorkspaceDependency: placeWorkspaceDependency(first.root.chatId,identityProjection.placeWorkspaceRevision,identityProjection.placeWorkspace),
   }), identityProjection);
+  if (baselineId && first.root.baselineId === baselineId && !first.migrationDescriptor && !first.root.migrationDescriptorId) {
+    stateSources.set(projected.bodyMatchRefs, { baselineId, blockedFloors });
+  }
+  return projected;
 }
 
 export async function readRecallSource({ store, signal = null, now = () => new Date(), hostSnapshot = null, sanitizerOptions = {}, realtimeOrigin = false, identityProjection = null, identityProjectionProvider = null } = {}) {

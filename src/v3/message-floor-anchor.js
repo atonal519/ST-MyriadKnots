@@ -449,6 +449,7 @@ export async function persistMessageMemoryExclusion({ hostAdapter, chatId, messa
 }
 
 export async function persistBranchedMessageMetadata({
+  checkCheckpoint,
   target,
   chat,
   chatMetadata = null,
@@ -475,6 +476,7 @@ export async function persistBranchedMessageMetadata({
   if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
   const allowedChatIds = [sourceChatId, targetChatId];
   const before = await readTargetChat(target, { signal, fetchImpl, allowedChatIds });
+  checkCheckpoint?.(before);
   const capturedSnapshot = { chat, chatMetadata: chatMetadata ?? initialSnapshot?.header?.chat_metadata ?? before.header?.chat_metadata ?? {} };
   assertCapturedBranchTargetMatches(capturedSnapshot, before, sourceChatId, targetChatId, { expectedBindings: bindings });
   // Rebase the QQJ edits onto the latest saved file so other plugins' metadata survives.

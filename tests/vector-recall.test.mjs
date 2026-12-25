@@ -1,4 +1,5 @@
 import test from 'node:test';
+import { createTtTiming } from '../src/tt-timing.js';
 import assert from 'node:assert/strict';
 import { createVectorApiClient, normalizeVectorConfig, resolveVectorConfig, vectorRequestBatchSize, VECTOR_DEFAULT_URL, VECTOR_DEFAULT_MODEL } from '../src/vector-api.js';
 import { createVectorIndex, rawSourceChunks, VECTOR_INDEX_ID, VECTOR_SHARD_PREFIX } from '../src/v3/vector-index.js';
@@ -201,6 +202,40 @@ async function rawFloor(source, seq, content = `第${seq}楼的原文苹果内�
   return { floorId: `floor-${seq}`, assistantSeq: seq, floorMemoryId: `memory-${seq}`, memoryFloorId: `floor-${seq}`,
     memoryAssistantSeq: seq, canonicalContent: content, fingerprint: await hash(content) };
 }
+
+test('TT 增量目录核对计时保留全部原文见证，原地编辑仍只补一条', async t => {
+  const source = await sourceFixture();
+  source.rawSources = await Promise.all(Array.from({ length: 17 }, (_, i) => rawFloor(source, i + 1)));
+  const ttTiming = createTtTiming();
+  t.after(() => ttTiming.cancel());
+  const sent = [];
+  const api = { embed: async (_, texts) => { sent.push(...texts); return texts.map(() => [1, 0]); } };
+  const h = harness(source, { api });
+  await h.index.build();
+  sent.length = 0;
+  const fresh = () => createVectorIndex({ client: h.client, api, ttTiming, configProvider: () => config,
+    identityProvider: () => ({ chatId: source.chatId }), sourceProvider: async () => source });
+  const open = ttTiming.begin();
+  open.target = source.chatId;
+  assert.equal((await fresh().updateIncrementally()).status, 'unchanged');
+  const v = ttTiming.snapshot().open.vector;
+  assert.equal(v.unchangedBy, 'shardIds');
+  assert.equal(v.witnessBatches, 2);
+  assert.equal(v.chunks, 17);
+  assert.equal(v.shardReads, 0);
+  assert.equal(v.manifestReads, 1);
+  assert.ok(v.characters > 0 && v.stages.splitMs >= 0 && v.stages.signatureMs >= 0 && v.stages.witnessMs >= 0);
+  assert.deepEqual(sent, []);
+  const edited = source.rawSources[16], text = edited.canonicalContent + '内容变化';
+  const { sha256 } = await import('../src/identity.js');
+  source.rawSources[16] = { ...edited, canonicalContent: text, fingerprint: await sha256(text) };
+  assert.equal((await fresh().updateIncrementally()).status, 'ready');
+  const changed = ttTiming.snapshot().open.vector;
+  assert.equal(changed.newChunks, 1);
+  assert.equal(changed.reusedChunks, 16);
+  assert.deepEqual(sent, [text]);
+  assert.ok(!JSON.stringify(changed).includes(text));
+});
 
 test('全部重建不复用热缓存或磁盘分片，重复执行仍逐段请求，之后普通续建和增量继续复用', async () => {
   const source = await sourceFixture();

@@ -5,7 +5,7 @@ import { filterPlaceMemory } from './place-workspace.js';
 import { readManualArtifactBlocks } from './recall-text.js';
 import { summaryCandidateText } from './vector-source.js';
 import { chronologyDto, stateDto, cseChangesDto, shouldRefreshRecallPlaceCorrections } from './recall-source.js';
-import { formatRecallInjection, CSE_RECALL_STATE_TIMING, estimateRecallTokens, groupRecallPlaces, historySelectionContext, projectSelectedRecallPlaces,
+import { formatRecallInjection, CSE_RECALL_STATE_TIMING, estimateRecallTokens, groupRecallPlaces, historySelectionContext, recallPlaceFacts, projectSelectedRecallPlaces,
   placeRecallBlocks, recallPlaceCorrections, mergeRecallPlaceRows } from './recall-selector.js';
 import { clone, timeDependenciesValid, RECALL_STRATEGY_VERSION, recallReceiptSelectionLimits } from './recall-receipt.js';
 import { appendQianshiProgress, stagesWithQianshiBudget } from './recall-qianshi-material.js';
@@ -456,7 +456,7 @@ function refreshLegacyAuxiliaryText(receipt, places, peopleUnavailable, placesUn
   for (const [token, literal] of blocks) text = text.replace(token, () => literal);
   return text;
 }
-export function refreshAuxiliaryReceipt(receipt, source, queryContext) {
+export function refreshAuxiliaryReceipt(receipt, source, queryContext, signal) {
   const oldPlaces = receipt.selectedPlaces ?? [], plan = receipt.timeDependencies?.renderPlan;
   const peopleUnavailable = source.unavailableSources?.includes('people');
   let placesUnavailable = source.unavailableSources?.includes('places');
@@ -527,43 +527,48 @@ export function refreshAuxiliaryReceipt(receipt, source, queryContext) {
     }
   }
   const placeIds = new Set([...oldPlaces.filter(place => !place.correctionField), ...scopedPlaceItems].map(place => place.placeEntityId));
-  const facts = placeIds.size && queryContext?.latestUserText
-    ? historySelectionContext(source, queryContext).facts.flatMap(item => item._placeMembers ?? [item])
-    : projectSelectedRecallPlaces(source, placeIds);
-  if (facts === null) placesUnavailable = true;
-  const explicitPlaces = placesUnavailable ? [] : facts.filter(item => placeIds.has(item.placeEntityId) && ['manualPlace', 'placeFoundation'].includes(item.kind)).map(item => {
-    const value = Object.fromEntries(Object.entries(item).filter(([key]) => !key.startsWith('_') && !['floorId', 'floorMemoryId', 'assistantSeq', 'branchScores', 'entityBranchScores', 'summaryScores', 'score'].includes(key)));
-    return value;
-  });
-  const linkedPlaces = refreshLinks ? [...placeCorrections.values()].flat()
-    : source.placeWorkspaceDependency !== undefined && source.placeWorkspaceDependency !== receipt.placeWorkspaceDependency ? [] : oldLinkedPlaces;
-  const places = placesUnavailable ? [] : mergeRecallPlaceRows(explicitPlaces, linkedPlaces);
-  const meaning = rows => rows.map(({ kind, placeEntityId, itemId, itemIds, text, source, referencePlaceEntityIds, correctionFloorIds }) =>
-    ({ kind, placeEntityId, itemId, itemIds, text, source, referencePlaceEntityIds, correctionFloorIds }));
-  const placesChanged = JSON.stringify(meaning(oldPlaces)) !== JSON.stringify(meaning(places));
-  const selectedFloorIds = new Set(receipt.selectedFloors.map(floor => floor.floorId));
-  const legacyPlaceScopeUnconfirmed = !plan && (Object.values(source.placeWorkspace?.deletionsByEntityId ?? {}).some(scope =>
-    scope.coveredFloorIds?.some(id => selectedFloorIds.has(id)))
-    || Object.values(source.placeWorkspace?.placesByEntityId ?? {}).some(row =>
-      ['description', 'parentEntityId', 'relations', 'name'].some(field => Object.hasOwn(row, field)
-        && (!row.scopes?.[field] || row.scopes[field].coveredFloorIds?.some(id => selectedFloorIds.has(id))))));
-  if (!textChanged && !placesChanged && !peopleUnavailable && !placesUnavailable && !scopedPlaceChanged && !legacyPlaceScopeUnconfirmed && !identitiesChanged) return receipt;
-  const updated = { ...receipt, selectedPlaces: places,
-    ...(places.length || receipt.placeWorkspaceDependency !== undefined ? { placeWorkspaceDependency: source.placeWorkspaceDependency
-      ?? receipt.placeWorkspaceDependency ?? `${receipt.chatId}:0` } : {}),
-    selectedStates: states, selectedCseChanges: changes };
-  if (plan) {
-    const floors = effectiveFloors.flatMap(floor => {
-      const items = floor.items.filter(item => item.kind === 'manualArtifact' || item.rawWitness
-        || (!peopleUnavailable || item.kind === 'summary') && (!placesUnavailable || !item.placeEntityId)
-          && placeItemCurrent(item, floor.floorId));
-      return items.length ? [{ ...floor, items }] : [];
-    });
-    updated.timeDependencies = { ...receipt.timeDependencies, renderPlan: { ...plan, floors, ...(refreshLinks ? { effectivePlaceDependency: source.placeWorkspaceDependency } : {}) } };
-    const corrections = Object.fromEntries(receipt.timeDependencies.corrections.map(item => [item.key, item]));
-    return withoutStaleTime(updated, source, { corrections, reminders: receipt.timeDependencies.reminders }, null, { trimPlacesFirst: true, placeCorrections }) ?? receipt;
+  if (signal && placeIds.size && queryContext?.latestUserText) {
+    return recallPlaceFacts(source, queryContext, signal).then(rows => project(rows.flatMap(item => item._placeMembers ?? [item])));
   }
-  updated.injectionText = refreshLegacyAuxiliaryText(receipt, places, peopleUnavailable, placesUnavailable || legacyPlaceScopeUnconfirmed);
-  updated.stages = receipt.stages ? { ...receipt.stages, estimatedTokenCount: estimateRecallTokens(updated.injectionText) } : null;
-  return identitiesChanged ? replaceLegacyCseSelection({ ...receipt, injectionText: updated.injectionText }, updated) : updated;
+  return project(placeIds.size && queryContext?.latestUserText
+    ? historySelectionContext(source, queryContext).facts.flatMap(item => item._placeMembers ?? [item])
+    : projectSelectedRecallPlaces(source, placeIds));
+  function project(facts) {
+    if (facts === null) placesUnavailable = true;
+    const explicitPlaces = placesUnavailable ? [] : facts.filter(item => placeIds.has(item.placeEntityId) && ['manualPlace', 'placeFoundation'].includes(item.kind)).map(item => {
+      const value = Object.fromEntries(Object.entries(item).filter(([key]) => !key.startsWith('_') && !['floorId', 'floorMemoryId', 'assistantSeq', 'branchScores', 'entityBranchScores', 'summaryScores', 'score'].includes(key)));
+      return value;
+    });
+    const linkedPlaces = refreshLinks ? [...placeCorrections.values()].flat()
+      : source.placeWorkspaceDependency !== undefined && source.placeWorkspaceDependency !== receipt.placeWorkspaceDependency ? [] : oldLinkedPlaces;
+    const places = placesUnavailable ? [] : mergeRecallPlaceRows(explicitPlaces, linkedPlaces);
+    const meaning = rows => rows.map(({ kind, placeEntityId, itemId, itemIds, text, source, referencePlaceEntityIds, correctionFloorIds }) =>
+      ({ kind, placeEntityId, itemId, itemIds, text, source, referencePlaceEntityIds, correctionFloorIds }));
+    const placesChanged = JSON.stringify(meaning(oldPlaces)) !== JSON.stringify(meaning(places));
+    const selectedFloorIds = new Set(receipt.selectedFloors.map(floor => floor.floorId));
+    const legacyPlaceScopeUnconfirmed = !plan && (Object.values(source.placeWorkspace?.deletionsByEntityId ?? {}).some(scope =>
+      scope.coveredFloorIds?.some(id => selectedFloorIds.has(id)))
+      || Object.values(source.placeWorkspace?.placesByEntityId ?? {}).some(row =>
+        ['description', 'parentEntityId', 'relations', 'name'].some(field => Object.hasOwn(row, field)
+          && (!row.scopes?.[field] || row.scopes[field].coveredFloorIds?.some(id => selectedFloorIds.has(id))))));
+    if (!textChanged && !placesChanged && !peopleUnavailable && !placesUnavailable && !scopedPlaceChanged && !legacyPlaceScopeUnconfirmed && !identitiesChanged) return receipt;
+    const updated = { ...receipt, selectedPlaces: places,
+      ...(places.length || receipt.placeWorkspaceDependency !== undefined ? { placeWorkspaceDependency: source.placeWorkspaceDependency
+        ?? receipt.placeWorkspaceDependency ?? `${receipt.chatId}:0` } : {}),
+      selectedStates: states, selectedCseChanges: changes };
+    if (plan) {
+      const floors = effectiveFloors.flatMap(floor => {
+        const items = floor.items.filter(item => item.kind === 'manualArtifact' || item.rawWitness
+          || (!peopleUnavailable || item.kind === 'summary') && (!placesUnavailable || !item.placeEntityId)
+            && placeItemCurrent(item, floor.floorId));
+        return items.length ? [{ ...floor, items }] : [];
+      });
+      updated.timeDependencies = { ...receipt.timeDependencies, renderPlan: { ...plan, floors, ...(refreshLinks ? { effectivePlaceDependency: source.placeWorkspaceDependency } : {}) } };
+      const corrections = Object.fromEntries(receipt.timeDependencies.corrections.map(item => [item.key, item]));
+      return withoutStaleTime(updated, source, { corrections, reminders: receipt.timeDependencies.reminders }, null, { trimPlacesFirst: true, placeCorrections }) ?? receipt;
+    }
+    updated.injectionText = refreshLegacyAuxiliaryText(receipt, places, peopleUnavailable, placesUnavailable || legacyPlaceScopeUnconfirmed);
+    updated.stages = receipt.stages ? { ...receipt.stages, estimatedTokenCount: estimateRecallTokens(updated.injectionText) } : null;
+    return identitiesChanged ? replaceLegacyCseSelection({ ...receipt, injectionText: updated.injectionText }, updated) : updated;
+  }
 }

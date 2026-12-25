@@ -687,6 +687,57 @@ test('实时自动 CSE 提交后只核验root，不重复读取整图', async ()
   assert.equal(h.readReachableModes.length, readsAtCse, '提交图已采用；后处理只读root并复用匹配图');
 });
 
+test('.31 召回占用时暂缓自动摘要，已发出的摘要可收尾，释放后只补一次，停用清退', async t => {
+  for (const mode of ['beforeSummary', 'afterDispatch', 'disable']) await t.test(mode, async () => {
+    const listeners = new Set(), finish = Promise.withResolvers();
+    let busy = false, measuring = false, summaries = 0, analyses = 0;
+    const recall = {
+      getActivityState: () => ({ busy }),
+      subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener); },
+    };
+    const h = harness({
+      memoryRuntimeFactory: options => createV3MemoryRuntime({ ...options, getRecallRuntime: () => recall }),
+      initialChat: [user('开始'), assistant('已归档的旧楼。'), assistant('等待确认的回复。')],
+      automation: { enabled: true, batchSize: 1 },
+      utility: async options => {
+        if (options.systemPrompt === EXTRACTOR_SYSTEM_PROMPT) {
+          if (measuring) { summaries++; if (mode === 'afterDispatch') await finish.promise; }
+          return { jsonData: { summary: '合成摘要。' } };
+        }
+        if (measuring) analyses++;
+        return { jsonData: reviewedCsePacket(options) };
+      },
+    });
+    await primeRealtimeTail(h);
+    measuring = true;
+    busy = mode !== 'afterDispatch';
+    h.context.chat.push(user('确认上一楼'));
+    h.emit('MESSAGE_SENT', h.context.chat.length - 1);
+    if (mode === 'afterDispatch') {
+      await waitFor(() => summaries === 1);
+      busy = true;
+      finish.resolve();
+    }
+    await waitFor(() => listeners.size === 1 && !h.runtime.getState().memoryWorkBusy, '等待让出后台工作');
+    for (const onChange of listeners) onChange({ activeRecall: { phase: 'commit' } });
+    assert.equal(summaries, mode === 'afterDispatch' ? 1 : 0);
+    assert.equal(analyses, 0);
+    if (mode === 'disable') {
+      h.setEnabled(false);
+      await h.runtime.setEnabled(false);
+      assert.equal(listeners.size, 0);
+    }
+    busy = false;
+    for (const onChange of listeners) { onChange({ activeRecall: null }); onChange({ activeRecall: null }); }
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(listeners.size, 0);
+    if (mode === 'disable') { assert.equal(summaries + analyses, 0); return; }
+    await waitFor(() => analyses >= 1 && !h.runtime.getState().memoryWorkBusy, '召回结束后应恢复分析');
+    assert.equal(summaries, 1); assert.equal(analyses, 1);
+    assert.equal(h.runtime.getState().floors.at(-1).cse.status, 'noChange');
+  });
+});
+
 test('Studio 占用普通回复时让已开始的摘要保存完成并在成稿后续做自动人物分析', async t => {
   const studio = Symbol.for('st.auto-rewrite-studio.runtime');
   const events = new EventTarget();
@@ -5972,6 +6023,29 @@ test('单楼摘要提交只做 root 版本复核并复用 commitRoot 真回读�
   assert.equal(gets.length, 5, '固定 fixture 同 root 复用后仅保留两次轻 root 核对及 commitRoot 对 checkpoint/run/index 的真读校验');
   assert.equal(h.backend.calls.filter(call => call[0] === 'put').length, 6);
   assert.equal(h.backend.calls.filter(call => call[0] === 'put' && call[2].startsWith('v3-index-')).length, 0);
+});
+
+test('原聊天模型返回后 GET root 超时，仅手动继续才保存同一结果', async () => {
+  const h = harness();
+  await h.runtime.start();
+  const floorId = h.runtime.getState().floors[0].floorId;
+  const modelCalls = () => h.calls.filter(call => call.systemPrompt === EXTRACTOR_SYSTEM_PROMPT).length;
+  let timedOut = 0;
+  h.backend.setBeforeGet(({ key }) => {
+    if (key !== 'v3-root' || !modelCalls()) return;
+    timedOut++;
+    throw Object.assign(new Error('root timeout'), { code: 'BACKEND_TIMEOUT' });
+  });
+  const failed = await h.runtime.extractFloor(floorId, { analyzeState: false });
+  assert.equal(failed.rememberedCount, 0);
+  assert.equal(failed.lastExtractorError?.phase, 'retryableError');
+  assert.equal(failed.lastExtractorError?.code, 'BACKEND_TIMEOUT');
+  assert.equal(timedOut, 1);
+  assert.equal(modelCalls(), 1);
+  h.backend.setBeforeGet(null);
+  const saved = await h.runtime.extractFloor(floorId, { analyzeState: false });
+  assert.equal(saved.rememberedCount, 1);
+  assert.equal(modelCalls(), 1);
 });
 
 test('memory extraction retries a failed checkpoint write without another model call', async () => {
@@ -17066,7 +17140,7 @@ test('地点候选算法异常局限地点，正常召回首轮保摘要且筛�
   const { readFile } = await import('node:fs/promises');
   const sourceUrl = new URL('../src/v3/recall-selector.js', import.meta.url);
   let source = await readFile(sourceUrl, 'utf8');
-  const placeFeatureDeclaration = /^function placeFeatureCandidates\([^\n]*\) \{/mu;
+  const placeFeatureDeclaration = /^function\* placeFeatureSteps\([^\n]*\) \{/mu;
   assert.match(source, placeFeatureDeclaration, '故障注入须命中地点候选函数');
   source = source.replace(placeFeatureDeclaration, "$& throw Object.assign(new Error('place candidate unavailable'), { code: 'QQJ_PLACE_ALGORITHM_FAILURE' });");
   source = source.replace(/from '([^']+)'/gu, (all, name) => name.startsWith('.') ? `from '${new URL(name, sourceUrl).href}'` : all);

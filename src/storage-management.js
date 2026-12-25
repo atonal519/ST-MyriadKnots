@@ -1,5 +1,6 @@
 import { VECTOR_INDEX_ID, vectorRecordOwned } from './v3/vector-index.js';
 import { NAMESPACE } from './constants.js';
+import { TRASH_GC_CHECKPOINT } from './tt-reset.js';
 import { isTauriStorageSegment, isTauriTavern } from './tauri-backend.js';
 import {
   validateFoundationCheckpoint,
@@ -157,8 +158,7 @@ function sameIdentity(left, right) {
     && left.characterLocator === right.characterLocator && left.personaLocator === right.personaLocator);
 }
 
-const TRASH_GC_CHECKPOINT = Object.freeze({ namespace: 'qqj-trash-gc-maintenance-v1', table: 'maintenance', key: 'trash-gc' });
-const TRASH_GC_LOCK = 'qqj-trash-gc-maintenance-v1';
+const TRASH_GC_LOCK = TRASH_GC_CHECKPOINT.namespace;
 
 export function createTauriTrashGcProgressStore({ globalRef = globalThis } = {}) {
   if (!isTauriTavern(globalRef)) return null;
@@ -212,6 +212,8 @@ export function createStorageManagement({
   isBusy = () => false,
   isTrashGcForegroundBusy = () => false,
   isStudioRewriteBusy = () => false,
+  isMaintenanceBusy = () => false,
+  documentRef = globalThis.document,
   trashGcProgressStore = null,
   isEnabled = () => true,
   logger = console,
@@ -234,8 +236,12 @@ export function createStorageManagement({
   let trashGcState = { status: 'idle', scanned: 0, deleted: 0, failed: 0, error: null, automatic: false };
   const automaticAttempts = new Map();
   let reusableAutomaticSnapshot = null;
+  let duplicateReport = null;
   let disposed = false;
   const subscribers = new Set();
+  const isTT = typeof client.maintenance === 'function';
+  const activitySubscribers = new Set();
+  let idleTimer, lastWake;
 
   const autoEnabled = () => settings.get().storageAutoCleanupEnabled === true;
   const currentIdentity = () => session.identity();
@@ -271,23 +277,45 @@ export function createStorageManagement({
   };
   const automaticCleanupBusy = () => workBusy() || foregroundStorageBusy() || studioRewriteBusy();
   const operationPhase = () => operation?.refreshing ? 'scanning' : operation?.kind ?? null;
+  // Only TT's table-wide tools work on the home screen. Never create a
+  // placeholder identity or authorize selective deletion without a live chat.
+  function ttHome() {
+    if (typeof client.maintenance !== 'function') return false;
+    try {
+      const host = hostAdapter.snapshot();
+      return !!host.context && !host.context.groupId && host.chatId === '';
+    } catch { return false; }
+  }
   const scopedState = () => {
     let identity = null;
-    try { identity = currentIdentity(); } catch { /* current chat may still be preparing */ }
+    const home = ttHome();
+    if (!home) try { identity = currentIdentity(); } catch { /* current chat may still be preparing */ }
     const sameChat = identity?.chatId && resultState.chatId === identity.chatId;
+    // Use only the published checkpoint already in memory. Never scan a chat for a UI hint.
+    const cached = identity && client.maintenance ? foundationRuntime?.getReachable?.() : null;
+    const refs = cached?.status === 'ready' && cached.root?.chatId === identity?.chatId
+      && cached.checkpoint?.id === cached.root.headCheckpointId ? cached.checkpoint?.producedRefs?.floorMemories : null;
     return Object.freeze({
-      status: operation && inCurrentHost(operation.identity) ? operationPhase() : sameChat ? resultState.status : 'idle',
+      ...(home ? { ttHome: true } : {}),
+      ...(Array.isArray(refs) ? { rememberedFloors: refs.length } : {}),
+      ...(operation?.scanned && operation.identity?.chatId === identity?.chatId ? { scanned:operation.scanned } : {}),
+      status: operation && (operation.home ? home : inCurrentHost(operation.identity)) ? operationPhase() : sameChat ? resultState.status : 'idle',
       chatId: sameChat ? resultState.chatId : identity?.chatId ?? null,
       stats: sameChat && resultState.stats ? clone(resultState.stats) : null,
       lastResult: sameChat && resultState.lastResult ? clone(resultState.lastResult) : null,
       error: sameChat ? resultState.error : null,
-      busy: workBusy(),
+      busy: workBusy() || operation?.kind === 'maintenance',
+      ...(duplicateReport ? { duplicateReport } : {}),
       autoEnabled: autoEnabled(),
       autoPending: sameChat && resultState.autoPending === true,
       trashGc: Object.freeze({ ...trashGcState }),
     });
   };
-  const notify = () => {
+  const notify = (own = true) => {
+    if (own) for (const listener of activitySubscribers) {
+      try { listener(); } catch { /* isolate activity observers */ }
+    }
+    if (isTT && !subscribers.size) return;
     const state = scopedState();
     for (const listener of subscribers) { try { listener(state); } catch { /* UI listener isolation */ } }
     return state;
@@ -393,6 +421,10 @@ export function createStorageManagement({
           if (record?.recordId === VECTOR_INDEX_ID || String(record?.recordId ?? '').startsWith('qqj-vector-shard-')) vectorRecords.push({ record, sourceIndex });
           else await classifier.add(record, sourceIndex);
           sourceIndex += 1;
+          if (isTT && operation?.kind === 'scanning' && sourceIndex % 256 === 0 && !signal?.aborted) {
+            operation.scanned = sourceIndex;
+            if (subscribers.size) notify(false);
+          }
         }
         const vectorEnvelopes = vectorRecords.map(item => item.record);
         const resumableVectorShardIds = await vectorRuntime?.getResumableShardIds?.(reachable, vectorEnvelopes) ?? [];
@@ -417,7 +449,12 @@ export function createStorageManagement({
     });
   }
 
-  async function scan() {
+  function stopPanelScan() {
+    if (operation?.panel && operation.kind === 'scanning') {
+      operation.controller.abort(errorWith('QQJ_PANEL_CLOSED', '已停止读取统计。'));
+    }
+  }
+  async function scan({ panel = false } = {}) {
     let identity;
     if (operation) {
       if (operation.kind !== 'scanning' || !operation.controller) return operation.promise;
@@ -428,13 +465,14 @@ export function createStorageManagement({
     identity ??= capture();
     const stableCount = currentStableCount(identity);
     reusableAutomaticSnapshot = null;
-    const current = { kind: 'scanning', identity, promise: null, controller: new AbortController() };
+    const current = { kind: 'scanning', identity, promise: null, panel: isTT && panel, controller: new AbortController() };
     operation = current; notify();
     current.promise = scanSnapshot(identity, { signal: current.controller.signal }).then(snapshot => {
       setResult(identity, { status: snapshot.status, stats: snapshot.stats, error: null, lastResult: null });
       rememberAutomaticSnapshot(identity, snapshot, stableCount);
       return snapshot;
     }).catch(error => {
+      if (current.controller.signal.reason?.code === 'QQJ_PANEL_CLOSED') return {status:'cancelled'};
       if (inCurrentHost(identity)) setResult(identity, { status: 'error', stats: null, error, lastResult: null });
       throw error;
     }).finally(() => { if (operation === current) operation = null; notify(); scheduleAutomatic(); });
@@ -607,7 +645,7 @@ export function createStorageManagement({
     trashGcProgressStore?.save({ version: 1, completedAt, progress });
   const trashGcPaused = (automatic, starting = false) => {
     if (disposed || workBusy() || ((!starting || automatic) && !isEnabled?.())) return true;
-    return automatic && (foregroundStorageBusy() || studioRewriteBusy());
+    return automatic && ((isTT && documentRef?.hidden) || foregroundStorageBusy() || studioRewriteBusy());
   };
 
   function pendTrashGc(automatic) {
@@ -741,9 +779,9 @@ export function createStorageManagement({
   }
 
   async function checkAutomatic() {
-    if (disposed) return;
+    if (disposed || (isTT && documentRef?.hidden)) return;
     if (isEnabled?.()) await collectExpiredTrash({ automatic: true });
-    if (disposed || !autoEnabled() || automaticCheck) return;
+    if (disposed || (isTT && documentRef?.hidden) || !autoEnabled() || automaticCheck) return;
     const memory = memoryRuntime.getActivityState();
     // Coverage can still be zero after the current chat identity is available.
     if (memory?.memorySnapshotStatus !== 'ready' || memory.memorySyncStatus === 'syncing') return;
@@ -818,7 +856,22 @@ export function createStorageManagement({
       try { logger?.warn?.('[qianqianjie] 自动存储清理检查未完成', { code: error?.code ?? error?.name ?? 'QQJ_STORAGE_AUTO_FAILED' }); } catch { /* diagnostics only */ }
     }).finally(() => { automaticCheck = null; notify(); if (yielded) scheduleAutomatic(); });
   }
-  const scheduleAutomatic = () => { void Promise.resolve().then(checkAutomatic); };
+  // TT: wait for a quiet interval after streaming/activity bursts.
+  // Do not poll. A hidden document is woken only by visibilitychange.
+  const scheduleAutomatic = () => {
+    if (!isTT) { void Promise.resolve().then(checkAutomatic); return; }
+    if (disposed || documentRef?.hidden) return;
+    lastWake = Date.now();
+    if (idleTimer !== undefined) return;
+    function onIdle() {
+      idleTimer = undefined;
+      if (disposed || documentRef?.hidden) return;
+      const left = 1500 - Math.max(0, Date.now() - lastWake);
+      if (left > 0) idleTimer = setTimeout(onIdle, left);
+      else void checkAutomatic();
+    }
+    idleTimer = setTimeout(onIdle, 1500);
+  };
   const activity = () => {
     if (operation?.kind === 'scanning' && operation.controller) {
       if (!hostMatches(operation.identity)) {
@@ -827,7 +880,9 @@ export function createStorageManagement({
         operation.controller.abort(errorWith('QQJ_STORAGE_BUSY', '等待 Studio 重写完成后再清理。'));
       }
     }
-    notify(); scheduleAutomatic();
+    // Forwarded activity does not change our own operation. With the panel
+    // closed there is no reason to rebuild its entire state on each event.
+    notify(false); scheduleAutomatic();
   };
   const unsubscribers = [...new Set([memoryRuntime, ...activitySources])]
     .map(source => (source?.subscribeActivity ?? source?.subscribe)?.call(source, activity)).filter(Boolean);
@@ -843,8 +898,136 @@ export function createStorageManagement({
     return scopedState();
   }
 
+  // TT 2.5.1 has no public sync-complete hook. Use lifecycle signals only;
+  // no polling or chat identity is needed to verify two physical copies.
+  const canCheckCopies = isTT && !!documentRef?.addEventListener;
+  let duplicateTimer, running = false, queued = false, paused = false, retry = 0, lastRun = null;
+  const stopCheck = () => {
+    clearTimeout(duplicateTimer);
+    duplicateTimer = undefined;
+    if (running) paused = true;
+  };
+  const requestDuplicateCheck = () => {
+    if (!canCheckCopies || disposed || documentRef.hidden || duplicateTimer !== undefined) return;
+    if (running) { queued = true; return; }
+    const cooldown = lastRun === null ? 0 : Math.min(60000, lastRun + 60000 - Date.now());
+    duplicateTimer = setTimeout(checkCopies, Math.max(6000, cooldown, retry));
+  };
+  const visibility = () => {
+    if (documentRef.hidden) {
+      stopCheck();
+      clearTimeout(idleTimer); idleTimer = undefined;
+      stopPanelScan();
+      if (operation?.automatic && operation.kind === 'scanning')
+        operation.controller?.abort(errorWith('QQJ_STORAGE_BUSY', '已暂停后台存储检查。'));
+    } else {
+      scheduleAutomatic();
+      requestDuplicateCheck();
+    }
+  };
+  if (canCheckCopies) documentRef.addEventListener('visibilitychange', visibility);
+  async function checkCopies() {
+    duplicateTimer = undefined;
+    if (disposed || documentRef.hidden || running) return;
+    const interrupted = new Error('TT 重复文件检查已暂停');
+    const check = () => {
+      if (disposed || paused || documentRef.hidden || !isEnabled() || operation || automaticCheck
+        || automaticCleanupBusy() || isMaintenanceBusy()) throw interrupted;
+    };
+    running = true;
+    paused = queued = false;
+    try {
+      if (!isEnabled()) return;
+      check();
+      const result = await client.maintenance('dedupe', { check });
+      if (disposed) return;
+      lastRun = Date.now();
+      retry = 0;
+      duplicateReport = Object.freeze(result);
+      if (result.conflicts || result.skipped) logger?.warn?.('[qianqianjie] TT 重复文件存在差异或未能核验，已保留', result);
+      notify();
+    } catch (cause) {
+      if (cause === interrupted) {
+        if (!disposed && !documentRef.hidden && isEnabled() && retry < 48000) {
+          retry = retry ? retry * 2 : 6000;
+          queued = true;
+        }
+      } else if (!disposed) {
+        duplicateReport = Object.freeze({ failed: true });
+        logger?.warn?.('[qianqianjie] TT 重复文件检查未完成');
+        notify();
+      }
+    } finally {
+      running = false;
+      if (queued && !disposed) requestDuplicateCheck();
+    }
+  }
+
+  // Home usage is an observation, not a foreground task. Background jobs keep
+  // their own operation slot and the backend yields the storage lock between reads.
+  let readingUsage = false;
+  async function maintenance(action, options = {}) {
+    const home = ttHome();
+    if (action === 'reset' && !home) throw errorWith('QQJ_STORAGE_HOME_REQUIRED', '请返回 TT 首页后再重置。');
+    if (!['compact', 'scan', 'delete', 'reset'].includes(action) || (home && action === 'delete')) {
+      throw errorWith('QQJ_STORAGE_CHAT_REQUIRED', '请先打开已有记忆的单人聊天并重新核对。');
+    }
+    const checkEnabled = () => {
+      if (disposed || options.signal?.aborted || !isEnabled()) throw errorWith('QQJ_STORAGE_STOPPED', '操作已停止。');
+    };
+    if (readingUsage || operation?.kind === 'maintenance') throw errorWith('QQJ_STORAGE_BUSY', '请等当前任务结束后重试。');
+    if (home && action === 'scan') {
+      const check = () => {
+        checkEnabled();
+        if (!ttHome()) throw errorWith('QQJ_STORAGE_CHAT_CHANGED', '已离开首页，操作停止。');
+      };
+      check();
+      readingUsage = true;
+      try {
+        const result = await client.maintenance('scan', { ...options, selected: [], current: null, check });
+        check();
+        return result;
+      } finally { readingUsage = false; }
+    }
+    const checkAvailable = () => {
+      checkEnabled();
+      if (automaticCleanupBusy() || isMaintenanceBusy() || (action === 'reset' && trashGcCheck))
+        throw errorWith('QQJ_STORAGE_BUSY', '请等当前任务结束后重试。');
+    };
+    if (operation) throw errorWith('QQJ_STORAGE_BUSY', '请等当前任务结束后重试。');
+    checkAvailable();
+    const identity = home ? null : capture();
+    const current = { kind: 'maintenance', identity, home, promise: null };
+    const check = () => {
+      checkAvailable();
+      if (!home) assertCurrent(identity);
+      else if (!ttHome()) throw errorWith('QQJ_STORAGE_CHAT_CHANGED', '已离开首页，操作停止。');
+    };
+    current.promise = Promise.resolve().then(() => client.maintenance(action, { ...options, current: identity, check }))
+      .then(result => {
+        if (action === 'reset' && result.cleared > 0) {
+          duplicateReport = trashGcProgress = reusableAutomaticSnapshot = null;
+          trashGcCheckpointLoaded = true;
+          trashGcCompletedAt = Date.now();
+          trashGcState = { status: 'idle', scanned: 0, deleted: 0, failed: 0, error: null, automatic: false };
+          automaticAttempts.clear();
+          resultState = { status: 'idle', chatId: null, stats: null, lastResult: null, error: null, autoPending: false };
+        }
+        return result;
+      })
+      .finally(() => { if (operation === current) operation = null; notify(); scheduleAutomatic(); });
+    operation = current; notify();
+    return current.promise;
+  }
+
   scheduleAutomatic();
   return Object.freeze({
+    ...(isTT ? { maintenance, stopPanelScan } : {}),
+    ...(canCheckCopies ? { requestDuplicateCheck } : {}),
+    ...(isTT ? { subscribeActivity(listener) {
+      activitySubscribers.add(listener);
+      return () => activitySubscribers.delete(listener);
+    } } : {}),
     scan,
     cleanup,
     collectExpiredTrash() { return collectExpiredTrash({ automatic: false }); },
@@ -854,10 +1037,19 @@ export function createStorageManagement({
       : { busy: Boolean(operation), phase: operationPhase(),
         ...(operation?.automatic && operationPhase() === 'scanning' ? { background: true } : {}) },
     hasStudioBlockingActivity: () => Boolean(operation && !operation.refreshing
-      && (operation.kind === 'cleaning' || (operation.kind === 'scanning'
+      && (operation.kind === 'maintenance' || operation.kind === 'cleaning' || (operation.kind === 'scanning'
         && !(operation.automatic && operation.controller.signal.aborted)))),
     getState: scopedState,
     subscribe(listener) { if (typeof listener !== 'function') throw new TypeError('存储管理 listener 无效'); subscribers.add(listener); return () => subscribers.delete(listener); },
-    dispose() { disposed = true; for (const unsubscribe of unsubscribers) unsubscribe(); subscribers.clear(); },
+    dispose() {
+      disposed = true;
+      stopPanelScan();
+      clearTimeout(idleTimer);
+      activitySubscribers.clear();
+      stopCheck();
+      if (canCheckCopies) documentRef.removeEventListener?.('visibilitychange', visibility);
+      for (const unsubscribe of unsubscribers) unsubscribe();
+      subscribers.clear();
+    },
   });
 }

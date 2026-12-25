@@ -1,11 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
+import { mockWindowsTt } from './helpers/windows-tt-solo.mjs';
 import { createActivitySignal, createPluginActivity } from '../src/plugin-activity.js';
 import { classifyStorageRecords, createStorageManagement, createTauriTrashGcProgressStore, STORAGE_AUTO_BYTE_THRESHOLD, STORAGE_AUTO_RECORD_THRESHOLD } from '../src/storage-management.js';
 import { createFoundationStore } from '../src/v3/foundation-store.js';
 import { buildFoundationIndexes } from '../src/v3/foundation-runtime.js';
 import { createSettingsStore } from '../src/settings.js';
+import { createTuiqiaoActivity, readStudioRewriteBlocker } from '../src/v3/studio-rewrite-blocker.js';
+import { createPublicMemoryBridge } from '../src/v3/public-memory-bridge.js';
 import { createV3MemoryRuntime } from '../src/v3/memory-runtime.js';
 import { scanAssistantCandidates } from '../src/v3/foundation-domain.js';
 
@@ -90,7 +93,8 @@ function fixture({ oldCount = 3, busy = false, rootChanged = false, rootChatId =
   cacheRootChanged = false, scanFailure = null, stableCount = 10, autoEnabled = false, vectorRuntime = null,
   trashGcSupport = undefined, pluginEnabled = true, trashGcCompletedAt = '', trashGcPages = null, streamRecords = false,
   extraRecords = [], reachableOverride = null, rootHeadCheckpointId = null, settingsStore = null, memoryRuntimeOverride = null,
-  trashGcProgressStore = null, foregroundBusy = false, studioRewriteBusy = false } = {}) {
+  trashGcProgressStore = null, foregroundBusy = false, studioRewriteBusy = false, tuiqiao = null,
+  documentRef, maintenance, isMaintenanceBusy } = {}) {
   let items = [...recordsWithOld(oldCount), ...extraRecords], memoryState = { chatId: CHAT, stableCount, memorySnapshotStatus: 'ready', memorySyncStatus: 'idle' }, isBusy = busy;
   const removes = [], ordinaryRemoves = [], listeners = new Set(), sessionCalls = [];
   const trashGcRequests = [], foregroundListeners = new Set();
@@ -179,15 +183,16 @@ function fixture({ oldCount = 3, busy = false, rootChanged = false, rootChatId =
   let enabled = pluginEnabled;
   const hostAdapter = { snapshot: () => ({ chatId: HOST, context: { chatMetadata: { qianqianjie: { chatId: CHAT } } } }) };
   const manager = createStorageManagement({
-    client, store, settings, memoryRuntime: memoryRuntimeOverride ?? memoryRuntime, foundationRuntime: { getReachable: () => warmCache ? reachable() : null },
+    client: maintenance ? { ...client, maintenance } : client, documentRef, isMaintenanceBusy,
+    store, settings, memoryRuntime: memoryRuntimeOverride ?? memoryRuntime, foundationRuntime: { getReachable: () => warmCache ? reachable() : null },
     vectorRuntime,
     session,
     hostAdapter,
     isBusy: () => isBusy,
     isEnabled: () => enabled,
-    activitySources: [foregroundActivity],
+    activitySources: [foregroundActivity, ...(tuiqiao ? [tuiqiao] : [])],
     isTrashGcForegroundBusy: () => foreground,
-    isStudioRewriteBusy: () => studioRewriteBusy,
+    isStudioRewriteBusy: () => studioRewriteBusy || tuiqiao?.probe(),
     trashGcProgressStore,
     logger: { warn() {} },
   });
@@ -233,6 +238,280 @@ test('Studio 排队时推迟自动清理；重写结束后仍先等千千结前�
   f.setForegroundBusy(false);
   assert.equal(await settled, true);
   assert.equal(f.manager.getState().lastResult?.deletedCount, 100);
+});
+
+test('TT 首页忙碌时可只读统计，拒绝重复请求、聊天切换、停用和任何写操作', async () => {
+  const wait = Promise.withResolvers();
+  const f = fixture({ busy: true, foregroundBusy: true, studioRewriteBusy: true, isMaintenanceBusy: () => true,
+    maintenance: async (action, { selected, check, current }) => {
+      check();
+      assert.equal(action, 'scan');
+      assert.equal(current, null);
+      assert.deepEqual(selected, []);
+      await wait.promise;
+      check();
+      return { usageOnly: true };
+    } });
+  const host = f.hostAdapter.snapshot;
+  f.hostAdapter.snapshot = () => ({ chatId: '', context: {} });
+  const scan = f.manager.maintenance('scan', { summaryOnly: true, selected: [CHAT] });
+  assert.equal(f.manager.getActivityState().busy, false);
+  for (const action of ['scan', 'compact']) await assert.rejects(f.manager.maintenance(action), { code: 'QQJ_STORAGE_BUSY' });
+  await assert.rejects(f.manager.maintenance('delete'), { code: 'QQJ_STORAGE_CHAT_REQUIRED' });
+  wait.resolve();
+  assert.ok((await scan).usageOnly);
+  assert.ok((await f.manager.maintenance('scan')).usageOnly);
+  await assert.rejects(f.manager.maintenance('compact'), { code: 'QQJ_STORAGE_BUSY' });
+  await assert.rejects(f.manager.maintenance('scan', { signal: AbortSignal.abort() }), { code: 'QQJ_STORAGE_STOPPED' });
+  f.setPluginEnabled(false);
+  await assert.rejects(f.manager.maintenance('scan'), { code: 'QQJ_STORAGE_STOPPED' });
+  f.setPluginEnabled(true);
+  const changed = f.manager.maintenance('scan');
+  f.hostAdapter.snapshot = host;
+  await assert.rejects(changed, { code: 'QQJ_STORAGE_CHAT_CHANGED' });
+  for (const action of ['scan', 'compact', 'delete']) await assert.rejects(f.manager.maintenance(action), { code: 'QQJ_STORAGE_BUSY' });
+  assert.deepEqual(f.sessionCalls, []);
+  f.manager.dispose();
+});
+
+test('TT 当前聊天楼数仅取已发布检查点的记忆引用，未加载时不触发扫描', () => {
+  for (const warmCache of [true, false]) {
+    const f = fixture({ warmCache, stableCount: 700, maintenance: async () => assert.fail() });
+    const before = f.counts();
+    assert.equal(f.manager.getState().rememberedFloors, warmCache ? 1 : undefined);
+    assert.deepEqual(f.counts(), before);
+    f.manager.dispose();
+  }
+});
+
+test('TT 重置只在空闲首页执行，拒绝重复、聊天内和改写中发起', async () => {
+  const wait = Promise.withResolvers();
+  const f = fixture({ maintenance: async (action, { current, check }) => {
+    assert.equal(action, 'reset');
+    assert.equal(current, null);
+    check();
+    await wait.promise;
+    check();
+    return { cleared: 5 };
+  } });
+  let open = true;
+  f.hostAdapter.snapshot = () => ({ chatId: open ? 'chat' : '', context: {} });
+  await assert.rejects(f.manager.maintenance('reset'), { code: 'QQJ_STORAGE_HOME_REQUIRED' });
+  open = false;
+  f.setStudioRewriteBusy(true);
+  await assert.rejects(f.manager.maintenance('reset'), { code: 'QQJ_STORAGE_BUSY' });
+  f.setStudioRewriteBusy(false);
+  const job = f.manager.maintenance('reset');
+  await assert.rejects(f.manager.maintenance('reset'), { code: 'QQJ_STORAGE_BUSY' });
+  open = true;
+  wait.resolve();
+  await assert.rejects(job, { code: 'QQJ_STORAGE_CHAT_CHANGED' });
+  open = false;
+  assert.equal((await f.manager.maintenance('reset')).cleared, 5);
+  assert.deepEqual(f.sessionCalls, []);
+  f.manager.dispose();
+});
+
+test('TT 首页整理和查看占用不创建聊天，离开首页、停用和删除请求均停止', async () => {
+  const calls = [];
+  let open = false;
+  const f = fixture({ maintenance: async (action, { current, check }) => {
+    check();
+    assert.equal(current, null);
+    calls.push(action);
+    if (calls.length === 3) open = true;
+    check();
+    return { reduced: 3 };
+  } });
+  f.hostAdapter.snapshot = () => ({ chatId: open ? 'new' : '', context: { groupId: null } });
+  f.session.identity = () => { throw new Error('no chat'); };
+  assert.equal(f.manager.getState().ttHome, true);
+  assert.equal((await f.manager.maintenance('compact')).reduced, 3);
+  await f.manager.maintenance('scan');
+  await assert.rejects(f.manager.maintenance('delete', { selected: [CHAT] }), { code: 'QQJ_STORAGE_CHAT_REQUIRED' });
+  f.setStudioRewriteBusy(true);
+  await assert.rejects(f.manager.maintenance('compact'), { code: 'QQJ_STORAGE_BUSY' });
+  f.setStudioRewriteBusy(false);
+  f.setPluginEnabled(false);
+  await assert.rejects(f.manager.maintenance('compact'), { code: 'QQJ_STORAGE_STOPPED' });
+  f.setPluginEnabled(true);
+  await assert.rejects(f.manager.maintenance('compact'), { code: 'QQJ_STORAGE_CHAT_CHANGED' });
+  assert.deepEqual(calls, ['compact', 'scan', 'compact']);
+  assert.equal(f.manager.getState().busy, false);
+  assert.deepEqual(f.sessionCalls, []);
+  f.manager.dispose();
+});
+
+for (const platform of ['Win32', 'Android']) test(platform + ' TT 1000 次活动通知在面板关闭时不重建状态，隐藏期间不扫描，返回空闲后只扫一次', async t => {
+  mockWindowsTt(t).navigator.platform = platform;
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1234567 });
+  const doc = new EventTarget();
+  let reads = 0;
+  const value = {storageAutoCleanupEnabled:true, storageAutoCleanupProgress:{[CHAT]:0}};
+  const settingsStore = { get() { reads++; return value; }, update(patch) { Object.assign(value,patch); } };
+  const f=fixture({ documentRef:doc, settingsStore, maintenance:async()=>({}), stableCount:10 });
+  t.after(()=>f.manager.dispose());
+  const before=reads;
+  let changes=0;
+  f.manager.subscribeActivity(()=>{changes++;});
+  for (let i=0;i<1000;i++) f.setForegroundBusy(i%2===0);
+  await tick();
+  assert.equal(reads,before);
+  assert.equal(changes,0);
+  doc.hidden=true;doc.dispatchEvent(new Event('visibilitychange'));
+  t.mock.timers.tick(1600); await tick();
+  assert.equal(f.counts().listCalls,0);
+  doc.hidden=false;doc.dispatchEvent(new Event('visibilitychange'));
+  t.mock.timers.tick(1200);
+  for (let i=0;i<1000;i++) f.setForegroundBusy(i%2===0);
+  t.mock.timers.tick(1499); await tick();
+  assert.equal(f.counts().listCalls,0);
+  const settled = waitForOperationSettled(f.manager);
+  t.mock.timers.tick(1);
+  assert.equal(await settled,true);
+  assert.equal(f.counts().listCalls,1);
+  assert.ok(changes>0);
+  assert.equal(f.removes.length,0);
+});
+
+for (const platform of ['Win32', 'Android']) test(platform + ' TT 隐藏时停止自动统计，返回重试，不中断独立读取', async t => {
+  mockWindowsTt(t).navigator.platform = platform;
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1234567 });
+  const doc = new EventTarget();
+  const change = hidden => { doc.hidden = hidden; doc.dispatchEvent(new Event('visibilitychange')); };
+  const f = fixture({ documentRef:doc, maintenance:async()=>({}), stableCount:10,
+    settingsStore:{ get:()=>({ storageAutoCleanupEnabled:true, storageAutoCleanupProgress:{[CHAT]:0} }), update(){} } });
+  t.after(()=>f.manager.dispose());
+  const read = f.store.readReachable;
+  const gate = Promise.withResolvers();
+  let signal;
+  f.store.readReachable = async options => { signal = options.signal; await gate.promise; return read(options); };
+  t.mock.timers.tick(1500); await tick();
+  assert.equal(signal.aborted,false);
+  change(true);
+  assert.equal(signal.aborted,true);
+  gate.resolve(); await tick();
+  assert.equal(f.counts().listCalls,0);
+  change(false);
+  const settled = waitForOperationSettled(f.manager);
+  t.mock.timers.tick(1500);
+  assert.equal(await settled,true);
+  assert.equal(f.counts().listCalls,1);
+  const independent = f.manager.scan();
+  change(true);
+  assert.equal((await independent).status,'ready');
+  assert.equal(f.removes.length,0);
+});
+
+for (const platform of ['Win32', 'Android']) test(platform + ' TT 自动清理已开始时切后台，不中断提交且仅清理已核对的旧记录', async t => {
+  mockWindowsTt(t).navigator.platform = platform;
+  const doc = new EventTarget();
+  const f = fixture({ documentRef:doc, maintenance:async()=>({}), autoEnabled:true, oldCount:100,
+    removeHook() {
+      if (doc.hidden) return;
+      doc.hidden = true;
+      doc.dispatchEvent(new Event('visibilitychange'));
+      f.manager.stopPanelScan();
+    } });
+  t.after(()=>f.manager.dispose());
+  const active = structuredClone(recordsWithOld(0));
+  assert.equal(await waitForOperationSettled(f.manager),true);
+  assert.equal(doc.hidden,true);
+  assert.equal(f.manager.getState().lastResult?.deletedCount,100);
+  assert.equal(f.removes.length,100);
+  assert.deepEqual(f.records(),active);
+});
+
+test('TT 收起面板停止手动明细读取，不会中止其他调用或执行删除', async () => {
+  const f=fixture({ maintenance:async()=>({}), streamRecords:true, oldCount:520 });
+  const progress=[];
+  const unsub=f.manager.subscribe(state=>{ if (state.scanned) progress.push(state.scanned); });
+  const scan=f.manager.scan({panel:true});
+  f.manager.stopPanelScan();
+  assert.equal((await scan).status,'cancelled');
+  assert.equal(f.counts().streamedRecords,0);
+  const other=f.manager.scan();
+  f.manager.stopPanelScan();
+  assert.equal((await other).status,'ready');
+  assert.ok(progress.includes(256) && progress.includes(512));
+  assert.equal(f.removes.length,0);
+  unsub(); f.manager.dispose();
+});
+
+test('TT 重复副本检查无需聊天，合并唤醒，让行推敲，退后台及卸载即停', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1234567 });
+  const doc = new EventTarget();
+  let calls = 0, stop;
+  const f = fixture({ documentRef: doc, studioRewriteBusy: true, maintenance: async (action, { check }) => {
+    check(); calls++; stop = check; assert.equal(action, 'dedupe');
+    return { removed: 12, conflicts: 1, skipped: 0 };
+  } });
+  f.session.identity = () => { throw Error('no chat'); };
+  const wake = () => doc.dispatchEvent(new Event('visibilitychange'));
+  for (let i = 0; i < 20; i++) f.manager.requestDuplicateCheck();
+  t.mock.timers.tick(6000);
+  assert.equal(calls, 0);
+  f.setStudioRewriteBusy(false);
+  t.mock.timers.tick(6000); await Promise.resolve();
+  assert.equal(calls, 1);
+  assert.equal(f.manager.getState().duplicateReport.conflicts, 1);
+  doc.hidden = true; wake(); assert.throws(stop);
+  doc.hidden = false; wake(); wake();
+  t.mock.timers.tick(59999); assert.equal(calls, 1);
+  t.mock.timers.tick(1); await Promise.resolve(); assert.equal(calls, 2);
+  f.manager.dispose(); wake(); t.mock.timers.tick(120000); assert.equal(calls, 2);
+  assert.throws(stop);
+  const st = fixture({ documentRef: doc });
+  assert.equal(st.manager.requestDuplicateCheck, undefined); st.manager.dispose();
+});
+
+for (const linked of [false, true]) test('记忆完成后自动扫描转清理，推敲让行接入=' + linked, async t => {
+  const scan = Promise.withResolvers(), lock = Promise.withResolvers(), job = Promise.withResolvers();
+  const chat = [{ is_user: false, swipe_id: 2 }], host = { chatId: HOST, chat };
+  const target = { chat, messageId: 0, message: chat[0] };
+  let ticket, signal, locked = false;
+  const root = { __TAURITAVERN__: {}, [Symbol.for('st.tuiqiao.job-state.v1')]: {
+    apiVersion: 1, probe: q => q.chatId === HOST && q.messageIndex === 0 && q.swipeId === 2 ? ticket : null,
+  } };
+  const tuiqiao = linked ? createTuiqiaoActivity(() => host, root) : null;
+  const f = fixture({ autoEnabled: true, oldCount: 100, stableCount: 199, tuiqiao });
+  t.after(() => { job.resolve(); scan.resolve(); lock.resolve(); f.manager.dispose(); });
+  const read = f.store.readReachable, get = f.client.get;
+  f.store.readReachable = async options => { signal = options.signal; await scan.promise; return read(options); };
+  f.client.get = async (...args) => { locked = true; await lock.promise; return get(...args); };
+  const bridge = createPublicMemoryBridge({ session: f.session, store: f.store, hostAdapter: f.hostAdapter,
+    studioRewriteBlocker: input => readStudioRewriteBlocker(input, {
+      currentHost: host, memoryRuntime: { getStudioRewriteWaits: () => [] },
+      compactClient: { hasStudioBlockingActivity: () => false },
+      otherActivity: () => { tuiqiao?.probe(input); return f.manager.hasStudioBlockingActivity(); },
+    }) });
+  await waitForState(() => signal);
+  assert.ok(signal);
+  assert.equal(bridge.getStatus().status, 'ready');
+  assert.match(bridge.getStudioRewriteBlocker(target), /写入记忆/);
+  ticket = { roundId: 1, done: job.promise };
+  if (linked) {
+    assert.equal(tuiqiao.probe({ ...target, message: {} }), false);
+    assert.equal(tuiqiao.probe(), true);
+    assert.equal(signal.aborted, false);
+    assert.equal(bridge.getStudioRewriteBlocker(target), '');
+    assert.equal(signal.aborted, true);
+    scan.resolve();
+    await tick();
+    assert.equal(locked, false);
+    assert.equal(bridge.getStatus().status, 'ready');
+    assert.deepEqual(f.sessionCalls, []);
+    ticket = null;
+    job.resolve('saved');
+  } else scan.resolve();
+  await waitForState(() => locked);
+  assert.ok(locked);
+  assert.equal(bridge.getStatus().status, 'not-ready');
+  assert.equal(f.removes.length, 0);
+  lock.resolve();
+  await waitForState(() => f.manager.getState().lastResult);
+  assert.equal(bridge.getStatus().status, 'ready');
+  assert.equal(f.removes.length, 100);
 });
 
 test('Studio 入队中止在途自动扫描，重写结束后从有效快照重新检查', async t => {
@@ -326,7 +605,7 @@ test('Studio 在删除期间等待保护释放，删除后的统计复扫并行'
 test('自动清理在原根全部确删后更新统计，不再读取整档；手动刷新仍读取真实数据', async t => {
   const f = fixture({ autoEnabled: true, oldCount: 100 });
   t.after(() => f.manager.dispose());
-  for (let i = 0; i < 200 && !f.manager.getState().lastResult; i += 1) await tick();
+  await waitForState(() => f.manager.getState().lastResult);
   const state = f.manager.getState();
   assert.equal(state.lastResult?.deletedCount, 100);
   assert.equal(state.lastResult?.remainingCount, 0);
@@ -573,6 +852,28 @@ function gate() {
 const TT_TRASH_AFTER_FIRST = { table: 'table-a', key: 'key-032' };
 const TT_TRASH_FIRST = { scanned: 32, deleted: 1, failed: 0, complete: false, nextCursor: TT_TRASH_AFTER_FIRST };
 const TT_TRASH_LAST = { scanned: 8, deleted: 2, failed: 0, complete: true, nextCursor: null };
+
+test('TT 首页统计可在后台回收站任务期间执行且不覆盖其状态', async () => {
+  const tt = createNativeProgressFixture(), page = gate();
+  const f = fixture({ trashGcSupport: true, trashGcPages: [TT_TRASH_LAST], trashGcProgressStore: tt.adapter(),
+    foregroundBusy: true, maintenance: async (action, { check }) => { check(); return action; } });
+  f.hostAdapter.snapshot = () => ({ chatId: '', context: {} });
+  f.setTrashGcOnCall(() => page.promise);
+  try {
+    await tick();
+    f.setForegroundBusy(false);
+    await waitForState(() => f.trashGcCalls().collect === 1);
+    const state = f.manager.getActivityState();
+    assert.equal(state.phase, 'trashGc');
+    assert.equal(await f.manager.maintenance('scan', { summaryOnly: true }), 'scan');
+    assert.deepEqual(f.manager.getActivityState(), state);
+    await assert.rejects(f.manager.maintenance('compact'), { code: 'QQJ_STORAGE_BUSY' });
+  } finally {
+    page.release();
+    await tick();
+    f.manager.dispose();
+  }
+});
 
 test('TT 前台占用初次及页间让行，已确认页存档，回收站活动不阻塞 Studio', async () => {
   const tt = createNativeProgressFixture(), page = gate(), save = gate();
@@ -1137,7 +1438,7 @@ test('自动清理只按已同步楼数记基线；正常十楼、确认减楼�
     assert.equal(f.counts().listCalls, 0);
     // A readable review state or a single-floor analysis failure does not invalidate the loaded floor count.
     f.setMemoryActivity({ stableCount: 523, status: 'needsReview', memorySyncStatus: 'needsReview', lastCseError: { floorId: FLOOR, code: 'SINGLE_FLOOR_FAILED' } });
-    for (let index = 0; index < 200 && f.settingsValue.storageAutoCleanupProgress[CHAT] !== 523; index += 1) await tick();
+    await waitForState(() => f.settingsValue.storageAutoCleanupProgress[CHAT] === 523);
     assert.equal(f.settingsValue.storageAutoCleanupProgress[CHAT], 523);
     assert.equal(f.counts().listCalls, 1, '513→523仅扫描一次');
     f.setMemoryActivity({ stableCount: 523 }); await tick();

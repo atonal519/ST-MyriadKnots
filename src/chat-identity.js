@@ -43,6 +43,7 @@ function validateBindingEnvelope(envelope, expectedChatId) {
 }
 
 export function createChatIdentityCoordinator({ client, persist = persistChatId, persistFile = persistChatFile, readTargetFile = null,
+  branchHooks = null,
   freshUuid = newUuid, listHostChats = null, initializeBranch = null, now = () => new Date() } = {}) {
   if (!client?.get || !client?.put || typeof persist !== 'function' || typeof freshUuid !== 'function') throw new TypeError('聊天身份协调器参数无效');
   const key = id => `${BINDING_PREFIX}${id}`;
@@ -59,7 +60,7 @@ export function createChatIdentityCoordinator({ client, persist = persistChatId,
     try { return validateBindingEnvelope(await client.put(CHAT_IDENTITY_COLLECTION, key(record.chatId), record, previous?.revision ?? 0), record.chatId); }
     catch { return null; }
   }
-  async function prepareNow(raw, host, { signal, getTaskInputs, taskInputs, onProgress, onBranchPrepared } = {}) {
+  async function prepareNow(raw, host, { signal, getTaskInputs, taskInputs, onProgress, onBranchPrepared, joined } = {}) {
     const owner = ownerFrom(host);
     let initialTargetFile;
     let qqj = raw.chatMetadata?.qianqianjie;
@@ -109,6 +110,11 @@ export function createChatIdentityCoordinator({ client, persist = persistChatId,
     }
     if (qqj.file?.hostChatId === owner.hostChatId) {
       await persistFile(raw, host);
+      if (branchHooks?.needsParent(storedId)) {
+        const parent = (await auxiliaryRead(storedId))?.data;
+        assertCurrent(signal);
+        if (parent?.state === 'ready' && sameOwner(parent.owner, owner)) branchHooks.inherit(parent.sourceChatId, storedId);
+      }
       return storedId;
     }
     const resume = binding?.data?.state === 'preparing' && sameOwner(binding.data.owner, owner)
@@ -123,11 +129,16 @@ export function createChatIdentityCoordinator({ client, persist = persistChatId,
       initialTargetFile = await readTargetFile(raw, host, { signal });
       assertCurrent(signal);
       const priorId = storedId;
+      const previousToken = raw.chatMetadata?.integrity;
       qqj = initialTargetFile.header.chat_metadata.qianqianjie;
       raw.chatMetadata ??= {};
       if (qqj === undefined) delete raw.chatMetadata.qianqianjie;
       else raw.chatMetadata.qianqianjie = { ...qqj };
       storedId = isUuid(qqj?.chatId) && [1, 2].includes(qqj.schemaVersion) ? qqj.chatId : null;
+      if (joined?.id === storedId && storedId && storedId !== priorId && sameOwner(qqj.file, owner)
+        && previousToken === joined.file.header.chat_metadata.integrity) {
+        branchHooks.project(raw, host, joined.file.chat, initialTargetFile, storedId);
+      }
       if (!storedId) {
         const id = freshUuid(); await persist(raw, id, inputs(), signal); return id;
       }
@@ -142,19 +153,51 @@ export function createChatIdentityCoordinator({ client, persist = persistChatId,
     }
     if (!initializeBranch) throw errorWith('QQJ_CHAT_BRANCH_INITIALIZER_UNAVAILABLE', '聊天分支记忆继承尚未接入。');
     const sourceId = resume ? binding.data.sourceChatId : storedId;
-    let targetId = resume ? storedId : await deterministicUuid(['qqj-chat-independent-v2', sourceId, owner.hostChatId, owner.characterLocator]);
+    return copyBranch(raw, host, sourceId, { signal, inputs, resume, binding, onProgress, onBranchPrepared });
+  }
+  async function copyBranch(raw, host, sourceId, { signal, inputs, resume, binding, onProgress, onBranchPrepared, checkCheckpoint }) {
+    const owner = ownerFrom(host);
+    const parts = ['qqj-chat-independent-v2', sourceId, owner.hostChatId, owner.characterLocator];
+    // TT gives a replacement checkpoint its own integrity token, even at the same filename.
+    const metadata = raw.chatMetadata;
+    if (branchHooks && metadata?.main_chat && isUuid(metadata.integrity)) parts.push(metadata.integrity);
+    let targetId = resume ? binding.data.chatId : await deterministicUuid(parts);
     let prepared = resume ? binding : await auxiliaryRead(targetId);
     if (!resume && prepared?.data.state === 'ready') { targetId = freshUuid(); prepared = null; }
     if (!prepared) prepared = await publishAuxiliary(bindingRecord({ chatId: targetId, owner, state: 'preparing', sourceChatId: sourceId, createdAt: nowIso() }));
     const initialized = await initializeBranch({ raw, host, sourceChatId: sourceId, targetChatId: targetId,
-      createdAt: prepared?.data.createdAt ?? nowIso(), signal, taskInputs: inputs(), onProgress });
+      createdAt: prepared?.data.createdAt ?? nowIso(), signal, taskInputs: inputs(), onProgress, checkCheckpoint });
     assertCurrent(signal);
+    if (checkCheckpoint && initialized?.persistedIdentity !== targetId) throw errorWith('QQJ_CHECKPOINT_UNSAVED', '检查点身份尚未写入。');
     if (initialized?.persistedIdentity !== targetId) await persist(raw, targetId, inputs(), signal);
     await publishAuxiliary(bindingRecord({ chatId: targetId, owner, sourceChatId: sourceId, createdAt: prepared?.data.createdAt ?? nowIso() }), prepared);
+    branchHooks?.inherit(sourceId, targetId);
     if (initialized?.status === 'inherited') onBranchPrepared?.();
     return targetId;
   }
-  function prepare(raw, host, options = {}) { return serialized(() => prepareNow(raw, host, options), options.signal); }
+  let checkpoint;
+  function prepare(raw, host, options = {}) {
+    const open = joined => serialized(() => prepareNow(raw, host, { ...options, joined }), options.signal);
+    // Wait outside the foreground queue. Opening another chat never waits for this copy.
+    if (!checkpoint || !sameOwner(ownerFrom(host), checkpoint.owner)) return open();
+    const { promise, file } = checkpoint;
+    return promise.then(id => open({ id, file }), () => open());
+  }
+  function prepareCheckpoint({ host, taskInputs, checkCheckpoint, signal }) {
+    if (!branchHooks || checkpoint || !checkCheckpoint) return Promise.resolve(false);
+    const owner = ownerFrom(host);
+    const promise = (async () => {
+      const names = await listHostChats(owner.characterLocator, { signal });
+      assertCurrent(signal);
+      const file = taskInputs.initialTargetFile;
+      checkCheckpoint(file);
+      const raw = { chat: file.chat, chatMetadata: file.header.chat_metadata };
+      if (!names.includes(owner.hostChatId) || !names.includes(raw.chatMetadata.main_chat)) return false;
+      return copyBranch(raw, host, host.chatId, { signal, inputs: () => taskInputs, checkCheckpoint });
+    })().finally(() => { checkpoint = null; });
+    checkpoint = { owner, promise, file: taskInputs.initialTargetFile };
+    return promise;
+  }
   async function renameCharacterNow(oldValue, newValue, signal) {
     const oldLocator = String(oldValue ?? '');
     const newLocator = String(newValue ?? '');
@@ -220,5 +263,5 @@ export function createChatIdentityCoordinator({ client, persist = persistChatId,
   }
 
   function rename(raw, host, options = {}) { return prepare(raw, host, options); }
-  return Object.freeze({ prepare, rename, renameCharacter, read });
+  return Object.freeze({ prepare, prepareCheckpoint, rename, renameCharacter, read });
 }

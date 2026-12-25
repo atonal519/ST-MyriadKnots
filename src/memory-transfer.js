@@ -1,6 +1,7 @@
 import { ECHO_WORKSPACE_RECORD_ID, validateEchoWorkspace } from './v3/thread-echo/workspace.js';
 import { validatePlaceWorkspace, PLACE_WORKSPACE_RECORD_ID } from './v3/place-workspace.js';
 import { sha256, isUuid } from './identity.js';
+import { isSoloChat, orderedWitnesses, limitProgress } from './solo-target.js';
 import { CHAT_IDENTITY_COLLECTION } from './chat-identity.js';
 import { chatFileFromHost, cloneHostJsonMetadata } from './host-context.js';
 import { createFoundationStore } from './v3/foundation-store.js';
@@ -66,10 +67,19 @@ function storyProjection(message) {
   return { user: message.is_user === true, type: message.extra?.type ?? null,
     text: normalize(message.mes), selectedText: selected ? normalize(selected.rawContent) : null };
 }
-function sameConversation(left, right) {
+// Exact equality of every projected primitive implies identical stable JSON.
+// Unknown fields, unusual types and any mismatch use the original comparison.
+function sameStory(a, b, solo) {
+  if (solo && (a.type === null || typeof a.type === 'string')) {
+    const keys = Object.keys(a);
+    if (keys.length === Object.keys(b).length && keys.every(k => Object.hasOwn(b, k) && a[k] === b[k])) return true;
+  }
+  return same(a, b);
+}
+function sameConversation(left, right, solo = false) {
   const selectedIndex = message => { const selected = selectAssistantMessage(message); return selected ? selected.selectedSwipeIndex ?? 0 : null; };
   return Array.isArray(left) && Array.isArray(right) && left.length === right.length
-    && left.every((message, index) => same(storyProjection(message), storyProjection(right[index]))
+    && left.every((message, index) => sameStory(storyProjection(message), storyProjection(right[index]), solo)
       && selectedIndex(message) === selectedIndex(right[index]));
 }
 const sameMetadata = (left, right) => sameQqjChatMetadata(left, right, { includeFile: true, includePrequel: true });
@@ -166,8 +176,9 @@ export async function transferWitness(chat, { version = VERSION } = {}) {
   }))));
 }
 
-async function volumeWitness(chat) {
+async function volumeWitness(chat, solo = false) {
   check(Array.isArray(chat) && chat.length > 0, '聊天内容为空。');
+  if (solo) return orderedWitnesses(chat, message => sha256(stableJson(storyProjection(message))));
   const witnesses = [];
   for (const message of chat) witnesses.push(await sha256(stableJson(storyProjection(message))));
   return witnesses;
@@ -323,7 +334,7 @@ export function createMemoryTransfer({ client, session, hostAdapter, isBusy = ()
     check(snap.chatId === captured.identity.hostChatId && character?.avatar === captured.target.avatarUrl
       && same(snap.userIdentity, captured.persona)
       && snap.context.chatMetadata?.qianqianjie?.chatId === captured.identity.chatId
-      && sameConversation(snap.chat, captured.chat) && sameChatQqjData(snap.chat, captured.chat)
+      && sameConversation(snap.chat, captured.chat, captured.soloExport) && sameChatQqjData(snap.chat, captured.chat)
       && sameMetadata(snap.context.chatMetadata, captured.metadata), '聊天已切换或内容有变化，请重新选择记忆包并预览。');
   };
   async function exclusive(captured, task, options = {}) {
@@ -344,6 +355,7 @@ export function createMemoryTransfer({ client, session, hostAdapter, isBusy = ()
   }
   async function exportCurrent() {
     const captured = capture();
+    captured.soloExport = isSoloChat(captured.identity.chatId);
     return exclusive(captured, async () => {
       const collected = new Map(); let collectedBytes = 0;
       const collect = (id, result) => {
@@ -535,13 +547,15 @@ export function createMemoryTransfer({ client, session, hostAdapter, isBusy = ()
     check(verified === revisions.size, '导出期间记忆发生变化，请重新导出。'); current(captured);
     report('manifest', 0, 1);
     yield { kind: 'header', value: { format: FORMAT, formatVersion: 3, pluginVersion, exportedAt: now().toISOString(),
-      source: { chatId: captured.identity.chatId, character: captured.target.characterName }, messages: await volumeWitness(captured.chat),
+      source: { chatId: captured.identity.chatId, character: captured.target.characterName }, messages: await volumeWitness(captured.chat, captured.soloExport),
       markers: exportMarkers(captured.chat, graph, bindings),
       prequel: typeof captured.metadata.qianqianjiePrequel === 'string' ? captured.metadata.qianqianjiePrequel : null,
       calendar: clone(captureCalendar(captured.identity.chatId)) } };
   }
-  async function* exportVolumeIterator({ partBytes, signal, onProgress } = {}) {
+  async function* exportVolumeIterator({ partBytes, signal, onProgress, uiProgress = false } = {}) {
     const captured = capture();
+    captured.soloExport = isSoloChat(captured.identity.chatId);
+    if (uiProgress && captured.soloExport && onProgress) onProgress = limitProgress(onProgress);
     check(!active && !isBusy(), '请等待聊天生成和记忆任务完成后再操作。'); current(captured);
     active = true; activity.notifyActivity(); let suspended = false;
     try {
@@ -565,7 +579,7 @@ export function createMemoryTransfer({ client, session, hostAdapter, isBusy = ()
   async function previewVolumes(files) {
     check(!active && !isBusy(), '请等待聊天生成和记忆任务完成后再导入。');
     const captured = capture();
-    const selected = Array.from(files), options = { onRecord: (item, chatId) => validateVolumeRecord(item, chatId) };
+    const selected = Array.from(files), options = { windowed: isSoloChat(captured.identity.chatId), onRecord: (item, chatId) => validateVolumeRecord(item, chatId) };
     const archive = selected.length === 1 && /\.qqj-memory$/i.test(selected[0].name ?? '')
       ? await openMemoryBundle(selected[0], options) : await openMemoryVolumes(selected, options);
     const value = archive.header;
@@ -576,9 +590,10 @@ export function createMemoryTransfer({ client, session, hostAdapter, isBusy = ()
     check(value.prequel === null || typeof value.prequel === 'string', '前情内容无效。');
     check(value.calendar === null || normalizeStoryCalendar(value.calendar), '故事历法设置无效。');
     check(captured.chat.length === value.messages.length, '当前聊天与分卷的聊天数量不同，请打开对应的完整聊天。');
-    const actual = await volumeWitness(captured.chat), mismatch = actual.findIndex((hash, index) => hash !== value.messages[index]);
+    const actual = await volumeWitness(captured.chat, options.windowed), mismatch = actual.findIndex((hash, index) => hash !== value.messages[index]);
     check(mismatch < 0, `当前聊天与记忆包不一致：第 ${mismatch} 楼的发言方、正文或当前选中的回复不同（楼号从 0 开始）。`);
-    const graph = await validateTransferGraph({ chatId: value.source.chatId, recordIds: archive.recordIds, readRecord: archive.readRecord });
+    const graph = await validateTransferGraph({ chatId: value.source.chatId, recordIds: archive.recordIds,
+      readRecord: archive.readRecord, readRecords: archive.readRecords });
     await checkAuxiliaryLinks(graph, archive.recordIds, archive.readRecord);
     validateMarkers(value, graph);
     const sourceChat = captured.chat.map((message, index) => ({ ...message, extra: mergeOwned(message.extra, value.markers[index].extra, MESSAGE_KEYS) }));
@@ -586,6 +601,7 @@ export function createMemoryTransfer({ client, session, hostAdapter, isBusy = ()
     const oldRoot = await optionalGet(`chat-${captured.identity.chatId}`, 'v3-root'); current(captured);
     const result = Object.freeze({ character: value.source.character, messages: value.messages.length,
       summaries: graph.summaryCount, states: graph.stateCount, replacesMemory: Boolean(oldRoot?.data?.headCheckpointId), exportedAt: value.exportedAt });
+    archive.releaseBlocks?.();
     previews.set(result, { captured, value, graph, oldRoot, archive }); return result;
   }
   async function optionalGet(collection, id, options = {}) {

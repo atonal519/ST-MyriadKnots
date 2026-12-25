@@ -1,3 +1,4 @@
+import { ttDaily } from '../tt-daily.js';
 import { projectHistoricalRecallReceipt, RECALL_RECEIPT_KEY } from '../v3/recall-receipt.js';
 import { indexStoryMarkers } from '../v3/story-source.js';
 import { createThreadEchoRenderer } from './thread-echo.js';
@@ -575,7 +576,26 @@ export function createInlineRenderer({
     timer = windowRef?.setTimeout?.(() => { timer = null; runAttempts(mine); }, RETRY_DELAYS[delayIndex]) ?? null;
   };
 
+  // Only defer state notifications. Host mutations, user commands and initial
+  // mounting remain immediate and consume any older pending presentation.
+  let pendingFrame = null;
+  function cancelFrame() {
+    if (pendingFrame === null) return;
+    windowRef.cancelAnimationFrame(pendingFrame);
+    pendingFrame = null;
+  }
+  function schedulePresentation() {
+    if (!active || destroyed || pendingFrame !== null || queued) return;
+    if (!ttDaily() || typeof windowRef?.requestAnimationFrame !== 'function'
+      || typeof windowRef?.cancelAnimationFrame !== 'function') return schedule();
+    pendingFrame = windowRef.requestAnimationFrame(() => {
+      pendingFrame = null;
+      schedule();
+    });
+  }
+
   function schedule(...args) {
+    cancelFrame();
     if (!active || destroyed) return;
     for (const arg of args) {
       const direct = digits(arg);
@@ -613,14 +633,15 @@ export function createInlineRenderer({
   function start() {
     if (destroyed || active) return { status: destroyed ? 'destroyed' : 'ready' };
     active = true; bindEvents();
-    unsubscribeMemory = memoryRuntime.subscribe?.(() => schedule()) ?? null;
-    unsubscribeRecall = recallRuntime.subscribe?.(() => schedule()) ?? null;
+    unsubscribeMemory = memoryRuntime.subscribe?.(schedulePresentation) ?? null;
+    unsubscribeRecall = recallRuntime.subscribe?.(schedulePresentation) ?? null;
     unsubscribeEcho = echoStore?.subscribe(chatId=>{
       if(showEcho&&(!chatId||memoryRuntime.getStorySourceSnapshot?.()?.reachable.root.chatId===chatId)){echo.invalidate();schedule();}
     })??null;
     schedule(); return { status: 'ready' };
   }
   function stop() {
+    cancelFrame();
     active = false; resetSession();
     unsubscribeMemory?.(); unsubscribeMemory = null; unsubscribeRecall?.(); unsubscribeRecall = null; unsubscribeEcho?.(); unsubscribeEcho = null;
     for (const { source, event, handler } of eventBindings.splice(0)) {
