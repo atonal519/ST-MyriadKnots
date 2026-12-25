@@ -610,6 +610,107 @@ for (const platform of ['Windows', 'Android']) {
   }
 }
 
+for (const platform of ['Android', 'Windows']) {
+  for (const mode of ['early', 'during', 'revision', 'checkpoint', 'switch', 'manual', 'send', 'error']) {
+    test(platform + ' TT CHAT_CHANGED 单次提交和发送等待 ' + mode, async t => {
+      mockWindowsTt(t).navigator.userAgentData = { platform };
+      const ttTiming = createTtTiming();
+      const { runtime, reachable, context, foundationRuntime, foundationState, calls } = fixture({ migration: false, ttTiming });
+      expandDisplayChat(reachable, context);
+      reachable.checkpoint.id = reachable.root.headCheckpointId;
+      let graph = reachable, report, changed, sent, reads = 0, manual, yields = 0, first, initial;
+      foundationRuntime.getReachable = () => graph;
+      foundationRuntime.subscribe = f => { report = f; };
+      const ready = () => report({ ...foundationState });
+      foundationRuntime.inspect = async (_reason, options) => {
+        if (options.ttOpen) reads++;
+        await Promise.resolve();
+        if (mode === 'error') {
+          foundationState.status = 'error';
+          ready();
+          return { ...foundationState };
+        }
+        ready();
+        ready();
+        return { ...foundationState };
+      };
+      runtime.bind({ eventTypes: { CHAT_CHANGED: 'open', MESSAGE_SENT: 'send' }, eventSource: {
+        on(name, f) { if (name === 'open') changed = f; if (name === 'send') sent = f; },
+      } });
+      const previous = Object.getOwnPropertyDescriptor(globalThis, 'scheduler');
+      t.after(() => {
+        runtime.invalidate();
+        if (previous) Object.defineProperty(globalThis, 'scheduler', previous);
+        else delete globalThis.scheduler;
+      });
+      Object.defineProperty(globalThis, 'scheduler', { configurable: true, value: { async yield() {
+        if (++yields !== 1) return;
+        assert.notEqual(runtime.getState().memorySnapshotStatus, 'ready');
+        if (mode === 'send') {
+          context.chat.push(user('本轮首发'));
+          sent(context.chat.length - 1);
+          ready();
+        } else if (mode === 'switch') {
+          context.chatId = 'different-host';
+          changed();
+        } else if (mode === 'manual') {
+          manual = runtime.refreshStatus({ preferCached: false, reconcileFoundation: true, recoverTailDeletion: true });
+        } else if (mode === 'revision' || mode === 'checkpoint') {
+          graph = { ...graph, root: { ...graph.root }, checkpoint: { ...graph.checkpoint } };
+          if (mode === 'revision') graph.rootRevision++;
+          else graph.checkpoint.id = graph.root.headCheckpointId = 'edededed-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+          ready();
+          ready();
+        } else ready();
+      } } });
+      changed();
+      if (mode === 'early') {
+        ready();
+        ready();
+        await new Promise(r => setImmediate(r));
+        assert.notEqual(runtime.getState().memorySnapshotStatus, 'ready');
+        initial = runtime.prepareCurrent({ allowRefresh: true, reuseInFlight: true });
+      }
+      const starting = runtime.start();
+      first = runtime.prepareCurrent({ allowRefresh: false, reuseInFlight: true,
+        rootResult: { status: 'ready', revision: graph.rootRevision, data: { ...graph.root } } });
+      await starting;
+      const result = await first;
+      const d = ttTiming.snapshot().open.display;
+      assert.equal(d.source, 'chatChanged');
+      assert.equal(reads, mode === 'early' ? 0 : 1);
+      if (mode === 'error') {
+        assert.equal(runtime.getState().memorySyncStatus, 'error');
+        assert.notEqual(result.status, 'ready');
+        assert.equal(d.commits, 0);
+      } else if (mode === 'switch' || mode === 'manual') {
+        assert.equal(d.commits, 0);
+        assert.notEqual(result.status, 'ready');
+        if (mode === 'manual') assert.equal((await manual).memorySnapshotStatus, 'ready');
+        else assert.notEqual(runtime.getState().memorySnapshotStatus, 'ready');
+      } else {
+        const replaced = mode === 'revision' || mode === 'checkpoint';
+        const retried = replaced || mode === 'send';
+        assert.equal(d.commits, 1);
+        assert.equal(d.attempts, retried ? 2 : 1);
+        assert.equal(d.retries, Number(retried));
+        assert.equal(d.syncFloors, 0);
+        assert.ok(d.releaseCheckMs >= d.notifyCheckMs && d.notifyCheckMs >= d.firstReadyMs);
+        if (!replaced) {
+          assert.equal(d.slicedFloors, 513);
+          assert.equal(d.slices, 5);
+          assert.equal(result.status, 'ready');
+          assert.ok(ttTiming.snapshot().open.firstPrepareReadyMs >= d.releaseCheckMs);
+        } else assert.notEqual(result.status, 'ready');
+        if (initial) assert.equal((await initial).status, 'ready');
+        assert.equal((await runtime.prepareCurrent()).reachable.root, graph.root);
+        assert.equal(runtime.getState().floors.length, 513);
+      }
+      assert.deepEqual(calls, { putRecord: 0, commitRoot: 0, generateAnalysisTask: 0, generateUtilityTask: 0 });
+    });
+  }
+}
+
 // Force changes *after* the synchronous identity setter, while the final
 // snapshot is reading CSE. An earlier check at the end of a slice cannot see them.
 for (const platform of ['Windows', 'Android']) {

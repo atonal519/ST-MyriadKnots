@@ -331,14 +331,16 @@ export function createFoundationStore({ client, contextProvider, isEnabled = tru
           const cacheRead = { operation, witness: operation.cacheWitness, manifest: operation.cacheManifest, recordType };
           let envelopes;
           if (typeof coreRecordCache?.readRecords === 'function') {
-            try { envelopes = await coreRecordCache.readRecords(operation.cacheScope, operation.cacheWitness, recordType, keys, operation.cacheManifest); }
+            try { envelopes = await coreRecordCache.readRecords(operation.cacheScope, operation.cacheWitness, recordType, keys, operation.cacheManifest, operation.ttOpen); }
             catch { envelopes = null; }
           } else envelopes = await readMany(operation, keys, async key => {
             try { return await coreRecordCache.readRecord(operation.cacheScope, operation.cacheWitness, recordType, key, operation.cacheManifest); }
             catch { return null; }
           });
           operation.cacheBatch = new Map(keys.map((key, index) => [key, envelopes?.[index] ?? null]));
+          const batchStart = operation.ttOpen && monotonic();
           cached = await readMany(operation, keys, key => readCached(identityValue, key, validatorFor(recordType), cacheRead));
+          operation.ttOpen?.stage?.('cacheCheckBatchMs', batchStart);
         }
         const loaded = new Array(chunk.length), missing = [];
         for (let index = 0; index < chunk.length; index++) {
@@ -422,12 +424,18 @@ export function createFoundationStore({ client, contextProvider, isEnabled = tru
         else cachedEnvelope = await coreRecordCache.readRecord(cacheRead.operation.cacheScope, cacheRead.witness, cacheRead.recordType, key, cacheRead.operation.cacheManifest);
         if (cachedEnvelope) {
           try {
+            const { ttOpen } = cacheRead.operation;
+            const checkStart = ttOpen && monotonic();
             const safe = validateEnvelope(cachedEnvelope, validator, identityValue.chatId);
+            ttOpen?.stage?.('cacheValidateMs', checkStart);
             if (validator === validateFoundationFloor) await checkFloor(safe.data, identityValue.chatId, cacheRead.operation);
             cacheRead.operation.cacheHits += 1;
             const result = { status: 'ready', ...safe, recordId: key };
             Object.defineProperty(result, 'rawEnvelope', { value: cachedEnvelope, enumerable: false });
-            return rememberConfirmed(identityValue, result, cacheRead.operation);
+            const copyStart = ttOpen && monotonic();
+            const confirmed = rememberConfirmed(identityValue, result, cacheRead.operation);
+            ttOpen?.stage?.('cacheCopyMs', copyStart);
+            return confirmed;
           } catch {
             await coreRecordCache.removeRecord?.(cacheRead.operation.cacheScope, cacheRead.witness, cacheRead.recordType, key);
           }
@@ -785,7 +793,9 @@ export function createFoundationStore({ client, contextProvider, isEnabled = tru
         ? { operation, witness: operation.cacheWitness, manifest: operation.cacheManifest, recordType: cachedType }
         : null, batchItem, operation);
     };
+    const rootReadStart = ttOpen && monotonic();
     const rootResult = await read(current, V3_ROOT_RECORD_ID, validateFoundationRoot, 'uninitialized', null, null, operation);
+    ttOpen?.stage?.('rootReadMs', rootReadStart);
     if (rootResult.status !== 'ready') return rootResult;
     const root = rootResult.data;
     let migrationDescriptor = null;
@@ -798,17 +808,23 @@ export function createFoundationStore({ client, contextProvider, isEnabled = tru
       }
     }
     if (!root.headCheckpointId) return { ...rootResult, checkpoint: null, floors: [], indexes: [], ...(migrationDescriptor ? { migrationDescriptor } : {}) };
+    const checkpointReadStart = ttOpen && monotonic();
     const checkpointResult = await readType('checkpoint', root.headCheckpointId);
+    ttOpen?.stage?.('checkpointReadMs', checkpointReadStart);
     if (checkpointResult.status !== 'ready') fail('V3_STORE_CHECKPOINT_MISSING');
     const checkpoint = checkpointResult.data;
     if (checkpoint.narrativeGeneration !== root.narrativeGeneration || !checkpoint.capabilities.foundationReady) fail('V3_STORE_CHECKPOINT_MISMATCH');
+    const runReadStart = ttOpen && monotonic();
     const runResult = await readType('run', checkpoint.runId);
+    ttOpen?.stage?.('runReadMs', runReadStart);
     if (runResult.status !== 'ready') fail('V3_STORE_RUN_MISSING');
     if (operation.cacheScope && rootResult.generationId) {
       operation.cacheWitness = cacheWitness(root, rootResult);
       if (!bypassCache) {
+        const cacheManifestStart = ttOpen && monotonic();
         try { operation.cacheManifest = await coreRecordCache?.readManifest?.(operation.cacheScope, operation.cacheWitness) ?? null; }
         catch { operation.cacheManifest = null; }
+        ttOpen?.stage?.('cacheManifestMs', cacheManifestStart);
       }
     }
     const legacySnapshot = root.sourceSnapshotFingerprint === null
@@ -827,15 +843,17 @@ export function createFoundationStore({ client, contextProvider, isEnabled = tru
       status: bypassCache ? 'bypass' : operation.cacheManifest ? 'exact' : canCheck ? 'cold' : 'noProof',
     } : null;
     if (canCheck && !operation.cacheManifest) {
+      const cachePriorStart = ttOpen && monotonic();
       try { operation.cacheManifest = await coreRecordCache?.priorCandidates?.(operation.cacheScope, operation.cacheWitness); }
       catch { operation.cacheManifest = null; }
+      ttOpen?.stage?.('cachePriorMs', cachePriorStart);
       if (operation.cacheManifest) {
         // Do not expose candidates to concurrent commit/readConfirmed calls.
         operation.provisional = new Map();
         if (reuse) reuse.status = 'checking';
       }
     }
-    operation.pause = ttOpen && checkpoint.producedRefs.floors.length >= 64 ? loadTurns() : null;
+    operation.pause = ttOpen && checkpoint.producedRefs.floors.length >= 64 ? loadTurns(ttOpen) : null;
     const cold = !allowRecallCseFallback && !legacySnapshot
       ? await coldGroups(operation, current, checkpoint.producedRefs, readType) : null;
     const floorResults = cold?.floor ?? await readManyBatched(operation, checkpoint.producedRefs.floors, 'floor', current, (id, item) => readType('floor', id, item));

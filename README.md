@@ -2,7 +2,7 @@
 
 `ST-MyriadKnots` 是 SillyTavern 的长期记忆扩展，界面中文名为“千千结”。项目仓库：[github.com/atonal519/ST-MyriadKnots](https://github.com/atonal519/ST-MyriadKnots)。
 
-当前 TT 独立试用版为 **1.3.10-tt-studio.32**，基于原作者 1.3.10（16fc7b4），已合入[上游许可证](LICENSE)。[最近两版说明](VERSION-NOTES.md) · [更新记录](CHANGELOG.md)。
+当前 TT 独立试用版为 **1.3.10-tt-studio.33**，基于原作者 1.3.10（16fc7b4），已合入[上游许可证](LICENSE)。[最近两版说明](VERSION-NOTES.md) · [更新记录](CHANGELOG.md)。
 
 本次试用在 TT Android 和 Windows 端分批处理长聊天的记忆显示，首次发送前会再核实当前聊天、回复和人物状态。请在同一测试档分别观察首次打开和立即重进时的滑动、等待时间与首次召回。无需清缓存、重置存储或重建记忆。保留[上游 cache485](https://github.com/atonal519/ST-MyriadKnots/commit/7848e2cdde94c3a67e6850ba0b8728cefa8a2e6f) 的楼层卡片、缓存核验和人物分析优化。
 
@@ -145,7 +145,7 @@
 
 ## 安装
 
-**双端性能试用版**　仓库地址为 `https://github.com/kaelisvespera/ST-MyriadKnots.git`，分支为 `tt-trial-26`。已在该分支的用户可直接检查更新，重载后确认版本为 `1.3.10-tt-studio.32`。请勿同时启用两份千千结。
+**双端性能试用版**　仓库地址为 `https://github.com/kaelisvespera/ST-MyriadKnots.git`，分支为 `tt-trial-26`。已在该分支的用户可直接检查更新，重载后确认版本为 `1.3.10-tt-studio.33`。请勿同时启用两份千千结。
 
 **常规版**　TT 联用版的仓库地址为 `https://github.com/kaelisvespera/ST-MyriadKnots.git`，更新分支为 `main`。已使用 main 的用户可直接检查更新。此前使用 `tt-studio-trial` 的用户请切换到 `main` 后再更新。正文重写 Studio 沿用 [TT 联用维护仓库](https://github.com/qiyuebuyuan1993/SillyTavern-Auto-Rewrite-Studio) 的 `main` 分支。
 

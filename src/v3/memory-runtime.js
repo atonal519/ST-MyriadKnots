@@ -508,6 +508,52 @@ export function createV3MemoryRuntime({ foundationRuntime, getRecallRuntime = nu
   let awaitingFoundation = false;
   let foundationReload = null;
   let refreshInFlight = null;
+  // A chat change can announce a readable graph before the host has finished
+  // preparing its identity. Only the startup refresh may publish that graph.
+  let chatOpen = null;
+  const targetOf = () => {
+    try {
+      const { chatId, context: c } = hostAdapter.snapshot();
+      return chatId && JSON.stringify([String(chatId), c?.characters?.[c?.characterId]?.avatar ?? '', c?.userAvatar ?? '', c?.groupId ?? null]);
+    } catch { return null; }
+  };
+  function cancelOpening(reason) {
+    const task = chatOpen;
+    if (!task) return;
+    chatOpen = null;
+    task.cancelled = true;
+    if (task.display) task.display.exit = reason;
+    task.ttOpen?.finish('superseded');
+    task.resolve?.(false);
+  }
+  function beginChatOpen() {
+    if (!enabled() || !ttTiming || !ttDaily()) return;
+    const target = targetOf();
+    if (!target) return;
+    const task = { epoch, target, chatId: currentHostChatId(), signals: 0, sends: 0 };
+    task.done = new Promise(resolve => { task.resolve = resolve; });
+    chatOpen = task;
+  }
+  const matchesOpen = task => task && !task.cancelled && task.epoch === epoch && task.target === targetOf()
+    && (!task.chatId || task.chatId === currentHostChatId());
+  function acceptOpeningSignal(state) {
+    const task = chatOpen;
+    if (!matchesOpen(task) || task.committed || !['ready','needsReview','uninitialized'].includes(state?.status)) return false;
+    if (state.chatId && state.chatId !== currentHostChatId()) return true;
+    const graph = foundationRuntime.getReachable?.();
+    const version = graph?.root && [graph.rootRevision, graph.root.headCheckpointId, graph.root.narrativeGeneration];
+    if (task.signals && (task.candidate !== graph || task.version?.some((v, i) => v !== version?.[i]))) task.changed = true;
+    task.version = version;
+    task.signals++;
+    task.candidate = graph;
+    task.status = state.status;
+    if (task.waitingForSend) {
+      task.waitingForSend = false;
+      awaitingFoundation = false;
+    }
+    if (task.display) task.display.notifications = task.signals;
+    return true;
+  }
   let syncRevision = 0;
   const refreshIsCurrent = () => refreshInFlight?.epoch === epoch && refreshInFlight?.chatId === currentHostChatId();
   let memorySnapshotStatus = 'unavailable';
@@ -1435,7 +1481,7 @@ export function createV3MemoryRuntime({ foundationRuntime, getRecallRuntime = nu
     }
   };
   const cancelEarlyStabilization = reason => { try { foundationRuntime.cancelEarlyStabilization?.(reason); } catch { /* foundation cancellation is best-effort */ } };
-  const invalidate = ({ deletedChatId = null } = {}) => { ttTiming?.cancel(); cancelContentIssueSettlement(); lastContentIssueNoticeKey = null; lastExtractorRequest = null; if (deletedChatId) clearChatFailures(deletedChatId); placeWorkspaceStore?.invalidate?.(deletedChatId); releaseUnstartedQianshiPlans(); cancelEarlyStabilization('memoryInvalidated'); cancelAutomation('memoryInvalidated'); qianshiHistoryRun?.controller.abort('memoryInvalidated'); qianshiHistoryRun = null; qianshiHistoryPlan = null; qianshiRejudgePlan = null; qianshiHistoryState = Object.freeze({ status: 'idle', jobId: null, processedFloors: 0, totalFloors: 0, calls: 0, message: '', request: null }); qianshiCandidateIndex?.invalidate(); epoch += 1; lastCseCommit = null; active?.controller.abort('memoryInvalidated'); active = null; workRun?.controller?.abort('memoryInvalidated'); workRun = null; cseRebuildPlan = null; reachable = null; memorySnapshotStatus = 'unavailable'; memorySyncStatus = 'idle'; memorySyncError = null; backgroundSync = null; backgroundSyncKey = null; timeFallbackByFloor = new Map(); displayClocks = null; failureScope = null; coverage = unknownCoverage(0); emptyRealtimeOrigin = null; pendingExplicitInitializations.clear(); formalGenerationActive = false; generationArm = null; generationLifecycle = null; stoppedGenerationFinal = null; observedHostChatLength = 0; establishedMemoryChatId = null; grantedEventKeys.clear(); suffixGenerationContext = null; lastFailure = null; lastAutoRun = null; lastAutomaticInputKey = null; lastNoticeKey = null; awaitingFoundation = false; historicalAggregate = false; sessionCandidates.clear(); pendingResults.clear(); cseRuntime.invalidate(); notify(); };
+  const invalidate = ({ deletedChatId = null } = {}) => { cancelOpening('invalidated'); ttTiming?.cancel(); cancelContentIssueSettlement(); lastContentIssueNoticeKey = null; lastExtractorRequest = null; if (deletedChatId) clearChatFailures(deletedChatId); placeWorkspaceStore?.invalidate?.(deletedChatId); releaseUnstartedQianshiPlans(); cancelEarlyStabilization('memoryInvalidated'); cancelAutomation('memoryInvalidated'); qianshiHistoryRun?.controller.abort('memoryInvalidated'); qianshiHistoryRun = null; qianshiHistoryPlan = null; qianshiRejudgePlan = null; qianshiHistoryState = Object.freeze({ status: 'idle', jobId: null, processedFloors: 0, totalFloors: 0, calls: 0, message: '', request: null }); qianshiCandidateIndex?.invalidate(); epoch += 1; lastCseCommit = null; active?.controller.abort('memoryInvalidated'); active = null; workRun?.controller?.abort('memoryInvalidated'); workRun = null; cseRebuildPlan = null; reachable = null; memorySnapshotStatus = 'unavailable'; memorySyncStatus = 'idle'; memorySyncError = null; backgroundSync = null; backgroundSyncKey = null; timeFallbackByFloor = new Map(); displayClocks = null; failureScope = null; coverage = unknownCoverage(0); emptyRealtimeOrigin = null; pendingExplicitInitializations.clear(); formalGenerationActive = false; generationArm = null; generationLifecycle = null; stoppedGenerationFinal = null; observedHostChatLength = 0; establishedMemoryChatId = null; grantedEventKeys.clear(); suffixGenerationContext = null; lastFailure = null; lastAutoRun = null; lastAutomaticInputKey = null; lastNoticeKey = null; awaitingFoundation = false; historicalAggregate = false; sessionCandidates.clear(); pendingResults.clear(); cseRuntime.invalidate(); notify(); };
   // One synchronous TT display commit only. Signals during construction can
   // make a snapshot stale even if the same graph object is still reachable.
   let displayBatch = null, displayNotice = null;
@@ -1833,6 +1879,8 @@ export function createV3MemoryRuntime({ foundationRuntime, getRecallRuntime = nu
       }
       if (valid && !notice.changed && ownsView()) {
         entry.displayPreparing = false;
+        const trace = entry.options.ttOpen;
+        if (trace?.data?.display) trace.data.display[releasing ? 'releaseCheckMs' : 'notifyCheckMs'] = trace.at?.();
         return true;
       }
       if (ownsView() && memorySnapshotStatus === 'ready') {
@@ -1851,12 +1899,14 @@ export function createV3MemoryRuntime({ foundationRuntime, getRecallRuntime = nu
   }
 
   const slicedDisplay = graph => graph?.floors?.length >= 512 && ttDaily() && typeof hostAdapter?.snapshot === 'function';
-  async function load(expectedEpoch = epoch, providedReachable = null, { ttOpen, readOnlyReview = false, skipSavedAnchors = false, skipCoverage = false, forceClocks = false } = {}) {
+  async function load(expectedEpoch = epoch, providedReachable = null, { ttOpen, task, readOnlyReview = false, skipSavedAnchors = false, skipCoverage = false, forceClocks = false } = {}) {
+    const display = ttOpen?.data?.display;
+    if (display) display.attempts++;
     const supplied = providedReachable && !providedReachable.status
       ? { ...providedReachable, status: providedReachable.root ? 'ready' : 'uninitialized' }
       : providedReachable;
     const result = await annotateQianshiFollowingReviews(supplied ?? await store.readReachable({ mode: 'projection', ...(ttOpen && { ttOpen }) }));
-    if (expectedEpoch !== epoch) return getState();
+    if (expectedEpoch !== epoch || (task && !matchesOpen(task))) return getState();
     let nextReachable = null;
     if (['ready', 'needsReseal'].includes(result.status)) nextReachable = result;
     else if (result.status === 'uninitialized') {
@@ -1877,12 +1927,21 @@ export function createV3MemoryRuntime({ foundationRuntime, getRecallRuntime = nu
     const syncKey = nextReachable
       ? `${nextReachable.root.chatId}:${nextReachable.rootRevision}:${nextReachable.root.headCheckpointId}:${readOnlyReview ? 'review' : 'ready'}:${skipSavedAnchors ? 'skipAnchors' : 'anchors'}:${skipCoverage ? 'skipCoverage' : 'coverage'}`
       : null;
-    if (backgroundSync && backgroundSyncKey === syncKey) return getState();
+    if (backgroundSync && backgroundSyncKey === syncKey) {
+      if (display) display.exit = 'existingSync';
+      if (!task) return getState();
+      // A different operation's synchronization is not a display commit for this open.
+      await backgroundSync;
+      if (!matchesOpen(task) || task !== chatOpen) return getState();
+    }
     const displayStart = ttOpen && monotonic();
     const previousInputKey = currentInputKey();
     const opening = ttOpen && slicedDisplay(nextReachable) ? refreshInFlight : null;
     const previous = reachable;
-    if (opening && opening.options.ttOpen !== ttOpen) return getState();
+    if (opening && opening.options.ttOpen !== ttOpen) {
+      if (display) display.exit = 'otherRefresh';
+      return getState();
+    }
     const initialIdentity = identityProjection, initialIdentityChat = identityProjectionChatId;
     let openingHostId;
     const initialGraph = opening && foundationRuntime.getReachable?.();
@@ -1890,11 +1949,13 @@ export function createV3MemoryRuntime({ foundationRuntime, getRecallRuntime = nu
     const previousCurrent = opening && displayVersion(previous);
     const foundationCurrent = opening && displayVersion(initialGraph);
     const sourceCurrent = opening && displayVersion(nextReachable);
-    const ownsLoad = () => expectedEpoch === epoch && refreshInFlight === opening && reachable === previous
+    const ownsLoad = () => expectedEpoch === epoch && (!task || matchesOpen(task)) && refreshInFlight === opening && reachable === previous
       && syncRevision === initialRevision && identityProjection === initialIdentity && identityProjectionChatId === initialIdentityChat;
-    const current = () => enabled() && foundationRuntime.getReachable?.() === initialGraph
+    const sends = task?.sends;
+    const current = () => enabled() && task?.sends === sends && foundationRuntime.getReachable?.() === initialGraph
       && ownsLoad() && previousCurrent() && foundationCurrent() && sourceCurrent();
     const discardDisplay = () => {
+      if (display && !task?.cancelled) display.exit = 'staleView';
       if (!ownsLoad()) return;
       memorySnapshotStatus = 'unavailable';
       memorySyncStatus = 'needsReview';
@@ -1926,7 +1987,7 @@ export function createV3MemoryRuntime({ foundationRuntime, getRecallRuntime = nu
       setIdentityProjection(identityProjection, nextReachable);
       if (nextReachable?.root && placeWorkspaceStore) {
         await readIdentityProjection(null, nextReachable);
-        if (expectedEpoch !== epoch) return getState();
+        if (expectedEpoch !== epoch || (task && !matchesOpen(task))) return getState();
       }
     }
     const nextTimes = new Map();
@@ -1965,12 +2026,15 @@ export function createV3MemoryRuntime({ foundationRuntime, getRecallRuntime = nu
       if (opening) {
         openingHostId = snapshot.chatId;
         const valid = displayWitness(snapshot, nextReachable, tags, calendar);
+        const identityStart = ttOpen && monotonic();
         if (placeWorkspaceStore) preparedIdentity = await readIdentityProjection({ chatId: root.chatId }, nextReachable);
-        const done = current() && await runDisplaySlices(nextReachable.floors, project, current);
+        ttOpen?.stage('identityMs', identityStart);
+        const done = current() && await runDisplaySlices(nextReachable.floors, project, current, display);
         verifyDisplay = () => valid(hostAdapter.snapshot(), currentReferenceTags(), storyCalendarProvider(root.chatId));
         if (!done || !current()) { discardDisplay(); return getState(); }
       } else {
         for (const floor of nextReachable.floors ?? []) project(floor);
+        if (display) display.syncFloors += nextReachable.floors?.length ?? 0;
       }
       nextClocks = pass?.current ?? null;
     } else {
@@ -2000,7 +2064,9 @@ export function createV3MemoryRuntime({ foundationRuntime, getRecallRuntime = nu
         batch.first = null; // Every later signal is independent of this setter.
         if (current()) {
           batch.reading = true;
+          const buildStart = monotonic();
           const candidate = buildSnapshot(view);
+          ttOpen?.stage('snapshotBuildMs', buildStart);
           if (candidate.chatId === chatId && verifyDisplay() && current() && !batch.interrupted) snapshot = candidate;
         }
       } finally {
@@ -2030,6 +2096,12 @@ export function createV3MemoryRuntime({ foundationRuntime, getRecallRuntime = nu
     memorySnapshotStatus = 'ready';
     memorySyncStatus = nextReachable ? 'syncing' : 'idle';
     memorySyncError = null;
+    if (task) task.committed = true;
+    if (display) {
+      display.commits++;
+      display.firstReadyMs ??= ttOpen.at?.();
+      display.exit = 'committed';
+    }
     if (opening) {
       const committedIdentity = identityProjection, committedChat = identityProjectionChatId;
       opening.displayCommit = {
@@ -2041,7 +2113,7 @@ export function createV3MemoryRuntime({ foundationRuntime, getRecallRuntime = nu
       if (!notifyDisplay(opening, () => {
         publishSnapshot(snapshot);
         activity.notifyActivity();
-      })) return getState();
+      })) { if (display) display.exit = 'noticeChanged'; return getState(); }
     } else notify();
     ttOpen?.stage('displayMs', displayStart);
     ttOpen?.snapshot();
@@ -2104,9 +2176,9 @@ export function createV3MemoryRuntime({ foundationRuntime, getRecallRuntime = nu
       : stored;
     return load(expectedEpoch, merged);
   }
-  async function performRefreshStatus({ ttOpen, deferProjectionCache, preferCached = false, recoverTailDeletion = false, reconcileFoundation = false } = {}, expectedEpoch = epoch, expectedChatId = currentHostChatId(), recoveryTarget = null) {
+  async function performRefreshStatus({ ttOpen, task, deferProjectionCache, preferCached = false, recoverTailDeletion = false, reconcileFoundation = false } = {}, expectedEpoch = epoch, expectedChatId = currentHostChatId(), recoveryTarget = null) {
     const recoveryRequested = recoveryTarget && recoverTailDeletion && reconcileFoundation;
-    const stillCurrent = () => expectedEpoch === epoch && expectedChatId === currentHostChatId();
+    const stillCurrent = () => (!task || matchesOpen(task)) && expectedEpoch === epoch && expectedChatId === currentHostChatId();
     if (!recoveryRequested && !stillCurrent()) return getState();
     if (stillCurrent()) {
       if (lastFailure?.floorId === null && ['load', 'foundation'].includes(lastFailure.phase)) lastFailure = null;
@@ -2115,7 +2187,16 @@ export function createV3MemoryRuntime({ foundationRuntime, getRecallRuntime = nu
       if (!reachable) memorySnapshotStatus = 'syncing';
     }
     const foundationStart = ttOpen && monotonic();
-    const foundationRead = recoveryRequested
+    const early = task?.candidate;
+    // Only accept the runtime's still-current graph from this exact event.
+    const earlyState = early && foundationRuntime.getState();
+    const acceptEarly = early?.root?.chatId === expectedChatId && early === foundationRuntime.getReachable?.()
+      && task?.status === 'ready' && earlyState?.status === 'ready' && earlyState.chatId === expectedChatId
+      && task.version?.[0] === early.rootRevision && task.version[1] === early.root.headCheckpointId
+      && task.version[2] === early.root.narrativeGeneration
+      && !reconcileFoundation && !recoverTailDeletion;
+    if (task?.display && acceptEarly) task.display.earlyGraph = true;
+    const foundationRead = acceptEarly ? Promise.resolve(earlyState) : recoveryRequested
       ? (async () => {
         const excluded = stillCurrent() ? await foundationRuntime.recoverExcludedFloors?.(null, recoveryTarget) : null;
         if (excluded?.excludedFloorRecovery) return excluded;
@@ -2159,7 +2240,7 @@ export function createV3MemoryRuntime({ foundationRuntime, getRecallRuntime = nu
       && foundation.chatId === expectedChatId
       && foundationReachable?.root?.chatId === expectedChatId;
     const forceClocks = recoverTailDeletion || reconcileFoundation;
-    if (reviewReadable) return load(expectedEpoch, foundationReachable, { ttOpen, readOnlyReview: true, forceClocks });
+    if (reviewReadable) return load(expectedEpoch, foundationReachable, { ttOpen, task, readOnlyReview: true, forceClocks });
     if (!['ready', 'uninitialized'].includes(foundation.status)) {
       memorySyncStatus = foundation.status === 'error' ? 'error' : 'needsReview';
       memorySyncError = foundation.lastError ? Object.freeze({ code: 'V3_FOUNDATION_NOT_READY', message: safeErrorMessage(foundation.lastError) }) : null;
@@ -2172,12 +2253,22 @@ export function createV3MemoryRuntime({ foundationRuntime, getRecallRuntime = nu
       ? foundationReachable
       : null;
     return load(expectedEpoch, foundation.status === 'uninitialized' ? { status: 'uninitialized' } : reusable,
-      { ttOpen, skipSavedAnchors: recoverTailDeletion && !retryRecoveredAnchors, forceClocks });
+      { ttOpen, task, skipSavedAnchors: recoverTailDeletion && !retryRecoveredAnchors, forceClocks });
   }
   function refreshStatus(options = {}) {
     const expectedEpoch = epoch;
     const expectedChatId = currentHostChatId();
     const requested = { ttOpen: options.ttOpen, preferCached: options.preferCached === true, recoverTailDeletion: options.recoverTailDeletion === true, reconcileFoundation: options.reconcileFoundation === true };
+    if (chatOpen && (!matchesOpen(chatOpen) || requested.reconcileFoundation && !requested.ttOpen || requested.recoverTailDeletion)) {
+      cancelOpening('refreshReplaced');
+      awaitingFoundation = false;
+    }
+    const task = requested.ttOpen ? chatOpen : null;
+    if (task) {
+      task.chatId = expectedChatId;
+      task.ttOpen = requested.ttOpen;
+      awaitingFoundation = false;
+    }
     let targetKey = expectedChatId;
     try {
       const host = hostAdapter.snapshot(), context = host.context ?? {};
@@ -2190,7 +2281,7 @@ export function createV3MemoryRuntime({ foundationRuntime, getRecallRuntime = nu
     }
     const prior = refreshInFlight;
     const sameScope = prior?.epoch === expectedEpoch && prior?.chatId === expectedChatId;
-    if (sameScope && prior.targetKey === targetKey
+    if (sameScope && (!task || prior.task === task) && !prior.task?.cancelled && prior.targetKey === targetKey
       && (!(requested.recoverTailDeletion && requested.reconcileFoundation) || prior.configurationKey === configurationKey) && (!prior.options.preferCached || requested.preferCached)
       && (prior.options.recoverTailDeletion || !requested.recoverTailDeletion)
       && (prior.options.reconcileFoundation || !requested.reconcileFoundation)) return prior.promise;
@@ -2198,7 +2289,14 @@ export function createV3MemoryRuntime({ foundationRuntime, getRecallRuntime = nu
     if (requested.recoverTailDeletion && requested.reconcileFoundation || options.preferCached === false) {
       try { recoveryTarget = foundationRuntime.captureOrphanRecoveryTarget?.() ?? null; } catch { /* ordinary reads can proceed without a fixed target */ }
     }
-    const entry = { options: requested, epoch: expectedEpoch, chatId: expectedChatId, targetKey, configurationKey, promise: null };
+    const entry = { task, options: requested, epoch: expectedEpoch, chatId: expectedChatId, targetKey, configurationKey, promise: null };
+    if (requested.ttOpen?.data && !requested.ttOpen.data.display) {
+      requested.ttOpen.target = expectedChatId;
+      const trace = requested.ttOpen.data;
+      trace.display = { owner: trace.id, source: task ? 'chatChanged' : 'start', notifications: task?.signals ?? 0,
+        attempts: 0, commits: 0, syncFloors: 0, slicedFloors: 0, slices: 0, retries: 0, exit: 'pending' };
+      if (task) task.display = trace.display;
+    }
     // A newer refresh owns the visible synchronization state through its final projection.
     if (requested.recoverTailDeletion || requested.reconcileFoundation) { ++syncRevision; backgroundSyncKey = null; }
     const pending = (sameScope ? prior.promise.catch(() => {}) : Promise.resolve()).then(async () => {
@@ -2209,7 +2307,16 @@ export function createV3MemoryRuntime({ foundationRuntime, getRecallRuntime = nu
         const options = ttDaily() && !requested.preferCached && !requested.reconcileFoundation
           ? { ...requested, deferProjectionCache: (run, source) => { cacheJob = { run, source }; } }
           : requested;
-        await performRefreshStatus(options, expectedEpoch, expectedChatId, recoveryTarget);
+        const before = task?.signals;
+        await performRefreshStatus({ ...options, task }, expectedEpoch, expectedChatId, recoveryTarget);
+        // A newer checked graph may arrive while a slice yields. Retry once,
+        // under the same owner, never publish the invalidated intermediate view.
+        if (task && !task.committed && matchesOpen(task) && task.signals > before && task.changed && !task.waitingForSend
+          && task.candidate?.root?.chatId === expectedChatId && task.candidate === foundationRuntime.getReachable?.()
+          && task.status === 'ready' && refreshInFlight === entry) {
+          if (task.display) task.display.retries++;
+          await load(expectedEpoch, task.candidate, { ttOpen: task.ttOpen, task });
+        }
         if (cacheJob && !entry.displayPreparing && epoch === expectedEpoch && refreshInFlight === entry
           && expectedChatId === currentHostChatId() && reachable?.root === cacheJob.source.root
           && reachable.rootRevision === cacheJob.source.rootRevision) {
@@ -2218,7 +2325,7 @@ export function createV3MemoryRuntime({ foundationRuntime, getRecallRuntime = nu
         const settlement = backgroundSync;
         if ((requested.recoverTailDeletion || requested.reconcileFoundation) && expectedEpoch === epoch && expectedChatId === currentHostChatId() && settlement) await settlement;
       } catch (error) {
-        if (expectedEpoch === epoch && expectedChatId === currentHostChatId()) {
+        if ((!task || matchesOpen(task)) && expectedEpoch === epoch && expectedChatId === currentHostChatId()) {
           memorySyncStatus = 'error';
           memorySyncError = Object.freeze({ code: error?.code ?? 'V3_MEMORY_SYNC_FAILED', message: safeErrorMessage(error?.message) });
           if (!reachable || entry.displayPreparing) memorySnapshotStatus = 'error';
@@ -2234,6 +2341,10 @@ export function createV3MemoryRuntime({ foundationRuntime, getRecallRuntime = nu
         }
         return getState();
       } finally {
+        if (task && chatOpen === task) {
+          chatOpen = null;
+          task.resolve(Boolean(task.committed && !entry.displayPreparing && memorySnapshotStatus === 'ready'));
+        }
         entry.displayCommit = null;
       }
     });
@@ -2242,15 +2353,30 @@ export function createV3MemoryRuntime({ foundationRuntime, getRecallRuntime = nu
     notify();
     return entry.promise;
   }
-  async function prepareCurrent({ preferCached = true, rootResult = null, allowRefresh = true, reuseInFlight = false } = {}) {
+  async function prepareCurrent(options = {}) {
+    let record = ttTiming?.prepare?.();
+    const task = chatOpen;
+    if (task && matchesOpen(task) && !task.ttOpen) {
+      if (options.allowRefresh === false && !options.reuseInFlight) return Object.freeze({ status: 'unavailable', reachable: null, memorySyncStatus });
+      let timer;
+      const completed = await Promise.race([task.done, new Promise(resolve => { timer = setTimeout(() => resolve(false), 15000); })])
+        .finally(() => clearTimeout(timer));
+      if (!completed || !matchesOpen(task)) return Object.freeze({ status: 'unavailable', reachable: null, memorySyncStatus });
+      record ??= ttTiming?.prepare?.();
+    }
+    const result = await prepareView(options);
+    record?.(result.status);
+    return result;
+  }
+  async function prepareView({ preferCached = true, rootResult = null, allowRefresh = true, reuseInFlight = false } = {}) {
     const opening = refreshInFlight ?? displayNotice?.entry;
     // The foundation graph may already be visible before load() starts its first slice.
     const beforeDisplay = opening?.options.ttOpen && opening.displayPreparing === undefined
-      && slicedDisplay(foundationRuntime.getReachable?.());
+      && (opening.task || slicedDisplay(foundationRuntime.getReachable?.()));
     if ((opening?.displayPreparing || beforeDisplay) && opening.epoch === epoch) {
       if (!allowRefresh && !reuseInFlight) return Object.freeze({ status: 'unavailable', reachable: null, memorySyncStatus });
       await opening.promise;
-      if (epoch !== opening.epoch || opening.displayPreparing || memorySnapshotStatus !== 'ready'
+      if (opening.task?.cancelled || epoch !== opening.epoch || opening.displayPreparing || memorySnapshotStatus !== 'ready'
         || currentHostChatId() !== opening.chatId || refreshInFlight?.displayPreparing) {
         return Object.freeze({ status: 'unavailable', reachable: null, memorySyncStatus });
       }
@@ -4739,7 +4865,7 @@ export function createV3MemoryRuntime({ foundationRuntime, getRecallRuntime = nu
     const drainFoundationReload = () => {
       if (foundationReload) return foundationReload;
       foundationReload = Promise.resolve().then(async () => {
-        while (awaitingFoundation && enabled()) {
+        while (awaitingFoundation && !chatOpen && enabled()) {
           const foundationState = foundationRuntime.getState();
           const foundationStatus = foundationState?.status;
           if (!['ready', 'uninitialized', 'needsReview'].includes(foundationStatus)) break;
@@ -4789,6 +4915,12 @@ export function createV3MemoryRuntime({ foundationRuntime, getRecallRuntime = nu
       const contentChanged = observedContentProjection?.issues !== state?.contentIssues || observedContentProjection?.chatId !== state?.contentIssuesChatId;
       observedContentProjection = { issues: state?.contentIssues, chatId: state?.contentIssuesChatId };
       notifyContentIssues(state);
+      if (chatOpen && acceptOpeningSignal(state)) return;
+      if (chatOpen && ['disabled', 'error'].includes(state?.status) && (!state.chatId || state.chatId === currentHostChatId())) {
+        // Let the ordinary failure path below settle the visible state as well.
+        cancelOpening('foundationFailed');
+        awaitingFoundation = true;
+      }
       if (!awaitingFoundation) { if (contentChanged && ['ready', 'uninitialized', 'needsReview'].includes(state?.status)) notify(); return; }
       if (['ready', 'uninitialized', 'needsReview'].includes(state?.status)) { void drainFoundationReload(); return; }
       if (!['running', 'idle'].includes(state?.status)) {
@@ -4869,6 +5001,9 @@ export function createV3MemoryRuntime({ foundationRuntime, getRecallRuntime = nu
       eventSource.on(eventName, (...args) => {
         const finalType = args[1];
         if (name === 'CHAT_CHANGED') {
+          cancelOpening('changed');
+          ++syncRevision;
+          backgroundSyncKey = null;
           if (ttTiming && enabled()) {
             try { ttTiming.change(hostAdapter.snapshot()?.chatId); } catch { ttTiming.cancel(); }
           }
@@ -4885,6 +5020,13 @@ export function createV3MemoryRuntime({ foundationRuntime, getRecallRuntime = nu
           }
           if (isStudioRewriteEvent(eventSnapshot?.chat, name, args[0])) return;
         }
+        if (name === 'MESSAGE_SENT' && matchesOpen(chatOpen) && !chatOpen.committed) {
+          // A new user anchor invalidates the in-progress witness. Keep the send
+          // on this open's gate and retry only with a newly confirmed graph.
+          chatOpen.sends++;
+          chatOpen.changed = true;
+          chatOpen.waitingForSend = true;
+        } else if (name !== 'CHAT_CHANGED' && chatOpen) cancelOpening('otherEvent');
         const messageIndex = eventMessageIndex(name, args);
         if (isStoppedGenerationFinal(name, args, messageIndex)) {
           suffixGenerationContext = null;
@@ -5001,6 +5143,7 @@ export function createV3MemoryRuntime({ foundationRuntime, getRecallRuntime = nu
           && reachable?.root?.chatId
           && reachable.root.chatId === currentHostChatId()) {
           awaitingFoundation = true;
+          if (name === 'CHAT_CHANGED') beginChatOpen();
           markMemorySyncing();
           notify();
           return;
@@ -5034,6 +5177,7 @@ export function createV3MemoryRuntime({ foundationRuntime, getRecallRuntime = nu
         if (name === 'CHAT_CHANGED') { lastExtractorRequest = null; cseRuntime.clearView?.(); }
         else cseRuntime.invalidate();
         awaitingFoundation = true;
+        if (name === 'CHAT_CHANGED') beginChatOpen();
         if (!['MESSAGE_SENT', 'MESSAGE_RECEIVED'].includes(name)) { emptyRealtimeOrigin = null; lastAutomaticInputKey = null; lastNoticeKey = null; }
         if (['MESSAGE_SENT', 'MESSAGE_RECEIVED'].includes(name) && automation().enabled) autoTriggerReason = name;
         if (name === 'CHAT_CHANGED' || name === 'CHAT_RENAMED' || HISTORY_MUTATION_EVENTS.has(name)) lastAutoRun = null;
@@ -5073,6 +5217,7 @@ export function createV3MemoryRuntime({ foundationRuntime, getRecallRuntime = nu
     if (pendingExplicitInitializations.size && !explicitTarget && explicitEnable) return notify();
     const ttOpen = ttTiming?.begin();
     await refreshStatus({ preferCached: false, reconcileFoundation, ttOpen });
+    if (ttOpen?.data?.display?.exit === 'pending') ttOpen.data.display.exit = 'noCommit';
     if (explicitTarget && !sameTargetIdentity(explicitTarget, captureTargetIdentity())) return notify();
     if (explicitTarget && automation().enabled && !reachable?.root) {
       const foundation = foundationRuntime.getState();

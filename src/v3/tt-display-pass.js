@@ -44,7 +44,7 @@ export function displayWitness(snapshot, graph, tags, calendar) {
 }
 
 // Yield between complete floors only. Never publish an intermediate map.
-export async function runDisplaySlices(floors, project, current) {
+export async function runDisplaySlices(floors, project, current, display) {
   for (let offset = 0; offset < floors.length; offset += 128) {
     // A chain of boosted continuations can still starve animation frames in a WebView.
     if (globalThis.scheduler?.yield && (offset / 128) % 4 !== 3) await globalThis.scheduler.yield();
@@ -52,6 +52,10 @@ export async function runDisplaySlices(floors, project, current) {
     if (!current()) return false;
     const end = Math.min(floors.length, offset + 128);
     for (let i = offset; i < end; i++) project(floors[i]);
+    if (display) {
+      display.slices++;
+      display.slicedFloors += end - offset;
+    }
   }
   return true;
 }

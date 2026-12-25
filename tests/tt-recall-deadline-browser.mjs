@@ -1,6 +1,6 @@
 // Offline, optional paired browser regression. Supply TT_FIXTURES_V1 and a
 // clean .26 source directory via QQJ_BASELINE. No host profile or live service.
-// QQJ_GUARD_ONLY=1 pairs .30 and .32 on the same invalidated selections.
+// QQJ_GUARD_ONLY=1 pairs .30 and .33 on the same invalidated selections.
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
@@ -236,7 +236,7 @@ async function measure({ fixtures, mode, version, stress, guardOnly }) {
 }
 
 const previous = guardOnly ? 30 : 26;
-const codes = { [previous]: await bundle(QQJ_BASELINE, previous), 32: await bundle('.', 32) };
+const codes = { [previous]: await bundle(QQJ_BASELINE, previous), 33: await bundle('.', 33) };
 const browser = await chromium.launch({ headless: true, executablePath: process.env.CHROMIUM_PATH,
   args: ['--disable-background-networking', '--disable-sync', '--no-first-run'] });
 const median = values => [...values].sort((a, b) => a - b)[Math.floor(values.length / 2)];
@@ -245,7 +245,7 @@ try {
   for (const mode of stress ? ['Windows', 'Android'] : ['Windows', 'Android', 'ST']) {
     const mobile = mode === 'Android';
     let baseline;
-    for (const version of stress ? [26, 32, 32, 26] : [previous, 32]) {
+    for (const version of stress ? [26, 33, 33, 26] : [previous, 33]) {
       const context = await browser.newContext({ isMobile: mobile, hasTouch: mobile, colorScheme: mobile ? 'dark' : 'light',
         viewport: mobile ? { width: 360, height: 751 } : { width: 1280, height: 720 } });
       const page = await context.newPage(), errors = [];

@@ -1,4 +1,5 @@
 import { ttDaily } from '../tt-daily.js';
+import { monotonic } from '../tt-timing.js';
 import { loadTurns } from './tt-core-proof.js';
 import { sha256 } from '../identity.js';
 import { API_BASE, NAMESPACE } from '../constants.js';
@@ -501,7 +502,7 @@ export function createIndexedDbCoreRecordCache({
     catch (error) { stats.misses += 1; recordIoFailure('record-read', error, 0, 0, 'rejected'); disableIo(); return null; }
   }
 
-  async function readRecords(scope, witness, recordType, recordIds, recordRefs = null) {
+  async function readRecords(scope, witness, recordType, recordIds, recordRefs = null, ttOpen) {
     if (!Array.isArray(recordIds) || recordIds.length > 64) throw new TypeError('缓存批次最多读取64条记录。');
     const results = new Array(recordIds.length).fill(null), db = await ensureReady();
     if (!db || ioUnavailable || !scope || !CORE_TYPES.has(recordType) || !witness?.generationId || !recordIds.length) return results;
@@ -515,18 +516,29 @@ export function createIndexedDbCoreRecordCache({
     if (!selected.length) return results;
     let values;
     try {
+      const batchStart = ttOpen && monotonic();
+      ttOpen?.count?.('idbBatches');
+      ttOpen?.count?.('idbRows', selected.length);
       values = await nativeTransaction('record-read', (store, transaction, setResult) => {
         const rows = new Array(selected.length); let remaining = rows.length;
         // Queue every get before yielding; validation runs after the transaction.
         selected.forEach(({ key }, index) => {
           const request = store.get(key);
-          request.onsuccess = () => { rows[index] = request.result; if (--remaining === 0) setResult(rows); };
+          request.onsuccess = () => {
+            const start = ttOpen && monotonic();
+            rows[index] = request.result;
+            ttOpen?.stage?.('idbResultMs', start);
+            if (--remaining === 0) setResult(rows);
+          };
         });
       }, 'readonly');
+      ttOpen?.stage?.('idbBatchMs', batchStart);
       if (values?.unavailable) { stats.misses += selected.length; return results; }
     } catch (error) {
       stats.misses += selected.length; recordIoFailure('record-read', error, 0, 0, 'rejected'); disableIo(); return results;
     }
+    // Measure one wall interval per batch, not the sum of concurrent digest waits.
+    const digestStart = ttOpen && monotonic();
     let cursor = 0;
     await Promise.all(Array.from({ length: Math.min(16, selected.length) }, async () => {
       while (cursor < selected.length) {
@@ -535,6 +547,7 @@ export function createIndexedDbCoreRecordCache({
         values[row] = null;
       }
     }));
+    ttOpen?.stage?.('cacheDigestBatchMs', digestStart);
     return results;
   }
 

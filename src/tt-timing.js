@@ -1,3 +1,4 @@
+import { observeFrames, vectorTrace, snapshotOpen } from './tt-open-metrics.js';
 // Only counters, relative times and operation classes leave this module.
 // Each open owns its own observations, including jobs that finish after a switch.
 export const monotonic = () => globalThis.performance?.now?.() ?? Date.now();
@@ -67,6 +68,7 @@ function measurePayload(value, window) {
 
 function openTrace(data, start) {
   const stop = observeStalls(data);
+  const stopFrames = observeFrames(data);
   const stages = data.stages = {};
   const pages = new Map();
   const io = data.io = { windows: 0, reads: 0, pages: 0, unknownSizes: 0, estimatedBytes: 0,
@@ -118,7 +120,8 @@ function openTrace(data, start) {
     };
   }
   return {
-    data,
+    data, at, start,
+    count(key, n = 1) { if (!ended) data[key] = (data[key] ?? 0) + n; },
     stage(key, begin) { if (!ended) stages[key] = (stages[key] ?? 0) + monotonic() - begin; },
     fingerprint(begin) {
       if (begin) { if (!fingerprints++) fingerprintStart = monotonic(); }
@@ -153,6 +156,7 @@ function openTrace(data, start) {
       if (data.snapshotMs != null) data.syncMs = data.totalMs - data.snapshotMs;
       pages.clear();
       stop();
+      stopFrames();
     },
   };
 }
@@ -177,6 +181,7 @@ export function createTtTiming() {
       bound = Boolean(enabled);
     },
     cancel() {
+      if (active) { active.retired = true; active.target = null; }
       active?.finish('cancelled');
       pending = null;
     },
@@ -201,6 +206,46 @@ export function createTtTiming() {
       active = openTrace(data, start);
       return active;
     },
+    prepare() {
+      const open = active;
+      if (!open || open.retired) return;
+      const send = open.data.send;
+      return status => {
+        if (open.retired || active !== open) return;
+        const at = open.at();
+        if (status === 'ready') open.data.firstPrepareReadyMs ??= at;
+        if (send && send === open.data.send && send.interceptorEndMs == null) {
+          send.prepareReturns = (send.prepareReturns ?? 0) + 1;
+          send.lastPrepareMs = at;
+          if (status === 'ready') send.firstPrepareReadyMs ??= at;
+        }
+      };
+    },
+    intercept(type) {
+      const open = active;
+      if (!open || open.retired || ![undefined, 'normal', 'regenerate', 'continue', 'swipe'].includes(type)) return;
+      const send = open.data.send = { interceptorMs: monotonic() - open.start };
+      return () => { send.interceptorEndMs = monotonic() - open.start; };
+    },
+    endGeneration(stopped) {
+      const send = active?.data.send;
+      if (!send || send.endMs != null) return;
+      send.endMs = monotonic() - active.start;
+      if (stopped) send.interrupted = true;
+    },
+    vector(chatId) {
+      if (active && !active.retired && chatId && active.target === chatId) return vectorTrace(active);
+    },
+    vectorScan(chatId) {
+      const open = active;
+      if (!open || open.retired || !chatId || open.target !== chatId) return;
+      const begin = monotonic();
+      return () => {
+        const row = open.data.vectorScan ??= { count: 0, totalMs: 0 };
+        row.count++;
+        row.totalMs += monotonic() - begin;
+      };
+    },
     commit(kind, ahead) {
       const start = monotonic();
       const info = { id: ++commitId, kind, ahead };
@@ -214,7 +259,7 @@ export function createTtTiming() {
       };
     },
     snapshot() {
-      return round({ open: active?.data, previous, lastCommit });
+      return round({ open: snapshotOpen(active), previous, lastCommit });
     },
   };
 }

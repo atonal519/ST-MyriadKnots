@@ -325,3 +325,60 @@ test('TT 等待 Web Lock 时超时，获锁后放弃过期读取，后续请求�
   assert.equal(reads, 1);
   assert.equal(client.getDiagnosticSnapshot().timedOutRootRead.nativeStartMs, undefined);
 });
+
+test('开档仅接受唯一同源正文资源，分开记录拦截器、浏览器发起和请求开始', t => {
+  let time = 10;
+  const rows = [];
+  install(t, 'location', { origin: 'https://tt.invalid' });
+  install(t, 'performance', { now: () => time, getEntriesByType: type => type === 'resource' ? rows : [] });
+  const timing = createTtTiming();
+  const open = timing.begin();
+  t.after(() => timing.cancel());
+  open.finish('idle');
+  assert.equal(timing.intercept('quiet'), undefined);
+  const done = timing.intercept('normal');
+  time = 13;
+  timing.prepare()('ready');
+  time = 15.6;
+  done();
+  const read = () => timing.snapshot().open.send;
+  const sample = { initiatorType: 'fetch', name: 'https://tt.invalid/api/backends/chat-completions/generate?secret=hidden',
+    startTime: 15.7, fetchStart: 17, requestStart: 18 };
+  rows.push({ ...sample, startTime: 15.55 }, { ...sample, name: sample.name.replace('tt.invalid', 'other.invalid') });
+  time = 20;
+  timing.endGeneration(false);
+  rows.push({ ...sample, startTime: 21 });
+  assert.equal(read().http.status, 'unobserved');
+  rows.push(sample);
+  assert.equal(read().firstPrepareReadyMs, 3);
+  assert.deepEqual(read().http, { status: 'resourceCandidate', fetchStartMs: 7, requestStartMs: 8 });
+  assert.doesNotMatch(JSON.stringify(read()), /secret|invalid|hidden/);
+  rows.push({ ...sample });
+  assert.equal(read().http.status, 'ambiguous');
+  timing.intercept('normal')();
+  timing.endGeneration(true);
+  assert.equal(read().http.status, 'unobserved');
+});
+
+test('开档切换取消帧采样，迟到的向量和准备结果不会记入新聊天', t => {
+  const frames = new Map();
+  let serial = 0;
+  install(t, 'requestAnimationFrame', cb => { frames.set(++serial, cb); return serial; });
+  install(t, 'cancelAnimationFrame', id => frames.delete(id));
+  const timing = createTtTiming(), old = timing.begin();
+  t.after(() => timing.cancel());
+  old.target = 'chat-one';
+  const vector = timing.vector(old.target), prepare = timing.prepare();
+  assert.equal(frames.size, 1);
+  timing.change('second');
+  assert.equal(frames.size, 0);
+  const next = timing.begin();
+  next.target = 'chat-two';
+  vector.finish('unchanged');
+  prepare('ready');
+  assert.equal(timing.vector(old.target), undefined);
+  assert.equal(timing.snapshot().open.vector, undefined);
+  assert.equal(timing.snapshot().open.firstPrepareReadyMs, undefined);
+  next.finish('idle');
+  assert.equal(frames.size, 0);
+});

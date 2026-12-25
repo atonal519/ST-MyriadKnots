@@ -310,11 +310,12 @@ const identityProjectionProvider = async (identityValue, { includePlaces = true,
 
 const vectorApi = createVectorApiClient({ headers: () => hostContext()?.getRequestHeaders?.() ?? {} });
 const vectorIndex = createVectorIndex({
+  ttTiming,
   client: backendClient, api: vectorApi, configProvider: () => resolveVectorConfig(settings),
   identityProvider: () => session.identity(),
   isEnabled: settings.isEnabled,
   newUuid, sanitizerOptions,
-  sourceProvider: ({ targetIdentity, currentBody, incremental, stage }) => readVectorSource({
+  sourceProvider: ({ targetIdentity, currentBody, incremental, stage, trace }) => readVectorSource({ trace,
     store: createFoundationStore({ client: backendClient, contextProvider: () => targetIdentity, isEnabled: settings.isEnabled, coreRecordCache }),
     targetIdentity, getReachable: () => foundationRuntime.getReachable(),
     currentBody, getHostSnapshot: () => hostAdapter.snapshot(), sanitizerOptions: currentBody ? sanitizerOptions() : {},
@@ -388,7 +389,7 @@ const v3MemoryRuntime = createV3MemoryRuntime({
   },
   newUuid,
 });
-const vectorAutoUpdater = createVectorAutoUpdater({ memoryRuntime: v3MemoryRuntime, vectorRuntime: vectorIndex,
+const vectorAutoUpdater = createVectorAutoUpdater({ ttTiming, memoryRuntime: v3MemoryRuntime, vectorRuntime: vectorIndex,
   configProvider: () => resolveVectorConfig(settings), isEnabled: settings.isEnabled, isMainGenerationActive: isMemoryWorkBlocked });
 const vectorWakeListeners = [];
 const vectorWakeHost = hostContext();
@@ -399,6 +400,7 @@ for (const name of ['GENERATION_STOPPED', 'GENERATION_ENDED', 'GROUP_WRAPPER_FIN
   if (!eventName || !eventSource?.on) continue;
   // Some host paths unblock generation after awaiting STOPPED handlers; defer one tick and coalesce both terminal events.
   const handler = () => {
+    ttTiming?.endGeneration(name === 'GENERATION_STOPPED');
     if (vectorWakeDisposed || vectorWakeTimer !== null) return;
     vectorWakeTimer = globalThis.setTimeout(() => {
       vectorWakeTimer = null;
@@ -680,7 +682,12 @@ globalThis.addEventListener?.('beforeunload', autoHideController.dispose, { once
 globalThis.addEventListener?.('beforeunload', inlineRenderer.destroy, { once: true });
 globalThis.addEventListener?.('beforeunload', storageManagement.dispose, { once: true });
 globalThis.qqj_v3_recall_interceptor = (coreChat, contextSize, abort, type) => timeStudioKnotsStep(contextProvider().chat,
-  'recall', () => v3RecallRuntime.intercept(coreChat, contextSize, abort, type), { generationType: type });
+  'recall', () => {
+    const end = ttTiming?.intercept(type);
+    const result = v3RecallRuntime.intercept(coreChat, contextSize, abort, type);
+    if (end) void result.then(end, end);
+    return result;
+  }, { generationType: type });
 // Static map preparation stays outside chat/model/storage work.
 const startQianchuangMaps = () => startQianchuangMapCatalog({ genericAssets: QIANCHUANG_MAP_ASSETS, cityAssets: CITY_MAPS,
   sanitizeSvg: svg => DOMPurify.sanitize(svg, { USE_PROFILES: { svg: true, svgFilters: true } }),

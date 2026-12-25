@@ -223,6 +223,8 @@ export function createBackendClient({ fetchImpl, headers = () => ({}), baseUrl =
       if (controller.signal.aborted) throw controller.signal.reason ?? new DOMException('Aborted', 'AbortError');
       let response;
       try {
+        // Count dispatched vector storage calls here, after batching or single-read fallback.
+        requestDiagnostic?.ttVector?.add(requestDiagnostic.method === 'PUT' ? 'storageWriteCalls' : 'storageReadCalls');
         response = await responseProvider(`${baseUrl}${path}`, { ...requestOptions, signal: controller.signal, headers: requestHeaders });
       } catch (error) {
         fetchFailed = true;
@@ -311,13 +313,13 @@ export function createBackendClient({ fetchImpl, headers = () => ({}), baseUrl =
       if (!Array.isArray(ids) || ids.some(id => typeof id !== 'string')) throw new Error('后端没有返回有效的记录 ID 清单');
       return ids;
     },
-    async get(collection, recordId, { signal, ttCommit, timeRead } = {}) { return request(key(collection, recordId), { signal }, { method: 'GET', ttCommit, timeRead, recordType: recordTypeFromId(recordId) }); },
-    async getMany(collection, recordIds, { signal, negotiate = true, ttBatch, timeRead, ttCommit } = {}) {
+    async get(collection, recordId, { signal, ttCommit, timeRead, ttVector } = {}) { return request(key(collection, recordId), { signal }, { method: 'GET', ttCommit, timeRead, ttVector, recordType: recordTypeFromId(recordId) }); },
+    async getMany(collection, recordIds, { signal, negotiate = true, ttBatch, timeRead, ttCommit, ttVector } = {}) {
       if (!Array.isArray(recordIds) || recordIds.length < 1 || recordIds.length > 64 || recordIds.some(id => typeof id !== 'string')) throw new TypeError('recordIds must contain 1..64 strings');
       if (negotiate) await negotiateCapabilities();
       if (signal?.aborted) throw signal.reason ?? new DOMException('Aborted', 'AbortError');
       if (capabilities?.recordBatchRead) {
-        const body = await request(recordBatchKey(collection), { method: 'POST', body: JSON.stringify({ recordIds }), signal, ...(useTauri && ttBatch ? { ttBatch } : {}) }, { method: 'POST', recordType: 'collection', timeRead, ttCommit }, listTimeoutMs);
+        const body = await request(recordBatchKey(collection), { method: 'POST', body: JSON.stringify({ recordIds }), signal, ...(useTauri && ttBatch ? { ttBatch } : {}) }, { method: 'POST', recordType: 'collection', timeRead, ttCommit, ttVector }, listTimeoutMs);
         return batchResponse(body, recordIds);
       }
       const results = new Array(recordIds.length); let cursor = 0, firstError = null;
@@ -325,7 +327,7 @@ export function createBackendClient({ fetchImpl, headers = () => ({}), baseUrl =
         while (!firstError && !signal?.aborted) {
           const index = cursor++; if (index >= recordIds.length) return;
           const recordId = recordIds[index];
-          try { results[index] = { recordId, status: 200, envelope: await this.get(collection, recordId, { signal }) }; }
+          try { results[index] = { recordId, status: 200, envelope: await this.get(collection, recordId, { signal, ttVector }) }; }
           catch (error) {
             if (error?.status === 404 || error?.status === 500) results[index] = { recordId, status: error.status, error: error.status === 404 ? 'not_found' : 'storage_error', message: error.status === 404 ? 'Record not found' : 'Unable to read record' };
             else { firstError ??= error; return; }
@@ -367,10 +369,10 @@ export function createBackendClient({ fetchImpl, headers = () => ({}), baseUrl =
         for (const item of batch) yield recordEnvelope(item);
       }
     },
-    async put(collection, recordId, data, expectedRevision, { signal, ttCoreProof } = {}) {
+    async put(collection, recordId, data, expectedRevision, { signal, ttCoreProof, ttVector } = {}) {
       return request(key(collection, recordId), { method: 'PUT', body: JSON.stringify({ data, expectedRevision }), signal,
         ...(useTauri && recordId === 'v3-root' && ttCoreProof ? { ttCoreProof } : {}) },
-      { method: 'PUT', timeWrite: recordId.startsWith('v3-time-'), recordType: recordTypeFromId(recordId) });
+      { method: 'PUT', ttVector, timeWrite: recordId.startsWith('v3-time-'), recordType: recordTypeFromId(recordId) });
     },
     async putMany(collection, records, { signal, negotiate = false } = {}) {
       if (!Array.isArray(records) || records.length < 1 || records.length > BATCH_WRITE_LIMIT

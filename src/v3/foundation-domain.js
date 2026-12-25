@@ -137,6 +137,7 @@ export async function scanAssistantCandidates(chat, {
   yieldEvery = 50,
   yieldControl = () => new Promise(resolve => setTimeout(resolve, 0)),
   metrics,
+  ttOpen,
   onContentIssue,
 } = {}) {
   const source = Array.isArray(chat) ? chat : [];
@@ -207,6 +208,8 @@ export async function scanAssistantCandidates(chat, {
       maximumChunkMs = Math.max(maximumChunkMs, now - lastYieldAt);
       await yieldControl();
       lastYieldAt = globalThis.performance?.now?.() ?? Date.now();
+      ttOpen?.count?.('scanYields');
+      ttOpen?.stage?.('scanYieldMs', now);
     }
   }
   const finalNow = globalThis.performance?.now?.() ?? Date.now();

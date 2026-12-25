@@ -3,15 +3,19 @@ import { ttDaily } from '../tt-daily.js';
 
 // No timers survive the operation. Only pause between completed batches, never
 // while holding a storage lock or an IndexedDB transaction.
-export function loadTurns() {
+export function loadTurns(ttOpen) {
   if (!ttDaily() || !globalThis.document) return null;
   const clock = () => globalThis.performance?.now?.() ?? Date.now();
   let start = clock(), turns = 0;
   return async () => {
     if (clock() - start < 7) return;
     const scheduler = globalThis.scheduler;
+    const before = ttOpen && clock();
     if (scheduler?.yield && (++turns % 2 || document.hidden)) await scheduler.yield();
     else if (!document.hidden) await new Promise(resolve => setTimeout(resolve, 0));
+    else { start = clock(); return; }
+    ttOpen?.count?.('graphYields');
+    ttOpen?.stage?.('graphYieldMs', before);
     start = clock();
   };
 }

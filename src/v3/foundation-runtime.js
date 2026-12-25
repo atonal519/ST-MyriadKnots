@@ -1,3 +1,4 @@
+import { monotonic } from '../tt-timing.js';
 import { createActivitySignal } from '../plugin-activity.js';
 import { isUuid, newIdentityUuid, sha256 } from '../identity.js';
 import { readHostState } from '../host-context.js';
@@ -303,6 +304,7 @@ export function createFoundationRuntime({
   const candidateContentIssues = new WeakMap();
 
   async function scanGraphCandidates(chat, chatId, options = {}) {
+    const begin = options.ttOpen && monotonic();
     const issues = [];
     const excludedIds = new Set((cache?.checkpoint?.inputFingerprints ?? []).filter(item => item.memoryExcluded === true).map(item => item.floorId));
     const anchoredIds = new Set(excludedIds.size ? (chat ?? []).map(message => inspectMessageFloorAnchor(message, chatId)).filter(item => item.status === 'valid').map(item => item.anchor.floorId) : []);
@@ -315,6 +317,7 @@ export function createFoundationRuntime({
       descriptorId: prepared.descriptorId ?? cache?.migrationDescriptor?.id ?? null,
       aliasWitnesses: prepared.aliasWitnesses,
     }));
+    options.ttOpen?.stage?.('candidateScanMs', begin);
     return prepared.all;
   }
 
@@ -676,7 +679,7 @@ export function createFoundationRuntime({
       lastError = null;
       if (hadError || !allowCached) publish('running');
       projectedChatId = captured.identity.chatId;
-      let candidates = await scanGraphCandidates(captured.host.chat, captured.identity.chatId);
+      let candidates = await scanGraphCandidates(captured.host.chat, captured.identity.chatId, { ttOpen });
       if (inspectEpoch !== sessionEpoch) return publicState;
       if (allowCached && !hadError && cacheMatchesCandidates(candidates)) {
         inspectedStableCount = cache.floors.length;
@@ -707,7 +710,7 @@ export function createFoundationRuntime({
         const orderedFloors = [...loaded.floors].sort((left, right) => left.assistantSeq - right.assistantSeq);
         cache = { ...loaded, floors: restoreActiveFloorViews(orderedFloors, loaded.indexes) };
         if (loaded.migrationDescriptor) {
-          candidates = await scanGraphCandidates(captured.host.chat, captured.identity.chatId);
+          candidates = await scanGraphCandidates(captured.host.chat, captured.identity.chatId, { ttOpen });
           inspectedStableCount = stableCountFor(candidates, cache.floors);
         }
         lastRun = runSummary(loaded.run, 'inspected');

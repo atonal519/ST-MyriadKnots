@@ -15,13 +15,16 @@ function sameRootVersion(rootResult, reachable, targetChatId) {
 
 // A fresh root read is cheap; only borrow a graph already validated for that exact root.
 export async function readVectorSource({ store, targetIdentity, cachedReachable = null, getReachable = () => cachedReachable,
-  currentBody = false, getHostSnapshot, sanitizerOptions = {}, getCoverage } = {}) {
+  currentBody = false, getHostSnapshot, sanitizerOptions = {}, getCoverage, trace } = {}) {
   if (!store || typeof store.readRoot !== 'function' || typeof store.readReachable !== 'function') {
     throw new TypeError('V3 vector source store 无效');
   }
   const chatId = targetIdentity?.chatId;
   if (typeof chatId !== 'string' || !chatId) throw new TypeError('V3 vector source target 无效');
+  const rootStart = trace?.now();
+  trace?.add('sourceRootReads');
   const rootResult = await store.readRoot();
+  trace?.stage('sourceRootMs', rootStart);
   // Foundation may finish loading while the root read waits on native storage.
   cachedReachable = getReachable();
   let source, exitPoint;
@@ -29,15 +32,20 @@ export async function readVectorSource({ store, targetIdentity, cachedReachable 
     source = cachedReachable;
     exitPoint = 'validatedSnapshot';
   } else {
+    const fallbackStart = trace?.now();
+    trace?.add('sourceGraphReads');
     source = await store.readReachable({ mode: 'projection', allowRecallCseFallback: true });
+    trace?.stage('sourceGraphMs', fallbackStart);
     exitPoint = source?.status === 'stale' ? 'stale' : ['ready', 'needsReseal'].includes(source?.status) ? 'ready' : 'unavailable';
   }
+  if (trace) trace.data.sourcePath = exitPoint;
   const sourceReadAttempts = Object.freeze({ lightweightRootReads: 1,
     reachableReads: exitPoint === 'validatedSnapshot' ? 0 : 1, exitPoint });
   if (!['ready', 'needsReseal'].includes(source?.status) || !source.root || !source.checkpoint
     || source.root.chatId !== chatId) {
     return Object.freeze({ status: source?.status === 'stale' ? 'stale' : 'unavailable', sourceReadAttempts });
   }
+  const projectionStart = trace?.now();
   const { floors, activeMemories } = selectRecallMemories(source);
   let currentCandidates = null;
   if (currentBody) {
@@ -54,6 +62,7 @@ export async function readVectorSource({ store, targetIdentity, cachedReachable 
     }
   }
   const { rawSources } = await projectVectorSources(activeMemories, floors, { includeSummaries: false, currentCandidates });
+  trace?.stage('sourceProjectionMs', projectionStart);
   return Object.freeze({ status: 'ready', chatId: source.root.chatId,
     narrativeGeneration: source.root.narrativeGeneration, headCheckpointId: source.root.headCheckpointId,
     rootRevision: source.rootRevision, sourceSnapshotFingerprint: source.root.sourceSnapshotFingerprint,
