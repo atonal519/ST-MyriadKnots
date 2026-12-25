@@ -3915,6 +3915,55 @@ test('保存期间仅楼标变坏仍保健康提交，终态使用提交后证�
   assert.equal(state.bindingIssues[0].code, 'markerRejected');
 });
 
+test('旧楼分批落位时同版副本继续，改版重算，停用不再写入', async t => {
+  const h = harness(Array.from({ length: 514 }, (_, index) => assistant(`旧楼-${index}`)));
+  await h.runtime.start();
+  const parent = h.runtime.getReachable();
+  assert.equal(parent.floors.length, 513);
+  const scheduler = Object.getOwnPropertyDescriptor(globalThis, 'scheduler');
+  t.after(() => {
+    if (scheduler) Object.defineProperty(globalThis, 'scheduler', scheduler);
+    else delete globalThis.scheduler;
+  });
+  let pauses, onPause;
+  Object.defineProperty(globalThis, 'scheduler', { configurable: true, value: {
+    async yield() { if (++pauses === 2) onPause(); },
+  } });
+  const append = async callback => {
+    pauses = 0; onPause = callback;
+    h.context.chat.push(assistant(`下一楼-${h.context.chat.length}`));
+    h.backend.calls.length = 0;
+    return h.runtime.refreshStatus();
+  };
+  const runReads = () => h.backend.calls.filter(([method,,key]) => method === 'get' && key.startsWith('v3-run-')).length;
+  const same = await append(() => h.runtime.adoptReachable(structuredClone(parent)));
+  assert.equal(same.status, 'ready');
+  const sameReads = runReads();
+  assert.equal(h.runtime.getReachable().floors.length, 514);
+  const changeVersion = () => {
+    const root = h.backend.records.get(`chat-${CHAT}/v3-root`);
+    h.runtime.adoptReachable({ ...h.runtime.getReachable(), rootRevision: ++root.revision });
+  };
+  const changed = await append(changeVersion);
+  assert.equal(changed.status, 'ready');
+  assert.equal(runReads(), sameReads + 1, '只在换版时重算');
+  assert.equal(h.runtime.getReachable().floors.length, 515);
+  assert.deepEqual(h.backend.calls.filter(([method,,key]) => method === 'put' && key === 'v3-root').map(call => call[3]), [parent.rootRevision + 2]);
+  const edited = await append(() => {
+    changeVersion();
+    h.context.chat.at(-2).mes = h.context.chat.at(-2).swipes[0] = '登记期间重写';
+  });
+  assert.equal(edited.status, 'stale');
+  await waitForRuntimeStatus(h.runtime, 'ready', '按新正文重新登记');
+  await new Promise(resolve => setImmediate(resolve)); // 等自动重登退出 activeOperation。
+  assert.equal(h.runtime.getReachable().floors.at(-1).content.canonicalContent, '登记期间重写');
+  assert.equal(h.backend.calls.filter(([method,,key]) => method === 'put' && key === 'v3-root').length, 1);
+  const stopped = await append(() => h.setEnabled(false));
+  assert.equal(stopped.status, 'disabled');
+  assert.equal(pauses, 2);
+  assert.equal(h.backend.calls.some(([method]) => method === 'put'), false);
+});
+
 test('129→130 楼增量封口只写新 floorOrder 分片，早期定位变化时重新生成 shard 0', async () => {
   const h = harness(Array.from({ length: 130 }, (_, index) => assistant(`长图楼-${index + 1}`)));
   await h.runtime.start();

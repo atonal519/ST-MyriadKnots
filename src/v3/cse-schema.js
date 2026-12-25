@@ -242,9 +242,11 @@ export async function validateCseGraph({ root = null, checkpoint, run = null, fl
   if (deltas.some((delta, index) => !floorsById.has(delta.floorId)
     || (index > 0 && floorOrder.get(deltas[index - 1].floorId) >= floorOrder.get(delta.floorId)))) fail('V3_CSE_GRAPH_DELTA_ORDER_INVALID');
   const seenFloors = new Set();
+  const deltaIds = new Set();
   for (const delta of deltas) {
     if (!safeBaseline || delta.baselineId !== safeBaseline.id || !floorsById.has(delta.floorId) || seenFloors.has(delta.floorId)) fail('V3_CSE_GRAPH_DELTA_REF_INVALID');
     seenFloors.add(delta.floorId);
+    deltaIds.add(delta.id);
     for (const subject of delta.subjectSnapshots) {
       if (!entityIds.has(subject.subjectEntityId)) fail('V3_CSE_GRAPH_ENTITY_REF_INVALID');
       for (const item of [...subject.core, ...subject.adaptive, ...subject.situational]) {
@@ -262,10 +264,10 @@ export async function validateCseGraph({ root = null, checkpoint, run = null, fl
     }
   }
   const current = states.at(-1) ?? null;
-  if (states.length > 1 || (current && (!safeBaseline || current.baselineId !== safeBaseline.id || current.appliedDeltaIds.some(id => !deltas.some(delta => delta.id === id))))) fail('V3_CSE_GRAPH_CURRENT_REF_INVALID');
+  if (states.length > 1 || (current && (!safeBaseline || current.baselineId !== safeBaseline.id || current.appliedDeltaIds.some(id => !deltaIds.has(id))))) fail('V3_CSE_GRAPH_CURRENT_REF_INVALID');
   if (current && current.fingerprint !== await stateFingerprint(current.subjects, current.appliedDeltaIds, current.headFloorId)) fail('V3_CSE_GRAPH_CURRENT_FINGERPRINT_INVALID');
   const activeMemories = floorMemories.filter(value => value.recordStatus === 'active');
-  const ready = activeMemories.length > 0 && activeMemories.every(memory => deltas.some(delta => delta.floorId === memory.floorId));
+  const ready = activeMemories.length > 0 && activeMemories.every(memory => seenFloors.has(memory.floorId));
   if (checkpoint.capabilities.cseReady !== ready || (root && root.capabilities.cseReady !== ready)) fail('V3_CSE_GRAPH_CAPABILITY_INVALID');
   return Object.freeze({ schemaValid: true, referencesValid: true, orderedReplayValid: true });
 }

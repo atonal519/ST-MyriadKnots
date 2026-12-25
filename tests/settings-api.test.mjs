@@ -359,17 +359,35 @@ test('只双向共享 schedule-planner 预设池；千千结主配置与两边�
     globalThis.__QQJ_SEVEN_TEST_SETTINGS__ = extensionSettings; globalThis.__QQJ_SEVEN_TEST_SAVES__ = 0;
     t.after(() => { delete globalThis.__QQJ_SEVEN_TEST_SETTINGS__; delete globalThis.__QQJ_SEVEN_TEST_SAVES__; });
     const executable = source
+      .replace("'./api-profile.js'", JSON.stringify(new URL('./api-profile.js', sourceUrl).href))
       .replace("'../utils/shared-processing-prompt.js'", JSON.stringify(new URL('../utils/shared-processing-prompt.js', sourceUrl).href))
       .replace("'../utils/shared-body-wrappers.js'", JSON.stringify(new URL('../utils/shared-body-wrappers.js', sourceUrl).href))
       .replace("import { extension_settings } from '../../../../extensions.js';", 'const extension_settings = globalThis.__QQJ_SEVEN_TEST_SETTINGS__;')
       .replace("import { saveSettingsDebounced } from '../../../../../script.js';", 'const saveSettingsDebounced = () => { globalThis.__QQJ_SEVEN_TEST_SAVES__ += 1; };');
     const seven = await import(`data:text/javascript;base64,${Buffer.from(executable).toString('base64')}`);
+    // 构画新版把预设编辑移到独立模块，内容 API 也改为直接读取所选预设。
+    let editor;
+    if (!seven.upsertApiPreset) {
+      const { createApiEditorActions } = await import(new URL('./api-editor.js', sourceUrl));
+      editor = createApiEditorActions({ getSettings: seven.getSettings, saveSettings: () => { globalThis.__QQJ_SEVEN_TEST_SAVES__++; }, validateAdditional: seven.parseAdditionalParams });
+      assert.equal(seven.loadCfg().url, keep.url);
+      assert.equal(seven.loadUtilityCfg().url, 'https://target.new/v1');
+      await editor.select('content', '');
+    }
     assert.deepEqual(seven.loadCfg(), { url: 'https://main.old/v1', key: 'OLD', model: 'old', excludeParams: [], timeoutSec: 180, stream: false, spAdditionalParams: '' });
-    assert.deepEqual(seven.loadApiPresets().find(item => item.id === 'target'), extensionSettings['schedule-planner'].apiPresets[1]);
-    seven.upsertApiPreset('构画侧已改', { url: 'https://seven.changed/v1', key: 'SEVEN_KEY', model: 'seven-model', excludeParams: ['top_p'], timeoutSec: 88, stream: false }, 'target');
+    const list = editor?.list ?? seven.loadApiPresets;
+    assert.deepEqual(list().find(item => item.id === 'target'), extensionSettings['schedule-planner'].apiPresets[1]);
+    const update = { url: 'https://seven.changed/v1', key: 'SEVEN_KEY', model: 'seven-model', excludeParams: ['top_p'], timeoutSec: 88, stream: false };
+    if (editor) {
+      await editor.select('content', 'target');
+      await editor.save(editor.capture('content').target, update, '构画侧已改');
+      assert.equal(seven.loadCfg().url, update.url);
+    } else seven.upsertApiPreset('构画侧已改', update, 'target');
     assert.deepEqual(settings.sharedPresets().find(item => item.id === 'target'), { id: 'target', name: '构画侧已改', url: 'https://seven.changed/v1', key: 'SEVEN_KEY', model: 'seven-model', excludeParams: ['top_p'], timeoutSec: 88, stream: false, targetUnknown: 'KEEP_ME' });
-    settings.renameSharedPreset('target', '千千结改名'); assert.equal(seven.loadApiPresets().find(item => item.id === 'target').name, '千千结改名');
-    settings.deleteSharedPreset('target'); assert.equal(seven.loadApiPresets().some(item => item.id === 'target'), false); assert.deepEqual(seven.loadApiPresets()[0], keep);
+    settings.renameSharedPreset('target', '千千结改名'); assert.equal(list().find(item => item.id === 'target').name, '千千结改名');
+    settings.deleteSharedPreset('target'); assert.equal(list().some(item => item.id === 'target'), false); assert.deepEqual(list()[0], keep);
+    assert.equal(seven.loadCfg().url, 'https://main.old/v1');
+    assert.equal(settings.mainConfig().url, 'https://qqj.new/v1');
     assert.equal(extensionSettings['schedule-planner'].utilityPresetId, 'target'); assert.equal(extensionSettings['schedule-planner'].apiPresetActiveId, 'target', '构画自己编辑预设时仍可维护自己的活动指针');
   });
 });

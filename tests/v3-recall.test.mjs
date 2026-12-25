@@ -750,6 +750,20 @@ test('BM25 使用中文双字与英文数字词，并且不会把全库泛词的
   assert.ok(Math.max(...ranked.map(value => value.branchScores.latestUser)) < 0.2, '全库共有的“现在”只能保留低 IDF 分数，不能归一成 1');
 });
 
+test('BM25 各分支复用命中词频，空文档和无关词仍计入全库统计', () => {
+  const documents = [{ id: 'a', text: 'red blue red extra' }, { id: 'b', text: '' }, { id: 'c', text: 'blue stop' }];
+  const ranked = rankRecallDocuments({ documents, queries: [
+    { key: 'both', text: 'red blue red', weight: 2 }, { key: 'one', text: 'red', weight: 1 },
+  ] });
+  assert.deepEqual(ranked.map(item => [item.id, item.documentLength, item.branchMatchCounts.both]), [['a', 4, 2], ['b', 0, 0], ['c', 2, 1]]);
+  const red = Math.log(1 + 2.5 / 1.5) * (2 * 2.2 / (2 + 1.2 * 1.75));
+  const blue = Math.log(1 + 1.5 / 2.5) * (2.2 / (1 + 1.2 * 1.75));
+  assert.deepEqual(ranked[0].branchRawScores, { both: red + blue, one: red });
+  assert.equal(ranked[1].score, 0);
+  assert.equal(ranked[2].branchRawScores.both, Math.log(1 + 1.5 / 2.5));
+  assert.deepEqual(rankRecallDocuments({ documents }).map(item => item.documentLength), [4, 0, 2]);
+});
+
 test('selector 独立归一最新 user / 最近 AI / 上一 user，当前话题权重大于相反背景', () => {
   const memories = Array.from({ length: 8 }, (_, index) => recallMemory(index + 1));
   memories[0] = recallMemory(1, { events: [{ title: '铁皮盒', description: '铁皮饼干盒仍放在桌上', candidateStatus: 'accepted' }] });

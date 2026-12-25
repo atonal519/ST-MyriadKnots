@@ -878,6 +878,11 @@ function foregroundCseDirections(queryContext, entityById, directory) {
   };
 }
 
+function orderLookup(values) {
+  const positions = new Map(values.map((value, index) => [value, index]));
+  return value => positions.get(value) ?? -1;
+}
+
 export function cseSelectionContext(source, queryContext) {
   const query = clean(queryContext?.text, MAX_QUERY_CHARACTERS);
   if (source?.status !== 'ready' || !query) return null;
@@ -890,14 +895,15 @@ export function cseSelectionContext(source, queryContext) {
     .sort((a, b) => Number(mentioned.has(b)) - Number(mentioned.has(a))
       || (entityById.get(a)?.displayName ?? '').localeCompare(entityById.get(b)?.displayName ?? '', 'zh-CN')
       || a.localeCompare(b));
+  const orderOf = orderLookup(entityOrder);
   const states = (source.coverage?.cseCurrent ? scoreCandidates(stateCandidates(source, involvedIds), queries, { keepUnmatched: true }) : [])
     .sort((a, b) => ((b.layer === 'core' && (b.branchScores.latestUser ?? 0) > 0) ? 1 : 0) - ((a.layer === 'core' && (a.branchScores.latestUser ?? 0) > 0) ? 1 : 0)
       || (b.branchScores.latestUser ?? 0) - (a.branchScores.latestUser ?? 0) || b.score - a.score || b.priority - a.priority
-      || entityOrder.indexOf(a.subjectEntityId) - entityOrder.indexOf(b.subjectEntityId) || a.layer.localeCompare(b.layer));
+      || orderOf(a.subjectEntityId) - orderOf(b.subjectEntityId) || a.layer.localeCompare(b.layer));
   const changes = scoreCandidates(distinctCseChanges(cseChangeCandidates(source, involvedIds)), queries, { keepUnmatched: true })
     .filter(change => !(change.action === 'add' && states.some(state => state.subjectEntityId === change.subjectEntityId && state.layer === change.layer && sameStateSource(state, change.after))))
     .sort((a, b) => (b.branchScores.latestUser ?? 0) - (a.branchScores.latestUser ?? 0) || b.score - a.score || b.priority - a.priority
-      || b.assistantSeq - a.assistantSeq || entityOrder.indexOf(a.subjectEntityId) - entityOrder.indexOf(b.subjectEntityId));
+      || b.assistantSeq - a.assistantSeq || orderOf(a.subjectEntityId) - orderOf(b.subjectEntityId));
   return { query, queries, involvedIds, entityById, entityOrder, states, changes };
 }
 
@@ -967,8 +973,15 @@ function placeFeatureCandidates(source, queryContext, entityById, queries, memor
   if (!selectedPlaceIds) places = expandPlaceParents(places, memories, source.coverage.stableThroughAssistantSeq, placeFloors, source.placeWorkspace);
   const current = projectPlaceFeatures({ floorMemories: memories, throughAssistantSeq: source.coverage.stableThroughAssistantSeq });
   const currentReferences = (source.bodyMatch?.locationReferences ?? []).map(ref => ref.text);
-  const candidates = current.filter(feature => places.has(feature.placeEntityId)).map((feature, index) => {
-    const carrier = memories.find(memory => (memory.floorMemoryId ?? memory.id) === feature.floorMemoryId);
+  const selected = current.filter(feature => places.has(feature.placeEntityId));
+  const carriers = new Map();
+  if (selected.length > 1) for (const memory of memories) {
+    const id = memory.floorMemoryId ?? memory.id;
+    if (!carriers.has(id)) carriers.set(id, memory);
+  }
+  const candidates = selected.map((feature, index) => {
+    const carrier = selected.length > 1 ? carriers.get(feature.floorMemoryId)
+      : memories.find(memory => (memory.floorMemoryId ?? memory.id) === feature.floorMemoryId);
     const priorReferences = carrier ? placeSourceLocationReference(carrier, feature.floorId) : [];
     const currentPlaceConfirmed = (!scenePlaces.size || scenePlaces.has(feature.placeEntityId))
       && (!currentReferences.length || !priorReferences.length || currentReferences.some(reference => priorReferences.includes(reference)));
@@ -1231,14 +1244,20 @@ export function historySelectionContext(source, queryContext) {
   // Older visible saved floors remain eligible recall candidates.
   const bodyCoveredFloorIds = new Set(source.bodyMatch?.recentBodyFloorIds ?? source.bodyMatch?.coveredFloorIds ?? []);
   const floorMemories = source.floorMemories;
-  const bodyCoverage = memory => {
+  const visible = [];
+  let partialAggregateBodyOverlap = false;
+  for (const memory of floorMemories) {
     const sourceFloorIds = memory.sourceFloorIds?.length ? memory.sourceFloorIds : [memory.floorId];
     const coveredCount = sourceFloorIds.filter(floorId => bodyCoveredFloorIds.has(floorId)).length;
-    return coveredCount === 0 ? 'none' : coveredCount === sourceFloorIds.length ? 'all' : 'partial';
-  };
+    if (coveredCount === sourceFloorIds.length) continue;
+    // 聚合摘要不能按成员拆开，部分重合时仍保留整份。
+    if (coveredCount) partialAggregateBodyOverlap = true;
+    visible.push(memory);
+  }
+  const fullyCoveredMemoryCount = floorMemories.length - visible.length;
   const entityById = new Map(source.entities.map(entity => [entity.entityId, entity]));
-  const recentWindow = [...floorMemories]
-    .filter(memory => memory.assistantSeq <= source.coverage.stableThroughAssistantSeq && bodyCoverage(memory) !== 'all' && clean(memory.summary, 12000))
+  const recentWindow = visible
+    .filter(memory => memory.assistantSeq <= source.coverage.stableThroughAssistantSeq && clean(memory.summary, 12000))
     .sort((a, b) => b.assistantSeq - a.assistantSeq || String(b.floorId ?? '').localeCompare(String(a.floorId ?? '')))
     .slice(0, RECENT_CONTINUITY_FLOORS)
     .sort((a, b) => a.assistantSeq - b.assistantSeq || String(a.floorId ?? '').localeCompare(String(b.floorId ?? '')));
@@ -1246,12 +1265,12 @@ export function historySelectionContext(source, queryContext) {
   const recentSummaries = recentWindow
     .map(memory => historySummary(memory)).filter(Boolean)
     .map(value => ({ ...value, score: 1, branchScores: Object.freeze({}), entityBranchScores: Object.freeze({}), summaryScores: Object.freeze({}), recallSection: 'recent' }));
-  const oldMemories = floorMemories.filter(memory => bodyCoverage(memory) !== 'all' && !recentWindowFloorIds.has(memory.floorId));
+  const oldMemories = visible.filter(memory => !recentWindowFloorIds.has(memory.floorId));
   let placeCandidates = [], placesUnavailable = source.unavailableSources?.includes('places') === true;
   if (!placesUnavailable) {
     try {
       placeCandidates = bundlePlaceCandidates([
-        ...scoreCandidates(floorMemories.filter(memory => bodyCoverage(memory) !== 'all').flatMap(memory => placeHistoryFacts(memory, entityById, bodyCoveredFloorIds, source.coverage.stableThroughAssistantSeq)), queries, { keepUnmatched: true }),
+        ...scoreCandidates(visible.flatMap(memory => placeHistoryFacts(memory, entityById, bodyCoveredFloorIds, source.coverage.stableThroughAssistantSeq)), queries, { keepUnmatched: true }),
         ...placeFeatureCandidates(source, queryContext, entityById, queries, floorMemories),
         ...scoreCandidates(manualPlaceCandidates(source, entityById), queries, { keepUnmatched: true })]);
     } catch { placesUnavailable = true; }
@@ -1299,9 +1318,6 @@ export function historySelectionContext(source, queryContext) {
       adjacent.push({ ...neighbor, score: anchor.score * 0.2, _adjacentSummary: true, _relationEvidence: 'nearby', _relationAnchorStableKey: historyStableKey(anchor) });
     }
   }
-  // Aggregate summaries cannot be split by member here; partial body overlap is retained for diagnostics, not removal.
-  const partialAggregateBodyOverlap = floorMemories.some(memory => (memory.sourceFloorIds?.length ?? 0) > 1 && bodyCoverage(memory) === 'partial');
-  const fullyCoveredMemoryCount = floorMemories.filter(memory => bodyCoverage(memory) === 'all').length;
   return { requested: requestedHistory(source, queryContext, bodyCoveredFloorIds), query, queries, floorMemories, oldMemories, entityById, facts, summaries, relationSummaries, direct, adjacent, manualArtifacts, bodyCoveredFloorIds,
     placeCorrections: placesUnavailable ? new Map() : recallPlaceCorrections(source, entityById),
     fullyCoveredMemoryCount, partialAggregateBodyOverlap, recentWindow, recentWindowFloorIds, recentSummaries, placesUnavailable };
@@ -1333,18 +1349,22 @@ function materiallySame(left, right, prepare = prepareMaterial) {
   return smaller > 0 && setIntersection(aTokens, bTokens).length / smaller >= 0.72;
 }
 
+function historyKeyLookup() {
+  const keys = new Map();
+  return value => {
+    if (!keys.has(value)) keys.set(value, historyStableKey(value));
+    return keys.get(value);
+  };
+}
+
 function expandLinkedHistory({ context, selectedHistory, selectedCse, excludedHistory = [] }) {
   if (!context || (!selectedHistory.length && !selectedCse.length)) return [];
   const allHistory = [...context.facts, ...context.summaries];
   const duplicateKeysByValue = new Map();
-  const stableKeysByValue = new Map();
+  const stableKeyFor = historyKeyLookup();
   const duplicateKeyFor = value => {
     if (!duplicateKeysByValue.has(value)) duplicateKeysByValue.set(value, duplicateKey(value));
     return duplicateKeysByValue.get(value);
-  };
-  const stableKeyFor = value => {
-    if (!stableKeysByValue.has(value)) stableKeysByValue.set(value, historyStableKey(value));
-    return stableKeysByValue.get(value);
   };
   const preparedMaterialsByText = new Map();
   const prepareMaterialOnce = value => {
@@ -1446,11 +1466,11 @@ function expandLinkedCse({ source, historyContext, selectedHistory, linkedHistor
     return sameStateSource(value.after, selected.before) || sameStateSource(value.before, selected.after);
   });
   return candidates.flatMap(value => {
-    if (selectedKeys.has(cseStableKey(value)) || excludedKeys.has(cseStableKey(value))) return [];
-    if (excludedValues.some(excluded => materiallySame(value, excluded))) return [];
     const adjacent = chainAnchor(value);
-    if (adjacent) return [{ ...value, score: Math.max(Number(value.score) || 0, Number(adjacent.score) || 0), _relationEvidence:'source', _relationAnchorCseKey:cseStableKey(adjacent) }];
-    return [];
+    if (!adjacent) return [];
+    const key = cseStableKey(value);
+    if (selectedKeys.has(key) || excludedKeys.has(key) || excludedValues.some(excluded => materiallySame(value, excluded))) return [];
+    return [{ ...value, score: Math.max(Number(value.score) || 0, Number(adjacent.score) || 0), _relationEvidence:'source', _relationAnchorCseKey:cseStableKey(adjacent) }];
   }).sort(relationAnchorOrder);
 }
 
@@ -1500,14 +1520,15 @@ function buildStorylinePlan({ context, history, states, changes }) {
     if (value && typeof value === 'object') recordsByValue.set(value, record);
     return record;
   };
-  const historyRecords = new Map(history.map(value => [historyStableKey(value), recordFor(value)]));
+  const stableKeyFor = historyKeyLookup();
+  const historyRecords = new Map(history.map(value => [stableKeyFor(value), recordFor(value)]));
   const queryRelationTokens = relationTokens(context.query, entityTokens);
   const documentFrequency = new Map();
   for (const record of historyRecords.values()) for (const token of record.tokens) documentFrequency.set(token, (documentFrequency.get(token) ?? 0) + 1);
   const rareLimit = Math.max(2, Math.ceil(Math.max(1, history.length) * 0.25));
   const topicTerms = (left, right) => {
-    const leftRecord = historyRecords.get(historyStableKey(left)) ?? recordFor(left);
-    const rightRecord = historyRecords.get(historyStableKey(right)) ?? recordFor(right);
+    const leftRecord = historyRecords.get(stableKeyFor(left)) ?? recordFor(left);
+    const rightRecord = historyRecords.get(stableKeyFor(right)) ?? recordFor(right);
     const sharedPeople = setIntersection(leftRecord.participants, rightRecord.participants);
     const shared = setIntersection(leftRecord.tokens, rightRecord.tokens)
       .filter(token => token.length >= 2 && (documentFrequency.get(token) ?? Number.MAX_SAFE_INTEGER) <= rareLimit);
@@ -1526,12 +1547,12 @@ function buildStorylinePlan({ context, history, states, changes }) {
   const lines = [];
   const assignedHistory = new Set();
   const addHistory = (line, value, terms = []) => {
-    const key = historyStableKey(value);
+    const key = stableKeyFor(value);
     if (assignedHistory.has(key)) return false;
     line.history.push(value); line.historyTerms.set(key, terms); terms.forEach(term => line.terms.set(term, (line.terms.get(term) ?? 0) + 1)); assignedHistory.add(key); return true;
   };
   const newLine = (anchor, kind = 'direct') => {
-    const line = { storylineId: `line-${lines.length + 1}`, kind, anchorKey: historyStableKey(anchor), history: [], states: [], changes: [], terms: new Map(), historyTerms: new Map() };
+    const line = { storylineId: `line-${lines.length + 1}`, kind, anchorKey: stableKeyFor(anchor), history: [], states: [], changes: [], terms: new Map(), historyTerms: new Map() };
     lines.push(line); addHistory(line, anchor, anchor._relationTerms ?? []); return line;
   };
   const direct = history.filter(value => !value._relationEvidence).sort(relationAnchorOrder);
@@ -1539,8 +1560,8 @@ function buildStorylinePlan({ context, history, states, changes }) {
   const candidateLines = storylineAnchors.map((anchor, order) => {
     const members = [], evidenceByKey = new Map();
     for (const value of history) {
-      const key = historyStableKey(value);
-      const exactLink = value._relationAnchorStableKey === historyStableKey(anchor);
+      const key = stableKeyFor(value);
+      const exactLink = value._relationAnchorStableKey === stableKeyFor(anchor);
       const same = sameMaterial(anchor, value);
       const evidence = value === anchor ? [] : (exactLink && value._relationTerms?.length ? value._relationTerms : topicTerms(anchor, value));
       if (value === anchor || exactLink || same || evidence.length) {
@@ -1565,24 +1586,24 @@ function buildStorylinePlan({ context, history, states, changes }) {
     || Number(b.floorCount >= 2) - Number(a.floorCount >= 2) || b.score - a.score || b.floorCount - a.floorCount || a.order - b.order);
   for (const candidate of candidateLines) {
     if (lines.some(line => {
-      const existingAnchor = line.history.find(value => historyStableKey(value) === line.anchorKey);
+      const existingAnchor = line.history.find(value => stableKeyFor(value) === line.anchorKey);
       return existingAnchor && (sameMaterial(candidate.anchor, existingAnchor) || topicTerms(candidate.anchor, existingAnchor).length);
     })) continue;
-    const available = candidate.members.filter(value => !assignedHistory.has(historyStableKey(value)));
+    const available = candidate.members.filter(value => !assignedHistory.has(stableKeyFor(value)));
     if (new Set(available.map(value => value.floorId)).size < 2) continue;
     const anchor = available.includes(candidate.anchor) ? candidate.anchor : available.slice().sort(relationAnchorOrder)[0];
     const kind = available.some(value => ['commitment', 'openLoop'].includes(value.kind)) ? 'continuity' : 'direct';
     const line = newLine(anchor, kind);
     if (!line) break;
-    for (const value of available) if (value !== anchor) addHistory(line, value, candidate.evidenceByKey.get(historyStableKey(value)) ?? []);
+    for (const value of available) if (value !== anchor) addHistory(line, value, candidate.evidenceByKey.get(stableKeyFor(value)) ?? []);
   }
   // Attach remaining material only when an existing line has explicit source or topic evidence.
   for (const value of history) {
-    if (assignedHistory.has(historyStableKey(value))) continue;
-    let match = value._relationAnchorStableKey ? lines.find(line => line.history.some(itemValue => historyStableKey(itemValue) === value._relationAnchorStableKey)) : null;
+    if (assignedHistory.has(stableKeyFor(value))) continue;
+    let match = value._relationAnchorStableKey ? lines.find(line => line.history.some(itemValue => stableKeyFor(itemValue) === value._relationAnchorStableKey)) : null;
     let terms = value._relationTerms ?? [];
     if (!match) for (const line of lines) {
-      const anchor = line.history.find(existing => historyStableKey(existing) === line.anchorKey);
+      const anchor = line.history.find(existing => stableKeyFor(existing) === line.anchorKey);
       if (!anchor) continue;
       if (sameMaterial(value, anchor)) { match = line; break; }
       const evidence = topicTerms(value, anchor);
@@ -1593,22 +1614,22 @@ function buildStorylinePlan({ context, history, states, changes }) {
   // Keep one directly relevant unresolved item when the multi-node lines did not already retain one.
   for (const value of direct.filter(value => ['commitment', 'openLoop'].includes(value.kind))) {
     if (lines.some(line => line.history.some(itemValue => ['commitment', 'openLoop'].includes(itemValue.kind)))) break;
-    if (assignedHistory.has(historyStableKey(value))) continue;
+    if (assignedHistory.has(stableKeyFor(value))) continue;
     const line = newLine(value, 'continuity');
     if (!line) break;
     for (const related of direct) {
-      if (assignedHistory.has(historyStableKey(related))) continue;
+      if (assignedHistory.has(stableKeyFor(related))) continue;
       const evidence = topicTerms(value, related);
       if (sameMaterial(value, related) || evidence.length) addHistory(line, related, evidence);
     }
   }
   for (const value of history) {
-    if (assignedHistory.has(historyStableKey(value))) continue;
+    if (assignedHistory.has(stableKeyFor(value))) continue;
     const line = newLine(value, value._relationEvidence === 'source' ? 'source' : value._relationEvidence === 'topic' ? 'topic' : ['commitment', 'openLoop'].includes(value.kind) ? 'continuity' : 'direct');
     if (!line) break;
     for (const related of history) {
-      if (assignedHistory.has(historyStableKey(related))) continue;
-      const exactLink = related._relationAnchorStableKey === historyStableKey(value);
+      if (assignedHistory.has(stableKeyFor(related))) continue;
+      const exactLink = related._relationAnchorStableKey === stableKeyFor(value);
       const evidence = exactLink && related._relationTerms?.length ? related._relationTerms : topicTerms(value, related);
       if (sameMaterial(value, related) || evidence.length) addHistory(line, related, evidence);
     }
@@ -1635,7 +1656,7 @@ function buildStorylinePlan({ context, history, states, changes }) {
         if (relatedCse) return line;
       }
       for (const itemValue of line.history) {
-        const itemRecord = historyRecords.get(historyStableKey(itemValue));
+        const itemRecord = historyRecords.get(stableKeyFor(itemValue));
         if (!itemRecord) continue;
         if (sourceFloors.has(itemValue.floorId) && itemValue._relationEvidence === 'source' && itemValue._relationAnchorFloorId === itemValue.floorId) return line;
         const sharedPeople = setIntersection(cseRecord.participants, itemRecord.participants);
@@ -1695,7 +1716,7 @@ function buildStorylinePlan({ context, history, states, changes }) {
   const decorate = (value, line) => ({ ...value, _storylineId: line.storylineId });
   const historySelectionOrder = line => {
     const chronological = [...line.history].sort((a, b) => a.assistantSeq - b.assistantSeq || a._sourceOrder - b._sourceOrder);
-    const anchor = line.history.find(value => historyStableKey(value) === line.anchorKey);
+    const anchor = line.history.find(value => stableKeyFor(value) === line.anchorKey);
     return [...new Set([anchor, chronological.at(-1), chronological[0], ...[...line.history].sort(relationAnchorOrder)].filter(Boolean))];
   };
   return {
@@ -1893,6 +1914,8 @@ export function buildRecallCseCandidatePool({ source, queryContext, cseContext =
     });
   };
   const currentOrder = unique(context.states).filter(value => value.score > 0).sort(relationAnchorOrder);
+  const orderOf = orderLookup(context.entityOrder);
+  const currentPosition = orderLookup(currentOrder);
   const changes = unique(context.changes);
   const changeOrder = changes.filter(value => value.score > 0).sort(relationAnchorOrder);
   const historyByFloor = new Map();
@@ -1958,21 +1981,21 @@ export function buildRecallCseCandidatePool({ source, queryContext, cseContext =
   ].sort((a, b) => clearForegroundRank(b.value) - clearForegroundRank(a.value)
     || relationAnchorOrder(a.value, b.value)
     || foregroundRank(b.value) - foregroundRank(a.value)
-    || context.entityOrder.indexOf(a.value.subjectEntityId) - context.entityOrder.indexOf(b.value.subjectEntityId)
+    || orderOf(a.value.subjectEntityId) - orderOf(b.value.subjectEntityId)
     || Number(a.source === 'change') - Number(b.source === 'change'));
   const candidates = [];
   const groupsFor = list => {
     const bySubject = new Map();
     for (const candidate of list) bySubject.set(candidate.value.subjectEntityId, [...(bySubject.get(candidate.value.subjectEntityId) ?? []), candidate]);
     const selectedSubjects = [...bySubject.keys()].sort((a, b) => {
-      const left = context.entityOrder.indexOf(a), right = context.entityOrder.indexOf(b);
+      const left = orderOf(a), right = orderOf(b);
       return (left < 0 ? Number.MAX_SAFE_INTEGER : left) - (right < 0 ? Number.MAX_SAFE_INTEGER : right)
         || (context.entityById.get(a)?.displayName ?? '').localeCompare(context.entityById.get(b)?.displayName ?? '', 'zh-CN');
     });
     return selectedSubjects.map(subjectEntityId => {
       const entity = context.entityById.get(subjectEntityId);
       const items = bySubject.get(subjectEntityId).sort((a, b) => Number(a.source === 'change') - Number(b.source === 'change')
-        || (a.source === 'change' ? a.value.assistantSeq - b.value.assistantSeq : currentOrder.indexOf(a.value) - currentOrder.indexOf(b.value)));
+        || (a.source === 'change' ? a.value.assistantSeq - b.value.assistantSeq : currentPosition(a.value) - currentPosition(b.value)));
       return { subject: entity?.displayName ?? items[0].value.subject, specialRole: entity?.specialRole ?? 'none', items: items.map(cseCandidatePayload) };
     });
   };
@@ -2051,7 +2074,15 @@ export function selectRecall({ source, queryContext, historyContext: providedHis
   const oldMemories = historyContext.oldMemories;
   const entityById = historyContext.entityById;
   const explicitHistorySelection = Array.isArray(selectedHistoryCandidates);
-  const historicalByStableKey = new Map([...historyContext.direct, ...historyContext.adjacent, ...(historyContext.manualArtifacts ?? []), ...(historyContext.relationSummaries ?? [])].map(value => [historyStableKey(value), value]));
+  const historicalByStableKey = new Map();
+  if (explicitHistorySelection && selectedHistoryCandidates.length) {
+    // 先按楼缩小范围，再按完整键匹配。同键时仍保留最后一份。
+    const prefix = key => String(key ?? '').split('|', 1)[0];
+    const wanted = new Set(selectedHistoryCandidates.map(row => prefix(row?.stableKey ?? historyStableKey(row?.value ?? row))));
+    for (const group of [historyContext.direct, historyContext.adjacent, historyContext.manualArtifacts ?? [], historyContext.relationSummaries ?? []]) {
+      for (const value of group) if (wanted.has(prefix(value.floorId))) historicalByStableKey.set(historyStableKey(value), value);
+    }
+  }
   const historical = (explicitHistorySelection
     ? selectedHistoryCandidates.map(candidate => {
       const value = historicalByStableKey.get(candidate?.stableKey ?? historyStableKey(candidate?.value ?? candidate));

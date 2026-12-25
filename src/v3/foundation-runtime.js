@@ -20,7 +20,7 @@ import {
   validateFoundationRoot,
   validateFoundationRun,
   sameFoundationRecordContent,
-  sameReachableRoot,
+  sameReachableRoot, matchesFoundationVersion,
   V3_INDEX_LAYOUT_FLOOR_ORDER,
 } from './foundation-schema.js';
 import { publicErrorMessage } from '../public-error.js';
@@ -34,6 +34,7 @@ import { isMemoryExcludedMessage } from './memory-exclusion.js';
 import { clearExactMessageFloorAnchor, inspectMessageFloorAnchor, messageFloorAnchorCandidateSnapshot, MESSAGE_FLOOR_ANCHOR_KEY, persistMessageMemoryExclusion, persistMessageFloorAnchors, readTargetChat, snapshotChatCoreAndQqjData, sameChatCoreAndQqjDataSnapshot } from './message-floor-anchor.js';
 import { captureTargetChatDescriptor } from './host-adapter.js';
 import { migrationPartition, partitionScannedCandidates } from './migration-prefix.js';
+import { LONG_LIST_SIZE, RECORD_BATCH_SIZE, yieldToHost } from './record-batches.js';
 import { isStudioRewriteEvent, isStudioSavedRewrite, isStudioStoppedRewrite } from './studio-message.js';
 
 const EVENTS = Object.freeze([
@@ -1274,7 +1275,9 @@ export function createFoundationRuntime({
 
   async function seal(operation, { candidates, stableCount, confirmLatest = false, stableThrough = operation?.stableThrough ?? null, manualConfirmation = operation?.manualConfirmation ?? null, sourceSnapshot = null, rebaseAttempt = 0 }) {
     const snapshot = sourceSnapshot ?? await inputSnapshotForCandidates(candidates, stableCount);
-    const existing = cache.floors;
+    const parent = cache;
+    const parentRevision = parent.rootRevision ?? 0;
+    const existing = parent.floors;
     const stableCandidates = candidates.slice(0, stableCount);
     const frozenFloorIds = new Set(migrationPartition(cache).frozenFloorIds);
     const memoryFloorIds = new Set((cache.floorMemories ?? []).filter(memory => memory.recordStatus === 'active').flatMap(memorySourceFloorIds));
@@ -1333,10 +1336,10 @@ export function createFoundationRuntime({
       return publishOperation(operation, reviewReason ? 'needsReview' : cache.root ? 'ready' : 'uninitialized');
     }
 
-    const narrativeGeneration = cache.root?.narrativeGeneration
+    const narrativeGeneration = parent.root?.narrativeGeneration
       ?? await deterministicUuid(['generation', operation.chatId, stableCandidates.map(candidate => candidate.canonicalFingerprint)]);
-    const mode = !cache.root ? 'initialize' : 'incremental';
-    const parentCheckpointId = cache.root?.headCheckpointId ?? null;
+    const mode = !parent.root ? 'initialize' : 'incremental';
+    const parentCheckpointId = parent.root?.headCheckpointId ?? null;
     const runId = await deterministicUuid(['foundation-run-v1', operation.chatId, parentCheckpointId, narrativeGeneration, snapshot.fingerprint]);
     const checkpointId = await deterministicUuid(['foundation-checkpoint-v1', operation.chatId, parentCheckpointId, narrativeGeneration, snapshot.fingerprint]);
     operation.id = runId;
@@ -1349,56 +1352,72 @@ export function createFoundationRuntime({
     const floors = [], newFloors = [];
     for (let index = 0; index < floorCandidates.length; index += 1) {
       const prior = aligned[index], candidate = floorCandidates[index];
-      if (localReview && !candidate) { floors.push(prior); continue; }
       if (!prior) {
         const created = createFloorRecord({
-        id: await deterministicUuid(['floor', operation.chatId, narrativeGeneration, runId, index + 1, candidate.rawFingerprint, candidate.canonicalFingerprint]),
-        chatId: operation.chatId, narrativeGeneration, candidate, predecessorFloorId: floors.at(-1)?.id ?? null,
-        stabilizedBy: candidate.memoryExcluded === true ? 'manual' : candidate.stabilityProof ? 'nextUser' : 'manual', runId, checkpointId, now: nowValue,
+          id: await deterministicUuid(['floor', operation.chatId, narrativeGeneration, runId, index + 1, candidate.rawFingerprint, candidate.canonicalFingerprint]),
+          chatId: operation.chatId, narrativeGeneration, candidate, predecessorFloorId: floors.at(-1)?.id ?? null,
+          stabilizedBy: candidate.memoryExcluded === true ? 'manual' : candidate.stabilityProof ? 'nextUser' : 'manual', runId, checkpointId, now: nowValue,
         });
         floors.push(created); newFloors.push(created); continue;
       }
-      if (frozenFloorIds.has(prior.id)) { floors.push(prior); continue; }
-      const rebound = validateFoundationFloor({ ...prior, assistantSeq: candidate.assistantSeq ?? index + 1,
-        predecessorFloorId: floors.at(-1)?.id ?? null, hostLocator: { ...candidate.hostLocator }, updatedAt: nowValue }, { expectedChatId: operation.chatId });
-      floors.push(rebound);
+      if ((localReview && !candidate) || frozenFloorIds.has(prior.id)) floors.push(prior);
+      else floors.push(validateFoundationFloor({ ...prior, assistantSeq: candidate.assistantSeq ?? index + 1,
+        predecessorFloorId: floors.at(-1)?.id ?? null, hostLocator: { ...candidate.hostLocator }, updatedAt: nowValue }, { expectedChatId: operation.chatId }));
+      // 旧楼落位后再让行，新楼不占批次。恢复时不能混用另一份记忆图。
+      const completed = floors.length - newFloors.length;
+      if (usedFloorIds.size >= LONG_LIST_SIZE && completed < usedFloorIds.size && completed % RECORD_BATCH_SIZE === 0) {
+        await yieldToHost();
+        const freshness = current(operation);
+        if (freshness !== 'current') throw statusError(freshness);
+        if (activeOperation !== operation) throw statusError('stale');
+        if (!matchesFoundationVersion(parent, cache?.root, cache?.rootRevision)) {
+          if (!cache?.root || rebaseAttempt >= 2) throw statusError('stale');
+          const latest = await scanCurrentSnapshot(operation, { stableThrough, manualConfirmation });
+          if (latest.snapshot.fingerprint !== snapshot.fingerprint) {
+            dirtyReason = 'sourceChangedBeforeCommit';
+            return publishOperation(operation, 'stale');
+          }
+          return seal(operation, { ...latest, confirmLatest, stableThrough, manualConfirmation, sourceSnapshot: latest.snapshot, rebaseAttempt: rebaseAttempt + 1 });
+        }
+      }
     }
     operation.targetMessageIndex = newFloors.length === 1 ? newFloors[0].hostLocator.messageIndex : null;
     const excludedFloorIds = new Set(floorCandidates.flatMap((candidate, index) => candidate?.memoryExcluded === true && floors[index] ? [floors[index].id] : []));
     const { floorMemories, stateDeltas, entities, baseline, currentState: replayed, capabilities } = await projectFoundationPrefix({
-      source: cache,
+      source: parent,
       floors,
       excludedFloorIds,
       chatId: operation.chatId,
       narrativeGeneration,
       now: nowValue,
       currentStateId: await deterministicUuid(['v3-cse-current-state', checkpointId]),
-      previousCurrentStateId: cache.currentStates?.at(-1)?.id ?? null,
+      previousCurrentStateId: parent.currentStates?.at(-1)?.id ?? null,
     });
-    const reusedState = reusableCurrentState(cache, replayed);
+    const reusedState = reusableCurrentState(parent, replayed);
     const currentState = reusedState ?? replayed;
     // Reuse unchanged floorOrder shards only when the cached graph proves the
     // same layout, a complete index set, and the same chat generation.
-    const existingIndexes = !cache.indexesMissing && cache.checkpoint?.indexLayout === V3_INDEX_LAYOUT_FLOOR_ORDER ? cache.indexes ?? [] : [];
+    const existingIndexes = !parent.indexesMissing && parent.checkpoint?.indexLayout === V3_INDEX_LAYOUT_FLOOR_ORDER ? parent.indexes ?? [] : [];
     const indexes = await buildFoundationIndexes({ chatId: operation.chatId, narrativeGeneration, checkpointId, floors, candidates: floorCandidates, entities, existingIndexes, now: nowValue });
     const indexKeys = indexes.map(index => store.recordKey(index));
     const existingIndexKeys = new Set(existingIndexes.map(index => store.recordKey(index)));
     const newIndexes = indexes.filter(index => !existingIndexKeys.has(store.recordKey(index)));
     const newIndexKeys = newIndexes.map(index => store.recordKey(index));
     const floorIds = floors.map(floor => floor.id);
-    const priorRealtimeOrigin = realtimeOriginFromReachable(cache);
+    const priorRealtimeOrigin = realtimeOriginFromReachable(parent);
     const carriesRealtimeOrigin = operation.reason==='initializePlaces'&&floors.length===0 || ['MESSAGE_SENT', 'MESSAGE_RECEIVED', 'earlyAssistantStarted', 'memoryExclusionChanged'].includes(operation.reason)
-      && ((emptyRealtimeObservation?.chatId === operation.chatId && (!emptyRealtimeObservation.preparationObserved || !cache.root)) || priorRealtimeOrigin !== null);
+      && ((emptyRealtimeObservation?.chatId === operation.chatId && (!emptyRealtimeObservation.preparationObserved || !parent.root)) || priorRealtimeOrigin !== null);
     const realtimeOrigin = carriesRealtimeOrigin ? {
       chatId: operation.chatId,
       narrativeGeneration,
       sourceSnapshotFingerprint: snapshot.fingerprint,
     } : null;
-    const newStateDeltas = stateDeltas.filter(delta => !(cache.stateDeltas ?? []).some(prior => prior.id === delta.id));
+    const priorDeltaIds = new Set((parent.stateDeltas ?? []).map(delta => delta.id));
+    const newStateDeltas = stateDeltas.filter(delta => !priorDeltaIds.has(delta.id));
     operation.runBase = {
       ...commonRecord({ recordType: 'run', id: runId, chatId: operation.chatId, narrativeGeneration, now: nowValue }),
       parentCheckpointId, inputSnapshotFingerprint: snapshot.fingerprint,
-      mode, sessionEpoch: operation.epoch, inputFloorIds: newFloors.map(floor => floor.id), completedFloorIds: [], failedItems: [], diagnostics: diagnosticsWithRealtimeOrigin(cache.run?.diagnostics, realtimeOrigin),
+      mode, sessionEpoch: operation.epoch, inputFloorIds: newFloors.map(floor => floor.id), completedFloorIds: [], failedItems: [], diagnostics: diagnosticsWithRealtimeOrigin(parent.run?.diagnostics, realtimeOrigin),
       preparedRecordRefs: [...newFloors.map(floor => `v3-floor-${floor.id}`), ...newStateDeltas.map(delta => store.recordKey(delta)), ...(currentState ? [store.recordKey(currentState)] : []), ...newIndexKeys, `v3-checkpoint-${checkpointId}`], startedAt: operation.startedAt,
     };
     let run = await persistRunPhase(operation, 'capturing');
@@ -1408,7 +1427,7 @@ export function createFoundationRuntime({
       ...commonRecord({ recordType: 'checkpoint', id: checkpointId, chatId: operation.chatId, narrativeGeneration, now: nowValue, recordStatus: 'active' }),
       parentCheckpointId, runId, sourceSnapshotFingerprint: snapshot.fingerprint, indexLayout: V3_INDEX_LAYOUT_FLOOR_ORDER, capabilities: clone(capabilities),
       floorRange: { fromAssistantSeq: floors.length ? 1 : 0, toAssistantSeq: floors.length, floorIds },
-      inputFingerprints: createCheckpointInputFingerprints(floors, { candidates: floorCandidates, previous: cache.checkpoint?.inputFingerprints }),
+      inputFingerprints: createCheckpointInputFingerprints(floors, { candidates: floorCandidates, previous: parent.checkpoint?.inputFingerprints }),
       producedRefs: { floors: floorIds, floorMemories: floorMemories.map(memory => memory.id), entities: entities.map(entity => entity.id), events: [], claims: [], knowledge: [], stateDeltas: stateDeltas.map(delta => delta.id), currentStates: currentState ? [currentState.id] : [], stateProjections: [], episodes: [], threads: [], indexes: indexKeys },
       validation: { schemaValid: true, referencesValid: true, orderedReplayValid: true, stateFingerprint },
       sealedAt: nowValue,
@@ -1441,12 +1460,12 @@ export function createFoundationRuntime({
       sourceSnapshotFingerprint: checkpoint.sourceSnapshotFingerprint,
       stableBoundary: { assistantSeq: floors.length, floorId: boundaryFloor?.id ?? null, canonicalFingerprint: boundaryFloor?.content?.canonicalFingerprint ?? null },
       baselineId: baseline?.id ?? null, activeRunId: null,
-      ...(cache.root?.migrationDescriptorId ? { migrationDescriptorId: cache.root.migrationDescriptorId } : {}),
+      ...(parent.root?.migrationDescriptorId ? { migrationDescriptorId: parent.root.migrationDescriptorId } : {}),
       indexManifest: { ...emptyIndexManifest(), floor: indexKeys.filter(key => key.includes('-floorOrder-') || key.includes('-fingerprint-')), entity: indexKeys.filter(key => key.includes('-entity-')), reverseRef: indexKeys.filter(key => key.includes('-reverseRef-')) },
       activeStateRefs: currentState ? [currentState.id] : [], activeThreadRefs: [],
     }, { expectedChatId: operation.chatId });
     await validateCseGraph({ root, checkpoint, run, floors, floorMemories, entities, indexes, indexKeys, baseline, stateDeltas, currentStates: currentState ? [currentState] : [] });
-    const committed = await store.commitRoot(root, cache.rootRevision ?? 0, { signal: operation.controller.signal,
+    const committed = await store.commitRoot(root, parentRevision, { signal: operation.controller.signal,
       onProgress: progress => { operation.phase = progress.phase; publishOperation(operation, 'running'); } });
     if (committed.status === 'conflict') {
       unreachableCount += newFloors.length + newIndexes.length + 2;
