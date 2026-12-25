@@ -168,6 +168,7 @@ export async function scanAssistantCandidates(chat, {
   captureRawContent = false,
   includeExcludedEmpty = false,
   excludedEmptyMessageIndexes = null,
+  contentMemo = null,
   yieldEvery = 50,
   yieldControl = () => new Promise(resolve => setTimeout(resolve, 0)),
   metrics,
@@ -175,6 +176,11 @@ export async function scanAssistantCandidates(chat, {
 } = {}) {
   const source = Array.isArray(chat) ? chat : [];
   const candidates = [];
+  // 一次登记内只保留各位置的正文计算。每遍仍从宿主重选回复、读楼标和排除、重建见证和顺序。
+  if (contentMemo) {
+    sanitizerOptions = { keepTags: String(sanitizerOptions.keepTags ?? 'content'), extraTags: String(sanitizerOptions.extraTags ?? '') };
+    contentMemo.length = source.length;
+  }
   const sanitizerHash = await sanitizerFingerprint(sanitizerOptions);
   let assistantSeq = 0;
   let lastYieldAt = globalThis.performance?.now?.() ?? Date.now();
@@ -186,30 +192,34 @@ export async function scanAssistantCandidates(chat, {
     if (afterStudioFeedback || isConfirmedGenerationPlaceholder(source, messageIndex)) continue;
     const selected = selectAssistantMessage(message);
     if (!selected) continue;
-    const canonicalContent = sanitizeMemoryContent(selected.rawContent, sanitizerOptions);
+    const prior = contentMemo?.[messageIndex];
+    const sameBody = prior?.rawContent === selected.rawContent && prior.sanitizerHash === sanitizerHash;
+    const canonicalContent = sameBody ? prior.canonicalContent : sanitizeMemoryContent(selected.rawContent, sanitizerOptions);
     const messageAnchor = inspectMessageFloorAnchor(message, chatId);
     const memoryExcluded = isMemoryExcludedMessage(message);
     let issueRawFingerprint = null;
     if (!canonicalContent && selected.rawContent.trim() && !memoryExcluded
       && typeof onContentIssue === 'function') {
-      issueRawFingerprint = await prefixedHash(selected.rawContent);
+      issueRawFingerprint = sameBody ? prior.rawFingerprint : await prefixedHash(selected.rawContent);
       onContentIssue(Object.freeze({ messageIndex, reason: 'emptyAfterSanitizing', rawFingerprint: issueRawFingerprint, sanitizerFingerprint: sanitizerHash }));
     }
     if (!canonicalContent && (!chatId || messageAnchor.status === 'none')
       && !((includeExcludedEmpty || excludedEmptyMessageIndexes?.has(messageIndex)) && memoryExcluded)) continue;
     assistantSeq += 1;
-    const [rawFingerprint, canonicalFingerprint] = await Promise.all([
+    const [rawFingerprint, canonicalFingerprint] = sameBody ? [prior.rawFingerprint, prior.canonicalFingerprint] : await Promise.all([
       issueRawFingerprint ?? prefixedHash(selected.rawContent),
       prefixedHash(canonicalContent),
     ]);
     const anchor = selectUserStabilityAnchor(source, messageIndex + 1);
-    const stabilityProof = anchor && canUseNextUserAnchor(source, messageIndex, selected.rawContent, memoryExcluded) ? Object.freeze({
+    const proofInput = anchor && canUseNextUserAnchor(source, messageIndex, selected.rawContent, memoryExcluded)
+      ? JSON.stringify(anchor.sentAt ? ['sendDate', anchor.sentAt] : ['position', messageIndex + 1, anchor.name, anchor.isSystem]) : null;
+    const stabilityProof = proofInput ? Object.freeze({
       kind: 'nextUser',
       messageIndex: messageIndex + 1,
-      fingerprint: await prefixedHash(JSON.stringify(anchor.sentAt
-        ? ['sendDate', anchor.sentAt]
-        : ['position', messageIndex + 1, anchor.name, anchor.isSystem])),
+      fingerprint: prior?.proofInput === proofInput ? prior.proofFingerprint : await prefixedHash(proofInput),
     }) : null;
+    if (contentMemo) contentMemo[messageIndex] = { rawContent: selected.rawContent, sanitizerHash, canonicalContent,
+      rawFingerprint, canonicalFingerprint, proofInput, proofFingerprint: stabilityProof?.fingerprint };
     candidates.push(Object.freeze({
       assistantSeq,
       messageAnchor,

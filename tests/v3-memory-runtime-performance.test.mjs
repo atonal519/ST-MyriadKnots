@@ -112,8 +112,43 @@ async function fixture(size, { migrated = false } = {}) {
     logger: { warn() {} },
   });
 
-  return { runtime, reachable, calls, getFoundationCounts: () => ({ foundationStateReads, inspectCalls }) };
+  return { runtime, reachable, chat, calls, getFoundationCounts: () => ({ foundationStateReads, inspectCalls }) };
 }
+
+test('长档首次发送共用完整显示，分片中、就绪或刷新收尾通知内换回复均不放行', async t => {
+  let onYield;
+  const scheduler = globalThis.scheduler;
+  t.after(() => { if (scheduler) globalThis.scheduler = scheduler; else delete globalThis.scheduler; });
+  globalThis.scheduler = { yield: async () => onYield?.() };
+  for (const change of ['none', 'append', 'slice', 'ready', 'finish']) {
+    const { runtime, reachable, chat, calls } = await fixture(513);
+    const rootResult = { status: 'ready', data: reachable.root, revision: reachable.rootRevision };
+    let strict, ordinary, blocked, notifications = 0, changed = false;
+    const edit = () => { chat[1].swipes = [chat[1].mes, '已切换回复']; chat[1].swipe_id = 1; changed = true; };
+    onYield = () => {
+      if (strict) return;
+      strict = runtime.prepareCurrent({ rootResult, allowRefresh: false, reuseInFlight: true });
+      ordinary = runtime.prepareCurrent();
+      blocked = runtime.prepareCurrent({ rootResult, allowRefresh: false });
+      if (change === 'append') chat.push({ is_user: true, mes: '刚发出的第一条消息' });
+      if (change === 'slice') edit();
+    };
+    runtime.subscribe(state => {
+      if (state.memorySnapshotStatus !== 'ready') return;
+      notifications++;
+      if (!changed && (change === 'ready' || change === 'finish' && state.status !== 'running')) edit();
+    });
+    const result = await runtime.refreshStatus({ preferCached: false });
+    assert.equal((await blocked).status, 'unavailable');
+    const valid = change === 'none' || change === 'append';
+    assert.equal((await strict).status, valid ? 'ready' : 'unavailable', change);
+    assert.equal((await ordinary).status, valid ? 'ready' : 'unavailable', change);
+    assert.equal(changed, !valid);
+    if (valid) assert.equal(result.floors.length, 513);
+    if (change === 'slice') assert.equal(notifications, 0);
+    assert.equal(calls.readReachable, 0);
+  }
+});
 
 function stateShape(state) { return JSON.parse(JSON.stringify(state)); }
 

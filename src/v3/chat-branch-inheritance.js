@@ -1,4 +1,5 @@
 import { normalizeStoryCalendar } from './calendar-rules.js';
+import { reviewedAliasThrough } from './entity-identity.js';
 import { sha256 } from '../identity.js';
 import { cloneHostJsonMetadata } from '../host-context.js';
 import { createFoundationStore } from './foundation-store.js';
@@ -229,7 +230,9 @@ export async function copyLatestPeople({ peopleStore, sourceIdentity, targetIden
     chatId: targetIdentity.chatId,
     selectedEntityIds: uniqueAllowed(source.data.selectedEntityIds),
     personOrderEntityIds: uniqueAllowed(source.data.personOrderEntityIds),
-    profilesByEntityId: pickMap(source.data.profilesByEntityId),
+    profilesByEntityId: Object.fromEntries(Object.entries(pickMap(source.data.profilesByEntityId)).map(([id, profile]) => [
+      id, profile.aliasesComplete ? { ...profile, aliasesReviewedThrough: reviewedAliasThrough(source.data, id) } : profile,
+    ])),
     avatarsByEntityId: pickMap(source.data.avatarsByEntityId),
     ...(source.data.avatarSourcesByEntityId ? { avatarSourcesByEntityId: pickMap(source.data.avatarSourcesByEntityId) } : {}),
     identityRedirectsByEntityId: redirects,

@@ -11,6 +11,7 @@ import {
   sameFoundationRecordContent,
 } from './foundation-schema.js';
 import { reverseRefShardPrefix } from './foundation-domain.js';
+import { LONG_LIST_SIZE, RECORD_BATCH_SIZE, yieldToHost } from './record-batches.js';
 import { projectEntityFloorBounds, validateEntityRecord, validateFloorMemory, validateMemoryGraph } from './memory-schema.js';
 import { validateBaselineRecord, validateCurrentStateRecord, validateCseGraph, validateStateDeltaRecord } from './cse-schema.js';
 import { migrationDescriptorRecordKey, validateMigrationDescriptor } from './migration-prefix.js';
@@ -543,7 +544,11 @@ export function createFoundationStore({ client, contextProvider, isEnabled = tru
     if (checkpointResult.status !== 'ready') fail('V3_STORE_CHECKPOINT_MISSING');
     const checkpoint = checkpointResult.data;
     const readConcurrency = 16;
+    // 命中确认副本时可能连续复制整档。楼层和记忆共用让行，已在途的读取仍按原序落位。
+    const { floors, floorMemories } = checkpoint.producedRefs;
+    let completed = 0, yielding = null;
     async function readGroup(values, loader) {
+      const sliced = floors.length + floorMemories.length >= LONG_LIST_SIZE && (values === floors || values === floorMemories);
       const results = new Array(values.length);
       let cursor = 0;
       let firstError = null;
@@ -552,7 +557,13 @@ export function createFoundationStore({ client, contextProvider, isEnabled = tru
           const index = cursor;
           if (index >= values.length) return;
           cursor += 1;
-          try { results[index] = await loader(values[index]); }
+          try {
+            results[index] = await loader(values[index]);
+            if (sliced && cursor < values.length && (yielding || ++completed >= RECORD_BATCH_SIZE)) {
+              yielding ??= yieldToHost().finally(() => { completed = 0; yielding = null; });
+              await yielding;
+            }
+          }
           catch (error) { firstError ??= error; }
         }
       }

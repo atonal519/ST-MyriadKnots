@@ -527,7 +527,7 @@ export function refreshAuxiliaryReceipt(receipt, source, queryContext) {
     }
   }
   const placeIds = new Set([...oldPlaces.filter(place => !place.correctionField), ...scopedPlaceItems].map(place => place.placeEntityId));
-  const facts = queryContext?.latestUserText
+  const facts = placeIds.size && queryContext?.latestUserText
     ? historySelectionContext(source, queryContext).facts.flatMap(item => item._placeMembers ?? [item])
     : projectSelectedRecallPlaces(source, placeIds);
   if (facts === null) placesUnavailable = true;

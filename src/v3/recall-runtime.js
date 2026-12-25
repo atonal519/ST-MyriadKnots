@@ -34,6 +34,7 @@ const MAX_STOPPED_GENERATION_CHAINS = 16;
 // 单次来源准备共用一个期限覆盖身份、root、读取与投影；期限内结束仍须完成后续来源版本核验。
 const DEFAULT_PREPARATION_TIMEOUT_MS = 120000;
 const AUXILIARY_PREPARATION_TIMEOUT_MS = 8000;
+const TIME_VERIFICATION_TIMEOUT_MS = 15000;
 const nowIso = now => { const value = now()?.toISOString?.() ?? String(now()); if (!Number.isFinite(Date.parse(value))) throw new TypeError('V3_RECALL_TIME_INVALID'); return value; };
 const currentChatId = snapshot => String(snapshot?.context?.chatMetadata?.qianqianjie?.chatId ?? '').trim();
 const currentHostChatId = snapshot => String(snapshot?.chatId ?? snapshot?.context?.chatId ?? snapshot?.context?.getCurrentChatId?.() ?? '').trim();
@@ -1456,6 +1457,23 @@ export function createV3RecallRuntime({ store, hostAdapter, generateUtilityTask 
     return { ok: true, snapshot, user };
   }
 
+  async function verifyTimeProjection(source, operation) {
+    if (typeof timeProjectionProvider !== 'function') return source.timeProjection ?? null;
+    advanceOperation(operation, 'timeProjection');
+    const deadline = Date.now() + TIME_VERIFICATION_TIMEOUT_MS;
+    let timer;
+    try {
+      // 只结束本轮等待，其他消费者仍可使用共享读取。同步投影也计入同一期限。
+      const timeout = new Promise(resolve => { timer = setTimeout(() => resolve(null), TIME_VERIFICATION_TIMEOUT_MS); });
+      const result = await waitForRecallOperation(Promise.race([timeProjectionProvider(source), timeout]), operation);
+      return Date.now() < deadline ? result ?? null : null;
+    } catch (error) {
+      if (operation.controller.signal.aborted) throw error;
+      logger?.warn?.('[qianqianjie] optional time projection check failed', { code: error?.code ?? error?.name ?? 'QQJ_TIME_READ_FAILED' });
+      return null;
+    } finally { clearTimeout(timer); }
+  }
+
   async function commitPromptIfCurrent({ operation, source, receipt, selectedFloors, selectedFloorsForValidation, selectedStates, selectedCseChanges = [], timeDependencies, userIndex, userFingerprint, hostGuard, injectionText }) {
     let finalReceipt = receipt, liveTime;
     const markVerificationFailure = (step, reason, reference = null) => {
@@ -1493,27 +1511,26 @@ export function createV3RecallRuntime({ store, hostAdapter, generateUtilityTask 
     if (auxiliaryReceipt !== finalReceipt) {
       finalReceipt = auxiliaryReceipt;
       injectionText = finalReceipt.injectionText;
-      selectedFloors = finalReceipt.selectedFloors;
-      selectedStates = finalReceipt.selectedStates;
-      selectedCseChanges = finalReceipt.selectedCseChanges;
-      selectedFloorsForValidation = finalReceipt.timeDependencies?.renderPlan?.floors ?? selectedFloorsForValidation;
       timeDependencies = finalReceipt.timeDependencies;
     }
     if (!timeDependenciesValid(timeDependencies)) { markVerificationFailure('timeDependencies', 'invalid'); return { ok: false, reason: 'selectedRefsChanged' }; }
-    if (timeDependencies.mode === 'projection' || timeDependencies.corrections.length || timeDependencies.reminders.length) {
-      liveTime = currentSource.timeProjection;
-      if (typeof timeProjectionProvider === 'function') {
-        try { advanceOperation(operation, 'timeProjection'); liveTime = await waitForRecallOperation(timeProjectionProvider(currentSource), operation); }
-        catch (error) { if (operation.controller.signal.aborted) throw error; liveTime = null; logger?.warn?.('[qianqianjie] optional time projection check failed', { code: error?.code ?? error?.name ?? 'QQJ_TIME_READ_FAILED' }); }
-      }
+    const usesSchedule = finalReceipt.qianshiProgress?.matterIds?.some(id => source.timeProjection?.qianshiSchedules?.[id]);
+    if (usesSchedule || timeDependencies.mode === 'projection' || timeDependencies.corrections.length || timeDependencies.reminders.length) {
+      liveTime = await verifyTimeProjection(currentSource, operation);
       if (!timeDependenciesCurrent(timeDependencies, liveTime)) {
         finalReceipt = withoutStaleTime(finalReceipt, currentSource, liveTime);
         if (!finalReceipt) { markVerificationFailure('timeDependencies', 'changed'); return { ok: false, reason: 'selectedRefsChanged' }; }
         injectionText = finalReceipt.injectionText;
       }
     }
+    if (finalReceipt !== receipt) {
+      selectedFloors = finalReceipt.selectedFloors;
+      selectedStates = finalReceipt.selectedStates;
+      selectedCseChanges = finalReceipt.selectedCseChanges;
+      selectedFloorsForValidation = finalReceipt.timeDependencies?.renderPlan?.floors ?? selectedFloorsForValidation;
+    }
     advanceOperation(operation, 'qianshiProgress');
-    currentSource = await attachQianshiProgress(Object.freeze({ ...currentSource, timeProjection: liveTime ?? currentSource.timeProjection ?? source.timeProjection }), operation.queryContext, before,
+    currentSource = await attachQianshiProgress(Object.freeze({ ...currentSource, timeProjection: liveTime === undefined ? currentSource.timeProjection ?? source.timeProjection : liveTime }), operation.queryContext, before,
       { eventIds: finalReceipt.qianshiProgress?.eventIds ?? [], matterIds: finalReceipt.qianshiProgress?.matterIds ?? [],
         pendingHeader: qianshiRecallPendingHeader(finalReceipt.qianshiProgress?.text),
         scopeLine: qianshiProgressScopeLine(finalReceipt.qianshiProgress) });
@@ -1688,10 +1705,28 @@ export function createV3RecallRuntime({ store, hostAdapter, generateUtilityTask 
     const timings = {};
     operation.timings = timings;
     const missingQueryError = () => Object.assign(new Error('本轮未收到可用于召回的用户输入，且没有可复用的有效回执。请发送新的用户消息，或检查预设的用户输入正则。'), { code: 'V3_RECALL_QUERY_EMPTY' });
-    const stopForFinalSafety = reason => {
+    const stopForFinalSafety = (reason, receipt) => {
       if (!['chatChanged', 'userChanged', 'stopped', 'superseded', 'disabled'].includes(reason)) {
         if (operation.queryContext && !operation.queryContext.latestUserText) throw missingQueryError();
         const reasonCopy = ({ sourceUnavailable: '生成前未能核实当前记忆版本', sourceStale: '本次读取的记忆来源已失效', narrativeChanged: '生成前正文已变化', selectedRefsChanged: '生成前已选材料已变化' })[reason] ?? '生成前召回条件已变化';
+        if (receipt?.injectionText?.trim() && active === operation && operation.token === epoch
+          && enabled() && !operation.controller.signal.aborted && !lifecycle?.stopped) {
+          const current = hostAdapter.snapshot(), user = latestUser(current);
+          if (currentHostChatId(current) !== operation.hostChatId || currentChatId(current) !== operation.chatId) return finishStale(operation, timings, 'chatChanged');
+          if (user?.message !== operation.user.message || user.index !== operation.user.index || user.message.mes !== operation.userText) return finishStale(operation, timings, 'userChanged');
+          const state = finishStale(operation, timings, reason);
+          if (token !== epoch || lifecycle?.stopped) return state;
+          const report = requested => {
+            const action = requested ? '已请求宿主停止本轮正文生成，请重试。' : '宿主未能接收停止请求，请手动停止正文生成后重试。';
+            try { notifyUser?.({ kind: 'warning', text: `${reasonCopy}，${action}` }); } catch { /* notification isolation */ }
+          };
+          try {
+            const result = operation.hostAbort ? operation.hostAbort(true) : false;
+            if (typeof result?.then === 'function') result.then(value => report(value !== false), () => report(false));
+            else report(result !== false);
+          } catch { report(false); }
+          return state;
+        }
         try { notifyUser?.({ kind: 'warning', text: `${reasonCopy}，本轮已放弃普通记忆注入，正文继续生成。` }); } catch { /* notification must not affect recall */ }
       }
       return finishStale(operation, timings, reason);
@@ -1779,7 +1814,7 @@ export function createV3RecallRuntime({ store, hostAdapter, generateUtilityTask 
       }
       if (candidate) {
         const projected = await projectFrozenReceipt(candidate, before, operation, queryContext, timings);
-        if (!projected) return stopForFinalSafety('selectedRefsChanged');
+        if (!projected) return stopForFinalSafety('selectedRefsChanged', candidate);
         const { manualReceipt, commitStarted } = projected;
         candidate = projected.receipt;
         if (projected.unavailable) {
@@ -1790,7 +1825,7 @@ export function createV3RecallRuntime({ store, hostAdapter, generateUtilityTask 
         diagnostic.selectionStatus = 'receiptCandidate'; diagnostic.coverage = clone(candidate.coverage); diagnostic.stages = clone(candidate.stages); diagnostic.selectorDiagnostic = clone(candidate.selectorDiagnostic);
         operation.phase = diagnostic.phase = 'commit'; advanceOperation(operation, 'commitVerification');
         const committed = commitFrozenReceiptIfCurrent({ operation, receipt: candidate, userIndex: user.index, hostGuard });
-        if (!committed.ok) return stopForFinalSafety(committed.reason);
+        if (!committed.ok) return stopForFinalSafety(committed.reason, candidate);
         if (manualReceipt && !projected.unavailable) {
           const owner = Object.freeze({ chatId: operation.chatId, hostChatId: operation.hostChatId, userMessage: committed.user.message, userText: operation.userText });
           const receiptPersistence = typeof committed.snapshot.context?.saveChat === 'function' ? 'saving' : 'sessionOnly';
@@ -1995,7 +2030,7 @@ export function createV3RecallRuntime({ store, hostAdapter, generateUtilityTask 
           operation.phase = diagnostic.phase = 'commit';
           advanceOperation(operation, 'commitVerification');
           committed = await commitPromptIfCurrent({ operation, source, receipt: receiptBase, selectedFloors: receiptBase.selectedFloors, selectedFloorsForValidation: selection.floors, selectedStates: receiptBase.selectedStates, selectedCseChanges: receiptBase.selectedCseChanges, timeDependencies: receiptBase.timeDependencies, userIndex: user.index, userFingerprint, hostGuard, injectionText: receiptBase.injectionText });
-          if (!committed.ok) return stopForFinalSafety(committed.reason);
+          if (!committed.ok) return stopForFinalSafety(committed.reason, receiptBase);
           receiptBase = { ...committed.receipt, timings: receiptTimingSnapshot(timings) };
           if (typeof qianshiDeletionProvider === 'function') { advanceOperation(operation, 'deletionWitness'); receiptBase.qianshiDeletionWitness = await qianshiDeletionWitness(receiptBase, committed.deletedEvents ?? source.qianshiDeletedEvents ?? [], fingerprint); }
           diagnostic.stages = clone(receiptBase.stages);

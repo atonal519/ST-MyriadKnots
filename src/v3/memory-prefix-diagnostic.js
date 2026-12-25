@@ -9,6 +9,7 @@ const userMeaning = value => [typeof value?.displayName === 'string' ? value.dis
 const directoryMeaning = value => [value.entityType, value.displayName, value.specialRole, value.status, value.mergedIntoEntityId, names(value.aliases)];
 const projectionMeaning = value => [Object.entries(value?.identityRedirectsByEntityId ?? {}).sort(([a], [b]) => a.localeCompare(b)), names(value?.deletedEntityIds),
   Object.entries(value?.currentNamesByEntityId ?? {}).sort(([a], [b]) => a.localeCompare(b)),
+  Object.entries(value?.aliasesReviewedThroughByEntityId ?? {}).sort(([a], [b]) => a.localeCompare(b)),
   ...['manualAliasesByEntityId', 'reviewedAliasesByEntityId'].map(key => Object.entries(value?.[key] ?? {}).map(([id, aliases]) => [id, names(aliases)]).sort(([a], [b]) => a.localeCompare(b)))];
 const summaryMeaning = value => [value?.aiText, value?.userText, value?.effectiveSource];
 const memoryWithoutMetadata = value => {

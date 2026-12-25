@@ -28,16 +28,18 @@ function summaryLines(memories, entities) {
   const frequency = new Map();
   for (const row of records) for (const token of row.tokens) frequency.set(token, (frequency.get(token) ?? 0) + 1);
   const rareLimit = Math.max(3, Math.ceil(records.length * .2));
-  const linked = (a, b) => {
-    const shared = [...a.tokens].filter((token) => b.tokens.has(token) && frequency.get(token) <= rareLimit);
-    const people = [...a.people].some((id) => b.people.has(id));
-    return shared.length >= (people ? 2 : 3) && shared.length / Math.max(1, Math.min(a.tokens.size, b.tokens.size)) >= .14;
-  };
   const groups = [], postings = new Map(), groupByRecord = new WeakMap();
   for (const row of records.sort((a, b) => a.assistantSeq - b.assistantSeq)) {
     const candidates = new Map();
     for (const token of row.tokens) if (frequency.get(token) <= rareLimit) for (const other of postings.get(token) ?? []) candidates.set(other, (candidates.get(other) ?? 0) + 1);
-    const prior = [...candidates].filter(([, count]) => count >= 2).sort((a, b) => b[1] - a[1]).find(([other]) => linked(row, other))?.[0];
+    // 每行的词已去重，倒排表计数就是稀有词交集。同分沿用最先遇到的记录。
+    let prior = null, best = 1;
+    for (const [other, count] of candidates) {
+      if (count <= best || count / Math.min(row.tokens.size, other.tokens.size) < .14) continue;
+      if (count === 2 && ![...row.people].some(id => other.people.has(id))) continue;
+      prior = other;
+      best = count;
+    }
     const group = prior ? groupByRecord.get(prior) : [];
     if (!prior) groups.push(group);
     groupByRecord.set(row, group);
@@ -53,8 +55,9 @@ function summaryLines(memories, entities) {
     const shared = new Map();
     for (const row of rows) for (const token of row.tokens) if (frequency.get(token) <= rareLimit) shared.set(token, (shared.get(token) ?? 0) + 1);
     const terms = new Set([...shared].filter(([, count]) => count > 1).map(([token]) => token));
-    const records = rows.map((row) => {
-      if (row.memory.summarySource === "user") return row;
+    // 全组参与关联统计，候选和注入只取首尾两条的完整句。
+    const records = rows.map((row, position) => {
+      if ((position !== 0 && position !== rows.length - 1) || row.memory.summarySource === "user") return row;
       const sentences = row.text.match(/[^。！？!?]+[。！？!?]*/gu) ?? [row.text];
       if (sentences.length < 5) return row;
       const matching = sentences.flatMap((sentence, index) => [...relationTokens(sentence, names)].filter((token) => terms.has(token)).length >= 2 ? [index] : []);

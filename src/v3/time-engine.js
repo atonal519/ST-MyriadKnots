@@ -1,3 +1,4 @@
+import { QIANSHI_CANDIDATE_GUIDANCE, qianshiCandidateForPrompt } from './qianshi-candidate-prompt.js';
 import { createEffectiveMemoryView } from './effective-memory.js';
 import { parseStoryClockSpan, isStoryClockOnly, storyClockEndpointSpan, storyClockRangeSpan } from '../story-time-clock.js';
 import { estimateRecallTokens } from './recall-text.js';
@@ -960,13 +961,27 @@ function modelTime(time) {
   return {date, clock, year, month, monthDay, weekOrdinal, weekday, ...(raw && raw !== date ? {raw} : {})};
 }
 
-function modelTrackedTime(item) {
+function trackedDate(time) {
+  const value = modelTime(time);
+  if (!value) return value;
+  for (const key of Object.keys(value)) if (value[key] == null || value[key] === '') delete value[key];
+  return Object.keys(value).length ? value : null;
+}
+
+function modelTrackedTime(item, stopped) {
   const {observationTime, occurrenceTime, dueTime, previousEstimate, mergedObservations,
     previousObservationKey, observationKey, mergeRestoredObservationKey, mergedItemIds, ...facts} = item;
-  return {...facts, observationTime:modelTime(observationTime), occurrenceTime:modelTime(occurrenceTime), dueTime:modelTime(dueTime),
+  if (stopped) {
+    for (const key of ['elapsedDays', 'elapsedHours', 'elapsedHoursRange', 'observationElapsedDays', 'observationElapsedHours', 'observationElapsedHoursRange']) delete facts[key];
+  }
+  const row = {...facts, observationTime:trackedDate(observationTime), occurrenceTime:trackedDate(occurrenceTime), dueTime:trackedDate(dueTime),
     ...(mergeRestoredObservationKey && mergeRestoredObservationKey === observationKey ? {manualMergeRestored:true} : {}),
-    ...(previousEstimate ? {previousEstimate:{...previousEstimate,applicableTime:modelTime(previousEstimate.applicableTime)}} : {}),
-    ...(mergedObservations ? {mergedObservations:mergedObservations.map(modelTrackedTime)} : {})};
+    ...(!stopped && previousEstimate ? {previousEstimate:{...previousEstimate,applicableTime:trackedDate(previousEstimate.applicableTime)}} : {}),
+    ...(mergedObservations?.length ? {mergedObservations:mergedObservations.map(member => modelTrackedTime(member, stopped))} : {})};
+  for (const [key, value] of Object.entries(row)) {
+    if ((value == null || value === '' || Array.isArray(value) && !value.length) && !item.manualFields?.includes(key)) delete row[key];
+  }
+  return row;
 }
 
 function modelCalendarRule(calendar) {
@@ -987,7 +1002,8 @@ export function serializeTimeRequest(request) {
     ...(calendarRule ? {calendarRule:modelCalendarRule(calendarRule)} : {}),
     observations:observations.map(({observationTime, rawFingerprint, canonicalFingerprint, timeSourceFingerprint,
       clockContentFingerprint, userInputFingerprint, ...observation}) => ({...observation, observationTime:modelTime(observationTime)})),
-    trackedItems:trackedItems.map(modelTrackedTime),
+    trackedItems:trackedItems.map(item => modelTrackedTime(item, item.status !== 'active')),
+    qianshiCandidates:request.qianshiCandidates?.map(qianshiCandidateForPrompt),
   });
 }
 
@@ -1168,10 +1184,10 @@ export async function prepareTimeBatch(reachable, batches = [], { fragments = []
 const TIME_MERGE_CONTRACT = `每次先检查同人物同类型事项是否来自同一场景、相近时间与共同原因；优先把共同经历造成的多部位同类轻微影响归成一项跟进，不按每个部位拆条，不强凑数量。不同原因（如亲密接触影响与之后碎杯划伤）、明显不同程度、处理或恢复过程必须独立；反复不同日期保留分期，不能把旧起点刷新成当前。以trackedItems实际已保存版本（含人工修订）为准，不凭旧材料撤销纠正；mergeDescription/mergedObservations供跟进共同经历和差异，主项progression必须评估该共同经历的全部相关影响并保必要差异，不能只更新原主项一个部位；已归并成员不再重复登记。manualMergeRestored表示手动解除过归并，无新观察时不要重新归并。
 同一JSON回复可选merges数组，每组形状{"itemId":"输入主项ID","mergedItemIds":["其他输入事项ID"],"description":"共同经历、部位与时间/程度必要区别，200字以内"}。只用明确输入的同人物同类型ID；选一现主项继续，其余仅因归并退出追踪，绝不等于痊愈或履约。每项最多属于一组，不自归并；已有归并成员算主项的一部分。新来源先关联或更新已有itemId；当前收尾只需返回各主项的当前估计或不足原因，被归并成员不必重复回答。`;
 
-const TIME_QIANSHI_LINK_CONTRACT = `先按实际目标核对旧期限和千事。同一事项可以有多个独立期限，各用一条 deadline，分别写清动作和日期，不归并。dueTime 只写该动作的一个日期或相对日及明确钟点，如“明天07:00”，保留有依据的时段或期限原话，不给日落、几天内等补钟点。以某事发生为起点且条件未满足时，dueTime 须连同触发条件完整保留，不按观察日倒计时。条件和动作写在 observation。原约定仍有效时保留原日期；取消旧安排只影响对应的期限。相同约定的准备步骤、换称呼或复述不另建期限。标题与观察写清称谓基于谁的视角，优先用明确姓名，指向不明保留原视角，不推断亲属关系。qianshiCandidates仅供deadline可选同一事项：change可写qianshiCandidateKey，措辞不必逐字相同；无合适项就省略（保留旧关联），确认旧关联错误可写null。不得据此改状态、造事实或新增change。`;
+const TIME_QIANSHI_LINK_CONTRACT = `${QIANSHI_CANDIDATE_GUIDANCE}先按实际目标核对旧期限和千事。同一事项可以有多个独立期限，各用一条 deadline，分别写清动作和日期，不归并。dueTime 只写该动作的一个日期或相对日及明确钟点，如“明天07:00”，保留有依据的时段或期限原话，不给日落、几天内等补钟点。以某事发生为起点且条件未满足时，dueTime 须连同触发条件完整保留，不按观察日倒计时。条件和动作写在 observation。原约定仍有效时保留原日期；取消旧安排只影响对应的期限。相同约定的准备步骤、换称呼或复述不另建期限。标题与观察写清称谓基于谁的视角，优先用明确姓名，指向不明保留原视角，不推断亲属关系。qianshiCandidates仅供deadline可选同一事项：change可写qianshiCandidateKey，措辞不必逐字相同；无合适项就省略（保留旧关联），确认旧关联错误可写null。不得据此改状态、造事实或新增change。`;
 
 const TIME_KEYWORDS_CONTRACT = `keywords为可选字符串数组，仅作界面分类标签；只概括事项类型与宽泛主题（如“持续状态”“疲惫”或“约定”“出行”），依据标题和描述中的明确内容。不得摘录具体动作、部位细节、当前地点、时间、人名或“未描写”，不得把推算结论当标签。最多4个、每个不超过16字，不凑数；没有合适标签时返回[]。`;
-const TIME_PREVIOUS_ESTIMATE_CONTRACT = `previousEstimate若存在，是上次模型在applicableTime给出的未确认估计，只作参考，不是新事实；不得直接照抄为结论。observation 写实际变化及仍有效的事实，progression 写有依据的当前判断，条件或估计直接落在具体状态上。保留明确否定、拒绝、失约或症状消失；不评论作者写没写、还有哪些情况未提及，不给判断追加笼统的未确认尾句。`;
+const TIME_PREVIOUS_ESTIMATE_CONTRACT = `trackedItems 省略的空字段按无值理解，保留人工修订。非 active 项保留旧事实供辨认和防重复，不推演，不因重述而重新登记。previousEstimate若存在，是上次模型在applicableTime给出的未确认估计，只作参考，不是新事实；不得直接照抄为结论。observation 写实际变化及仍有效的事实，progression 写有依据的当前判断，条件或估计直接落在具体状态上。保留明确否定、拒绝、失约或症状消失；不评论作者写没写、还有哪些情况未提及，不给判断追加笼统的未确认尾句。`;
 const TIME_CALENDAR_CONTRACT = `内置历法每年365天，二月28天。若提供calendarRule，按日期所属年份优先查yearTables，其他年份使用基础月表；monthNames与monthDays按月序对应。间隔以程序提供的结果为准。`;
 
 export const TIME_CURRENT_REVIEW_PROMPT = `你是虚构故事的时间事项分析员。本次只对trackedItems中每个active事项进行截至currentTime的一次集中评估，不是正文提取任务，不受每批6项限制。除本次有效归并的从项外，对每个输入itemId恰好返回一次，不新增事项，不改原观察、发生时间、周期、期限或名称。除下述窄退出情形外不改状态。只分析身体状态、周期和约定期限，排除心理、关系、动机、行为规划与露骨内容，不作临床诊断或治疗建议。

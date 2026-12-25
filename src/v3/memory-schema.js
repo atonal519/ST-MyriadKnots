@@ -2,6 +2,7 @@ import {validatePlaceSource} from './place-evidence.js';
 import { validateIdentityBriefSource, identityFactsText } from './identity-brief.js';
 import { isUuid, sha256 } from '../identity.js';
 import { validateFoundationGraph } from './foundation-schema.js';
+import { validateRecordBatches } from './record-batches.js';
 import { copyFloorVariableReference } from './floor-variable-reference.js';
 import { validateQianshiDelta } from './qianshi-schema.js';
 import { normalizeLocationReference } from './location-reference.js';
@@ -484,8 +485,8 @@ export function projectEntityFloorBounds(entities = [], floors = [], floorMemori
 
 export async function validateMemoryGraph({ root = null, checkpoint, run = null, floors = [], floorMemories = [], entities = [], indexes = [], indexKeys = [], allowMissingIndexes = false, allowLegacySnapshot = false } = {}) {
   const chatId = root?.chatId ?? checkpoint?.chatId;
-  const safeMemories = floorMemories.map(memory => validateFloorMemory(memory, { expectedChatId: chatId }));
-  const safeEntities = entities.map(entity => validateEntityRecord(entity, { expectedChatId: chatId }));
+  const safeMemories = await validateRecordBatches(floorMemories, batch => batch.map(memory => validateFloorMemory(memory, { expectedChatId: chatId })));
+  const safeEntities = await validateRecordBatches(entities, batch => batch.map(entity => validateEntityRecord(entity, { expectedChatId: chatId })));
   const entityIds = safeEntities.map(entity => entity.id);
   await validateFoundationGraph({ root, checkpoint, run, floors, indexes, indexKeys, entityIds, allowMissingIndexes, allowLegacySnapshot });
   if (checkpoint.producedRefs.floorMemories.length !== safeMemories.length || checkpoint.producedRefs.floorMemories.some((id, index) => id !== safeMemories[index]?.id)) fail('V3_MEMORY_GRAPH_MEMORY_LIST_INVALID');

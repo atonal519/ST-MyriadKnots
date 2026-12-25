@@ -8,7 +8,7 @@ import { createFoundationRuntime } from '../src/v3/foundation-runtime.js';
 import { createV3MemoryRuntime } from '../src/v3/memory-runtime.js';
 import { EXTRACTOR_SYSTEM_PROMPT } from '../src/v3/extractor.js';
 import {
-  CSE_CALIBRATION_VERSION, CSE_COMPILER_VERSION, CSE_PROMPT_VERSION, CSE_SYSTEM_PROMPT, buildCseSystemPrompt, captureCseBaseline, compileCseResponse, createCseEnvelope, createManualCseCorrection, deriveCseTimeline, preserveManualCseDelta, replayCurrentState, runCseRequest, selectTrackedSubjects,
+  CSE_CALIBRATION_VERSION, CSE_COMPILER_VERSION, CSE_PROMPT_VERSION, CSE_SYSTEM_PROMPT, buildCseSystemPrompt, captureCseBaseline, compileCseResponse, createCseEnvelope, createManualCseCorrection, deriveCseTimeline, preserveManualCseDelta, replayCurrentState, runCseRequest, serializeCseRequest, selectTrackedSubjects,
 } from '../src/v3/cse-engine.js';
 import { stateFingerprint, validateStateDeltaRecord } from '../src/v3/cse-schema.js';
 import { scanAssistantCandidates } from '../src/v3/foundation-domain.js';
@@ -1215,8 +1215,10 @@ test('身份投影残留旧成员但当前图已无该实体时，首楼只写�
 });
 
 test('摘要与 CSE 复用目标楼冻结变量快照，宿主后续改值不倒灌且无变量时不增空字段', async () => {
+  const schema = { type: 'object', properties: { 裴晚生: { type: 'object' } } };
+  const display_data = { 裴晚生: { 情绪: '担忧' } };
   const target = { ...assistant('裴晚生提醒你带伞。'), swipes: ['第一 swipe 不采用。', '裴晚生提醒你带伞。'], swipe_id: 1,
-    variables: [{ stat_data: { 裴晚生: { 情绪: '错误 swipe' } }, wrongSwipeOnly: true }, { stat_data: { 裴晚生: { 情绪: '担忧' } }, ejsSaved: { weather: '雨' } }] };
+    variables: [{ stat_data: { 裴晚生: { 情绪: '错误 swipe' } }, wrongSwipeOnly: true }, { schema, display_data, stat_data: { 裴晚生: { 情绪: '担忧' } }, ejsSaved: { weather: '雨' } }] };
   const latest = { ...assistant('用于确认上一楼稳定。'), variables: [{ stat_data: { 裴晚生: { 情绪: '最新楼' } }, latestOnly: true }] };
   let capturedExtractorPayload;
   const h = runtimeHarness({
@@ -1230,7 +1232,7 @@ test('摘要与 CSE 复用目标楼冻结变量快照，宿主后续改值不倒
   const state = await h.runtime.start().then(() => h.runtime.extractNext());
   assert.deepEqual(capturedExtractorPayload.auxiliaryStateSnapshot, { stat_data: { 裴晚生: { 情绪: '担忧' } }, ejsSaved: { weather: '雨' } });
   const stored = h.runtime.getState().floors.find(item => item.floorId === state.floors[0].floorId).memory;
-  assert.deepEqual(stored.sourceVariableReference, capturedExtractorPayload.auxiliaryStateSnapshot);
+  assert.deepEqual(stored.sourceVariableReference, { schema, display_data, ...capturedExtractorPayload.auxiliaryStateSnapshot });
   const cseRequest = JSON.parse(h.calls.find(call => call.systemPrompt === CSE_SYSTEM_PROMPT).taskMessages[0].content);
   assert.deepEqual(cseRequest.payload.auxiliaryStateSnapshot, capturedExtractorPayload.auxiliaryStateSnapshot);
   assert.equal(cseRequest.payload.evidenceSourceCatalog.some(item => item.source === 'auxiliaryStateSnapshot'), false, '辅助变量不得升级为可引用证据源');
@@ -1242,7 +1244,7 @@ test('摘要与 CSE 复用目标楼冻结变量快照，宿主后续改值不倒
   assert.ok(requests.every(request => !Object.hasOwn(request.payload, 'auxiliaryStateSnapshot')), '无变量时保持原有 payload 形状');
 });
 
-test('CSE 请求仅省略可识别的顶层辅助变量 schema，不改原快照或业务字段', () => {
+test('CSE 请求仅省略可识别的顶层辅助变量 schema 和同路径重复的显示值', () => {
   const structuralSchema = { type: 'object', properties: { stat_data: { type: 'object', properties: { 甲: { type: 'object' } } } } };
   const original = { stat_data: { 甲: { 心情: '担忧', nested: { schema: { type: 'business' } } } }, schema: structuralSchema,
     initialized_lorebooks: ['当前书'], ejsSaved: { weather: '雨' }, applicationField: { schema: '业务值' } };
@@ -1253,6 +1255,14 @@ test('CSE 请求仅省略可识别的顶层辅助变量 schema，不改原快照
   assert.deepEqual(projected, { stat_data: original.stat_data, initialized_lorebooks: original.initialized_lorebooks, ejsSaved: original.ejsSaved, applicationField: original.applicationField });
   assert.deepEqual(sourceVariableReference, original, '构造请求不得改写已冻结源变量');
 
+  const stat_data = { 甲: { 心情: '担忧', 标志: false, 数组: [1, '甲'], 空值: null, 物品: {} } };
+  const delta_data = { 甲: { 变化: '收伞' } };
+  const repeated = { 甲: { ...stat_data.甲, ...delta_data.甲 } };
+  assert.deepEqual(project({ stat_data, delta_data, display_data: repeated }), { stat_data, delta_data });
+  for (const extra of [{ 标志: 0 }, { 数组: [1] }, { 心情: {} }, { 缺项: null }, { 物品: { 名字: '伞' } }, { 变化: '刚收伞' }]) {
+    const snapshot = { stat_data, delta_data, display_data: { 甲: { ...repeated.甲, ...extra } } };
+    assert.deepEqual(project(snapshot), snapshot, '只要有独有信息就保留整块显示数据');
+  }
   const unknownSchema = { stat_data: { 甲: '保留' }, schema: { type: 'object', properties: [] }, ejsSaved: { schema: '保留' } };
   assert.deepEqual(project(unknownSchema), unknownSchema, '无法识别 properties 结构时原样保留 schema');
   const businessSchema = { profile: { mood: '担忧' }, schema: structuralSchema };
@@ -1788,6 +1798,15 @@ test('createCseEnvelope 只替换本次请求的世界书视图，默认调用�
   assert.deepEqual(filteredEnvelope.request.payload.relevantBaseline.worldInfo, []);
   assert.deepEqual(defaultEnvelope.request.payload.relevantBaseline.worldInfo.map(source => source.source), ['世界']);
   assert.deepEqual(baseline.worldInfoSources.map(source => source.sourceName), ['世界']);
+  const sources = ['甲习惯早起。', '乙不喜欢早起。'].map(content => ({ sourceName: '世界', activated: true, content }));
+  const make = worldInfoSources => createCseEnvelope({ floor: floor(FLOOR1, '正文'), floorMemory: memory(MEMORY1), baseline, currentState: null, trackedSubjects: [entities[0]], entities, worldInfoSources });
+  const same = make(sources);
+  const sent = JSON.parse(serializeCseRequest(same)).payload.relevantBaseline;
+  assert.deepEqual(sent.worldInfoDefaults, { source: '世界', activated: true });
+  assert.deepEqual(sent.worldInfo.map(row => ({ ...sent.worldInfoDefaults, ...row })), same.request.payload.relevantBaseline.worldInfo);
+  assert.deepEqual(sent.worldInfo.map(row => row.evidenceSource), ['worldbook:1', 'worldbook:2']);
+  const mixed = make([sources[0], { ...sources[1], activated: false }]);
+  assert.deepEqual(JSON.parse(serializeCseRequest(mixed)).payload.relevantBaseline.worldInfo, mixed.request.payload.relevantBaseline.worldInfo);
 });
 
 test('作者注释进入最新请求与证据目录，但不能单独作为 Core 新增依据', async () => {
@@ -2308,8 +2327,10 @@ test('稀疏 FloorMemory 不削弱正文，明确正文状态可编译且提示�
   assert.equal(compiled.delta.subjectSnapshots[0].situational[0].reason, '甲听到明早出发后因仓促而担忧');
   assert.equal(compiled.delta.source.promptVersion, CSE_PROMPT_VERSION);
   assert.equal(compiled.delta.source.compilerVersion, CSE_COMPILER_VERSION);
-  assert.equal(CSE_PROMPT_VERSION, 'qqj-v3-cse-prompt-65');
-  assert.equal(CSE_COMPILER_VERSION, 'qqj-v3-cse-prompt-2/calibration-compiler-30');
+  assert.equal(CSE_PROMPT_VERSION, 'qqj-v3-cse-prompt-67');
+  assert.equal(CSE_COMPILER_VERSION, 'qqj-v3-cse-prompt-2/calibration-compiler-31');
+  assert.match(CSE_SYSTEM_PROMPT, /谁亲见谁、谁转告谁.*目击者当时所知/);
+  assert.match(CSE_SYSTEM_PROMPT, /reviewKey.*quantification.*显式写 "toward":null/);
   assert.match(CSE_SYSTEM_PROMPT, /单次事件中的明确情绪、看法或态度，本楼结束时仍存在即可进入 Situational/);
   assert.match(CSE_SYSTEM_PROMPT, /人物被提及不等于本人在场/);
   assert.match(CSE_SYSTEM_PROMPT, /旧裸identityBrief只作身份对照，不是证据/);
@@ -4136,7 +4157,11 @@ test('作者态上下文按 entityId 排除 previousState 已提供人物，并�
   assert.equal('reason' in forA.ownState.core[0], false, 'Core 前态只省旧解释');
   assert.equal('reason' in forA.ownState.adaptive[0], false, 'Adaptive 前态只省旧解释');
   assert.equal(forA.ownState.situational[0].reason, '看见', 'Situational 的旧理由必须完整保留供 full-list 对比');
+  const sent = JSON.parse(serializeCseRequest(envelope)).payload;
+  assert.deepEqual(sent.knownPeople, [{ name: '甲', aliases: ['甲', '另一位甲'] }], '同名的另一人不能随主体折叠');
+  assert.equal(envelope.request.payload.knownPeople.length, 4);
   const authorial = envelope.request.payload.authorialOtherStateContext;
+  assert.deepEqual(sent.authorialOtherStateContext, authorial);
   assert.equal(authorial.some(item => item.subject === '林岚'), false);
   assert.deepEqual(authorial.map(item => item.subject), ['甲'], '同名待核主体保留原公开参照，独立乙进入review-only后去重复');
   assert.deepEqual(authorial.flatMap(item => [...item.core, ...item.adaptive, ...item.situational].map(value => value.text)), ['同名共享特质', '同名公开适应', '同名人物公开动作']);
@@ -4157,6 +4182,10 @@ test('作者态上下文按 entityId 排除 previousState 已提供人物，并�
   const empty = createCseEnvelope({ floor: floor(FLOOR1, '正文'), floorMemory: memory(MEMORY1), baseline, currentState: null, trackedSubjects: [entities[0]], entities: allEntities });
   assert.deepEqual(empty.request.payload.previousState, []);
   assert.deepEqual(empty.request.payload.authorialOtherStateContext, []);
+  const hidden = createCseEnvelope({ floor: floor(FLOOR1, '正文'), floorMemory: memory(MEMORY1), baseline,
+    currentState: { subjects: [{ ...current.subjects[1], situational: [] }] }, trackedSubjects: [entities[0]], entities });
+  assert.equal(hidden.request.payload.authorialOtherStateContext.length, 1);
+  assert.deepEqual(JSON.parse(serializeCseRequest(hidden)).payload.authorialOtherStateContext, []);
 
   const compiled = await compileCseResponse({ response: { subjects: [{ subject: '林岚', situational: { self: [], relations: [] } }, { subject: '甲', situational: { self: [], relations: [] } }] }, envelope, previousCurrentState: null, now: NOW, deltaId: 'cccccccc-1111-4111-8111-111111111111' });
   assert.equal(compiled.delta.noMaterialChange, true);
@@ -4764,7 +4793,8 @@ test('有效别名：实际CSE请求复用人工或已审AI目录而不回到原
   h.runtime.setIdentityProjection({ profilesByEntityId: { [person.id]: { name: '青禾', aliases: '新称', manualFields: source === 'manual' ? ['aliases'] : [], ...(source === 'reviewed' ? { aliasesComplete: true } : {}) } } });
   await h.runtime.retryStateAnalysis(state.floors[0].floorId);
   const payload = requests.at(-1).payload;
-  const entry = payload.knownPeople.find(e => e.name === '青禾');
+  const entry = payload.trackedSubjects.find(e => e.name === '青禾');
+  assert.equal(payload.knownPeople.some(e => e.name === '青禾'), false);
   assert.ok(entry); assert.deepEqual(entry.aliases, ['青禾', '新称', '阿青']);
   assert.ok(!Object.hasOwn(entry, 'entity') && !Object.hasOwn(entry, 'profile'));
   assert.deepEqual((await h.store.readReachable({ mode: 'runtime' })).entities.find(e => e.id === person.id).aliases, person.aliases);
@@ -5318,6 +5348,67 @@ test('CSE时效连续情境保ID原来源，理由变化不重锚，清空重现
   assert.notEqual(recur.delta.subjectSnapshots[0].situational[0].id, original.id);
 });
 
+test('正常复核按人物引用未变情境，旧格式漏填对象不刷新来源，明确变动仍生效', async () => {
+  const floors = [floor(FLOOR1, '甲乙谈话。'), floor(FLOOR2, '甲乙继续谈话。')];
+  const compile = (previous, situational) => {
+    const envelope = createCseEnvelope({ floor: floors[Number(Boolean(previous))], floorMemory: memory(previous ? MEMORY2 : MEMORY1),
+      baseline, currentState: previous, trackedSubjects: [entities[1]], entities });
+    return compileCseResponse({ response: { subjects: [{ subject: '甲', situational }] }, envelope, previousCurrentState: previous,
+      now: NOW, deltaId: previous ? '02020202-1313-4131-8131-131313131313' : '01010101-1313-4131-8131-131313131313' });
+  };
+  const replay = stateDeltas => replayCurrentState({ chatId: CHAT, narrativeGeneration: GEN, baselineId: baseline.id, floors,
+    stateDeltas: JSON.parse(JSON.stringify(stateDeltas)), now: NOW });
+  const concern = { text: '仍不放心', visibility: 'private' };
+  const relation = { ...concern, toward: '乙', reason: '旧依据', quantification: { expression: 12 } };
+  const first = await compile(null, { self: [], relations: [relation, { ...relation, text: '对本楼的安排有些期待' }] });
+  const previous = await replay([first.delta]);
+  const old = previous.subjects[0].situational;
+  for (const situational of [
+    { self: [{ ...concern, reason: '复述' }], relations: [{ ...relation, text: old[1].text }] },
+    { self: [], relations: [{ reviewKey: 'S2' }, { reviewKey: 'S1' }] },
+    { self: [], relations: [concern, ' s 2 '] },
+    { self: [], relations: [{ reviewKey: 'S1' }, { reviewKey: 'S1' }, { reviewKey: 'S2' }, relation] },
+    [concern, { ...relation, text: old[1].text }],
+  ]) {
+    const { delta } = await compile(previous, situational);
+    assert.equal(delta.noMaterialChange, true);
+    assert.deepEqual(delta.fixedChanges, []);
+    assert.deepEqual(deriveCseTimeline([first.delta, delta])[1].changes, []);
+    assert.deepEqual((await replay([first.delta, delta])).subjects[0].situational, old);
+  }
+  const mixed = await compile(previous, { self: [{ text: '愿意尝试', visibility: 'expressed' }], relations: [
+    { reviewKey: 'S1' }, { reviewKey: 'S1' }, { reviewKey: 'S404' },
+  ] });
+  assert.deepEqual(mixed.delta.subjectSnapshots[0].situational.slice(1), old);
+  assert.equal(mixed.delta.fixedChanges[0].items.length, 1);
+  const revised = await compile(previous, [{ ...concern, quantification: { expression: 38 } }]);
+  assert.deepEqual(revised.delta.subjectSnapshots[0].situational, [{ ...old[0], quantification: { expression: 38 } }]);
+  const changedText = { reviewKey: ' s1 ', text: '疑虑已经消除', visibility: 'private' };
+  for (const update of [changedText, { ...changedText, toward: '乙' }]) {
+    const partial = await compile(previous, { self: [], relations: [update, { reviewKey: 'S404' }] });
+    const rows = partial.delta.subjectSnapshots[0].situational;
+    assert.deepEqual(rows.map(item => item.text), [changedText.text, old[1].text]);
+    assert.equal(rows[0].towardEntityId, B);
+    assert.equal(rows[0].sourceFloorId, FLOOR2);
+    assert.deepEqual(rows[1], old[1]);
+  }
+  const changed = await compile(previous, { self: [{ ...concern, toward: null }], relations: [
+    { reviewKey: 'S2', quantification: { expression: 36 } }, { ...concern, toward: '林岚', visibility: 'expressed' },
+  ] });
+  const [self, kept, redirected] = changed.delta.subjectSnapshots[0].situational;
+  assert.equal(self.towardEntityId, null);
+  assert.equal(self.sourceFloorId, FLOOR2);
+  assert.deepEqual(kept, { ...old[1], quantification: { expression: 36 } });
+  assert.equal(redirected.towardEntityId, USER);
+  const ambiguous = await compile(null, { self: [], relations: [relation, { ...relation, toward: '林岚' }] });
+  const result = await compile(await replay([ambiguous.delta]), { self: [concern], relations: [] });
+  assert.equal(result.delta.subjectSnapshots[0].situational[0].towardEntityId, null);
+  const manual = { ...old[0], origin: 'manual' };
+  const edited = { subjects: [{ ...previous.subjects[0], situational: [manual] }] };
+  const protectedResult = await compile(edited, { self: [], relations: [{ reviewKey: 'S1', quantification: { expression: 90 } }] });
+  assert.deepEqual(protectedResult.delta.subjectSnapshots[0].situational, [manual]);
+});
+
 test('CSE时效离场旧自动情境在原请求复核，保人工及其它分类并隔离新造项', async () => {
   const original = { id: '01010101-1414-4141-8141-141414141414', text: '旧自动情境', visibility: 'observable', reason: '旧观察', quantification: { expression: 30 }, origin: 'floor', towardEntityId: null, sourceFloorId: FLOOR1, sourceDeltaId: '02020202-1414-4141-8141-141414141414' };
   const manual = { ...original, id: '03030303-1414-4141-8141-141414141414', text: '人工确认的关系边界', origin: 'manual' };
@@ -5380,6 +5471,11 @@ test('CSE时效相同文本逐项承接且不串人物，坏分区与人工空�
   const envelope = createCseEnvelope({ floor: floor(FLOOR2, '两人交流'), floorMemory: memory(MEMORY2), baseline, currentState: previous, trackedSubjects: entities.slice(1), entities });
   const result = await compileCseResponse({ response: { subjects: [{ subject: '甲', situational: { self: [first, duplicate], relations: [] } }, { subject: '乙', situational: { self: [other], relations: [] } }] }, envelope, previousCurrentState: previous, now: NOW, deltaId: '04040404-1515-4151-8151-151515151515' });
   assert.deepEqual(result.delta.subjectSnapshots.map(subject => subject.situational.map(item => item.id)), [[first.id, duplicate.id], [other.id]]);
+  assert.deepEqual(envelope.request.payload.previousState.map(row => row.ownState.situational.map(item => item.reviewKey)), [['S1', 'S2'], ['S1']]);
+  const kept = await compileCseResponse({ response: { subjects: ['甲', '乙'].map((subject, index) => ({
+    subject, situational: { self: [{ reviewKey: index ? 'S1' : 'S2' }], relations: [] },
+  })) }, envelope, previousCurrentState: previous, now: NOW, deltaId: '04040404-1515-4151-8151-151515151515' });
+  assert.deepEqual(kept.delta.subjectSnapshots.map(subject => subject.situational), [[duplicate], [other]]);
   const bad = await compileCseResponse({ response: { subjects: [{ subject: '甲', situational: { self: [] } }, { subject: '乙', situational: { self: [other], relations: [] } }] }, envelope, previousCurrentState: previous, now: NOW, deltaId: '05050505-1515-4151-8151-151515151515' });
   assert.deepEqual(bad.delta.subjectSnapshots[0].situational, previous.subjects[0].situational);
   const empty = { subjects: [{ subjectEntityId: A, core: [], adaptive: [], situational: [] }] };

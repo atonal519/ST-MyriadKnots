@@ -1952,8 +1952,8 @@ test('停止项只保留正文相关性与稳定顺序，不能靠调度加分�
   let edited=stopped[0];for(let index=0;index<4;index++){const manual=await compileTimeEdit(edited,{},source,`manual-no-round-${index}`);batches.push(manual);edited=manual.changes[0];}
   const wide=await prepareTimeRequest(source,batches,{fragments:[fragment]});
   assert.equal(wide.trackedRecords.length,stopped.length+1);assert.ok(wide.trackedRecords.some(item=>item.status==='paused'),'宽预算仍保留停止项作为防重复上下文');assert.ok(wide.trackedRecords[0].id.startsWith('stopped-'),'人工编辑批不能推进模型送审轮次');
-  const oneRequest=structuredClone(wide.request);oneRequest.trackedItems=oneRequest.trackedItems.slice(0,1);
-  const oneSlot=estimateTimeRequestTokens(oneRequest,wide.systemPrompt)+300,seen=[];
+  // 停追项省去耗时和预测，单槽预算要能放下任意一个活跃项。
+  const oneSlot=Math.max(...wide.request.trackedItems.map(item => estimateTimeRequestTokens({ ...wide.request, trackedItems: [item] }, wide.systemPrompt)))+300,seen=[];
   for(let round=0;round<7&&!seen.includes(active.id);round++){
     const prepared=await prepareTimeRequest(source,batches,{fragments:[fragment],inputTokens:oneSlot});assert.equal(prepared.trackedRecords.length,1);seen.push(prepared.trackedRecords[0].id);
     const delivered=await compileTimeResponse({changes:[]},prepared,batches);delivered.id=`stopped-round-${round}`;batches.push(delivered);
@@ -2635,6 +2635,23 @@ test('旧楼二月二十九的来源键与钟点可读回，内置历法不换�
   assert.equal(floor.observationTime.raw,'2024-02-29 09:00');
   assert.equal(floor.observationTime.clock,'09:00');
   assert.equal(floor.observationTime.date,null);
+});
+
+test('时间请求保留停追事实、人工清空和候选进度差异，活跃项仍有经过时间与旧预测', () => {
+  const origin = { title: '归还', scheduledTime: '初四', description: '交还钥匙', sourceAssistantSeq: 1 };
+  const qianshiCandidates = [{ key: 'candidate-1', origin, latestProgress: { ...origin, scheduledTime: null, sourceAssistantSeq: 3 } },
+    { key: 'candidate-2', origin, latestProgress: { ...origin } }, { key: 'candidate-3', origin, followUpIntent: true }];
+  const item = { subjectName: '甲', observation: '交还钥匙', observationTime: { date: '初四' }, periodDays: null, dueTime: null,
+    manualFields: ['dueTime'], elapsedHours: 0, observationElapsedDays: 2, previousEstimate: { text: '估计', applicableTime: { date: '初五' } } };
+  const request = { observations: [], trackedItems: ['active', 'paused', 'completed'].map((status, id) => ({ ...item, id, status })), qianshiCandidates };
+  request.trackedItems[0].observationTime = { date: null, clock: null, year: null, raw: '那天夜里' };
+  const sent = JSON.parse(serializeTimeRequest(request));
+  assert.deepEqual(sent.qianshiCandidates.map(row => row.latestProgress), [{ scheduledTime: null, sourceAssistantSeq: 3 }, {}, undefined]);
+  const { periodDays, elapsedHours, observationElapsedDays, previousEstimate, ...facts } = item;
+  assert.deepEqual(sent.trackedItems[0], { ...facts, id: 0, status: 'active', observationTime: { raw: '那天夜里' }, elapsedHours, observationElapsedDays, previousEstimate });
+  assert.deepEqual(sent.trackedItems.slice(1), [{ ...facts, id: 1, status: 'paused' }, { ...facts, id: 2, status: 'completed' }]);
+  assert.equal(request.trackedItems[2].observationElapsedDays, 2);
+  assert.equal(request.qianshiCandidates[0].latestProgress.title, '归还');
 });
 
 test('推演、历史补查与当前复核共享单份紧凑月表，20楼不因15年历史拆包',async()=>{

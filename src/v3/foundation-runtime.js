@@ -886,7 +886,7 @@ export function createFoundationRuntime({
     if (current(operation) !== 'current') throw statusError('stale');
     if (targetRecoveryLeaf && targetChatIo?.requireSourceValidation === true) await targetChatIo.readLatest();
     const captured = capture();
-    const candidates = await scanGraphCandidates(captured.host.chat, captured.identity.chatId);
+    const candidates = await scanGraphCandidates(captured.host.chat, captured.identity.chatId, { contentMemo: operation.contentMemo });
     if (current(operation) !== 'current') throw statusError('stale');
     const stableCount = stableCountFor(candidates, cache?.floors ?? [], stableThrough, manualConfirmation);
     const snapshot = await inputSnapshotForCandidates(candidates, stableCount);
@@ -1555,7 +1555,8 @@ export function createFoundationRuntime({
         if (!loaded || current(operation) !== 'current') return publishOperation(operation, 'stale');
         const scanMetrics = {};
         const started = globalThis.performance?.now?.() ?? Date.now();
-        let candidates = await scanGraphCandidates(captured.host.chat, captured.identity.chatId, { metrics: scanMetrics });
+        operation.contentMemo = [];
+        let candidates = await scanGraphCandidates(captured.host.chat, captured.identity.chatId, { metrics: scanMetrics, contentMemo: operation.contentMemo });
         const elapsed = (globalThis.performance?.now?.() ?? Date.now()) - started;
         if (current(operation) !== 'current') return publishOperation(operation, 'stale');
         metrics = Object.freeze({ assistantFloors: candidates.length, canonicalCharacters: candidates.reduce((sum, item) => sum + item.canonicalContent.length, 0), scanMs: elapsed, maximumChunkMs: scanMetrics.maximumChunkMs ?? elapsed, algorithm: 'ordered-O(n)' });

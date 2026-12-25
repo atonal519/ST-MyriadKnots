@@ -556,10 +556,13 @@ export function createQianshiTimelineView({ runtime, dialog = null, calendarCont
     const history = matterHistory(event, matterEvents); if (history) body.append(history);
     for (const effect of sceneEffects(event)) {
       const section = element('section', 'qqj-qianshi-matter'); section.dataset.effectEventId = effect.id;
-      const heading = element('p', 'qqj-qianshi-matter-summary', effect.title);
-      heading.append(statusBadge(effect, { currentMatter: true })); section.append(heading);
-      section.append(element('p', 'qqj-qianshi-description', effect.description));
-      const menu = eventOperationMenu(effect, { cardId: event.id, currentMatter: () => true }); if (menu) section.append(menu);
+      const heading = element('div', 'qqj-qianshi-effect-heading');
+      const title = element('span', 'qqj-qianshi-event-title', effect.title);
+      title.append(statusBadge(effect, { currentMatter: true }));
+      heading.append(title);
+      const menu = eventOperationMenu(effect, { cardId: event.id, currentMatter: () => true });
+      if (menu) heading.append(menu);
+      section.append(heading, element('p', 'qqj-qianshi-description', effect.description));
       const note = statusSaveNote(effect.id); if (note) section.append(note);
       const history = matterHistory(effect, matterEvents); if (history) section.append(history);
       body.append(section);

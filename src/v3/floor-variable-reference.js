@@ -29,13 +29,29 @@ export function captureFloorVariableReference(snapshot, floor) {
   return jsonObjectCopy(slots[selectedSwipeIndex]);
 }
 
+const record = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+const child = (value, key) => record(value) && Object.hasOwn(value, key) ? value[key] : undefined;
+
+// 只有同一路径的值全部已有时，才能整块省略显示副本。数组和空对象要整体相同。
+function repeatedDisplay(display, stat, delta) {
+  if (Array.isArray(display)) {
+    const value = JSON.stringify(display);
+    return Array.isArray(stat) && value === JSON.stringify(stat) || Array.isArray(delta) && value === JSON.stringify(delta);
+  }
+  if (!record(display)) return display === stat || display === delta;
+  const keys = Object.keys(display);
+  if (!keys.length) return record(stat) && !Object.keys(stat).length || record(delta) && !Object.keys(delta).length;
+  return keys.every(key => repeatedDisplay(display[key], child(stat, key), child(delta, key)));
+}
+
 export function auxiliaryStateSnapshotForPrompt(snapshot) {
-  if (!snapshot || typeof snapshot !== 'object' || Array.isArray(snapshot)) return snapshot;
-  const schema = snapshot.schema, statData = snapshot.stat_data;
-  const structuralSchema = schema && typeof schema === 'object' && !Array.isArray(schema)
-    && schema.type === 'object' && schema.properties && typeof schema.properties === 'object' && !Array.isArray(schema.properties);
-  if (!statData || typeof statData !== 'object' || Array.isArray(statData) || !structuralSchema) return snapshot;
-  // 仅将识别出的顶层 MVU schema 作为请求元数据省略；原变量快照和嵌套业务字段保持不变。
-  const { schema: _schema, ...snapshotWithoutSchema } = snapshot;
-  return snapshotWithoutSchema;
+  if (!record(snapshot) || !record(snapshot.stat_data)) return snapshot;
+  const { schema, display_data: display, stat_data: stat, delta_data: delta } = snapshot;
+  const structuralSchema = record(schema) && schema.type === 'object' && record(schema.properties);
+  const duplicateDisplay = record(display) && repeatedDisplay(display, stat, delta);
+  if (!structuralSchema && !duplicateDisplay) return snapshot;
+  const projected = { ...snapshot };
+  if (structuralSchema) delete projected.schema;
+  if (duplicateDisplay) delete projected.display_data;
+  return projected;
 }

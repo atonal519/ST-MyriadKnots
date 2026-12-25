@@ -1,5 +1,6 @@
 import { isUuid, sha256 } from '../identity.js';
 import { deterministicUuid, reverseRefShardPrefix } from './foundation-domain.js';
+import { validateRecordBatches } from './record-batches.js';
 
 const HASH = /^sha256:[0-9a-f]{64}$/;
 const CAPABILITY_KEYS = ['foundationReady', 'memoryReady', 'cseReady', 'recallReady'];
@@ -287,8 +288,8 @@ export async function validateFoundationGraph({ root = null, checkpoint, run = n
   const safeRoot = root ? validateFoundationRoot(root, { expectedChatId: chatId }) : null;
   const safeCheckpoint = validateFoundationCheckpoint(checkpoint, { expectedChatId: chatId });
   const safeRun = run ? validateFoundationRun(run, { expectedChatId: chatId }) : null;
-  const safeFloors = await Promise.all(floors.map(floor => validateFoundationFloorContent(floor, { expectedChatId: chatId })));
-  const safeIndexes = indexes.map(index => validateFoundationIndex(index, { expectedChatId: chatId }));
+  const safeFloors = await validateRecordBatches(floors, batch => Promise.all(batch.map(floor => validateFoundationFloorContent(floor, { expectedChatId: chatId }))));
+  const safeIndexes = await validateRecordBatches(indexes, batch => batch.map(index => validateFoundationIndex(index, { expectedChatId: chatId })));
   return validateFoundationGraphReferences({ root: safeRoot, checkpoint: safeCheckpoint, run: safeRun,
     floors: safeFloors, indexes: safeIndexes, indexKeys, entityIds, allowMissingIndexes, allowLegacySnapshot });
 }

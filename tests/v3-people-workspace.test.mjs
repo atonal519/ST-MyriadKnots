@@ -8,7 +8,7 @@ import { PEOPLE_PROFILE_DEFINITIONS, PEOPLE_PROFILE_FIELDS, PEOPLE_PROFILE_LABEL
 import { filterSourcesByPermission, filterWorldInfoSourcesByPermission } from '../src/source-permission.js';
 import { BASE_PROCESSING_PROMPT } from '../src/internal-processing-prompt.js';
 import { createCompactApiClient } from '../src/compact-api-client.js';
-import { buildEntityIdentityDirectory, deriveUserIdentityProjection, normalizeIdentityProjection, reuseIdentityProjection } from '../src/v3/entity-identity.js';
+import { buildEntityIdentityDirectory, deriveUserIdentityProjection, normalizeIdentityProjection, reuseIdentityProjection, storyIdentityKey } from '../src/v3/entity-identity.js';
 import { projectMemoryPersonEntities } from '../src/v3/memory-runtime.js';
 import { createAvatarGenerator, DEFAULT_AVATAR_PROMPT } from '../src/avatar-generation.js';
 import { createAvatarImageStore } from '../src/avatar-image-store.js';
@@ -142,7 +142,7 @@ test('人物取材：首次空档只发送已存事实和去重原句，保留�
     observations: [{ subjectEntityId: target.id, kind: 'other', description: '做事细致', evidenceRefs: [{ ...ref, evidenceMode: 'interpretation', supports: '可能做事细致', sourceEntityId: other.id }] }],
     privateCognition: [{ ownerEntityId: other.id, kind: 'thought', content: '不应发给目标的他人内心', evidenceRefs: [ref] }],
     openLoops: [{ ownerEntityIds: [target.id], description: '下周归还目录', evidenceRefs: [] }],
-    sourceVariableReference: { schema: { type: 'object', properties: {} }, stat_data: { 记录: 1 } } };
+    sourceVariableReference: { schema: { type: 'object', properties: {} }, stat_data: { 记录: 1 }, display_data: { 记录: 1 } } };
   h.setReachable({ ...h.reachable, floors: [{ id: floorId, assistantSeq: 1 }], floorMemories: [memory] });
   const original = JSON.stringify(memory);
   await h.runtime.refresh(); await h.runtime.setSelectedEntityIds([target.id]); await h.runtime.generateMissingProfiles();
@@ -227,12 +227,14 @@ test('别名审理：完整重整替代累计旧称且空全集保主名，普�
   for (const aliases of [['稳定称谓'], []]) {
     const h = harness({ generate: async () => ({ jsonData: { profiles: [{ personKey: 'person-1', aliases, occupation: '馆员' }] } }) });
     const [target, other] = h.peopleEntities;
-    h.setReachable({ ...h.reachable, entities: [...h.reachable.entities, entity(ids[8], '累计临时称呼', { status: 'merged', mergedIntoEntityId: target.id })] });
+    const beforeReview = '2026-09-01T10:00:00Z';
+    h.setReachable({ ...h.reachable, entities: [...h.reachable.entities, entity(ids[8], '累计临时称呼', { status: 'merged', mergedIntoEntityId: target.id, createdAt: beforeReview })] });
     await h.runtime.refresh(); await h.runtime.setSelectedEntityIds([target.id]);
     await h.runtime.saveProfile(target.id, { name: target.displayName, aliases: '旧AI杂称', notes: '旧资料' }, { manualFields: [] });
     await h.runtime.regenerateProfile(target.id);
     let state = h.runtime.getState(), profile = state.profilesByEntityId[target.id];
     assert.equal(profile.aliasesComplete, true, '只有模型合法完整清单成为已审别名');
+    assert.equal(profile.aliasesReviewedThrough, Date.parse(beforeReview));
     assert.equal(profile.aliases, aliases.join('、'));
     assert.ok(!profile.manualFields.includes('aliases'), 'AI审理不得冒用人工字段');
     assert.deepEqual(state.people.find(person => person.entityId === target.id).aliases, aliases);
@@ -245,12 +247,14 @@ test('别名审理：完整重整替代累计旧称且空全集保主名，普�
     const store = createPeopleWorkspaceStore({ client: h.db.client }), destination = { ...h.identity, chatId: CHAT_B };
     await copyLatestPeople({ peopleStore: store, sourceIdentity: h.identity, targetIdentity: destination, entities: h.peopleEntities, now: '2026-10-24T00:00:00.000Z' });
     assert.equal((await store.read(destination)).data.profilesByEntityId[target.id].aliasesComplete, true);
+    assert.equal((await store.read(destination)).data.profilesByEntityId[target.id].aliasesReviewedThrough, Date.parse(beforeReview));
     const source = await store.read(h.identity);
     const snapshot = await store.putSnapshot(destination, { sourceChatId: h.identity.chatId, sourceRevision: source.revision, workspace: source.data });
     assert.equal((await store.readSnapshot(destination, snapshot.id)).data.workspace.profilesByEntityId[target.id].aliasesComplete, true);
     await h.runtime.mergePeople(target.id, other.id, 'source');
     state = h.runtime.getState();
     assert.equal(state.profilesByEntityId[other.id].aliasesComplete, true);
+    assert.equal(state.profilesByEntityId[other.id].aliasesReviewedThrough, Date.parse(state.profilesByEntityId[other.id].updatedAt));
     assert.deepEqual(state.people.find(person => person.entityId === other.id).aliases, aliases);
   }
 });
@@ -303,6 +307,54 @@ test('别名审理：已审名单十楼只补稳定新增，空值无更新且�
   publish(30); await waitFor(() => calls === 4 && h.runtime.getState().active === null);
   assert.equal(h.runtime.getState().profilesByEntityId[target.id].aliases, '');
   assert.deepEqual(h.runtime.getState().people.find(person => person.entityId === target.id).aliases, []);
+});
+
+test('别名审理：旧档按完整取材进度承接新称，尊重前缀、人工清空和合并选边', () => {
+  const target = entity(ids[0], '林安', { firstSeenFloorId: ids[10] });
+  const merged = (index, name, day, owner = target.id) => entity(ids[index], name, {
+    firstSeenFloorId: ids[10 + day], status: 'merged', mergedIntoEntityId: owner, aliases: [],
+    createdAt: `2026-09-0${day}T00:00:00Z`,
+  });
+  const entities = [target, merged(1, '旧称', 1), merged(2, '小林', 3), merged(3, '小林', 4),
+    merged(4, '旧称', 4), merged(5, '林安别名', 4), merged(6, '另一人的称谓', 4, ids[7]), entity(ids[7], '另一人')];
+  const profile = { aliases: '已审', aliasesComplete: true, manualFields: [], updatedAt: '2026-09-06T00:00:00Z' };
+  const workspace = { profilesByEntityId: { [target.id]: profile }, identityRedirectsByEntityId: { [ids[7]]: target.id },
+    profileMaterialProgressByEntityId: { [target.id]: { updatedAt: '2026-09-02T00:00:00Z' } } };
+  const aliases = (identityProjection, floorIds) => buildEntityIdentityDirectory({ entities, identityProjection, floorIds })[0].aliases;
+  const projection = normalizeIdentityProjection(workspace);
+  assert.deepEqual(aliases(projection), ['已审', '小林']);
+  assert.deepEqual(aliases(projection, new Set([ids[10], ids[11]])), ['已审']);
+  assert.deepEqual(aliases({ ...workspace, profileMaterialProgressByEntityId: {} }), ['已审']);
+  assert.deepEqual(aliases({ ...projection, manualAliasesByEntityId: { [target.id]: [] } }), []);
+  const reviewed = normalizeIdentityProjection({ ...workspace, profilesByEntityId: { [target.id]: {
+    ...profile, aliasesReviewedThrough: Date.parse('2026-09-03T00:00:00Z'),
+  } } });
+  assert.deepEqual(aliases(reviewed), ['已审']);
+  assert.notEqual(reuseIdentityProjection(projection, reviewed), projection);
+  assert.notEqual(storyIdentityKey(projection), storyIdentityKey(reviewed));
+});
+
+test('别名审理：整理只覆盖取材时已见的别名，编辑和漏返保留原范围', async () => {
+  let h, complete = true;
+  h = harness({ generate: async () => {
+    if (complete) h.setReachable({ ...h.reachable, entities: [...h.reachable.entities, entity(ids[8], '林先生', {
+      aliases: [], status: 'merged', mergedIntoEntityId: ids[0], createdAt: '2026-09-05T00:00:00Z',
+    })] });
+    return { jsonData: { profiles: [{ personKey: 'person-1', ...(complete ? { aliases: [] } : {}), occupation: '馆员' }] } };
+  } });
+  const id = ids[0];
+  await h.runtime.refresh(); await h.runtime.setSelectedEntityIds([id]);
+  await h.runtime.regenerateProfile(id);
+  const check = () => {
+    assert.equal(h.runtime.getState().profilesByEntityId[id].aliasesReviewedThrough, 0);
+    assert.deepEqual(h.runtime.getState().people.find(person => person.entityId === id).aliases, ['林先生']);
+  };
+  check();
+  await h.runtime.saveProfile(id, { notes: '人工补记' }, { manualFields: ['notes'] });
+  check();
+  complete = false;
+  await h.runtime.regenerateProfile(id);
+  check();
 });
 
 test('别名审理：共用投影区分人工和AI全集并正确复用，主名同名人物保持独立', () => {

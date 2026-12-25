@@ -65,6 +65,15 @@ function reviewedAliasProjection(value) {
   return normalizeAliasLists(source);
 }
 
+// 旧档只有完整取材进度可定位审理时间，普通编辑和十楼粗扫都会改动 profile.updatedAt。
+export function reviewedAliasThrough(workspace, entityId) {
+  const profile = workspace?.profilesByEntityId?.[entityId];
+  if (!profile?.aliasesComplete) return null;
+  const through = Object.hasOwn(profile, 'aliasesReviewedThrough') ? profile.aliasesReviewedThrough
+    : Date.parse(workspace.profileMaterialProgressByEntityId?.[entityId]?.updatedAt);
+  return Number.isFinite(through) ? through : null;
+}
+
 export function normalizeIdentityProjection(value = {}, macros = null) {
   const identityRedirects = value?.identityRedirectsByEntityId, placeRedirects = value?.placeWorkspace?.identityRedirectsByEntityId;
   const redirectInput = {
@@ -75,6 +84,10 @@ export function normalizeIdentityProjection(value = {}, macros = null) {
   const deleted = [...new Set([...(Array.isArray(value?.deletedEntityIds) ? value.deletedEntityIds.filter(id => typeof id === 'string' && id && !(value?.placeDeletedEntityIds ?? []).includes(id)) : []), ...(value?.placeDeletedEntityIds ?? [])])];
   const manualAliases = manualAliasProjection(value);
   const reviewedAliases = reviewedAliasProjection(value);
+  const reviewedThrough = Object.fromEntries(Object.keys(reviewedAliases).flatMap(id => {
+    const through = value?.profilesByEntityId ? reviewedAliasThrough(value, id) : value?.aliasesReviewedThroughByEntityId?.[id];
+    return !Object.hasOwn(manualAliases, id) && Number.isFinite(through) ? [[id, through]] : [];
+  }));
   const profileNames = Object.hasOwn(value ?? {}, 'profilesByEntityId')
     ? Object.fromEntries(Object.entries(value.profilesByEntityId ?? {}).map(([id, profile]) => [id, profile?.name])) : value?.currentNamesByEntityId ?? {};
   const automaticNames = Object.hasOwn(value ?? {}, 'profilesByEntityId')
@@ -86,6 +99,7 @@ export function normalizeIdentityProjection(value = {}, macros = null) {
     ...(Object.hasOwn(value ?? {}, 'userEntityId') ? { userEntityId: typeof value.userEntityId === 'string' && value.userEntityId ? value.userEntityId : null } : {}),
     ...(Object.keys(manualAliases).length ? { manualAliasesByEntityId: Object.freeze(manualAliases) } : {}),
     ...(Object.keys(reviewedAliases).length ? { reviewedAliasesByEntityId: Object.freeze(reviewedAliases) } : {}),
+    ...(Object.keys(reviewedThrough).length ? { aliasesReviewedThroughByEntityId: Object.freeze(reviewedThrough) } : {}),
     ...(automaticNames.length ? { automaticNameEntityIds: Object.freeze([...automaticNames]) } : {}),
     ...(Object.keys(currentNames).length ? { currentNamesByEntityId: Object.freeze(currentNames) } : {}),
     ...(value?.placeWorkspace ? { placeWorkspace: value.placeWorkspace } : {}), ...(value?.placeWorkspaceRevision ? { placeWorkspaceRevision: value.placeWorkspaceRevision } : {}), ...(value?.placeDeletedEntityIds?.length ? { placeDeletedEntityIds: value.placeDeletedEntityIds } : {}) });
@@ -108,7 +122,7 @@ export function storyIdentityKey(value) {
     projection.userEntityId, Object.hasOwn(projection, 'userEntityId'), projection.unavailableSources ?? [],
     projection.identityRedirectsByEntityId, projection.deletedEntityIds,
     projection.currentNamesByEntityId ?? {}, projection.automaticNameEntityIds ?? [],
-    projection.manualAliasesByEntityId ?? {}, projection.reviewedAliasesByEntityId ?? {}, placeNames,
+    projection.manualAliasesByEntityId ?? {}, projection.reviewedAliasesByEntityId ?? {}, projection.aliasesReviewedThroughByEntityId ?? {}, placeNames,
     (workspace?.foundation?.entities ?? []).map(identityOf),
     Object.keys(workspace?.deletionsByEntityId ?? {}),
   ]);
@@ -134,7 +148,12 @@ export function deriveUserIdentityProjection({ entities = [], baseline = null, f
     const lists = { ...(projection[key] ?? {}) };
     if (!Object.hasOwn(lists, userEntityId)) {
       const member = users.find(user => resolveIdentityEntityId(user.id, { identityRedirectsByEntityId: redirects }) === userEntityId && Object.hasOwn(lists, user.id));
-      if (member) lists[userEntityId] = lists[member.id];
+      if (member) {
+        lists[userEntityId] = lists[member.id];
+        if (key === 'reviewedAliasesByEntityId' && projection.aliasesReviewedThroughByEntityId?.[member.id] != null) {
+          aliases.aliasesReviewedThroughByEntityId = { ...projection.aliasesReviewedThroughByEntityId, [userEntityId]: projection.aliasesReviewedThroughByEntityId[member.id] };
+        }
+      }
     }
     aliases[key] = lists;
   }
@@ -161,6 +180,7 @@ export function reuseIdentityProjection(previous, value) {
   const previousDeletedSet = new Set(previousDeleted);
   if (!nextDeleted.every(id => previousDeletedSet.has(id))) return normalized;
   if (JSON.stringify(previous.automaticNameEntityIds ?? []) !== JSON.stringify(normalized.automaticNameEntityIds ?? [])) return normalized;
+  if (JSON.stringify(previous.aliasesReviewedThroughByEntityId) !== JSON.stringify(normalized.aliasesReviewedThroughByEntityId)) return normalized;
   const beforeNames = previous.currentNamesByEntityId ?? {}, afterNames = normalized.currentNamesByEntityId ?? {};
   if (Object.keys(beforeNames).length !== Object.keys(afterNames).length || Object.entries(afterNames).some(([id, name]) => beforeNames[id] !== name)) return normalized;
   for (const key of ['manualAliasesByEntityId', 'reviewedAliasesByEntityId']) {
@@ -341,6 +361,7 @@ export function buildEntityIdentityDirectory({ entities = [], floorIds = null, f
     && resolveIdentityEntityId(entity.id, combinedProjection) === entity.id && !isIdentityDeleted(entity.id, combinedProjection));
   const canonicalById = new Map(canonical.map(entity => [entity.id, entity]));
   const learned = new Map(canonical.map(entity => [entity.id, []]));
+  const additions = new Map();
   const nameRecords = new Map(canonical.filter(entity => entity.nameKind).map(entity => [entity.id, entity]));
   const nameRank = { temporary: 0, stable: 1, named: 2 };
   const members = includeMemberEntityIds ? new Map(canonical.map(entity => [entity.id, [entity.id]])) : null;
@@ -352,7 +373,14 @@ export function buildEntityIdentityDirectory({ entities = [], floorIds = null, f
       || target.chatId !== aliasEntity.chatId || target.narrativeGeneration !== aliasEntity.narrativeGeneration) continue;
     members?.get(target.id).push(aliasEntity.id);
     if (aliasEntity.nameKind && nameRank[aliasEntity.nameKind] > (nameRank[nameRecords.get(target.id)?.nameKind] ?? 0)) nameRecords.set(target.id, aliasEntity);
-    learned.get(target.id).push(...aliasNames(aliasEntity), ...(typeof projection.placeWorkspace?.placesByEntityId?.[aliasEntity.id]?.name === 'string' ? [projection.placeWorkspace.placesByEntityId[aliasEntity.id].name] : []));
+    const through = combinedProjection.aliasesReviewedThroughByEntityId?.[target.id];
+    if (through != null && aliasEntity.status === 'merged' && aliasEntity.mergedIntoEntityId === target.id
+      && aliasEntity.firstSeenFloorId && Date.parse(aliasEntity.createdAt) > through) {
+      if (!additions.has(target.id)) additions.set(target.id, []);
+      additions.get(target.id).push(...aliasNames(aliasEntity));
+    } else {
+      learned.get(target.id).push(...aliasNames(aliasEntity), ...(typeof projection.placeWorkspace?.placesByEntityId?.[aliasEntity.id]?.name === 'string' ? [projection.placeWorkspace.placesByEntityId[aliasEntity.id].name] : []));
+    }
     if (typeof aliasEntity.identityBrief === 'string' && aliasEntity.identityBrief.trim()) {
       const prior = identityBriefRecords.get(target.id);
       const priorTime = Date.parse(prior?.updatedAt ?? prior?.createdAt ?? '') || 0;
@@ -374,10 +402,15 @@ export function buildEntityIdentityDirectory({ entities = [], floorIds = null, f
     const profileName = combinedProjection.currentNamesByEntityId?.[entity.id];
     const effectiveProfileName = combinedProjection.automaticNameEntityIds?.includes(entity.id) && labelKey(profileName) === labelKey(entity.displayName) ? semanticName : profileName;
     const displayName = placeEdit && Object.hasOwn(placeEdit, 'name') ? placeEdit.name || '未命名地点' : entity.entityType === 'person' ? effectiveProfileName || semanticName : entity.displayName;
-    const names = entity.entityType === 'person' && Object.hasOwn(manual ?? {}, entity.id)
+    let names = entity.entityType === 'person' && Object.hasOwn(manual ?? {}, entity.id)
       ? manual[entity.id]
       : entity.entityType === 'person' && Object.hasOwn(reviewed ?? {}, entity.id)
         ? reviewed[entity.id] : [...aliasNames(entity), ...(learned.get(entity.id) ?? [])].filter(name => labelKey(name) !== labelKey(entity.displayName));
+    // 人工清单含清空优先。审理前已出现的旧称，即使被再次提取也不重新加入。
+    if (additions.has(entity.id)) {
+      const prior = new Set([...aliasNames(entity), ...learned.get(entity.id)].map(labelKey));
+      names = [...names, ...additions.get(entity.id).filter(name => !prior.has(labelKey(name)))];
+    }
     for (const label of [displayName, ...names]) {
       const key = labelKey(label);
       if (!key || seen.has(key)) continue;

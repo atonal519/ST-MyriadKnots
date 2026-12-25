@@ -2864,7 +2864,15 @@ test('同场多个待办各自跳到影响操作，结束其中一件不改另�
   row.fire('click');await tick();
   const impact=flatten(h.container).find(n=>n.dataset.effectEventId==='impact-b');
   assert.ok(impact,'跳转展开同一场景里的对应待办');assert.match(copy(impact),/搬家仍在整理/u);
-  const menu=flatten(impact).find(n=>n.dataset.qianshiEventId==='impact-b');
+  for (const effect of [a, b]) {
+    const section = flatten(h.container).find(node => node.dataset.effectEventId === effect.id);
+    const heading = section.querySelector('.qqj-qianshi-effect-heading');
+    assert.ok(heading, '每条进展有自己的标题行');
+    assert.equal(heading.querySelector('.qqj-qianshi-event-title').textContent, effect.title);
+    assert.equal(heading.querySelector('.qqj-qianshi-state').title, '整件事状态：进行中');
+    assert.deepEqual(visibleEventMenus(heading).map(menu => menu.dataset.qianshiEventId), [effect.id]);
+  }
+  const menu=impact.querySelector('.qqj-qianshi-event-menu');
   byText(menu,'修改状态').fire('click');await tick();await tick();
   const completed=flatten(h.dialogContent()).find(n=>n.tag==='input'&&n.value==='completed');completed.fire('change');
   await h.saveEditor();await tick();await tick();

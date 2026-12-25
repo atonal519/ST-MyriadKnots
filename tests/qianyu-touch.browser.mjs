@@ -1,5 +1,5 @@
 // Run separately from npm test with QQJ_PLAYWRIGHT_MODULE and QQJ_CHROMIUM_EXECUTABLE.
-// The host's installed Showdown and DOMPurify are resolved from QQJ_HOST_NODE_MODULES
+// The host's installed Showdown, DOMPurify and jQuery are resolved from QQJ_HOST_NODE_MODULES
 // or the parent SillyTavern installation. No real chat, network or persisted data is used.
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
@@ -12,6 +12,7 @@ const hostModules = process.env.QQJ_HOST_NODE_MODULES ?? resolve(root, '../../..
 const browserTools = await import(process.env.QQJ_PLAYWRIGHT_MODULE ? pathToFileURL(process.env.QQJ_PLAYWRIGHT_MODULE).href : 'playwright-core');
 const showdown = await readFile(resolve(hostModules, 'showdown/dist/showdown.min.js'), 'utf8');
 const purify = await readFile(resolve(hostModules, 'dompurify/dist/purify.es.mjs'), 'utf8');
+const jquery = await readFile(resolve(hostModules, '../public/lib/jquery-3.5.1.min.js'), 'utf8');
 const fixtureEntry = resolve(root, 'tests/qianyu-touch-fixture.js');
 const longReply = [
   ...Array.from({ length: 16 }, (_, index) => '第' + index + '段：守门人留下了铜钥匙。往来的使者应当核对旧记录。'),
@@ -25,6 +26,8 @@ const longReply = [
 ].join('\n\n');
 const fixtureSource = `
 import { createPanel } from '../src/ui/panel.js';
+import { createDialogManager } from '../src/ui/dialog.js';
+import { createQianshiTimelineView } from '../src/ui/qianshi-timeline-view.js';
 import { createQianyuView } from '../src/ui/qianyu-view.js';
 import { createQianyuMarkdownRenderer } from '../src/ui/qianyu-markdown.js';
 import { createQianyuRuntime } from '../src/v3/qianyu/runtime.js';
@@ -64,14 +67,35 @@ const quietView = {
 const qianyuView = createQianyuView({
   runtime, renderAssistantMarkdown: createQianyuMarkdownRenderer({ showdown: window.showdown, DOMPurify })
 });
+const dialog = createDialogManager();
+document.body.append(dialog.host);
+const scene = { id: 'scene', title: '同场准备', description: '两人分工', status: 'occurred', storyTime: '12月1日' };
+const effects = [
+  { id: 'move', matterId: 'home', title: '准备搬家', description: '整理行李' },
+  { id: 'meal', matterId: 'dinner', title: '准备家宴' + 'GuestList'.repeat(5), description: '邀请亲友' },
+].slice(0, innerWidth === 320 ? 2 : 1).map(item => ({ ...item, narrativeEventId: scene.id, updatesMatter: true, status: 'inProgress' }));
+const snapshot = { identity: { qqjChatId: 'fixture' }, status: 'ready', events: [scene, ...effects],
+  matters: effects.map(item => ({ ...item, currentEventId: item.id, recordIds: [item.id] })),
+  timeline: { segments: [{ id: 'month', groups: [{ id: 'day', day: '1日', period: '12月', eventIds: ['scene'] }] }] },
+  diagnostics: { anomalyFloors: [{ floorId: 'first', messageIndex: 1, eventIds: ['scene'], reasons: ['待核对'] }] } };
+const writes = [];
+const qianshiTimelineView = createQianshiTimelineView({ dialog, runtime: {
+  getState: () => ({ status: 'ready' }), getQianshiSnapshot: () => snapshot, subscribe() {},
+  prepareQianshiHistory() {}, startQianshiHistory() {}, stopQianshiHistory() {}, canEditQianshiEventText: () => true,
+  editQianshiEventText: input => writes.push(input), deleteQianshiEvent: input => writes.push(input),
+  setQianshiMatterStatus({ matterId, status }) {
+    writes.push({ matterId, status });
+    snapshot.matters.find(item => item.matterId === matterId).status = status;
+  }
+} });
 const panel = createPanel({
   settings, v3FoundationView: quietView, peopleProfilesView: quietView,
-  qianshiTimelineView: quietView, qianchuangView: quietView,
+  qianshiTimelineView, qianchuangView: quietView,
   storageManagementView: quietView, qianyuView
 });
 document.body.append(panel.host);
 document.querySelector('#open').addEventListener('click', event => panel.show(event.currentTarget));
-window.fixture = { panel, runtime, get calls() { return calls; } };
+window.fixture = { panel, runtime, writes, get calls() { return calls; } };
 `;
 const built = await build({
   configFile: false, root, logLevel: 'silent',
@@ -85,11 +109,12 @@ const fixtureJs = (Array.isArray(built) ? built[0] : built).output.find(item => 
 const html = `<!doctype html><html lang="zh"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <style>body{margin:0;font-family:sans-serif}#open{position:fixed;top:1px;right:1px}#host-input{position:fixed;bottom:1px;left:40px;width:180px;height:32px} </style>
 <button id="open">打开千千结</button><textarea id="host-input" aria-label="宿主输入"></textarea>
-<script src="/showdown.js"></script><script type="module" src="/fixture.js"></script></html>`;
+<script src="/jquery.js"></script><script src="/showdown.js"></script><script type="module" src="/fixture.js"></script></html>`;
 const origin = 'https://qqj-fixture.invalid';
 const resources = new Map([
   ['/', ['text/html; charset=utf-8', html]],
   ['/showdown.js', ['text/javascript', showdown]],
+  ['/jquery.js', ['text/javascript', jquery]],
   ['/purify.mjs', ['text/javascript', purify]],
   ['/fixture.js', ['text/javascript', fixtureJs]],
 ]);
@@ -138,6 +163,48 @@ try {
       await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
     }
     await page.locator('#open').tap();
+    await selectTab('qianshi').tap();
+    await host.locator('.qqj-qianshi-event-summary').tap();
+    const dialog = page.locator('#qqj-dialog-host');
+    const menu = (scope, id) => scope.locator('[data-qianshi-event-id="' + id + '"]');
+    const effectIds = width === 320 ? ['move', 'meal'] : ['move'];
+    async function checkTriggers(scope) {
+      for (const id of ['scene', ...effectIds]) {
+        const trigger = menu(scope, id).locator('summary');
+        await trigger.scrollIntoViewIfNeeded();
+        const hit = await trigger.evaluate(node => {
+          const { x, y, width, height } = node.getBoundingClientRect();
+          return node.getRootNode().elementFromPoint(x + width / 2, y + height / 2)?.closest('details')?.dataset.qianshiEventId;
+        });
+        assert.equal(hit, id, width + 'px 菜单命中 ' + id);
+        if (id !== 'scene') assert.ok(await trigger.evaluate(node => {
+          const box = node.getBoundingClientRect();
+          const title = node.closest('[data-effect-event-id]').querySelector('.qqj-qianshi-event-title');
+          return box.width >= 36 && box.height >= 36 && title.scrollWidth <= title.clientWidth + 1
+            && title.getBoundingClientRect().right < box.left;
+        }), width + 'px 进展标题换行并给菜单留足触摸空间');
+      }
+    }
+    await checkTriggers(host);
+    const move = menu(host, 'move');
+    await move.locator('summary').tap();
+    await move.getByText('修改状态', { exact: true }).tap();
+    assert.equal(await dialog.locator('.qqj-qianshi-status-intro').textContent(), '整件事：准备搬家');
+    await dialog.locator('input[value="completed"]').tap();
+    await dialog.getByRole('button', { name: '保存', exact: true }).tap();
+    await host.locator('[data-effect-event-id="move"] .status-completed').waitFor();
+    assert.equal(await host.locator('[data-effect-event-id] .status-inProgress').count(), effectIds.length - 1);
+    await host.getByRole('button', { name: '关联诊断' }).tap();
+    await dialog.locator('.qqj-qianshi-anomaly-floor > summary').tap();
+    await checkTriggers(dialog);
+    const target = menu(dialog, effectIds.at(-1));
+    await target.locator('summary').tap();
+    await target.getByText('删除', { exact: true }).tap();
+    assert.match(await dialog.locator('.sp-dialog-body').textContent(), width === 320 ? /家宴.*这条进展？\s*邀请亲友/u : /搬家.*这条进展？\s*整理行李/u);
+    await dialog.getByRole('button', { name: '取消', exact: true }).tap();
+    await dialog.getByRole('button', { name: '关闭', exact: true }).tap();
+    assert.deepEqual(await page.evaluate(() => window.fixture.writes), [{ matterId: 'home', status: 'completed' }]);
+    console.log(width + 'px 千事触屏菜单通过');
     await selectTab('qianyu').tap();
     assert.equal(await currentTab(), 'qianyu');
     assert.equal(await modelCalls(), 0);

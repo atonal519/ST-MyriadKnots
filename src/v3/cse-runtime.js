@@ -398,11 +398,11 @@ export function createCseRuntime({ store, hostAdapter, generateAnalysisTask, isE
   const subscribers = new Set();
   const enabled = () => { try { return (typeof isEnabled === 'function' ? isEnabled() : isEnabled) === true; } catch { return false; } };
   const notify = () => { const state = getState(); for (const listener of subscribers) { try { listener(state); } catch { /* listener isolation */ } } return state; };
-  const setIdentityProjection = value => {
+  const setIdentityProjection = (value, { publish = true } = {}) => {
     const next = reuseIdentityProjection(identityProjection, deriveUserIdentityProjection({ ...reachable, identityProjection: value }));
     if (next === identityProjection) return getState();
     identityProjection = next;
-    return notify();
+    if (publish) return notify();
   };
   const storeForTarget = identityValue => identityValue && typeof storeForIdentity === 'function' ? storeForIdentity(identityValue)
     : identityValue && typeof store?.forIdentity === 'function' ? store.forIdentity(identityValue) : store;

@@ -8,7 +8,7 @@ import { buildRecallCseCandidatePool, buildRecallHistoryCandidatePool, buildReca
 import { applyRecallSceneChecks, prepareRecallSceneChecks } from '../src/v3/recall-knowledge.js';
 import { RECALL_LLM_SYSTEM_PROMPT, removeExactQianshiDuplicates, selectRecallWithLlm } from '../src/v3/recall-llm-selector.js';
 import { captureCoreBodyWitness, createV3RecallRuntime, projectHistoricalRecallReceipt, renderedQianshiProgressText, RECALL_PROMPT_SLOT, RECALL_RECEIPT_KEY, RECALL_RECEIPT_SCHEMA_VERSION, RECALL_STRATEGY_VERSION } from '../src/v3/recall-runtime.js';
-import { withoutStaleTime, refreshFrozenManualCse } from '../src/v3/recall-material-refresh.js';
+import { withoutStaleTime, refreshAuxiliaryReceipt, refreshFrozenManualCse } from '../src/v3/recall-material-refresh.js';
 import { createTimeRuntime } from '../src/v3/time-runtime.js';
 import { projectTime } from '../src/v3/time-engine.js';
 import { timeRecallProjection } from '../src/v3/time-recall-projection.js';
@@ -4514,7 +4514,7 @@ test('提交只核对真正选入的时间项；零依赖及未选项变化放�
     const result = await harness.runtime.intercept(harness.chat, 12000, value => { if (value === true) abortCalls += 1; }, 'normal');
     const allowed = scenario !== 'externalUnknown';
     assert.equal(result.lastRecall.status, allowed ? 'ready' : 'stale', scenario);
-    assert.equal(abortCalls, 0, '引用变化沿用放弃旧注入、正文继续的现有行为');
+    assert.equal(abortCalls, allowed ? 0 : 1, '只有非空选材失效且无法局部撤下时才请求停止');
     if (!allowed) { assert.ok(result.lastRecall.skipReasons.includes('selectedRefsChanged'), scenario); assert.equal(latestPromptValue(harness.prompts, RECALL_PROMPT_SLOT), '', scenario); }
     if (allowed) {
       const receipt = harness.userMessage.extra[RECALL_RECEIPT_KEY];
@@ -5069,8 +5069,9 @@ test('未选尾楼的 foreign marker 不全局阻断；已选远期楼删除/换
       harness.userMessage,
     );
     const result = await harness.runtime.intercept([structuredClone(harness.userMessage)], 12000, value => { aborted = value === true; }, 'normal');
-    assert.equal(aborted, false, scenario);
-    if (['duplicate', 'selectedForeign', 'selectedDeleted', 'hidden'].includes(scenario)) {
+    const invalid = ['duplicate', 'selectedForeign', 'selectedDeleted', 'hidden'].includes(scenario);
+    assert.equal(aborted, invalid, scenario);
+    if (invalid) {
       assert.equal(result.lastRecall.status, 'stale', scenario);
       if (scenario !== 'hidden') assert.deepEqual(result.lastRecall.skipReasons, ['selectedRefsChanged']);
       assert.ok(harness.prompts.every(call => call[1] === ''), scenario);
@@ -5691,6 +5692,35 @@ test('关联刻度未进预算时不提前删除千事当前提醒', async () =>
   const receipt=harness.userMessage.extra[RECALL_RECEIPT_KEY];
   assert.equal(receipt.timeDependencies.reminders.length,0);
   assert.match(receipt.injectionText,/\[当前待接续\][\s\S]*归还旧书；尚未记录完成/u);
+});
+
+test('独立提醒未入选也核验千事排期，读取失败或超时不带回旧排期', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  for (const failure of ['timeout', 'late', 'null', 'error']) {
+    let reads = 0, verified;
+    const projection = { fingerprint: 'clock', reminders: [], corrections: {}, qianshiSchedules: { book: { time: '明早' } } };
+    const h = createRuntimeHarness({
+      timeProjectionProvider: () => {
+        if (++reads === 1) return projection;
+        if (failure === 'error') throw new Error('读取失败');
+        if (failure === 'null') return null;
+        if (failure === 'late') { t.mock.timers.setTime(Date.now() + 15001); return projection; }
+        queueMicrotask(() => t.mock.timers.tick(15000));
+        return new Promise(() => {});
+      },
+      qianshiProgressProvider: (source, context) => {
+        if (context.selectedMatterIds) verified = source.timeProjection;
+        return { anchor: { narrativeGeneration: GEN, headCheckpointId: 'head' }, eventIds: [], matterIds: ['book'],
+          text: '[当前待接续]\n- 归还旧书' + (source.timeProjection ? '。计划时间：明早' : '') + '。记录状态：待办' };
+      },
+    });
+    const result = await h.runtime.intercept(h.chat, 12000, null, 'normal');
+    assert.equal(reads, 2, failure);
+    assert.equal(verified, null, failure);
+    assert.equal(result.lastRecall.status, 'ready');
+    assert.doesNotMatch(result.lastRecall.injectionText, /明早/u);
+    assert.equal(latestPromptValue(h.prompts, RECALL_PROMPT_SLOT), result.lastRecall.injectionText);
+  }
 });
 
 test('提交前关联刻度失效恢复千事当前提醒，千事失效则只撤千事并保有效刻度', async () => {
@@ -6561,7 +6591,7 @@ test('待摘要可见或隐藏缺口均不阻断已有同聊天记忆召回', as
   }
 });
 
-test('宽松就绪覆盖后 live 尾楼在选材期间变化会丢弃记忆注入但不停止正文', async () => {
+test('宽松就绪覆盖后零选材时 live 尾楼变化不停止正文', async () => {
   const raw = await singleFloorReachable({ text: '已经保存的前楼。', summary: '钟楼旧约已保存。' });
   let selectorCalls = 0, aborted = false;
   const harness = createRuntimeHarness({
@@ -6570,6 +6600,7 @@ test('宽松就绪覆盖后 live 尾楼在选材期间变化会丢弃记忆注�
     selector: input => {
       selectorCalls += 1;
       const selection = selectRecall(input);
+      assert.equal(selection.injectionText, '');
       harness.chat[1].mes = '选材期间尾楼正文已被替换。';
       return selection;
     },
@@ -6854,7 +6885,7 @@ test('root 变化后 fresh winner 已删除选中楼时拒绝旧选择，正常�
     assert.equal(selectorCalls, 1, String(removed));
     assert.equal(prepareCalls, 2, String(removed));
     assert.equal(result.lastRecall.status, removed ? 'stale' : 'ready', String(removed));
-    assert.equal(abortCalls, 0, String(removed));
+    assert.equal(abortCalls, removed ? 1 : 0, String(removed));
     assert.equal(notifications.length, removed ? 1 : 0, String(removed));
     if (removed) {
       assert.deepEqual(result.lastRecall.skipReasons, ['selectedRefsChanged']);
@@ -7015,13 +7046,30 @@ test('fresh来源明确stale时保留来源版本、root核验阶段与sourceSta
   assert.doesNotMatch(notifications[0].text, /正在更新/u);
 });
 
-test('root 变化后的 fresh 准备失败会丢弃旧注入但正文继续', async () => {
+test('整轮失效后宿主停止回调缺失、拒绝或抛错时提醒手动停止', async () => {
+  for (const abort of [null, () => false, () => { throw new Error('host'); }, () => Promise.reject(new Error('host'))]) {
+    const notices = [];
+    const h = createRuntimeHarness({ notifyUser: value => notices.push(value.text), selector: input => {
+      const selection = selectRecall(input);
+      h.chat[0].mes = '正文已换';
+      return selection;
+    } });
+    const result = await h.runtime.intercept(h.chat, 12000, abort, 'normal');
+    assert.equal(result.lastRecall.status, 'stale');
+    assert.match(notices[0], /请手动停止/u);
+    assert.ok(h.prompts.every(call => call[1] === ''));
+    assert.equal(h.saves, 0);
+  }
+});
+
+test('root 变化后 fresh 准备失败，零选材不停止正文', async () => {
   const initial = await singleFloorReachable();
   let prepareCalls = 0, abortCalls = 0;
   const notifications = [];
   const harness = createRuntimeHarness({
     prepareMemory: async () => ++prepareCalls === 1 ? { status: 'ready', reachable: structuredClone(initial) } : { status: 'error' },
     rootReader: async () => ({ status: 'ready', revision: 2, data: { ...structuredClone(initial.root), headCheckpointId: 'new-head' } }),
+    selector: input => { const selection = selectRecall(input); assert.equal(selection.injectionText, ''); return selection; },
     notifyUser: value => notifications.push(value),
   });
   const result = await harness.runtime.intercept([structuredClone(harness.userMessage)], 12000, value => { if (value === true) abortCalls += 1; }, 'normal');
@@ -10071,6 +10119,18 @@ test('辅助来源读取失败保留普通旧事并放行正文', async () => {
   assert.equal(result.lastRecall.status, 'ready');
   assert.ok(result.lastRecall.injectionText.includes('qqj_recalled_context'));
   assert.equal(aborts, 0);
+});
+
+test('注入前没有待核地点时，刷新辅助资料不再读取历史楼层', async () => {
+  const h = createRuntimeHarness();
+  await h.runtime.intercept(h.chat, 12000, null, 'normal');
+  const receipt = h.userMessage.extra[RECALL_RECEIPT_KEY];
+  assert.ok(receipt.selectedFloors.length);
+  assert.equal(receipt.selectedPlaces?.length ?? 0, 0);
+  const queryContext = buildRecallQueryContext({ coreChat: h.chat });
+  assert.ok(queryContext.latestUserText);
+  const source = { ...h.source, get floorMemories() { assert.fail('不应为核对空地点集合重新读取历史'); } };
+  assert.equal(refreshAuxiliaryReceipt(receipt, source, queryContext), receipt);
 });
 
 test('无关地点revision变化仍复用同一旧事回执', async () => {

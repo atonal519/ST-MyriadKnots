@@ -24,7 +24,7 @@ import { createQianshiTimelineView } from '../src/ui/qianshi-timeline-view.js';
 import { readRecallSource } from '../src/v3/recall-source.js';
 import { cseSelectionContext, estimateRecallTokens, historySelectionContext, selectRecall } from '../src/v3/recall-selector.js';
 import { selectRecallWithLlm } from '../src/v3/recall-llm-selector.js';
-import { buildExtractorSystemPrompt, buildHighFloorExtractorSystemPrompt, createExtractorEnvelope, DEFAULT_EXTRACTOR_GUIDANCE, EXTRACTOR_FIXED_CONTRACT, EXTRACTOR_OUTPUT_CONTRACT, EXTRACTOR_PROMPT_VERSION, EXTRACTOR_RESPONSE_SCHEMA, EXTRACTOR_SYSTEM_PROMPT, EXTRACTOR_VERSION, inferCanonicalCurrentTime, normalizeExtractorResponse, runExtractorRequest } from '../src/v3/extractor.js';
+import { buildExtractorSystemPrompt, buildHighFloorExtractorSystemPrompt, createExtractorEnvelope, DEFAULT_EXTRACTOR_GUIDANCE, EXTRACTOR_FIXED_CONTRACT, EXTRACTOR_OUTPUT_CONTRACT, EXTRACTOR_PROMPT_VERSION, EXTRACTOR_RESPONSE_SCHEMA, EXTRACTOR_SYSTEM_PROMPT, EXTRACTOR_VERSION, inferCanonicalCurrentTime, normalizeExtractorResponse, runExtractorRequest, serializeExtractorRequest } from '../src/v3/extractor.js';
 import { stateFingerprint } from '../src/v3/cse-schema.js';
 import { buildCseSystemPrompt, CSE_FIXED_CONTRACT, CSE_SYSTEM_PROMPT, compileCseResponse, createCseEnvelope, DEFAULT_CSE_GUIDANCE, replayCurrentState } from '../src/v3/cse-engine.js';
 import { BASE_PROCESSING_PROMPT } from '../src/internal-processing-prompt.js';
@@ -148,6 +148,9 @@ const rejudgeBatchResponse = (request, decide) => ({ jsonData: { floors: request
     qianshiCandidates: request.qianshiCandidates.filter(candidate => floor.qianshiCandidateKeys.includes(candidate.key)) }),
 })) } });
 const assertSummaryGuidance = prompt => {
+  assert.match(prompt, /summary、informationTransfers、privateThoughts、千事事件及各条 progress.*观察方向、消息来源/);
+  assert.match(prompt, /summary 和千事 description（含 progress）.*最后一步就停.*是否继续跟进只填 following/u);
+  assert.match(prompt, /sameAsEntityKey 沿用已知本人.*目击者认出/);
   assert.match(prompt, /甲问乙是否同行.*两人披衣准备出发.*沉默、拒绝、失约/u);
   assert.match(prompt, /删去后若只少了对下文空白的评论/u);
   assert.match(prompt, /自己设想.*整条省略.*openLoops.*千事/u);
@@ -155,6 +158,8 @@ const assertSummaryGuidance = prompt => {
   assert.doesNotMatch(prompt, /篇末尚未出发|时间未明确/u);
 };
 const assertQianshiLifecycleGuidance = prompt => {
+  assert.match(prompt, /逐条写清归属.*本次消息的来源.*状态和跟进用字段表示.*明确否定、拒绝、落空及有据的推断/u);
+  assert.doesNotMatch(prompt, /本楼实际进展及剩余目标/u);
   assert.match(prompt, /先看 origin.*latestProgress.*原目标/u);
   assert.match(prompt, /仅有意向用 planned/u);
   assert.match(prompt, /普通临时事项.*主动结束跟进.*following:false/u);
@@ -2543,6 +2548,7 @@ test('NPC身份简介随正式people结果按变化写入本地实体，复用�
     return { jsonData: { summary: '裴晚生回到裴家药铺，介绍自己是这里的学徒。', people: [{ name: '裴晚生', sameAsEntityKey: 'catalog-1', identityBrief: '裴家药铺的学徒。', identityBriefEvidence: briefEvidence(floor.content.canonicalContent) }] } };
   }, envelope, floor, existingEntities: [canonical], now: '2026-09-02T00:00:00.000Z', expectedScope: envelope.scope });
   const extractorPayload = JSON.parse(extractorCall.taskMessages[0].content).payload;
+  assert.deepEqual(extractorPayload.knownPeople[0], { entityKey: 'catalog-1', displayName: '裴晚生', identityBrief: canonical.identityBrief });
   assert.equal(extractorPayload.knownPeople[0].identityBrief, '药铺学徒，今早为邻居送来蔬菜。', '正式摘要请求仍把旧简介作为身份对照传入');
   assert.match(extractorCall.systemPrompt, /people\[\]\.identityFacts 是可选的完整当前稳定身份列表/u, '正式摘要请求使用逐条身份与依据合同');
   assert.equal(promptedUpdate.newEntities[0].identityBrief, '裴家药铺的学徒。', '正式请求的正常解析仍保存正文明确支持的完整稳定身份');
@@ -2782,6 +2788,9 @@ test('地点目录不以房间、厨房等泛称别名绑定旧地点，前楼�
   assert.equal(envelope.request.payload.knownPlaces[0].displayName, '西区新公寓');
   assert.equal(envelope.request.payload.knownPlaces[0].entityKey, 'place-1');
   assert.deepEqual(envelope.request.payload.knownPlaces[0].aliases, [], '泛称alias不进入本次地点身份目录');
+  const wirePlace = JSON.parse(serializeExtractorRequest(envelope.request)).payload.knownPlaces[0];
+  assert.deepEqual({ aliases: [], relations: [], entityType: 'place', ...wirePlace }, envelope.request.payload.knownPlaces[0]);
+  assert.ok(!('aliases' in wirePlace || 'relations' in wirePlace || 'entityType' in wirePlace));
   assert.equal(envelope.request.payload.knownPlaces[1].displayName, '林岚的房间');
   assert.equal(generic.memory.summary.aiText, '她在厨房里整理物品。', '无法定位的空间条目不影响合法摘要');
   assert.equal(generic.memory.spatialFacts, undefined, '只有“厨房”不足以把正文绑定到旧房间或新公寓');
@@ -3695,12 +3704,15 @@ test('Extractor 输入只含浅层语义提示，不暴露作用域、UUID 或�
   assert.match(call.systemPrompt, /普通单楼 summary 通常以 200–300 字、3–5 句为目标/u);
   assert.match(buildExtractorSystemPrompt('自定义偏好'), /普通单楼 summary 通常以 200–300 字、3–5 句为目标/u);
   assertQianshiLifecycleGuidance(buildExtractorSystemPrompt('用户自定义偏好'));
+  for (const build of [buildExtractorSystemPrompt, buildHighFloorExtractorSystemPrompt]) {
+    assert.match(build('用户自定义偏好'), /knownPeople 默认 entityKind 为 individual.*latestProgress.*沿用 origin.*空值表示清空/su);
+  }
   assert.doesNotMatch(buildHighFloorExtractorSystemPrompt(), /普通单楼 summary 通常以 200–300 字、3–5 句为目标/u);
   assert.match(call.systemPrompt, /summary、承诺与千事description保留原有知情范围/u);
   assertSummaryGuidance(call.systemPrompt);
   assertSummaryGuidance(buildHighFloorExtractorSystemPrompt('用户自定义偏好'));
-  assert.equal(EXTRACTOR_PROMPT_VERSION, 'qqj-v3-extractor-prompt-83');
-  assert.equal(EXTRACTOR_VERSION, 'qqj-v3-extractor-prompt-83/schema-3/semantic-compiler-46');
+  assert.equal(EXTRACTOR_PROMPT_VERSION, 'qqj-v3-extractor-prompt-85');
+  assert.equal(EXTRACTOR_VERSION, 'qqj-v3-extractor-prompt-85/schema-3/semantic-compiler-46');
   for (const field of ['actions', 'informationTransfers', 'privateThoughts']) {
     const item = EXTRACTOR_RESPONSE_SCHEMA.properties[field].items;
     assert.equal(item.properties.exactQuote.type, 'string');
@@ -4317,7 +4329,7 @@ test('群体多称谓沿不可变 merged 目录复用，成员保持独立且早
   const firstFloorId = h.runtime.getState().floors[0].floorId;
   await h.runtime.extractFloor(firstFloorId, { analyzeState: false });
   const firstRequests = extractorPayloads.filter(payload => payload.canonicalContent.includes('第0段'));
-  const earlyLabels = firstRequests.at(-1).knownPeople.flatMap(person => [person.displayName, ...person.aliases]);
+  const earlyLabels = firstRequests.at(-1).knownPeople.flatMap(person => [person.displayName, ...(person.aliases ?? [])]);
   assert.equal(earlyLabels.includes('门卫们') || earlyLabels.includes('保安组'), false, '重提早楼不得看到未来才学习的群体别名');
 });
 
@@ -5321,6 +5333,45 @@ test('CHAT_CHANGED 与 start 并发发布同版本 foundation 快照时共用后
   assert.equal(state.summaryCoverageStatus, 'caughtUp');
   assert.equal(state.memorySyncError, null);
   assert.equal(prepared.reachable, graph, '同版本后台任务必须保持绑定同一份共享快照');
+});
+
+test('首页 CHAT_CHANGED 和退出聊天后保持空闲，新聊天尚无千千结身份时仍等待同步', async t => {
+  for (const host of ['official', 'luker']) await t.test(host, async () => {
+    let session;
+    const h = harness({ host, readOnlyLifecycle: true, deferMemoryBind: true, deferChatChangeRefreshUntilPrepared: true,
+      prepareSession: () => session.prepare(), storeIdentityProvider: () => session.identity() });
+    session = createChatSession({ contextProvider: () => h.context, ensureChatId: async raw => {
+      raw.chatMetadata.qianqianjie = { schemaVersion: 2, chatId: CHAT };
+      return CHAT;
+    } });
+    createPluginLifecycle({ session, onPrepared: () => h.runtime.start() }).bind(h.context);
+    h.bindMemory();
+    const activity = createPluginActivity([session, h.foundationRuntime, h.runtime]);
+    const home = async () => {
+      const before = h.backend.calls.length;
+      h.context.chatId = undefined;
+      await h.emitSerial('CHAT_CHANGED');
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(session.getState().status, 'idle');
+      assert.equal(h.runtime.getState().memorySyncStatus, 'idle');
+      assert.equal(h.runtime.getState().memorySnapshotStatus, 'unavailable');
+      assert.equal(h.runtime.getState().rootRevision, null);
+      assert.equal(activity.getState().busy, false);
+      assert.equal(h.backend.calls.length, before);
+    };
+    h.context.chatMetadata = {};
+    await home();
+    h.context.chatId = 'new-chat';
+    h.emit('CHAT_CHANGED');
+    assert.equal(h.runtime.getState().memorySyncStatus, 'syncing');
+    await waitFor(() => h.runtime.getState().memorySnapshotStatus === 'ready' && !activity.getState().busy);
+    await h.foundationRuntime.reconcile('testSetup');
+    await h.runtime.start();
+    assert.ok(h.runtime.getState().rootRevision);
+    await home(); // 宿主可能还保留上一聊天的元数据。
+    assert.equal(h.calls.length, 0);
+    activity.dispose();
+  });
 });
 
 test('生产式冷启动等待真实身份认领后只读一次完整图并恢复已保存摘要', async () => {
@@ -8883,7 +8934,7 @@ test('固定摘要来源在前台身份未准备好时读取自身映射并更�
   assert.equal(h.calls.length, 1, '固定来源准备与提交只使用原有一次假模型调用');
   assert.ok(providerTargets.length > 0);
   assert.ok(providerTargets.every(target => target?.chatId === CHAT), '所有准备及提交映射读取都带原来源身份');
-  assert.equal(payloads[0].knownPeople.find(value => value.displayName === '人工正式名')?.aliases.length, 0);
+  assert.equal(payloads[0].knownPeople.find(value => value.displayName === '人工正式名').aliases, undefined);
   assert.ok(payloads[0].knownPeople.some(value => value.displayName === '林岚本人'), '用户宏按原来源baseline投影');
   assert.equal(h.runtime.getState().memoryEntities.find(value => value.entityId === person.id).displayName, '人工正式名',
     '普通runtime读取仍更新自身投影，不能因provider补target而退化为只derive');
@@ -14576,7 +14627,7 @@ test('人物姓名：摘要模型有旧正式名参照，历史称名归原ID并
   projection = { profilesByEntityId: { [person.id]: { name: '青禾', aliases: '', aliasesComplete: true, manualFields: [] } } };
   await h.runtime.extractFloor(floors[1].floorId, { analyzeState: false });
   const entry = request.payload.knownPeople.find(item => item.displayName === '青禾');
-  assert.equal(entry.previousName, '阿青'); assert.deepEqual(entry.aliases, []);
+  assert.equal(entry.previousName, '阿青'); assert.equal(entry.aliases, undefined);
   const after = await h.store.readReachable({ mode: 'runtime' });
   assert.equal(after.floorMemories.find(item => item.floorId === floors[1].floorId).participants[0].entityId, person.id);
   const source = await readRecallSource({ store: h.store, identityProjection: projection, now: () => new Date(NOW) });
@@ -20834,6 +20885,12 @@ test('旧楼明确的身份对照可供同次摘要承接称谓，没证实的�
   const envelope = await createExtractorEnvelope({ batchId: '44444444-4444-4444-8444-444444444444', chatId: CHAT, narrativeGeneration: GENERATION, checkpointId: null,
     floor, entities, recentIdentitySummaries: ['助理林润到了公司。萧芳值班。让林润先回去。', '林润按约递了纸袋。'] });
   assert.deepEqual(envelope.request.payload.identityHints, ['助理林润到了公司。']);
+  const joint = await createExtractorEnvelope({ batchId: '44444444-4444-4444-8444-444444444444', chatId: CHAT, narrativeGeneration: GENERATION, checkpointId: null,
+    floor: { ...floor, content: { canonicalContent: '萧芳问林润是否收到信。' } }, entities,
+    previousFloorContext: { summaryTail: '萧芳和林润后来一起出门。' },
+    recentIdentitySummaries: ['助理林润到了公司。萧芳值班。', '林润给萧芳递了纸袋。', '萧芳把信交给了林润。', '萧芳和林润后来一起出门。'] });
+  assert.deepEqual(joint.request.payload.identityHints, ['萧芳把信交给了林润。', '助理林润到了公司。', '萧芳值班。']);
+  assert.equal(joint.request.payload.knownPeople.length, 2);
   const savedIdentity = envelope.request.payload.knownPeople.find(row => row.displayName === '林润');
   const result = await normalizeExtractorResponse({ response: { summary: content,
     people: [{ name: '林助理', nameKind: 'stable', entityKind: 'individual', sameAsEntityKey: savedIdentity.entityKey }],

@@ -16,7 +16,7 @@ import {
 } from './people-profile-fields.js';
 import {
   buildEntityIdentityDirectory, deriveUserIdentityProjection, identityProjectionMembers, isIdentityDeleted,
-  normalizeIdentityProjection, projectCseStateIdentityReferences, resolveIdentityEntityId,
+  normalizeIdentityProjection, projectCseStateIdentityReferences, resolveIdentityEntityId, reviewedAliasThrough,
 } from './entity-identity.js';
 import { PREQUEL_METADATA_KEY, selectPrequel } from './recall-prequel.js';
 import { inspectMessageFloorAnchor } from './message-floor-anchor.js';
@@ -147,7 +147,9 @@ function validateProfile(value, entityId, schemaVersion) {
     throw errorWith('QQJ_PEOPLE_WORKSPACE_INVALID', '人物资料来源或时间无效，已停止读取。');
   }
   if (value.aliasesComplete !== undefined && typeof value.aliasesComplete !== 'boolean') throw errorWith('QQJ_PEOPLE_WORKSPACE_INVALID', '人物别名资料记录损坏，已停止读取。');
-  return Object.freeze({ entityId, ...profileFields(value), ...(value.aliasesComplete !== undefined ? { aliasesComplete: value.aliasesComplete } : {}), manualFields: Object.freeze(manualFields(value, schemaVersion)), source: value.source, createdAt: value.createdAt, updatedAt: value.updatedAt });
+  return Object.freeze({ entityId, ...profileFields(value), ...(value.aliasesComplete !== undefined ? { aliasesComplete: value.aliasesComplete } : {}),
+    ...(Object.hasOwn(value, 'aliasesReviewedThrough') ? { aliasesReviewedThrough: Number.isFinite(value.aliasesReviewedThrough) ? value.aliasesReviewedThrough : null } : {}),
+    manualFields: Object.freeze(manualFields(value, schemaVersion)), source: value.source, createdAt: value.createdAt, updatedAt: value.updatedAt });
 }
 function validateAvatar(value, entityId) {
   if (typeof value !== 'string' || value.length > 2 * 1024 * 1024 || !/^data:image\/(?:png|jpeg|webp);base64,[A-Za-z0-9+/]+={0,2}$/u.test(value) || !isUuid(entityId)) {
@@ -1168,6 +1170,7 @@ export function createPeopleWorkspaceRuntime({
         if (targetProfile?.manualFields?.includes('name')) manual.add('name');
       }
       profiles[targetEntityId] = { ...clone(chosenProfile), entityId: targetEntityId, name,
+        ...(chosenProfile.aliasesComplete ? { aliasesReviewedThrough: profileSource === 'source' ? Date.parse(timestamp) : reviewedAliasThrough(current, chosenId) } : {}),
         manualFields: [...manual], source: chosenProfile.source, updatedAt: timestamp };
     } else delete profiles[targetEntityId];
     if (chosenAvatar) avatars[targetEntityId] = chosenAvatar; else delete avatars[targetEntityId];
@@ -1213,7 +1216,9 @@ export function createPeopleWorkspaceRuntime({
     const manual = [...new Set([...(existing?.manualFields ?? []), ...declared])];
     const timestamp = nowIso(now);
     return { ...current, profilesByEntityId: { ...current.profilesByEntityId, [entityId]: {
-      entityId, ...desired, ...(existing?.aliasesComplete !== undefined ? { aliasesComplete: existing.aliasesComplete } : {}), manualFields: manual, source: manual.length ? 'manual' : existing?.source ?? 'manual', createdAt: existing?.createdAt ?? timestamp, updatedAt: timestamp,
+      entityId, ...desired, ...(existing?.aliasesComplete !== undefined ? { aliasesComplete: existing.aliasesComplete } : {}),
+      ...(existing?.aliasesComplete ? { aliasesReviewedThrough: reviewedAliasThrough(current, entityId) } : {}),
+      manualFields: manual, source: manual.length ? 'manual' : existing?.source ?? 'manual', createdAt: existing?.createdAt ?? timestamp, updatedAt: timestamp,
     } }, updatedAt: timestamp };
   }
   function saveAvatarWorkspace(current, entityId, requested, source, startingAvatar, startingSource) {
@@ -1565,6 +1570,13 @@ export function createPeopleWorkspaceRuntime({
       const rebuilding = replaceExisting && !automatic && !firstInitialization;
       operation.firstInitializationEntityIds = firstInitialization ? [] : undefined;
       const initialReachable = operation.reachable;
+      // 只记取材时已经看到的别名来源，避免收齐回复后把期间新学到的称谓也算进审理。
+      const aliasSources = new Map();
+      if (!automatic) for (const entity of initialReachable?.entities ?? []) {
+        if (entity.entityType !== 'person' || entity.status !== 'merged' || entity.recordStatus !== 'active' || !entity.firstSeenFloorId) continue;
+        const createdAt = Date.parse(entity.createdAt);
+        if (Number.isFinite(createdAt)) aliasSources.set(entity.mergedIntoEntityId, Math.max(aliasSources.get(entity.mergedIntoEntityId) ?? 0, createdAt));
+      }
       operation.macros = macrosFor(initialReachable);
       operation.characterCard = automatic ? null : characterCardContext(initialReachable, operation.macros);
       const guidanceSnapshot = typeof profilePromptGuidance === 'function' ? profilePromptGuidance() : profilePromptGuidance;
@@ -1694,7 +1706,11 @@ export function createPeopleWorkspaceRuntime({
           const manual = existing?.manualFields ?? [];
           const fullAliasReview = !automatic && completedMaterialEntityIds.has(entityId) && !manual.includes('aliases');
           const hasAliases = Object.hasOwn(patch, 'aliases');
-          if (fullAliasReview && !hasAliases) aliasesNotUpdated.add(entityId);
+          if (fullAliasReview && !hasAliases) {
+            aliasesNotUpdated.add(entityId);
+            // 资料进度可能继续推进，漏返别名时沿用原审理范围。
+            if (existing?.aliasesComplete) profiles[entityId].aliasesReviewedThrough = reviewedAliasThrough(current, entityId);
+          }
           else aliasesNotUpdated.delete(entityId);
           if (!Object.keys(patch).length) { skipped += 1; continue; }
           const merged = { ...profileFields(existing ?? {}), ...patch };
@@ -1704,8 +1720,12 @@ export function createPeopleWorkspaceRuntime({
           }
           for (const field of manual) merged[field] = existing[field];
           const aliasesComplete = fullAliasReview && hasAliases ? true : existing?.aliasesComplete;
-          if (existing && sameFields(existing, merged) && existing.aliasesComplete === aliasesComplete) { skipped += 1; continue; }
-          profiles[entityId] = { entityId, ...merged, ...(aliasesComplete !== undefined ? { aliasesComplete } : {}), manualFields: [...manual], source: manual.length ? 'manual' : 'generated', createdAt: existing?.createdAt ?? timestamp, updatedAt: timestamp };
+          const aliasesReviewedThrough = fullAliasReview && hasAliases ? aliasSources.get(entityId) ?? 0 : reviewedAliasThrough(current, entityId);
+          if (existing && sameFields(existing, merged) && existing.aliasesComplete === aliasesComplete
+            && (!fullAliasReview || !hasAliases || existing.aliasesReviewedThrough === aliasesReviewedThrough)) { skipped += 1; continue; }
+          profiles[entityId] = { entityId, ...merged, ...(aliasesComplete !== undefined ? { aliasesComplete } : {}),
+            ...(aliasesComplete ? { aliasesReviewedThrough } : {}),
+            manualFields: [...manual], source: manual.length ? 'manual' : 'generated', createdAt: existing?.createdAt ?? timestamp, updatedAt: timestamp };
           savedEntityIds.push(entityId); changed = true;
         }
         if (!automatic) {

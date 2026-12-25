@@ -108,6 +108,35 @@ const assistant = (mes, extra = {}) => ({ is_user: false, is_system: false, mes,
 const hiddenAssistant = mes => ({ ...assistant(mes), is_system: true, extra: {} });
 const user = mes => ({ is_user: true, is_system: false, mes, send_date: `test-user:${mes}` });
 
+test('登记重扫只复用本轮相同正文计算，旧楼、回复选择、排除和下一用户见证仍按新值绑定', async () => {
+  const chat = [assistant('<content>甲</content><note>旁注</note>'), user('见证'), assistant('乙'), user('结束')];
+  const contentMemo = [];
+  const compare = async (sanitizerOptions = {}) => {
+    const options = { chatId: CHAT, sanitizerOptions, captureRawContent: true };
+    assert.deepEqual(await scanAssistantCandidates(chat, { ...options, contentMemo }), await scanAssistantCandidates(chat, options));
+  };
+  await compare();
+  chat[0].swipes.push(chat[0].mes);
+  chat[0].swipe_id = 1;
+  chat[0].extra.qianqianjie_memory_excluded = true;
+  chat[1].send_date = '另一条见证';
+  chat[2].swipes[0] = '改写乙';
+  await compare();
+  await compare({ keepTags: 'content,note' });
+  chat.unshift(user('插入'));
+  await compare();
+  const scans = [];
+  const h = harness(chat, { scanCandidatesOverride: async (source, options) => {
+    scans.push([options.contentMemo, options.contentMemo?.length]);
+    return scanAssistantCandidates(source, options);
+  } });
+  await h.runtime.start();
+  assert.deepEqual(scans.map(([, size]) => size), [0, chat.length, chat.length]);
+  assert.equal(scans[0][0], scans[2][0]);
+  await h.runtime.refreshStatus();
+  assert.notEqual(scans[3][0], scans[0][0]);
+});
+
 test('Studio feedback and transaction previews do not become nextUser proof or assistant floors', async () => {
   for (const kind of [undefined, 'studio-feedback']) {
     const draft = assistant('original draft');
