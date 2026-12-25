@@ -134,7 +134,8 @@ export function isTauriTavern(globalRef = globalThis) {
   return Boolean(globalRef.__TAURITAVERN__ || globalRef.__TAURITAVERN_MAIN_READY__);
 }
 
-export function createTauriBackendFetch({ globalRef = globalThis, writePages = true } = {}) {
+export function createTauriBackendFetch({ globalRef = globalThis, writePages = true, labAdapter = null } = {}) {
+  if (labAdapter && globalRef === globalThis) throw new Error('TT storage labs require an isolated host');
   const listingVersions = globalRef[LISTING_VERSIONS] ??= new WeakMap();
   let trashSweep = null;
   let expirySweep = null;
@@ -144,11 +145,11 @@ export function createTauriBackendFetch({ globalRef = globalThis, writePages = t
     for (const method of ['tryGetJson', 'setJson', 'deleteJson', 'listKeys', 'listTables']) {
       if (typeof store?.[method] !== 'function') throw new Error('TT 本地存储接口不可用，请确认 TauriTavern 版本并重启应用');
     }
-    return pagedStore(store);
+    return labAdapter ? labAdapter(pagedStore(store), store) : pagedStore(store);
   };
   const options = (table, key) => ({ namespace: STORAGE_NAMESPACE, table, key });
   const tableFor = async (namespace, collection) => `r-${await sha256(JSON.stringify([namespace, collection]))}`;
-  const keyFor = async recordId => `r-${await sha256(recordId)}`;
+  const keyFor = labAdapter?.keyFor ?? (async recordId => `r-${await sha256(recordId)}`);
   const expiryOptions = (table, key) => ({ namespace: EXPIRY_NAMESPACE, table, key });
   const expiryPrefix = timestamp => String(Math.max(0, timestamp)).padStart(16, '0');
   async function insertOne(store, entry, signal) {
@@ -750,7 +751,8 @@ export function createTauriBackendFetch({ globalRef = globalThis, writePages = t
       async return() { closed = true; keys = null; buffered = []; emitted.clear(); return { done: true }; },
     };
   };
-  fetch.maintenance = createTtMaintenance({ globalRef, unpack, decodeSlot, keyFor, tableFor,
+  // Native maintenance cannot inspect experimental references. Never use it on a lab store.
+  if (!labAdapter) fetch.maintenance = createTtMaintenance({ globalRef, unpack, decodeSlot, keyFor, tableFor,
     io: task => locked(globalRef, STORAGE_NAMESPACE + ':' + NAMESPACE, task),
     invalidate() {
       const store = pagedStore(globalRef.__TAURITAVERN__.api.extension.store);
