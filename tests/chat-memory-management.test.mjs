@@ -471,11 +471,12 @@ test('只有同目标已就绪主快照可结束settled partial，暂停失败�
     { name: '主快照仍在同步', patch: { memorySyncStatus: 'syncing' }, released: false },
     { name: '来源尚待核对', patch: { foundationStatus: 'needsReview' }, released: false },
     { name: '主快照仍有待办', patch: { rebuildHasActionableWork: true }, released: false },
+    { name: '消息标识未保存', taskPatch: { rebuildAnchorError: { code: 'QQJ_REBUILD_TARGET_CONFLICT' } }, patch: {}, released: false },
     { name: '原任务暂停', taskStatus: 'paused', patch: {}, released: false },
     { name: '原任务失败', taskStatus: 'failed', patch: {}, released: false },
   ];
   for (const scenario of scenarios) await t.test(scenario.name, async () => {
-    const state = { ...completed, rebuildStatus: scenario.taskStatus ?? 'partial', rebuildHasActionableWork: true };
+    const state = { ...completed, ...scenario.taskPatch, rebuildStatus: scenario.taskStatus ?? 'partial', rebuildHasActionableWork: true };
     const memoryState = { ...state };
     const control = { getState: () => state, subscribe: () => () => {} };
     const f = fixture({ memoryState, rebuildHook: async (options, context) => {
@@ -513,6 +514,17 @@ test('历史任务尚未返回时保留独立partial进度，结束后才接用�
   releaseFactory();
   assert.equal((await pending).rebuildStatus, 'caughtUp');
   assert.equal(f.manager.getState().rebuildState, null);
+});
+
+test('宿主省略可见默认值仍能清理，真实隐藏或异常标记阻断接回', async () => {
+  for (const value of [undefined, true, null, 0]) {
+    const f = fixture({ afterHostSaveHook: ({ messages }) => {
+      if (value === undefined) delete messages[0].is_system;
+      else messages[0].is_system = value;
+    } });
+    if (value === undefined) assert.equal((await f.manager.deleteCurrent()).status, 'completed');
+    else await assert.rejects(f.manager.deleteCurrent(), { code: 'QQJ_DELETE_HOST_VERIFY_FAILED' });
+  }
 });
 
 test('partial完全重构继续只调用同一control并保留原aggregate和目标，不重复清理或创建任务', async () => {
@@ -776,7 +788,7 @@ test('独立历史重构owner等待真实compact请求时忙，成功失败暂�
       foundationRuntime: foundation, memoryRuntime: memory, autoHideController: { async stop() {} }, fetchImpl: f.fetchImpl,
       createHistoricalRebuild: options => runHistoricalRebuildTask({ ...options, client, fetchImpl: f.fetchImpl,
         newUuid: () => `${(++uuid + 30).toString(16).padStart(8, '0')}-0000-4000-8000-000000000000`,
-        scanCandidates: scanAssistantCandidates, persistAnchors: persistMessageFloorAnchors,
+        scanCandidates: scanAssistantCandidates, persistAnchors: options => persistMessageFloorAnchors({ ...options, fetchImpl: f.fetchImpl }),
         generateAnalysisTask: generate, generateUtilityTask: generate, automationSettings: () => ({ enabled: false, batchSize: 1 }),
         identityProjectionProvider: async identity => {
           providerTargets.push(identity);
@@ -931,7 +943,7 @@ test('真实历史重构完整完成与暂停续跑均接回A身份、消息锚�
     onTaskControl: control => { historicalTaskControl = control; options.onTaskControl?.(control); }, client, fetchImpl, isEnabled: true, newUuid: freshUuid, sanitizerOptions: () => ({}), scanCandidates: scanAssistantCandidates,
     generateUtilityTask: utility, generateAnalysisTask: utility, automationSettings: () => ({ enabled: false, batchSize: 1 }),
     extractorPromptGuidance: () => '', csePromptGuidance: () => '', processingPrompt: () => '', storyClockReferenceTags: () => '',
-    filterWorldInfoSources: sources => sources, persistAnchors: persistMessageFloorAnchors, logger: { warn() {} },
+    filterWorldInfoSources: sources => sources, persistAnchors: options => persistMessageFloorAnchors({ ...options, fetchImpl }), logger: { warn() {} },
   }); } });
   const rebuildPromise = manager.fullRebuild(null);
   await firstExtractorStarted;
@@ -1009,9 +1021,12 @@ test('辅助目录失败不阻断已完成图删除与文件QQJ字段清理', as
 });
 
 test('重构固定材料与QQJ保存读回分开：宿主新正文可读回，后续写入仍核原材料且自有锚失败不通过', async () => {
-  for (const mode of ['nativeReadback', 'materialChanged', 'markerMissing', 'http']) {
+  for (const mode of ['nativeReadback', 'materialChanged', 'markerMissing', 'http', 'defaults', 'conflict', 'recover']) {
     const records = new Map(), target = { chatId: CHAT_ID, hostChatId: 'fixed-rebuild', characterLocator: 'char.png', characterName: '角色', avatarUrl: 'char.png', requestHeaders: {} };
     const chat = [{ is_user: false, is_system: false, mes: '固定取材正文' }, { is_user: true, mes: '确认', send_date: 'confirm' }];
+    const multi = ['defaults', 'conflict', 'recover'].includes(mode);
+    let control, retry = false;
+    if (multi) chat.push({ is_user: false, mes: '第二楼' }, { is_user: true, mes: '继续' }, { is_user: false, mes: '第三楼' }, { is_user: true, mes: '结束' });
     const cleaned = { header: { chat_metadata: {} }, chat: structuredClone(chat) };
     let file = structuredClone(cleaned), saves = 0, modelCalls = 0, sequence = 100, caught = null, result;
     const modelMaterials = [];
@@ -1026,30 +1041,62 @@ test('重构固定材料与QQJ保存读回分开：宿主新正文可读回，�
         const body = JSON.parse(options.body); file = { header: body.chat[0], chat: body.chat.slice(1) };
         const anchored = Boolean(file.chat[0].extra?.[MESSAGE_FLOOR_ANCHOR_KEY]);
         if (mode === 'nativeReadback' && anchored || mode === 'materialChanged') file.chat[0].mes = '宿主保存后更新正文';
+        if (mode === 'defaults') delete file.chat[0].is_system;
+        if (['conflict', 'recover'].includes(mode) && saves === 1) file.chat[0].mes = '宿主更新正文';
         if (mode === 'markerMissing' && anchored) delete file.chat[0].extra[MESSAGE_FLOOR_ANCHOR_KEY];
       }
       return { ok: true, json: async () => [structuredClone(file.header), ...structuredClone(file.chat)] };
     };
-    const generate = async options => { modelCalls++; if (options.systemPrompt === EXTRACTOR_SYSTEM_PROMPT) modelMaterials.push(JSON.parse(options.taskMessages[0].content).payload.canonicalContent); return { jsonData: options.systemPrompt === EXTRACTOR_SYSTEM_PROMPT ? { summary: '固定材料摘要' } : reviewedCsePacket(options) }; };
+    const generate = async options => {
+      modelCalls++;
+      if (options.systemPrompt === EXTRACTOR_SYSTEM_PROMPT) {
+        const content = JSON.parse(options.taskMessages[0].content).payload.canonicalContent;
+        modelMaterials.push(content);
+        if (multi && !retry && content === chat[0].mes) throw new Error('模拟首楼失败');
+      }
+      return { jsonData: options.systemPrompt === EXTRACTOR_SYSTEM_PROMPT ? { summary: '固定材料摘要' } : reviewedCsePacket(options) };
+    };
     try {
       result = await runHistoricalRebuildTask({ identity: { hostChatId: target.hostChatId, chatId: CHAT_ID, characterLocator: 'char.png', personaLocator: 'persona.png' }, target,
         cleanedChat: cleaned, sourceContext: { name1: '用户', name2: '角色', characterId: 0, characters: [{ name: '角色', avatar: 'char.png' }], userAvatar: 'persona.png' },
         sourceUserIdentity: { personaIdentifier: 'persona.png' }, client, fetchImpl,
         newUuid: () => `${(++sequence).toString(16).padStart(8, '0')}-1111-4111-8111-111111111111`,
-        generateUtilityTask: generate, generateAnalysisTask: generate, persistAnchors: persistMessageFloorAnchors, logger: { warn() {} },
+        generateUtilityTask: generate, generateAnalysisTask: generate, persistAnchors: options => persistMessageFloorAnchors({ ...options, fetchImpl }), logger: { warn() {} },
+        onTaskControl: value => { control = value; },
       });
     } catch (error) { caught = error; }
-    console.log(JSON.stringify({ rebuildSaveFixture: { mode, saves, modelCalls, errorCode: caught?.code ?? null, status: result?.status, rebuildStatus: result?.rebuildStatus, lastError: result?.lastExtractorError?.code } }));
-    if (mode === 'nativeReadback') {
+    if (multi) {
+      assert.equal(caught, null);
+      assert.equal(result.rebuildStatus, 'partial');
+      assert.equal(result.unprocessedCount, mode === 'defaults' ? 1 : 2);
+      if (mode !== 'defaults') assert.equal(modelCalls, 2, '首个真实冲突后暂停派发');
+      retry = true;
+      if (mode === 'recover') file.chat[0].mes = chat[0].mes;
+      const resumed = await control.start();
+      assert.equal(resumed.rebuildStatus, mode === 'conflict' ? 'partial' : 'caughtUp', mode);
+      assert.equal(resumed.rememberedCount, mode === 'conflict' ? 1 : 3);
+      if (mode === 'conflict') {
+        assert.equal(resumed.rebuildAnchorError.code, 'QQJ_REBUILD_TARGET_CONFLICT');
+        assert.equal(saves, 1);
+        assert.equal(modelCalls, 2);
+        file.chat[0].mes = chat[0].mes;
+        assert.equal((await control.start()).rebuildStatus, 'caughtUp');
+      }
+      assert.deepEqual(modelMaterials.sort(), [chat[0].mes, chat[0].mes, '第二楼', '第三楼'].sort());
+      for (const index of [0, 2, 4]) assert.ok(file.chat[index].extra?.[MESSAGE_FLOOR_ANCHOR_KEY]);
+    } else if (mode === 'nativeReadback') {
       assert.equal(caught, null); assert.equal(result.rememberedCount, 1); assert.equal(file.chat[0].mes, '宿主保存后更新正文');
       assert.ok(file.chat[0].extra[MESSAGE_FLOOR_ANCHOR_KEY]); assert.equal(modelCalls, 2);
     } else if (mode === 'materialChanged') {
-      assert.equal(modelCalls, 2, '原任务仍只处理已经捕获的固定材料');
+      assert.equal(result.rebuildStatus, 'partial');
+      assert.equal(result.lastAutoMemory.phase, 'anchor');
+      assert.notEqual(result.lastAutoMemory.status, 'completed');
+      assert.equal(modelCalls, 1, '冲突后暂停后续调用');
       assert.equal(saves, 1, '下一次实际材料核对失败，不能写新锚到错位正文');
       assert.equal(caught?.code ?? result?.lastExtractorError?.code, 'QQJ_REBUILD_TARGET_CONFLICT');
       assert.deepEqual(modelMaterials, ['固定取材正文']);
     } else if (mode === 'markerMissing') {
-      assert.equal(modelCalls, 2); assert.equal(caught?.code ?? result?.lastExtractorError?.code, 'QQJ_REBUILD_TARGET_VERIFY_FAILED');
+      assert.equal(modelCalls, 1); assert.equal(caught?.code ?? result?.lastExtractorError?.code, 'QQJ_REBUILD_TARGET_VERIFY_FAILED');
       assert.equal(file.chat[0].extra?.[MESSAGE_FLOOR_ANCHOR_KEY], undefined);
     } else assert.equal(caught?.code, 'QQJ_REBUILD_TARGET_SAVE_FAILED');
   }

@@ -501,6 +501,12 @@ test('真实面板入口按千人/千结/千事/千窗/双丝网/千语/设置�
   assert.deepEqual([recallInput.value, recallInput.min, recallInput.max, recallInput.step], ['8000','800','32000','1']);
   assert.equal(settingsGroups[1].children[0].children.includes(recallRow), true, '召回上限直接放在记忆设置');
   for (const value of ['12000','800','32000']) { recallInput.value = value; recallInput.fire('change'); assert.equal(values.recallTokenLimit, Number(value)); }
+  rejectSaveSchedule = true;
+  recallInput.value = '7000'; recallInput.fire('change');
+  assert.equal(recallInput.value, '32000');
+  assert.equal(values.recallTokenLimit, 32000);
+  assert.ok(memoryControls.some(node => /保存失败/.test(node.textContent)));
+  rejectSaveSchedule = false;
   const beforeInvalid = updates.length;
   for (const value of ['', '799', '32001', '4000.5']) { recallInput.value = value; recallInput.fire('change'); assert.equal(recallInput.value, '32000'); }
   assert.equal(updates.length, beforeInvalid, '非法输入不改全局设置');

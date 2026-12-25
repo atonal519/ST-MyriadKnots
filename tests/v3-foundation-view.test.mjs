@@ -2041,11 +2041,17 @@ test('完全重构进度与暂停/续跑控制从管理页转发到同一目标�
   const state = { status: 'ready', pluginEnabled: true, compatibilityMode: 'standard', chatId: CHAT, foundationStatus: 'ready', stableCount: 4, rememberedCount: 4, unprocessedCount: 0, failedCount: 0, reviewCount: 0, pending: null, headCheckpointId: 'head', activeRun: null, activeExtraction: null, activeCse: null, memoryWorkBusy: false, activeAutoMemory: null, lastRun: null, lastError: null, lastExtractorError: null, lastCseError: null, unreachableCount: 0, metrics: {}, autoMemoryEnabled: true, autoMemoryBatchSize: 1, rebuildStatus: 'caughtUp', rebuildCompletedCount: 4, rebuildTotalCount: 4, rebuildHasActionableWork: false, cseRebuildStatus: 'idle', cseRebuildCompletedCount: 0, cseRebuildTotalCount: 0, cseReady: true, csePendingCount: 0, cseFailedCount: 0, baselineId: null, cseSubjects: [], floors: [] };
   let taskState = { ...state, rebuildStatus: 'rebuilding', rebuildCompletedCount: 2, rebuildTotalCount: 4, activeAutoMemory: { mode: 'historical', phase: 'extracting', floorIds: ['floor-a'] } };
   let listener, paused = 0, resumed = 0, externalBusy = false;
+  state.rebuildStatus = 'pendingRebuild';
   const management = {
     getState: () => ({ workBusy: externalBusy, rebuildState: taskState, pauseHistoricalRebuild: async () => { paused += 1; taskState = { ...taskState, rebuildStatus: 'paused', activeAutoMemory: null }; listener?.(management.getState()); } }),
     subscribe(callback) { listener = callback; return () => { listener = null; }; },
     deleteCurrent: async () => ({}),
-    fullRebuild: async chatId => { assert.equal(chatId, CHAT); resumed += 1; taskState = { ...taskState, rebuildStatus: 'caughtUp' }; return taskState; },
+    fullRebuild: async chatId => {
+      assert.equal(chatId, CHAT); resumed += 1;
+      taskState = resumed === 1 ? { ...taskState, rebuildStatus: 'partial', unprocessedCount: 1,
+        rebuildAnchorError: { code: 'QQJ_REBUILD_TARGET_CONFLICT' } } : { ...state, rebuildStatus: 'caughtUp' };
+      return taskState;
+    },
   };
   const runtime = { getState: () => state, refreshStatus: async () => state, confirmLatest: async () => state };
   const container = new Node('main');
@@ -2062,6 +2068,21 @@ test('完全重构进度与暂停/续跑控制从管理页转发到同一目标�
   externalBusy = false; view.render(state);
   flatten(container).find(node => node.textContent === '继续完全重构').click(); await new Promise(resolve => setImmediate(resolve));
   assert.equal(resumed, 1);
+  const copy = () => flatten(container).map(node => node.textContent).join('|');
+  assert.match(copy(), /原聊天已变化/);
+  assert.match(copy(), /摘要待补 1 楼/);
+  assert.doesNotMatch(copy(), /pendingRebuild|完全重构完成|可用“补齐缺失”|记忆尚未完整/);
+  assert.equal(flatten(container).find(node => node.textContent === '刷新状态').disabled, true);
+  let refreshed = false;
+  runtime.refreshStatus = async () => { refreshed = true; return state; };
+  view.deactivate();
+  await view.activate();
+  assert.equal(refreshed, false, '重新打开管理页时不通过主页面保存冲突聊天');
+  assert.match(copy(), /原聊天已变化/);
+  flatten(container).find(node => node.textContent === '继续完全重构').click();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.match(copy(), /完全重构完成/);
+  assert.doesNotMatch(copy(), /pendingRebuild|原聊天已变化/);
 });
 
 for (const settledSource of ['control', 'main']) test(`管理页刷新读取真实manager的${settledSource}当前状态，旧partial缓存不盖当前完整记忆`, async () => {

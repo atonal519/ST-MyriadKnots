@@ -345,7 +345,9 @@ test('正常宿主回复补齐与选中回复变化均可接入固定保存，�
     assert.equal(sameChatCoreAndQqjDataSnapshot(snapshotChatCoreAndQqjData([hydrated]), [changed]), false);
   }
   const boolChanged = structuredClone(base); delete boolChanged.is_system;
-  assert.equal(sameBranchMessageCore(base, boolChanged), false, '缺省 bool 未获宿主补全证据，保持存在性严格');
+  assert.equal(sameBranchMessageCore(base, boolChanged), true);
+  assert.equal(sameBranchMessageCore(base, { ...base, is_system: true }), false);
+  assert.equal(sameBranchMessageCore(base, { ...base, is_system: null }), false);
   for (const mode of ['branch', 'identity']) {
     let saved = { header: structuredClone(header), chat: [structuredClone(base)] }, writes = 0;
     const fetchImpl = async (url, init = {}) => {

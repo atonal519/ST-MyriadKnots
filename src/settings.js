@@ -195,10 +195,19 @@ const normalizeQianchuangBasemaps = value => Object.fromEntries(Object.entries(v
 
 export function createSettingsStore({ extensionSettings, save = () => {}, now, random } = {}) {
   if (!extensionSettings || typeof extensionSettings !== 'object') throw new Error('千千结设置存储不可用');
+  // 宿主将空映射读作数组时，命名属性在页面内可用，却会被 JSON 序列化丢弃。
+  const settingsObject = key => {
+    const value = extensionSettings[key];
+    if (Array.isArray(value)) extensionSettings[key] = { ...value };
+    else if (!value || typeof value !== 'object') extensionSettings[key] = {};
+    return extensionSettings[key];
+  };
+  settingsObject(SETTINGS_ID);
+  settingsObject('schedule-planner');
   getSharedBodyWrappers(extensionSettings);
-  initializeSharedProcessingPrompt(extensionSettings, save);
+  initializeSharedProcessingPrompt(extensionSettings, () => notify());
   const get = () => {
-    const settings = extensionSettings[SETTINGS_ID] ??= { ...DEFAULT_SETTINGS, apiExcludeParams: [], apiPresets: [] };
+    const settings = settingsObject(SETTINGS_ID);
     for (const [key, value] of Object.entries(DEFAULT_SETTINGS)) if (!own(settings, key)) {
       settings[key] = Array.isArray(value) ? [] : (value && typeof value === 'object' ? {} : value);
     }
@@ -228,10 +237,10 @@ export function createSettingsStore({ extensionSettings, save = () => {}, now, r
     settings.storyClockReferenceTags = normalizeStoryClockReferenceTags(settings.storyClockReferenceTags).join(',');
     return settings;
   };
-  const notify = (observeSaveFailure = false) => {
+  function notify(observeSaveFailure = false) {
     try { return save(); }
     catch (error) { if (observeSaveFailure) throw error; }
-  };
+  }
   const persistApiEdit = (value, options, rollback) => {
     if (options?.observeSaveFailure !== true) { notify(); return value; }
     const failed = error => { rollback(); throw error; };

@@ -39,6 +39,7 @@ function cseReadingText(value) {
 
 function statusCopy(value) {
   return ({
+    pendingRebuild: '等待开始', rebuilding: '正在重建', paused: '已暂停', caughtUp: '已追平', waitingRealtime: '等待新楼', notReady: '覆盖待确认',
     uninitialized: '尚未开始记录', ready: '可用', running: '正在处理', empty: '完成 · 无需注入',
     skipped: '本轮已跳过', idle: '尚无生成记录', conflict: '并发冲突，未覆盖新数据', error: '处理失败，可重试',
     disabled: '插件已关闭', stale: '状态待刷新', needsReview: '需要核对当前聊天记忆', unprocessed: '未处理',

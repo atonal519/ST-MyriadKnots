@@ -214,7 +214,7 @@ export async function runHistoricalRebuildTask({
     storyCalendarProvider: () => storyCalendar, foundationRuntime, store, hostAdapter, generateAnalysisTask, generateUtilityTask,
     isEnabled, automationSettings, notifyUser, isMainGenerationActive: () => false,
     extractorPromptGuidance, csePromptGuidance, processingPrompt, storyClockReferenceTags,
-    filterWorldInfoSources, sanitizerOptions, persistAnchors, identityProjectionProvider,
+    filterWorldInfoSources, sanitizerOptions, persistAnchors, stopOnAnchorFailure: true, identityProjectionProvider,
     captureBusinessIdentity: () => targetSession.identity(), storeForIdentity: identityValue => store.forIdentity(identityValue),
     onQianshiEventDeleted: () => {}, qianshiExternalReferenceProvider, newUuid, logger,
   });
@@ -239,6 +239,7 @@ export async function runHistoricalRebuildTask({
     const state = memoryRuntime.getState();
     if (timePhase) return { ...state, rebuildStatus: 'rebuilding', memoryWorkBusy: true,
       activeMemoryWork: { kind: 'historical', phase: 'time' }, timeRebuild: timeRuntime.getState() };
+    if (state.memorySyncError?.phase === 'anchor') return { ...state, rebuildAnchorError: state.memorySyncError };
     return completedState ?? state;
   };
   const notifyTask = () => { const state = taskState(); for (const listener of taskListeners) try { listener(state); } catch { /* Progress consumers do not own the rebuild. */ } };
@@ -261,7 +262,8 @@ export async function runHistoricalRebuildTask({
         await memoryRuntime.resetLiveMigrationMemoriesForRebuild();
         migrationResetComplete = true;
       }
-      const state = await waitForHistoricalSettlement(await memoryRuntime.startHistoricalRebuild(options));
+      await waitForHistoricalSettlement(await memoryRuntime.startHistoricalRebuild(options));
+      const state = taskState();
       if (!['caughtUp', 'waitingRealtime'].includes(state.rebuildStatus) || taskPaused || !isTimeEvolutionEnabled()) return state;
       // Stable rebuilt floors and their summaries now own the history time input.
       timePhase = true; notifyTask();

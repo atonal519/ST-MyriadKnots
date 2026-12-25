@@ -461,7 +461,7 @@ export function createQianshiEventLookup(readSnapshot = createQianshiSnapshotMem
   };
 }
 
-export function createV3MemoryRuntime({ foundationRuntime, getRecallRuntime = null, ttTiming = null, store, hostAdapter, generateAnalysisTask, generateUtilityTask, isEnabled = true, automationSettings = () => ({ enabled: false, batchSize: 1 }), notifyUser = null, isMainGenerationActive = () => false, readMainGenerationState = null, onQianshiEventDeleted = () => {}, historyTimeRuntime = null, onHistoryReplaced = () => {}, extractorPromptGuidance = () => '', csePromptGuidance = () => '', processingPrompt = () => '', storyClockReferenceTags = () => '', storyCalendarProvider = () => null, filterWorldInfoSources = sources => sources, sanitizerOptions = () => ({}), persistAnchors = null, identityProjectionProvider = null, placeWorkspaceStore = null, placeWorldInfoProvider = null, onPlaceChanged = () => {}, qianshiExternalReferenceProvider = () => [], captureBusinessIdentity = null, recoverObservedChatIdentity = () => false, storeForIdentity = null, qianshiCandidatePreparer = prepareQianshiCandidates, qianshiCandidateIndexFactory = createQianshiCandidateIndex, qianshiGraphProjector = projectQianshiGraph, failureStorage = undefined, now = () => new Date(), newUuid = newIdentityUuid, logger = console } = {}) {
+export function createV3MemoryRuntime({ foundationRuntime, getRecallRuntime = null, ttTiming = null, store, hostAdapter, generateAnalysisTask, generateUtilityTask, isEnabled = true, automationSettings = () => ({ enabled: false, batchSize: 1 }), notifyUser = null, isMainGenerationActive = () => false, readMainGenerationState = null, onQianshiEventDeleted = () => {}, historyTimeRuntime = null, onHistoryReplaced = () => {}, extractorPromptGuidance = () => '', csePromptGuidance = () => '', processingPrompt = () => '', storyClockReferenceTags = () => '', storyCalendarProvider = () => null, filterWorldInfoSources = sources => sources, sanitizerOptions = () => ({}), persistAnchors = null, stopOnAnchorFailure = false, identityProjectionProvider = null, placeWorkspaceStore = null, placeWorldInfoProvider = null, onPlaceChanged = () => {}, qianshiExternalReferenceProvider = () => [], captureBusinessIdentity = null, recoverObservedChatIdentity = () => false, storeForIdentity = null, qianshiCandidatePreparer = prepareQianshiCandidates, qianshiCandidateIndexFactory = createQianshiCandidateIndex, qianshiGraphProjector = projectQianshiGraph, failureStorage = undefined, now = () => new Date(), newUuid = newIdentityUuid, logger = console } = {}) {
   if (!foundationRuntime || ['start', 'refreshStatus', 'confirmLatest', 'setEnabled', 'bind', 'getState'].some(name => typeof foundationRuntime[name] !== 'function')) throw new TypeError('V3 memory foundation runtime 无效');
   if (!store || ['readReachable', 'readRecord', 'putRecord', 'commitRoot', 'recordKey', 'invalidate'].some(name => typeof store[name] !== 'function')) throw new TypeError('V3 memory store 无效');
   if (typeof generateAnalysisTask !== 'function') throw new TypeError('V3 memory analysis route 无效');
@@ -1910,10 +1910,12 @@ export function createV3MemoryRuntime({ foundationRuntime, getRecallRuntime = nu
     const cse = { ...rawCse, ...projection.value.cse };
     const summaryCompletedCount = Math.min(memorySyncStatus === 'error' ? rememberedCount : coverage.summaryCompleted ?? rememberedCount, stableCount);
     const cseRebuildResumable = ['paused', 'failed'].includes(cseRebuildPlan?.status);
-    const rebuildHasActionableWork = (coverage.status !== 'unknown' && coverage.completed < coverage.total)
+    const pendingAnchor = memorySyncError?.phase === 'anchor';
+    const rebuildHasActionableWork = pendingAnchor || (coverage.status !== 'unknown' && coverage.completed < coverage.total)
       || foundation.canInitialize === true || cseRebuildResumable;
     const auto = automation();
     const rebuildStatus = workRun?.kind === 'auto' && workRun.mode === 'historical' ? 'rebuilding'
+        : pendingAnchor ? 'partial'
         : foundation.canInitialize === true ? 'pendingRebuild'
           : ['failed', 'partial'].includes(lastAutoRun?.status) && coverage.status !== 'caughtUp' ? lastAutoRun.status
           : lastAutoRun?.status === 'paused' && coverage.status !== 'caughtUp' ? 'paused'
@@ -4637,6 +4639,7 @@ export function createV3MemoryRuntime({ foundationRuntime, getRecallRuntime = nu
           if (settlement) await settlement;
           if (!allowed() || !reachable?.root) return getState();
           if (manualHistorical && reachable.root.chatId !== authorizedChatId) return getState();
+          if (manualHistorical && rebuildTargetWriteFailed()) return pauseForAnchorFailure(processed, cseProcessed);
           const assessment = coverage;
           const localReview = foundation.status === 'needsReview';
           if (assessment.status === 'unknown') throw errorWith('V3_MEMORY_COVERAGE_UNCONFIRMED', '当前聊天的可达覆盖尚未确认，历史重建已暂停。');
@@ -4651,6 +4654,7 @@ export function createV3MemoryRuntime({ foundationRuntime, getRecallRuntime = nu
             if (!allowed()) return getState();
             if (manualHistorical && historicalAuthorization === authorizedChatId) historicalAuthorization = null;
             if (manualHistorical) historicalAggregate = false;
+            if (manualHistorical && memorySyncError?.phase === 'anchor') return pauseForAnchorFailure(processed, cseProcessed);
             lastAutomaticInputKey = capturedInputKey;
             lastAutoRun = processed || cseProcessed
               ? Object.freeze({ status: 'completed', reason, mode: manualHistorical ? 'historical' : 'realtime', batchSize: config.batchSize, recovered: resumed, fromAssistantSeq, toAssistantSeq, processed, cseProcessed })
@@ -4735,6 +4739,7 @@ export function createV3MemoryRuntime({ foundationRuntime, getRecallRuntime = nu
               toAssistantSeq = anchorFloor.assistantSeq;
               processedMessageIndexes.push(...targets.map(item => item.hostLocator?.messageIndex));
               processed += targets.length;
+              if (rebuildTargetWriteFailed()) return pauseForAnchorFailure(processed, cseProcessed);
               summarySyncSerial += 1;
               const initializing = !cseRolesReady();
               const pending = wakeCse();
@@ -4767,6 +4772,7 @@ export function createV3MemoryRuntime({ foundationRuntime, getRecallRuntime = nu
               toAssistantSeq = floor.assistantSeq;
               processedMessageIndexes.push(floor.hostLocator?.messageIndex);
               processed += 1;
+              if (manualHistorical && rebuildTargetWriteFailed()) return pauseForAnchorFailure(processed, cseProcessed);
               if (pipelineHistorical) {
                 summarySyncSerial += 1;
                 const initializing = !cseRolesReady();
@@ -5682,6 +5688,14 @@ export function createV3MemoryRuntime({ foundationRuntime, getRecallRuntime = nu
     if (foundation?.status === 'uninitialized') return load(epoch, { status: 'uninitialized' });
     return load();
   }
+  // 固定目标写入失败要立即停下，普通补齐沿用已提交摘要的人物状态处理。
+  const rebuildTargetWriteFailed = () => stopOnAnchorFailure && memorySyncError?.phase === 'anchor';
+  // 摘要提交与消息标识保存分开，后者失败时不能按摘要覆盖率宣告完成。
+  function pauseForAnchorFailure(processed = 0, cseProcessed = 0) {
+    lastAutoRun = Object.freeze({ status: 'partial', reason: MANUAL_HISTORY_REASON, mode: 'historical',
+      phase: 'anchor', processed, cseProcessed, message: memorySyncError.message });
+    return notify();
+  }
   async function startHistoricalRebuild(options = {}) {
     if (['paused', 'failed'].includes(cseRebuildPlan?.status)) {
       if (cseRebuildPlanCurrent(cseRebuildPlan)) return resumeCseRebuild(currentHostChatId());
@@ -5703,6 +5717,7 @@ export function createV3MemoryRuntime({ foundationRuntime, getRecallRuntime = nu
     if (!await canReuseSynchronizedReachable(epoch, foundationReachable)) await load(epoch, foundationReachable, { readOnlyReview: foundation.status === 'needsReview' });
     const settlement = backgroundSync;
     if (settlement) await settlement;
+    if (memorySyncError?.phase === 'anchor') return pauseForAnchorFailure();
     const assessment = coverage;
     if (mainGenerationActive()) {
       try { notifyUser?.({ kind: 'warning', text: '主模型正在生成，请等待完成后再开始重建。' }); } catch { /* notification is advisory */ }

@@ -279,9 +279,24 @@ test('总开关快速连续切换与面板重建共用顺序，最后选择获�
   assert.equal(settings.isEnabled(), true);
 });
 
+test('记忆设置修正异常容器后经宿主 JSON 重载保留，兼容同页已有字段', () => {
+  const patch = { timeEvolutionEnabled: true, threadEchoEnabled: true, autoHideEnabled: false, autoHideKeepAiCount: 9, recallTokenLimit: 12000, coreCacheEnabled: false };
+  for (const value of [[], 'bad', 1, false]) {
+    const host = { qianqianjie: value, 'schedule-planner': Object.assign([], { custom: 'keep' }) };
+    if (Array.isArray(value)) value.appearanceTheme = 'night';
+    let serialized;
+    const store = createSettingsStore({ extensionSettings: host, save: () => { serialized = JSON.stringify(host); } });
+    store.update(patch);
+    const restored = JSON.parse(serialized);
+    assert.equal(restored['schedule-planner'].custom, 'keep');
+    if (Array.isArray(value)) assert.equal(restored.qianqianjie.appearanceTheme, 'night');
+    const current = setup(restored).settings.get();
+    for (const [key, expected] of Object.entries(patch)) assert.equal(current[key], expected);
+  }
+});
+
 test('总开关可检测的同步保存调度失败会恢复原值，不谎报已保存', async () => {
   const extensionSettings = {};
-  extensionSettings['schedule-planner']={processingPrompt:''};
   const settings = createSettingsStore({ extensionSettings, save: () => { throw new Error('宿主保存调度失败'); } });
   assert.equal(settings.isEnabled(), true);
   await assert.rejects(applyPluginEnabledImmediately({ settings, enabled: false }), /宿主保存调度失败/);

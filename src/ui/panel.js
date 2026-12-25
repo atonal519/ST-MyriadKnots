@@ -372,6 +372,25 @@ export function createPanel({
       open: settingsDrawerState.isOpen('memory', false),
       onToggle: open => { settingsDrawerState.set('memory', open); syncStorageActivation(); },
     });
+    const memorySaveError = element('p', 'settings-result error');
+    memorySaveError.hidden = true;
+    const updateMemorySetting = (patch, input, result = memorySaveError) => {
+      const key = Object.keys(patch)[0];
+      const current = settings.get(), previous = current[key];
+      memorySaveError.hidden = true;
+      try {
+        settings.update(patch, { observeSaveFailure: true });
+        return true;
+      } catch {
+        current[key] = previous;
+        if (input.type === 'checkbox') input.checked = previous === true;
+        else input.value = String(previous);
+        result.hidden = false;
+        result.className = 'settings-result error';
+        result.textContent = '设置保存失败，已恢复原值，请重试。';
+        return false;
+      }
+    };
     const timeToggle = element('label', 'setting-switch');
     timeToggle.id = 'qqj-settings-time';
     const timeInput = element('input'); timeInput.type = 'checkbox'; timeInput.checked = settings.get().timeEvolutionEnabled === true;
@@ -390,7 +409,7 @@ export function createPanel({
         if (!confirmed || confirmationEpoch !== activationEpoch || host.hidden) return;
         timeInput.checked = true;
       }
-      settings.update({ timeEvolutionEnabled: timeInput.checked });
+      if (!updateMemorySetting({ timeEvolutionEnabled: timeInput.checked }, timeInput)) return;
       await onTimeEvolutionChange?.();
     });
     memoryBody.append(timeToggle, element('p', 'settings-hint', '按剧情时间推算身体状态、周期与期限，直接读 AI 正文，使用召回 API 独立后台请求（每批最多一次）。“跟随摘要 API”会沿用摘要配置，要隔离额度请为召回单独选择预设。从当前楼开始追踪；旧楼请到“近期事项”补查。已保存结果可保留并续跑。与构画刻度建议只开一方注入。'));
@@ -399,8 +418,8 @@ export function createPanel({
     const echoInput = element('input'); echoInput.type = 'checkbox'; echoInput.checked = settings.get().threadEchoEnabled === true;
     echoInput.setAttribute('aria-label', '回声');
     echoToggle.append(element('span', '', '回声'), echoInput);
-    echoInput.addEventListener('change', () => { settings.update({ threadEchoEnabled: echoInput.checked }); appearance.apply(); });
-    memoryBody.append(echoToggle, element('p', 'settings-hint', '在正文中轻点标出的词，即可回看相关旧句。'));
+    echoInput.addEventListener('change', () => { if (updateMemorySetting({ threadEchoEnabled: echoInput.checked }, echoInput)) appearance.apply(); });
+    memoryBody.append(echoToggle, memorySaveError, element('p', 'settings-hint', '在正文中轻点标出的词，即可回看相关旧句。'));
     const autoHideToggle = element('label', 'setting-switch');
     autoHideToggle.id = 'qqj-settings-auto-hide';
     const autoHideInput = element('input'); autoHideInput.type = 'checkbox'; autoHideInput.checked = settings.get().autoHideEnabled === true;
@@ -414,7 +433,8 @@ export function createPanel({
       autoHideInput.disabled = true; keepInput.disabled = true; autoHideResult.className = 'settings-result'; autoHideResult.textContent = '正在保存并整理当前聊天…';
       let settingsApplied = false;
       try {
-        settings.update(patch); settingsApplied = true;
+        if (!updateMemorySetting(patch, 'autoHideEnabled' in patch ? autoHideInput : keepInput, autoHideResult)) return;
+        settingsApplied = true;
         const current = settings.get();
         autoHideInput.checked = current.autoHideEnabled === true; keepInput.value = String(current.autoHideKeepAiCount);
         const applied = await onAutoHideChange?.({ enabled: current.autoHideEnabled, keepAiCount: current.autoHideKeepAiCount });
@@ -446,8 +466,9 @@ export function createPanel({
     recallInput.addEventListener('change', () => {
       const value = Number(recallInput.value);
       if (!Number.isInteger(value) || value < 800 || value > 32000) { recallInput.value = String(settings.get().recallTokenLimit ?? 8000); recallResult.className = 'settings-result error'; recallResult.textContent = '请填 800–32000 的整数，已保留上次设置。'; return; }
-      settings.update({ recallTokenLimit: value }); recallInput.value = String(settings.get().recallTokenLimit);
-      recallResult.className = 'settings-result success'; recallResult.textContent = '已保存，下次新计算召回时生效。';
+      if (!updateMemorySetting({ recallTokenLimit: value }, recallInput, recallResult)) return;
+      recallInput.value = String(settings.get().recallTokenLimit);
+      recallResult.className = 'settings-result success'; recallResult.textContent = '已修改，下次新计算召回时生效。酒馆正在后台保存设置。';
     });
     recallRow.append(recallInput);
     const recallHint = element('p', 'settings-hint', '所有聊天共用，默认 8000，可填 800–32000。下次新计算召回时生效；前情与千事共用估算预算，实际注入量也受上下文限制。已冻结回执继续复用。');
@@ -463,7 +484,7 @@ export function createPanel({
     const coreCacheResult = element('p', 'settings-result');
     coreCacheResult.id = 'qqj-settings-core-cache-result';
     coreCacheInput.addEventListener('change', () => {
-      settings.update({ coreCacheEnabled: coreCacheInput.checked });
+      if (!updateMemorySetting({ coreCacheEnabled: coreCacheInput.checked }, coreCacheInput, coreCacheResult)) return;
       coreCacheResult.textContent = '设置已修改；整页刷新酒馆后生效。';
       coreCacheResult.className = 'settings-result success';
     });

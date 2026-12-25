@@ -3762,8 +3762,8 @@ test('Extractor 输入只含浅层语义提示，不暴露作用域、UUID 或�
   assert.match(call.systemPrompt, /summary、承诺与千事description保留原有知情范围/u);
   assertSummaryGuidance(call.systemPrompt);
   assertSummaryGuidance(buildHighFloorExtractorSystemPrompt('用户自定义偏好'));
-  assert.equal(EXTRACTOR_PROMPT_VERSION, 'qqj-v3-extractor-prompt-85');
-  assert.equal(EXTRACTOR_VERSION, 'qqj-v3-extractor-prompt-85/schema-3/semantic-compiler-46');
+  assert.equal(EXTRACTOR_PROMPT_VERSION, 'qqj-v3-extractor-prompt-86');
+  assert.equal(EXTRACTOR_VERSION, 'qqj-v3-extractor-prompt-86/schema-3/semantic-compiler-46');
   for (const field of ['actions', 'informationTransfers', 'privateThoughts']) {
     const item = EXTRACTOR_RESPONSE_SCHEMA.properties[field].items;
     assert.equal(item.properties.exactQuote.type, 'string');
@@ -4068,6 +4068,10 @@ test('extractor 固定合同要求语义使用 displayName，并明确保护逐�
     assert.match(prompt, /插话、暂时停手或后文未提及均不证明原活动结束/u);
     assert.match(prompt, /正文已给出的条件、可能或预计若影响后续，须保留原口径/u);
     assert.match(prompt, /发出命令或请求只证明指令已发/u);
+    assert.match(prompt, /转述会丢失语气、情感或潜台词.*后文值得再次引用/u);
+    assert.match(prompt, /私人称呼、玩笑、伏笔.*有特殊意义的日常话/u);
+    assert.match(prompt, /无合适原句返回 \[\]/u);
+    assert.match(prompt, /连续逐字摘录关键短句到 exactText/u);
     assert.match(prompt, /普通寒暄、催复、拌嘴和群聊不因是原话就保留/u);
     assert.match(prompt, /summary、time，以及 qianshi 的 storyTime 与 scheduledTime.*必须保留该年份或纪年/u);
     assert.match(prompt, /回忆、约定日期和年份未知的时间不得无依据套用当前故事年或现实年份/u);
@@ -10737,7 +10741,8 @@ test('marker 保存失败后删后置 user 仍保留已提交记忆并只重试�
   });
   await h.runtime.start();
   await h.runtime.startHistoricalRebuild();
-  await waitFor(() => registeredGraphCaughtUp(h.runtime.getState()));
+  await waitFor(() => h.runtime.getState().cseFloors[0]?.deltaId && !h.runtime.getState().memoryWorkBusy);
+  assert.equal(h.runtime.getState().rebuildStatus, 'partial', '人物状态已提交，消息标识仍需重试');
   const before = h.runtime.getState().floors[0];
   const beforeCse = h.runtime.getState().cseFloors[0];
   assert.equal(h.runtime.getState().lastExtractorError?.phase, 'anchor');
@@ -10763,7 +10768,8 @@ test('后置 foreign marker 不得让未挂标的已摘要前缀归零或被完�
   h.context.chatMetadata.integrity = 'complete';
   await h.runtime.start();
   await h.runtime.startHistoricalRebuild();
-  await waitFor(() => registeredGraphCaughtUp(h.runtime.getState()));
+  await waitFor(() => h.runtime.getState().cseFloors[0]?.deltaId && !h.runtime.getState().memoryWorkBusy);
+  assert.equal(h.runtime.getState().rebuildStatus, 'partial', '人物状态已提交，消息标识仍需重试');
   const before = h.foundationRuntime.getReachable();
   assert.equal(before.floorMemories.length, 1);
   assert.equal(h.context.chat[0].extra?.qianqianjie_floor, undefined, '夹具必须保持前缀 marker 落盘失败');
@@ -13223,6 +13229,18 @@ test('手动刷新既成缺 integrity 尾删档经过完整读回恢复摘要与
   await waitFor(() => h.runtime.getState().memorySyncStatus !== 'syncing');
   assert.equal(h.runtime.getState().lastExtractorError?.phase, 'anchor');
   assert.equal(h.runtime.getState().memorySyncStatus, 'error');
+  const pending = await h.runtime.startHistoricalRebuild();
+  assert.equal(pending.rebuildStatus, 'partial');
+  assert.equal(pending.lastAutoMemory.phase, 'anchor');
+  assert.equal(pending.rebuildHasActionableWork, true);
+  assert.equal(h.calls.length, callCount);
+  failAnchorWrites = false;
+  assert.equal((await h.runtime.startHistoricalRebuild()).rebuildStatus, 'caughtUp');
+  assert.equal(h.calls.length, callCount, '摘要和人物状态均已保存，仅需重试标记');
+  delete h.context.chat[0].extra.qianqianjie_floor;
+  failAnchorWrites = true;
+  await h.runtime.refreshStatus({ preferCached: false });
+  await waitFor(() => h.runtime.getState().memorySyncStatus !== 'syncing');
   failAnchorWrites = false;
   delete h.context.chatMetadata.integrity; h.context.chat.splice(4);
   await h.runtime.refreshStatus({ preferCached: false });

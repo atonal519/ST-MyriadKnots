@@ -902,7 +902,20 @@ export function createV3FoundationView({ runtime, recallRuntime = null, vectorRu
     if (['ready', 'noChange'].includes(floor.cse?.status)) return `${label}完成：${targetFloor}摘要和人物状态均已保存。`;
     return `${label}部分完成：${targetFloor}摘要已保存；人物状态${floor.cse?.status === 'failed' ? '分析失败，可单独重试' : '仍待分析'}。`;
   };
-  const automaticResult = label => state => {
+  const rebuildAnchorCopy = error => error?.code === 'QQJ_REBUILD_TARGET_CONFLICT'
+    ? '原聊天已变化，消息标识尚未保存。已保留现有结果。请刷新整个酒馆页面，打开原聊天核对楼层，仍有缺失时再点“补齐缺失”。'
+    : '消息标识尚未保存。请确认酒馆可以保存聊天，再点“继续完全重构”。';
+  const automaticResult = label => (state, before, task) => {
+    if (task?.rebuildStatus) state = task;
+    if (state?.rebuildAnchorError || state?.memorySyncError?.phase === 'anchor') {
+      const saved = state.rememberedCount ?? 0;
+      return `${label}已暂停，已保留 ${saved} 楼摘要，消息标识待保存。${state.rebuildAnchorError ? '' : '请点击“刷新状态”重试保存。'}`;
+    }
+    if (task?.timeRebuild && task.rebuildStatus === 'partial') return `${label}部分完成，时间推演待继续。`;
+    if (state?.rebuildStatus === 'caughtUp' && state.lastAutoMemory?.phase === 'anchor') return `${label}完成，消息标识已保存。`;
+    if (task?.rebuildStatus === 'partial' && state.lastAutoMemory?.status !== 'partial') return `${label}部分完成，已保留本次结果。`;
+    if (task?.rebuildStatus === 'paused') return `${label}已暂停。`;
+    if (task?.rebuildStatus === 'failed' && state.lastAutoMemory?.status !== 'failed') return `${label}未完成。`;
     const result = state?.lastAutoMemory;
     const targetFloor = floorCopy(state, { messageIndex: result?.messageIndex, floorId: result?.floorId, assistantSeq: result?.assistantSeq }, '目标楼');
     if (result?.status === 'partial') return result.phase === 'analyzingCse'
@@ -916,6 +929,8 @@ export function createV3FoundationView({ runtime, recallRuntime = null, vectorRu
     }
     if (result?.status === 'paused') return `${label}已暂停：已保存的结果不会丢失。`;
     if (['completed', 'caughtUp'].includes(result?.status)) return `${label}完成：新增摘要 ${result.processed ?? 0} 楼，补齐人物状态 ${result.cseProcessed ?? 0} 楼。`;
+    if (state?.rebuildStatus === 'waitingRealtime') return `${label}结束，正在等待新楼。`;
+    if (state?.rebuildStatus === 'caughtUp') return `${label}完成，记忆已追平。`;
     return `${label}结束：${statusCopy(state?.rebuildStatus ?? state?.status)}`;
   };
   const cseRebuildResult = label => state => {
@@ -1649,7 +1664,7 @@ export function createV3FoundationView({ runtime, recallRuntime = null, vectorRu
     const drawer = setDetailsState(element('details', 'qqj-management-drawer'), 'diagnostics', false), summary = element('summary', 'qqj-section-summary'); summary.append(element('strong', '', '详细诊断'), element('span', 'v3-memory-status', '按需展开')); drawer.append(summary);
     const body = element('div', 'qqj-management-drawer-body'), details = element('dl', 'v3-foundation-grid');
     if (feedback.includes('历史召回回执已独立处理')) details.append(row('最近读取结果', feedback));
-    const rebuildCopy = ({ rebuilding: '正在重建', paused: '已暂停', waitingRealtime: '等待新楼', failed: '失败', caughtUp: '已追平', pendingRebuild: '等待开始', notReady: '覆盖待确认' })[state.rebuildStatus] ?? '尚未判断';
+    const rebuildCopy = ({ rebuilding: '正在重建', paused: '已暂停', partial: '部分完成', waitingRealtime: '等待新楼', failed: '失败', caughtUp: '已追平', pendingRebuild: '等待开始', notReady: '覆盖待确认' })[state.rebuildStatus] ?? '尚未判断';
     details.append(row('当前聊天编号', state.chatId), row('记忆状态', statusCopy(effectiveStatus(state))), row('待核对原因', reviewReasonCopy(state.reviewReason)), row('自动维护新楼', state.autoMemoryEnabled ? '已开启 · 每楼更新' : '已关闭'), row('历史重建', `${rebuildCopy} · ${state.rebuildCompletedCount ?? 0}/${state.rebuildTotalCount ?? state.stableCount ?? 0}`), row('CSE 待分析 / 失败', `${state.csePendingCount ?? 0} / ${state.cseFailedCount ?? 0}`), row('当前记忆快照', state.headCheckpointId), row('最近记忆错误', errorMessage(state.lastExtractorError) || errorMessage(state.lastError) || '无'), row('最近自动任务错误', errorMessage(state.lastAutomationError) || '无'), row('最近 CSE 错误', errorMessage(state.lastCseError) || '无'));
     for (const issue of state.bindingIssues ?? []) details.append(row('来源待核', reviewReasonCopy({ ...issue, code: 'markerMismatch', bindingIssue: issue.code })));
     body.append(details);
@@ -1744,23 +1759,25 @@ export function createV3FoundationView({ runtime, recallRuntime = null, vectorRu
     const cseResume = ['paused', 'failed'].includes(state.cseRebuildStatus);
     const onlyCseGap = state.rememberedCount > 0 && state.rememberedCount === state.stableCount
       && !(state.failedCount > 0) && !(state.unprocessedCount > 0) && (state.csePendingCount > 0 || state.cseFailedCount > 0);
-    if (cseResume) pageNode.append(element('p', 'qqj-management-notice', `人物状态重构${state.cseRebuildStatus === 'paused' ? '已暂停' : '未完成'}，请点击“继续人物状态重构”。`));
+    const hasRebuildTask = Boolean(taskState), pausedRebuildTask = hasRebuildTask && ['paused', 'failed', 'partial'].includes(state.rebuildStatus);
+    if (pausedRebuildTask) pageNode.append(element('p', 'qqj-management-notice', state.rebuildAnchorError
+      ? rebuildAnchorCopy(state.rebuildAnchorError) : '请点击“继续完全重构”，保留已有结果，从上次停下的位置继续。'));
+    else if (cseResume) pageNode.append(element('p', 'qqj-management-notice', `人物状态重构${state.cseRebuildStatus === 'paused' ? '已暂停' : '未完成'}，请点击“继续人物状态重构”。`));
     else if ((!onlyCseGap || ['paused', 'failed'].includes(state.rebuildStatus))
       && (['pendingRebuild', 'paused', 'failed', 'partial'].includes(state.rebuildStatus) || (state.rebuildStatus === 'waitingRealtime' && state.rebuildHasActionableWork))) pageNode.append(element('p', 'qqj-management-notice', '记忆尚未完整。“补齐缺失”会保留已有结果，只处理摘要或人物状态缺口；刷新页面不会自动续跑旧档。'));
     const deleting = managementState?.status === 'deleting', deletePending = managementState?.status === 'failed';
     const actions = element('div', 'v3-foundation-actions qqj-management-actions'), busy = managementBusy(state);
-    const refresh = element('button', 'secondary-action', '刷新状态'); refresh.type = 'button'; refresh.disabled = busy;
+    const refresh = element('button', 'secondary-action', '刷新状态'); refresh.type = 'button'; refresh.disabled = busy || Boolean(taskState?.rebuildAnchorError);
     refresh.addEventListener('click', () => { void run('正在刷新状态', () => runtime.refreshStatus({ preferCached: false, recoverTailDeletion: true, reconcileFoundation: true }), { resultCopy: refreshResult, followState: true }); });
     actions.append(refresh);
     const rebuildActionable = state.rebuildHasActionableWork ?? !['caughtUp', 'waitingRealtime'].includes(state.rebuildStatus);
-    const hasRebuildTask = Boolean(managementState?.rebuildState), pausedRebuildTask = hasRebuildTask && ['paused', 'failed', 'partial'].includes(state.rebuildStatus);
     const pauseHistoricalRebuild = managementState?.pauseHistoricalRebuild ?? runtime.pauseHistoricalRebuild;
     if (state.rebuildStatus === 'rebuilding' && typeof pauseHistoricalRebuild === 'function') { const isTaskRebuild = typeof managementState?.pauseHistoricalRebuild === 'function'; const label = isTaskRebuild ? '暂停重构' : '暂停补齐'; const pause = element('button', 'primary-action', label); pause.type = 'button'; pause.disabled = !state.activeAutoMemory; pause.addEventListener('click', () => { void run(label, () => pauseHistoricalRebuild(), { resultCopy: automaticResult(isTaskRebuild ? '完全重构' : '补齐缺失') }); }); actions.append(pause); }
     else if (!hasRebuildTask && !['paused', 'failed'].includes(state.cseRebuildStatus)) { const begin = runtime.startHistoricalRebuild ?? runtime.retryAutomation; const proceedLabel = ['paused', 'failed', 'partial'].includes(state.rebuildStatus) ? '继续补齐' : '补齐缺失'; const proceed = element('button', 'primary-action', busy ? workPhaseCopy(state) : proceedLabel); proceed.type = 'button'; proceed.disabled = busy || typeof begin !== 'function' || !rebuildActionable; proceed.addEventListener('click', async () => { const mode = await confirmHistoricalMode(); if (!mode) { feedback = `已取消${proceedLabel}。`; render(foundationState); return; } void run(proceedLabel, () => begin === runtime.startHistoricalRebuild ? begin.call(runtime, mode) : begin.call(runtime), { resultCopy: automaticResult(proceedLabel) }); }); actions.append(proceed); }
     const reset = element('button', 'secondary-action', pausedRebuildTask ? '继续完全重构' : '完全重构'); reset.type = 'button'; reset.disabled = busy || typeof memoryManagement?.fullRebuild !== 'function'; reset.addEventListener('click', async () => { const mode = pausedRebuildTask ? {} : await confirmHistoricalMode({ fullRebuild: true }); if (!mode) { feedback = '已取消完全重构。'; render(foundationState); return; } const resetDraft = prequelDraft; void run(pausedRebuildTask ? '继续完全重构' : '完全重构', () => memoryManagement.fullRebuild(state.chatId, mode), { after: () => { if (prequelDraft === resetDraft) { prequelDraft = null; prequelFeedback = ''; } }, resultCopy: automaticResult('完全重构') }); }); actions.append(reset);
     const cseRunning = state.cseRebuildStatus === 'running' && state.activeAutoMemory?.mode === 'cseRebuild';
     const cseAction = element('button', 'secondary-action', cseRunning ? '暂停人物状态重构' : cseResume ? '继续人物状态重构' : '人物状态重构'); cseAction.type = 'button';
-    cseAction.disabled = cseRunning ? typeof runtime.pauseCseRebuild !== 'function' || deleting : busy || typeof runtime.rebuildCse !== 'function' || (state.rememberedCount ?? 0) < 1;
+    cseAction.disabled = Boolean(taskState?.rebuildAnchorError) || (cseRunning ? typeof runtime.pauseCseRebuild !== 'function' || deleting : busy || typeof runtime.rebuildCse !== 'function' || (state.rememberedCount ?? 0) < 1);
     cseAction.addEventListener('click', async () => {
       if (cseRunning) { void run('暂停人物状态重构', () => runtime.pauseCseRebuild(), { resultCopy: cseRebuildResult('人物状态重构') }); return; }
       if (cseResume) { void run('继续人物状态重构', () => runtime.resumeCseRebuild(state.chatId), { resultCopy: cseRebuildResult('人物状态重构') }); return; }
@@ -1777,6 +1794,7 @@ export function createV3FoundationView({ runtime, recallRuntime = null, vectorRu
         : state.mainGenerationActive ? '主生成任务仍在进行，结束后可继续操作。' : ''
         : ['needsReview', 'error'].includes(effectiveStatus(state)) || sessionErrorCopy() ? ''
           : uninitializedCopy(state) || (!state.chatId ? '当前记忆状态尚未载入，请点击“刷新状态”。'
+            : hasRebuildTask ? ''
             : cseResume ? '完成后如仍有缺失，可继续补齐。'
             : !rebuildActionable ? ''
               : '可用“补齐缺失”保留已有结果；“完全重构”会替换全部摘要与人物状态。');
@@ -1957,6 +1975,12 @@ export function createV3FoundationView({ runtime, recallRuntime = null, vectorRu
     if (!container) throw new Error('V3 foundation view 尚未挂载');
     active = true; operationMenus.activate(); subscribe(); const mine = ++epoch; vectorReadArmed = page === 'management';
     if (vectorReadArmed) { vectorReadStarted = false; vectorReadPromise = Promise.resolve(); vectorIndexResult = null; updateManagementVectorIndex(foundationState); }
+    if (memoryManagement?.getState?.()?.rebuildState?.rebuildAnchorError) {
+      feedback = '';
+      const visible = runtime.getState();
+      render(visible);
+      return visible;
+    }
     feedback = page === 'people' ? '' : '正在读取最新状态…'; feedbackFailure = null; receiptFeedback = ''; updateHealth(runtime.getState());
     const sessionState = readDiagnosticState(sessionStateProvider);
     if (sessionState?.status === 'idle' && typeof prepareSession === 'function') {

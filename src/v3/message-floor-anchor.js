@@ -21,8 +21,9 @@ function normalizeJsonOrder(value) {
   return Object.fromEntries(Object.keys(value).sort().map(key => [key, normalizeJsonOrder(value[key])]));
 }
 const stableJson = value => JSON.stringify(normalizeJsonOrder(value));
+const absentValue = Object.freeze({ present: false });
 const ownValue = (object, key) => Object.hasOwn(object ?? {}, key)
-  ? Object.freeze({ present: true, value: object[key] }) : Object.freeze({ present: false });
+  ? Object.freeze({ present: true, value: object[key] }) : absentValue;
 const qqjMessageMetadataProjection = (extra, keys = BRANCH_QQJ_MESSAGE_KEYS) => Object.freeze(Object.fromEntries(keys
   .filter(key => Object.hasOwn(extra ?? {}, key)).map(key => [key, extra[key]])));
 export const sameQqjMessageMetadata = (left, right) => stableJson(qqjMessageMetadataProjection(left)) === stableJson(qqjMessageMetadataProjection(right));
@@ -81,7 +82,8 @@ export function branchMessageCoreProjection(message) {
     || (message.swipes.length === 1 && selectedIndex === 0 && message.swipes[0] === message.mes));
   return Object.freeze({
     isUser: ownValue(message, 'is_user'),
-    isSystem: ownValue(message, 'is_system'),
+    // 宿主可以省略可见消息的 false。明确隐藏及异常值仍须按原值比对。
+    isSystem: message?.is_system === false ? absentValue : ownValue(message, 'is_system'),
     name: ownValue(message, 'name'),
     mes: ownValue(message, 'mes'),
     messageType: ownValue(message?.extra, 'type'),

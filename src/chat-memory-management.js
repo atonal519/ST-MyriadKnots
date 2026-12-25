@@ -152,7 +152,10 @@ export function createChatMemoryManagement({
       || (clearPrequel && persisted.header.chat_metadata?.qianqianjiePrequel !== undefined)
       || !sameChatMetadataOwnership(resumedCleanup?.header.chat_metadata ?? header.chat_metadata, persisted.header.chat_metadata, clearPrequel)
       || persisted.chat.some(hasMemoryKeys)
-      || [...restoredIndexes].some(index => persisted.chat[index]?.is_system !== false)) {
+      || [...restoredIndexes].some(index => {
+        const message = persisted.chat[index];
+        return !message || (Object.hasOwn(message, 'is_system') && message.is_system !== false);
+      })) {
       throw errorWith('QQJ_DELETE_HOST_VERIFY_FAILED', '原聊天清理没有通过读回核验，可重试。');
     }
     if (inCurrentHost(identity)) {
@@ -438,6 +441,7 @@ export function createChatMemoryManagement({
   }
 
   function readCompletedVisibleRebuildState(operation, state) {
+    if (state?.rebuildAnchorError) return state;
     if (state?.timeRebuild && ['partial', 'paused', 'failed'].includes(state.rebuildStatus)) return state;
     if (state?.rebuildStatus !== 'partial' || !isUuid(state.chatId) || !inCurrentHost({ hostChatId: operation.identity.hostChatId, chatId: state.chatId })) return state;
     const current = memoryRuntime?.getState?.();
@@ -464,7 +468,8 @@ export function createChatMemoryManagement({
 
   async function finishHistoricalRebuild(operation, identity, target, cleaned, result) {
     let rebuilt = readHistoricalRebuildState(operation, result);
-    await adoptRebuiltTarget(identity, target, cleaned, rebuilt, operation.chatBaseline, baseline => { operation.chatBaseline = baseline; });
+    // 标识尚未写回时，主页面的刷新也可能保存聊天，须由原任务先核对并完成写入。
+    if (!rebuilt?.rebuildAnchorError) await adoptRebuiltTarget(identity, target, cleaned, rebuilt, operation.chatBaseline, baseline => { operation.chatBaseline = baseline; });
     // Adoption can await host refreshes while the original task publishes its final state.
     rebuilt = readCompletedVisibleRebuildState(operation, readHistoricalRebuildState(operation, rebuilt));
     operation.taskState = rebuilt;
