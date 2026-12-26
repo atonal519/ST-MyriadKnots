@@ -15,7 +15,7 @@ import {
   PEOPLE_PROFILE_FIELD_SET, PEOPLE_PROFILE_LABELS, emptyPeopleProfileFields, hasPeopleProfileMaterial as hasProfileMaterial,
 } from './people-profile-fields.js';
 import {
-  buildEntityIdentityDirectory, deriveUserIdentityProjection, identityProjectionMembers, isIdentityDeleted,
+  buildEntityIdentityDirectory, deriveUserIdentityProjection, identityLabelKey, identityProjectionMembers, isIdentityDeleted,
   normalizeIdentityProjection, projectCseStateIdentityReferences, resolveIdentityEntityId, reviewedAliasThrough,
 } from './entity-identity.js';
 import { PREQUEL_METADATA_KEY, selectPrequel } from './recall-prequel.js';
@@ -37,7 +37,7 @@ const PROFILE_FIELD_GUIDE = PEOPLE_PROFILE_FIELDS
   .join('\n');
 
 export const PROFILE_FIXED_CONTRACT = `【固定人物资料合同】
-1. 只处理输入 people 中的目标人物。characterCard 是共享的作者侧角色卡材料，按明确归属提取，不默认把卡名或卡主当作目标。history 提供已记录的有效 summary、目标相关 facts、sources 原句及该来源冻结的 precedingUserInput；聚合来源按 precedingUserInputBySourceFloor 分别标注。事实的 evidence 与 participantEvidence 用 sourceIndex 引用当前楼材料 sources（从1开始）；各自的 evidenceMode、sourceEntityId、supports 和 occurrence 保留原意，转述、内心和推断不等于客观设定。sourceFloor 指真实来源楼；precedingUser 及其 sourceSnapshotIndex 表示该楼前置用户原文。manual 原句保留人工载体及已明确知情人；知情不等于作者或内容主体，不得把原文中他人的设定归给知情目标。缺引用不表示事实无效，不猜未提供的原文。AI与对应USER共同作为剧情事实来源，按已发生行动、对白、作者修订或未来写作要求分别理解；recentFloors 是自动粗扫的清洗原文，注明片段时并非完整楼。sourceEntityNames 将实际引用的来源人或知情人 ID 对应到确定姓名，people.entityId 表明目标身份；未知名不猜。summarySource 保留有效摘要的 user/ai 来源。CSE Core 仍为分析，manual 仅表示人工纠正，不自动成为作者静态设定；priorContext 是过去背景，不覆盖新事实；人物卡、许可世界书、旧档案和人工字段各按其来源判断归属。
+1. 只处理输入 people 中的目标人物。currentName、aliases 和 entityId 用来定位同一目标。即使目标与卡主同楼出现或存在亲缘关系，也要分别核对每个字段的主体。只有材料明确揭示同人真名时才补全姓名，不得借用另一人的姓名、别名或整份资料。characterCard 是共享的作者侧角色卡材料，按明确归属提取，不默认把卡名或卡主当作目标。history 提供已记录的有效 summary、目标相关 facts、sources 原句及该来源冻结的 precedingUserInput；聚合来源按 precedingUserInputBySourceFloor 分别标注。事实的 evidence 与 participantEvidence 用 sourceIndex 引用当前楼材料 sources（从1开始）；各自的 evidenceMode、sourceEntityId、supports 和 occurrence 保留原意，转述、内心和推断不等于客观设定。sourceFloor 指真实来源楼；precedingUser 及其 sourceSnapshotIndex 表示该楼前置用户原文。manual 原句保留人工载体及已明确知情人；知情不等于作者或内容主体，不得把原文中他人的设定归给知情目标。缺引用不表示事实无效，不猜未提供的原文。AI与对应USER共同作为剧情事实来源，按已发生行动、对白、作者修订或未来写作要求分别理解；recentFloors 是自动粗扫的清洗原文，注明片段时并非完整楼。sourceEntityNames 将实际引用的来源人或知情人 ID 对应到确定姓名，people.entityId 表明目标身份；未知名不猜。summarySource 保留有效摘要的 user/ai 来源。CSE Core 仍为分析，manual 仅表示人工纠正，不自动成为作者静态设定；priorContext 是过去背景，不覆盖新事实；人物卡、许可世界书、旧档案和人工字段各按其来源判断归属。
 2. history.auxiliaryStateSnapshot 是首份有来源的只读变量快照；后续 auxiliaryStateChanges 基于 fromSourceFloor 的快照，changes 按字符串数组 path 定位，value 替换、delete:true 删除，数组整值替换，空 changes 表示当楼无变化。缺少快照/变化字段不表示清空；按 history 原顺序延续，不把缺楼视作变化。变量只作人物整理辅助。它可能同时包含多个人物、不完整或过时信息，不能整份归给目标人物，也不能当作人工字段或权威证据；与正文或用户明确事实冲突时以正文和用户明确事实为准。
 3. 只返回一个 JSON 对象，根对象必须包含 profiles 数组；profiles 每个输入人物恰好一项，且每项内部的 personKey 必须逐字使用输入中的键，不得新增、遗漏或合并人物。合法形状示例：{"profiles":[{"personKey":"person-1","name":"示例姓名"}]}。
 4. 每项除 personKey 外只返回需要新增或纠正的字段。existingProfile 是待核旧 AI 资料，不是权威；结合本次证据纠错、补齐和整合，未覆盖字段省略并保留，不因缺少整楼原文而删除旧细节。材料明确否定旧值时可替换，明确应删除且没有替代值时返回空值。完整整理中，非人工 aliases 必须返回经本次全部材料核对的稳定别名全集；旧 aliases 仅为待核候选，不照单保留临时叫法，无稳定别名返回 []。自动粗扫的 aliases 只返回新发现的稳定称谓，空字符串或空数组表示无更新。文本字段最多 20000 字符；aliases 可返回字符串或字符串数组，数组每项最多 500 字符、合并后最多 20000 字符。不要返回 null、对象或其他错误类型。
@@ -187,6 +187,13 @@ export function validatePeopleWorkspace(value, expectedChatId) {
     if (!isUuid(id)) throw errorWith('QQJ_PEOPLE_WORKSPACE_INVALID', '人物显示顺序包含无效标识。');
     if (!personOrderEntityIds.includes(id)) personOrderEntityIds.push(id);
   }
+  const userAliasesByEntityId = {};
+  for (const [id, aliases] of Object.entries(value.userAliasesByEntityId ?? {})) {
+    if (!isUuid(id) || typeof aliases !== 'string' || aliases.length > 20000) {
+      throw errorWith('QQJ_PEOPLE_WORKSPACE_INVALID', '用户别名记录无效。');
+    }
+    userAliasesByEntityId[id] = aliases;
+  }
   const profilesByEntityId = {};
   for (const [entityId, profile] of Object.entries(value.profilesByEntityId)) profilesByEntityId[entityId] = validateProfile(profile, entityId, value.schemaVersion);
   const avatarsByEntityId = {};
@@ -235,6 +242,7 @@ export function validatePeopleWorkspace(value, expectedChatId) {
   return Object.freeze({
     schemaVersion: PEOPLE_WORKSPACE_SCHEMA_VERSION, kind: 'qqj-v3-people-workspace', chatId: value.chatId,
     selectedEntityIds: Object.freeze(selectedEntityIds), personOrderEntityIds: Object.freeze(personOrderEntityIds), profilesByEntityId: Object.freeze(profilesByEntityId), avatarsByEntityId: Object.freeze(avatarsByEntityId),
+    ...(Object.keys(userAliasesByEntityId).length ? { userAliasesByEntityId: Object.freeze(userAliasesByEntityId) } : {}),
     ...(Object.keys(avatarSourcesByEntityId).length ? { avatarSourcesByEntityId: Object.freeze(avatarSourcesByEntityId) } : {}),
     identityRedirectsByEntityId: Object.freeze(identityRedirectsByEntityId), deletedEntityIds: Object.freeze(deletedEntityIds),
     profileMaterialProgressByEntityId: Object.freeze(profileMaterialProgressByEntityId),
@@ -500,6 +508,50 @@ function* targetHistoryEntries(reachable, entityId, macros, projection = {}, onE
   }
 }
 function targetHistory(...args) { return Object.freeze([...targetHistoryEntries(...args)].filter(Boolean)); }
+
+// 用剧情目录与人工资料校验目标，旧 AI 姓名和别名不能给自己的归属作证。
+function profileIdentities(reachable, workspace, macros) {
+  const projection = deriveUserIdentityProjection({ ...reachable, identityProjection: identityProjection(workspace) });
+  const names = { ...projection.currentNamesByEntityId };
+  for (const id of projection.automaticNameEntityIds ?? []) delete names[id];
+  const directory = buildEntityIdentityDirectory({ entities: reachable?.entities ?? [],
+    identityProjection: { ...projection, currentNamesByEntityId: names, reviewedAliasesByEntityId: {}, aliasesReviewedThroughByEntityId: {} } });
+  const key = value => identityLabelKey(macroText(value, macros));
+  const entries = new Map(), owners = new Map();
+  const add = (id, name) => {
+    const label = key(name);
+    if (!label || !id) return;
+    if (!owners.has(label)) owners.set(label, new Set());
+    owners.get(label).add(id);
+  };
+  for (const entry of directory) {
+    if (entry.entityType !== 'person') continue;
+    entries.set(entry.entityId, entry);
+    add(entry.entityId, entry.displayName);
+    add(entry.entityId, entry.originalDisplayName);
+  }
+  add(resolveIdentityEntityId(reachable?.baseline?.characterCard?.entityId, projection), macros.char);
+  add(projection.userEntityId, macros.user);
+  function foreign(id, name) {
+    const label = key(name);
+    const ids = owners.get(label);
+    return ids?.size === 1 && !ids.has(id) && !projection.manualAliasesByEntityId?.[id]?.some(value => key(value) === label);
+  }
+  function cleanAliases(id, fields) {
+    if (!fields.aliases) return fields;
+    const aliases = fields.aliases.split(/[、，,\r\n]+/u);
+    const valid = aliases.filter(alias => !foreign(id, alias));
+    return valid.length === aliases.length ? fields : { ...fields, aliases: valid.join('、') };
+  }
+  function draft(id, profile) {
+    const fields = existingAiProfile(profile, macros);
+    return foreign(id, fields.name) ? null : cleanAliases(id, fields);
+  }
+  function safeLabels(id, values) {
+    return values.filter(name => !foreign(id, name));
+  }
+  return { entries, foreign, cleanAliases, draft, safeLabels };
+}
 
 function targetContext(reachable, memoryState, target, workspace, macros, preparedDirectory = null) {
   const projection = identityProjection(workspace);
@@ -1254,6 +1306,7 @@ export function createPeopleWorkspaceRuntime({
           throw errorWith('QQJ_PEOPLE_SOURCE_CHANGED','人物来源记忆已变化，请重新核对。');
         }
         const candidates=new Map(candidateProjection(reachable,memoryState,current).map(person=>[person.entityId,person]));
+        const userId = deriveUserIdentityProjection({ ...reachable, identityProjection: identityProjection(current) }).userEntityId;
         let working=current;
         applied=[];failed=[];cleanupIds=[];priorSelected=null;
         for(const change of changes){
@@ -1261,6 +1314,15 @@ export function createPeopleWorkspaceRuntime({
           const {id,kind,entityId}=change;
           try {
             const projection=identityProjection(working);
+            if (kind === 'profile_update' && isUuid(entityId) && entityId === userId) {
+              if (Object.keys(change.fields ?? {}).length !== 1 || typeof change.fields.aliases !== 'string') {
+                throw errorWith('QQJ_PEOPLE_PROFILE_ENTITY_INVALID', '本档用户仅支持修改别名。');
+              }
+              const aliases = aliasesText(change.fields.aliases);
+              working = { ...working, userAliasesByEntityId: { ...working.userAliasesByEntityId, [entityId]: aliases }, updatedAt: nowIso(now) };
+              applied.push(id);
+              continue;
+            }
             if(!['people_selection','people_order'].includes(kind)&&(!isUuid(entityId)||!candidates.has(entityId)||resolveIdentityEntityId(entityId,projection)!==entityId||isIdentityDeleted(entityId,projection))){
               throw errorWith('QQJ_PEOPLE_PROFILE_ENTITY_INVALID','这个人物已删除或归属变化。');
             }
@@ -1434,13 +1496,14 @@ export function createPeopleWorkspaceRuntime({
     for (const [index, target] of targets.entries()) {
       const history = target.materialPlan?.history ?? targetHistory(reachable, target.entityId, macros, identityProjection(workspace));
       const context = target.materialPlan?.context ?? targetContext(reachable, memoryState, target, workspace, macros);
-      worldInfoPeople.push(context);
+      const aliases = operation.identities.safeLabels(target.entityId, context.aliases);
+      worldInfoPeople.push({ ...context, aliases });
       const historyStart = target.materialPlan?.historyStart ?? 0;
       const includeContext = target.materialPlan?.includeContext !== false;
       const priorContext = prequelText.trim() ? selectPrequel({
         text: prequelText,
         queryContext: {
-          latestUserText: [context.currentName, ...context.aliases].join(' '),
+          latestUserText: [context.currentName, ...aliases].join(' '),
           recentAssistantText: JSON.stringify({ history: history.slice(historyStart), cseCoreTraits: includeContext ? context.cseCoreTraits : [] }),
           previousUserText: '',
         },
@@ -1451,7 +1514,7 @@ export function createPeopleWorkspaceRuntime({
       }).injectionText : '';
       peopleRequest.push({ personKey: `person-${index + 1}`, entityId: target.entityId, currentName: context.currentName,
         ...(Object.keys(target.materialPlan?.sourceEntityNames ?? {}).length ? { sourceEntityNames: target.materialPlan.sourceEntityNames } : {}),
-        aliases: context.aliases,
+        aliases,
         history: await compactPeopleHistory(historyStart ? history.slice(historyStart) : history),
         cseCoreTraits: includeContext ? context.cseCoreTraits : [],
         ...(priorContext ? { priorContext } : {}),
@@ -1533,7 +1596,7 @@ export function createPeopleWorkspaceRuntime({
       keys: new Map(peopleRequest.map((person, index) => [person.personKey, targets[index].entityId])),
     };
   }
-  function parseGenerated(result, keys, macros, { omitEmptyValues = false, trackIncomplete = false } = {}) {
+  function parseGenerated(result, keys, macros, identities, { omitEmptyValues = false, trackIncomplete = false } = {}) {
     const raw = readModelTaskPacket(result, [['profiles']]);
     if (!Array.isArray(raw.profiles)) throw errorWith('QQJ_PEOPLE_GENERATION_INVALID', '人物资料回复格式无效，可重新整理。');
     const grouped = new Map([...keys.keys()].map(key => [key, []]));
@@ -1554,8 +1617,13 @@ export function createPeopleWorkspaceRuntime({
         const fields = omitEmptyValues
           ? Object.fromEntries(Object.entries(patch.fields).filter(([, value]) => value.trim()))
           : patch.fields;
-        if (Object.keys(fields).length || patch.invalidFields === 0) {
-          generated.set(keys.get(key), fields);
+        const id = keys.get(key);
+        if (identities.foreign(id, fields.name)) { conflicts += 1; continue; }
+        const filtered = identities.cleanAliases(id, fields);
+        if (filtered !== fields && !filtered.aliases) delete filtered.aliases;
+        if (!Object.keys(filtered).length && filtered !== fields) { conflicts += 1; continue; }
+        if (Object.keys(filtered).length || patch.invalidFields === 0) {
+          generated.set(id, filtered);
           if (trackIncomplete && patch.invalidFields > 0) { incomplete.add(keys.get(key)); invalid += 1; }
         } else invalid += 1;
       }
@@ -1589,6 +1657,16 @@ export function createPeopleWorkspaceRuntime({
         throw errorWith('QQJ_PEOPLE_NOTHING_TO_GENERATE', replaceExisting ? '当前人物不可重新整理。' : '选中的人物都已有基础资料。');
       }
       if (firstInitialization) operation.firstInitializationEntityIds = targets.map(target => target.entityId);
+      // 先恢复取材对象，世界书筛选、历史来源人和长材料分批都使用同一份目录。
+      const initialRevision = operation.revision;
+      const initialIdentities = profileIdentities(initialReachable, operation.workspace, operation.macros);
+      const profiles = { ...operation.workspace?.profilesByEntityId };
+      for (const [id, profile] of Object.entries(profiles)) {
+        if (!initialIdentities.entries.has(id)) continue;
+        const draft = initialIdentities.draft(id, profile);
+        if (!draft) profiles[id] = { ...emptyPeopleProfileFields(), ...manualProfile(profile, operation.macros), manualFields: profile.manualFields };
+        else if (draft.aliases !== undefined) profiles[id] = { ...profile, aliases: draft.aliases };
+      }
       const host = contextProvider();
       const character = host?.characters?.[host.characterId];
       operation.context = { ...host, chatMetadata: { ...host?.chatMetadata },
@@ -1596,12 +1674,15 @@ export function createPeopleWorkspaceRuntime({
           ...(character.data?.character_book ? { character_book: clone(character.data.character_book) } : {}) } } } } : {}) };
       if (!automatic && includeWorldInfo) prepareWorldInfo(operation);
       if (!automatic) await yieldProfileWork();
+      const materialOperation = { ...operation, identities: initialIdentities, workspace: { ...operation.workspace, profilesByEntityId: profiles } };
       const plans = new Map();
-      if (!automatic) for (const target of targets) plans.set(target.entityId, await fullMaterialPlanFor(operation, target, operation.characterCard));
-      const preparedTargets = targets.map(target => ({ ...target, materialPlan: target.materialPlan ?? plans.get(target.entityId) }));
+      if (!automatic) for (const target of targets) plans.set(target.entityId, await fullMaterialPlanFor(materialOperation, target, operation.characterCard));
+      const preparedTargets = targets.map(target => ({
+        ...target, profile: profiles[target.entityId] ?? target.profile, materialPlan: target.materialPlan ?? plans.get(target.entityId),
+      }));
       const envelope = automatic
-        ? automaticGenerationEnvelope(operation, targets)
-        : await generationEnvelope(operation, preparedTargets, { includeWorldInfo, selectRelevantWorldInfo: rebuilding || firstInitialization, characterCard: operation.characterCard });
+        ? automaticGenerationEnvelope(materialOperation, preparedTargets)
+        : await generationEnvelope(materialOperation, preparedTargets, { includeWorldInfo, selectRelevantWorldInfo: rebuilding || firstInitialization, characterCard: operation.characterCard });
       if (!envelope) return getState();
       if (automatic) {
         targets = envelope.targets;
@@ -1633,10 +1714,24 @@ export function createPeopleWorkspaceRuntime({
         const { reachable: requestReachable, memoryState: requestMemory } = await targetInputs(operation, requestWorkspace.data ?? operation.workspace);
         const requestCandidates = new Map(candidateProjection(requestReachable, requestMemory,
           requestWorkspace.data ?? emptyWorkspace(operation.identity.chatId, nowIso(now))).map(item => [item.entityId, item]));
+        const identities = requestReachable === initialReachable && requestWorkspace.revision === initialRevision
+          ? initialIdentities : profileIdentities(requestReachable, requestWorkspace.data ?? operation.workspace, operation.macros);
+        const contaminated = new Set();
         for (const person of request.people) {
           const entityId = batch.keys.get(person.personKey);
           const current = requestCandidates.get(entityId);
-          person.existingProfile = existingAiProfile(current?.profile, operation.macros);
+          person.existingProfile = identities.draft(entityId, current?.profile);
+          const anchor = identities.entries.get(entityId);
+          if (anchor && !person.existingProfile) {
+            contaminated.add(entityId);
+            person.currentName = macroText(anchor.displayName, operation.macros);
+            person.aliases = anchor.aliases.map(value => macroText(value, operation.macros));
+            person.existingProfile = {};
+            if (person.sourceEntityNames && Object.hasOwn(person.sourceEntityNames, entityId)) {
+              person.sourceEntityNames = { ...person.sourceEntityNames, [entityId]: person.currentName };
+            }
+          }
+          person.aliases = identities.safeLabels(entityId, person.aliases);
           person.manualProfile = manualProfile(current?.profile, operation.macros);
           person.manualFields = current?.profile?.manualFields ?? [];
         }
@@ -1657,11 +1752,19 @@ export function createPeopleWorkspaceRuntime({
         if (automatic && operation.automaticSourceSignature !== materialSignature(automaticRecentFloors(completionInputs.reachable))) {
           throw errorWith('QQJ_PEOPLE_STALE', '最近稳定楼正文已变化，迟到的人物粗扫结果未写入。');
         }
-        const parsed = parseGenerated(result, batch.keys, operation.macros, { omitEmptyValues: automatic, trackIncomplete: firstInitialization });
+        const parsed = parseGenerated(result, batch.keys, operation.macros, identities, { omitEmptyValues: automatic, trackIncomplete: firstInitialization });
         for (const entityId of parsed.generated.keys()) if (!parsed.incomplete.has(entityId)) completedBatches.set(entityId, (completedBatches.get(entityId) ?? 0) + 1);
         const completedMaterialEntityIds = new Set([...expectedBatches]
           .filter(([entityId, count]) => completedBatches.get(entityId) === count).map(([entityId]) => entityId));
         totals.missing += parsed.missing; totals.conflicts += parsed.conflicts; totals.invalid += parsed.invalid; totals.unknown += parsed.unknown;
+        // 某一批可能只有错认的一位，仍可继续已安排的其他材料。
+        if (!parsed.generated.size && parsed.conflicts) {
+          if (batch.overallIndex < requests.length) continue;
+          if (saved.size) {
+            setReport(operation, Object.freeze({ requested: targets.length, saved: saved.size, batches: requests.length, completedBatches: batch.overallIndex - 1, ...totals }));
+            break;
+          }
+        }
         if (!parsed.generated.size) {
           setReport(operation, Object.freeze({ requested: targets.length, saved: saved.size, batches: requests.length, completedBatches: batch.overallIndex - 1, ...totals }));
           const savedEarlier = saved.size
@@ -1713,13 +1816,17 @@ export function createPeopleWorkspaceRuntime({
           }
           else aliasesNotUpdated.delete(entityId);
           if (!Object.keys(patch).length) { skipped += 1; continue; }
-          const merged = { ...profileFields(existing ?? {}), ...patch };
-          if (automatic && existing?.aliasesComplete === true && hasAliases && !manual.includes('aliases')) {
-            const names = [existing.aliases, patch.aliases].flatMap(value => value.split(/[、，,\r\n]+/u));
+          // 旧错档只在有新稿时替换，人工字段照常逐项合回。
+          const correcting = contaminated.has(entityId) && Boolean(patch.name || !automatic
+            && Object.entries(patch).some(([field, value]) => value && !manual.includes(field)));
+          const base = correcting ? {} : identities.cleanAliases(entityId, existing ?? {});
+          const merged = { ...profileFields(base), ...patch };
+          if (automatic && !correcting && existing?.aliasesComplete === true && hasAliases && !manual.includes('aliases')) {
+            const names = [base.aliases, patch.aliases].flatMap(value => value.split(/[、，,\r\n]+/u));
             merged.aliases = normalizeIdentityProjection({ reviewedAliasesByEntityId: { [entityId]: names } }).reviewedAliasesByEntityId[entityId].join('、');
           }
           for (const field of manual) merged[field] = existing[field];
-          const aliasesComplete = fullAliasReview && hasAliases ? true : existing?.aliasesComplete;
+          const aliasesComplete = fullAliasReview && hasAliases ? true : correcting ? undefined : existing?.aliasesComplete;
           const aliasesReviewedThrough = fullAliasReview && hasAliases ? aliasSources.get(entityId) ?? 0 : reviewedAliasThrough(current, entityId);
           if (existing && sameFields(existing, merged) && existing.aliasesComplete === aliasesComplete
             && (!fullAliasReview || !hasAliases || existing.aliasesReviewedThrough === aliasesReviewedThrough)) { skipped += 1; continue; }

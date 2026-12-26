@@ -26,7 +26,7 @@ import { compileIdentityFacts, identityFactBindings, identityFactsForPrompt, ide
 
 export const EXTRACTOR_SCHEMA_VERSION = 3;
 export const EXTRACTOR_PROMPT_VERSION = 'qqj-v3-extractor-prompt-86';
-export const EXTRACTOR_VERSION = `${EXTRACTOR_PROMPT_VERSION}/schema-${EXTRACTOR_SCHEMA_VERSION}/semantic-compiler-46`;
+export const EXTRACTOR_VERSION = `${EXTRACTOR_PROMPT_VERSION}/schema-${EXTRACTOR_SCHEMA_VERSION}/semantic-compiler-47`;
 const FACT_SOURCE_GUIDANCE = '按场景理清谁看见谁做了什么，谁把哪部分告诉了谁，谁据此作出判断。例如甲看见乙离开，告诉丙，丙怀疑乙有急事。亲见者是甲，丙听到的是甲的转述，急事只是丙的推断。不同来源提供不同线索时，逐条写清归属。';
 export const QIANSHI_GOAL_GUIDANCE = `先看 origin 中最初要办成什么，再看 latestProgress 中已推进到哪一步。暂时拿掉最近的旁支经过，本楼结果能推进或兑现原目标吗？同一线索引出的另一件事可以独立成败，只有实际改变原目标的进度、条件或结果才算它的进展。旧记录若已把旁支混入，不沿最近一条顺势结案。例如为查清失踪原因而修好一台旧电台，修好只完成维修；收到能说明去向的消息才推进调查。${FACT_SOURCE_GUIDANCE}沿用旧事的目标，不沿用旧叙述替代本次消息的来源。状态和跟进用字段表示。事件和 progress 的 description 写实际进展，止于最后一个有据的动作、问话或准备；只调跟进时写调整依据。保留明确否定、拒绝、落空及有据的推断，省去对下文空白的评论。`;
 export const QIANSHI_LINK_GUIDANCE = `${QIANSHI_GOAL_GUIDANCE}同一场景影响多个旧事项时，场景只记一条，links 逐项填写各自判断：{"candidateKey":"candidate-1","kind":"progress","description":"该事项本次具体改变了什么","status":"inProgress","following":true}。每个 progress 都独立给 description、status、following；即使只接续一个事项，也把它的进展与场景叙事分清。该事项明确改期时在对应 progress 写 scheduledTime，未变可省略；status 判断该候选整件事，局部已做但整体仍有剩余目标用 inProgress，可另填 actionStatus=completed。不得把场景 completed 复制给全部事项。仅相关、回忆或背景用 kind=context，无须状态，也不改变候选状态。先按兑现目标区分并行承诺与同一目标的准备、执行、结果。立新事项前通看候选池，按实际对象、目的、约定时间与前后文核对。称谓随说话人变化时写明是谁的亲属或关系人，有明确同一指向才关联，视角不明保留原称呼和使用者。同一目标的准备步骤或细节确认用 progress，不重复立项。新目标只借用旧线作背景时，另记 matter=true、following=true 的计划，以 context 引用背景。能分别兑现、取消或仍未交付的承诺分开判断；已完成其中一个，只更新该承诺，其他承诺的状态和期限照旧。旧线曾混写时，可推进旧线仍待完成的目标，同时为另一目标独立记录本楼结果。followUpIntent=true 是旧楼明确留下跟进意向的事件。本楼确认它已独立兑现或取消时，可用 progress 指向该意向，并独立填写 description、status=completed/cancelled 和 following:false。原场景仍按自身证据记录。另开独立新约用 matter=true 的独立事件并以 context 指向该意向。证据不足用 context，不替原事项结案。逐项核对正文已兑现或取消的候选。换说法、转场回顾、略写经过或只呈现结果也可能明确交代履行，逐项链接并给独立结果。主目标已兑现就按完成处理。独立目标仍在继续时保留跟进。证据不足沿用原状态，不按词语重复或时间经过认定完成。`;
@@ -1662,6 +1662,11 @@ async function compileSemanticPacketDomains({ response, finishReason, envelope, 
   const entityByLabel = new Map();
   for (const entry of directory) for (const label of entry.labels.map(identityLabelKey)) entityByLabel.set(label, [...(entityByLabel.get(label) ?? []), entry.entity]);
   const existingUser = activeEntities.find(entity => entity.specialRole === 'user') ?? null;
+  const userEntry = directoryById.get(existingUser?.id);
+  const manualUserAliases = envelope?.scope?.identityProjection?.manualAliasesByEntityId?.[existingUser?.id];
+  const userNames = new Set([identity.displayName, userEntry?.displayName, ...(manualUserAliases ?? userEntry?.aliases ?? []), ...identity.aliases]
+    .map(identityLabelKey).filter(Boolean));
+  const nameTokens = value => value.split(/[\/,|／、]/u).map(identityLabelKey).filter(Boolean);
   const standardPeopleKey = Object.keys(packet).find(key => normalizedKey(key) === 'people');
   const standardPeople = standardPeopleKey === undefined ? undefined : packet[standardPeopleKey];
   const personFields = ['person', 'persons', 'characters', 'entities', 'participants', '人物', '角色'];
@@ -1694,19 +1699,27 @@ async function compileSemanticPacketDomains({ response, finishReason, envelope, 
     if (Array.isArray(identityInput.identityFacts) && identityInput.identityFacts.length <= 20) identityInput.identityFacts = identityInput.identityFacts.map(fact =>
       fact && typeof fact === 'object' && !Array.isArray(fact) && Object.hasOwn(fact, 'evidence') ? { ...fact, evidence: identityEvidence(fact.evidence) } : fact);
     if (Object.hasOwn(identityInput, 'identityBriefEvidence')) identityInput.identityBriefEvidence = identityEvidence(identityInput.identityBriefEvidence);
-    const referenceTokens = [name, ...aliases].flatMap(value => value.split(/[\/,|／、]/u)).map(identityLabelKey).filter(Boolean);
     const roleClaimsUser = ['user', 'player', 'protagonist', 'secondperson', '用户', '玩家', '主角', '第二人称'].includes(normalizedKey(role));
-    const isUser = referenceTokens.some(token => userAliases.has(token));
+    const sameAsRaw = field(item, ['sameAsEntityKey']);
+    const explicit = typeof sameAsRaw === 'string' ? catalogByKey.get(sameAsRaw.trim()) : null;
+    const namedPeople = (entityByLabel.get(identityLabelKey(name)) ?? []).filter(entity => entity.entityType === 'person' && entity.specialRole !== 'user');
+    // 目录引用和明确主体优先。旁人的别名中可能混入对话里的第二人称。
+    const primaryUser = userAliases.has(identityLabelKey(name))
+      || roleClaimsUser && nameTokens(name).some(token => userAliases.has(token));
+    const namedUser = !namedPeople.length && (userNames.has(identityLabelKey(name))
+      || roleClaimsUser && aliases.flatMap(nameTokens).some(token => userNames.has(token) && !['你', '{{user}}'].includes(token)));
+    const isUser = primaryUser || namedUser && (!explicit || explicit.specialRole === 'user');
+    const usableAliases = aliases.filter(alias => !nameTokens(alias).some(token => isUser
+      ? entityByLabel.get(token)?.some(entity => entity.entityType === 'person' && entity.specialRole !== 'user')
+        || manualUserAliases && !userNames.has(token)
+      : userAliases.has(token) || userNames.has(token)));
     if (roleClaimsUser && !isUser) issue('people', index, 'V3_EXTRACTOR_USER_ROLE_CONFLICT', `people[${index}].role`);
     if (entityKind === 'group' && (roleClaimsUser || isUser)) { issue('people', index, 'V3_EXTRACTOR_USER_ROLE_CONFLICT', `people[${index}].entityKind`); continue; }
     const displayName = isUser && identity.displayName ? identity.displayName : name;
-    let mergedAliases = [...new Set([...(isUser ? identity.aliases : []), ...aliases].filter(value => value !== displayName))];
+    let mergedAliases = [...new Set([...(isUser ? manualUserAliases ?? identity.aliases : []), ...usableAliases].filter(value => value !== displayName))];
     const labels = [displayName, ...mergedAliases].map(identityLabelKey).filter(Boolean);
     let matched = isUser ? existingUser : null;
-    const sameAsRaw = field(item, ['sameAsEntityKey']);
     if (sameAsRaw !== undefined && sameAsRaw !== null && String(sameAsRaw).trim()) {
-      const sameAsEntityKey = typeof sameAsRaw === 'string' ? sameAsRaw.trim() : '';
-      const explicit = catalogByKey.get(sameAsEntityKey);
       if (isUser) {
         if (!explicit || explicit.entityId !== existingUser?.id) issue('people', index, 'V3_EXTRACTOR_USER_ROLE_CONFLICT', `people[${index}].sameAsEntityKey`);
       } else {
@@ -1716,8 +1729,8 @@ async function compileSemanticPacketDomains({ response, finishReason, envelope, 
         matched = explicit.entity;
       }
     } else if (!matched && !isUser) {
-      const matchLabels = nameKind === 'temporary' ? mergedAliases.map(identityLabelKey) : labels;
-      const matches = [...new Set(matchLabels.flatMap(label => (entityByLabel.get(label) ?? []).filter(entity => entity.entityType === expectedEntityType && !(directoryById.get(entity.id)?.entity.nameKind === 'temporary' && identityLabelKey(directoryById.get(entity.id).originalDisplayName ?? entity.displayName) === label))))];
+      const matchLabels = namedPeople.length ? [identityLabelKey(name)] : nameKind === 'temporary' ? mergedAliases.map(identityLabelKey) : labels;
+      const matches = [...new Set(matchLabels.flatMap(label => (entityByLabel.get(label) ?? []).filter(entity => entity.specialRole !== 'user' && entity.entityType === expectedEntityType && !(directoryById.get(entity.id)?.entity.nameKind === 'temporary' && identityLabelKey(directoryById.get(entity.id).originalDisplayName ?? entity.displayName) === label))))];
       if (matches.length === 1) matched = matches[0];
       else if (matches.length > 1) { issue('people', index, 'V3_EXTRACTOR_ENTITY_AMBIGUOUS', `people[${index}].name`); continue; }
     }
@@ -1725,7 +1738,7 @@ async function compileSemanticPacketDomains({ response, finishReason, envelope, 
     const identityMode = matched ? 'existing' : 'new';
     const entityKey = matched ? catalogKeyById.get(matched.id) ?? null : null;
     if (matched && !entityKey) { issue('people', index, 'V3_EXTRACTOR_LOCAL_CATALOG_INVALID', `people[${index}].name`); continue; }
-    if (matched && expectedEntityType === 'person') mergedAliases = [...new Set([...mergedAliases, ...aliases])];
+    if (matched && expectedEntityType === 'person') mergedAliases = [...new Set([...mergedAliases, ...usableAliases])];
     const dedupeKey = isUser ? 'special:user' : (matched ? `existing:${matched.id}` : `new:${expectedEntityType}:${identityLabelKey(displayName)}`);
     const rawPresence = semanticText(item, ['presence', 'participation', 'presenceType', '出场状态', '在场状态'], 80);
     const explicitPresence = {

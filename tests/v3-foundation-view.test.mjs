@@ -3106,7 +3106,7 @@ test('人工原文知情人物按实体ID搜索多选，默认不含user或原�
   const state = { status: 'ready', pluginEnabled: true, chatId: CHAT, foundationStatus: 'ready', stableCount: 1, rememberedCount: 1, cseReady: true, csePendingCount: 0, cseFailedCount: 0,
     memoryEntities: [
       { entityId: ownerId, displayName: '林舟', aliases: ['舟哥'], specialRole: 'char' },
-      { entityId: userId, displayName: '你', aliases: ['林岚'], specialRole: 'user' },
+      { entityId: userId, displayName: '你', aliases: ['林岚', '{{user}}', '主角昵称'], specialRole: 'user' },
       { entityId: selectedId, memberEntityIds: [selectedId, oldSelectedId], displayName: '阿禾', aliases: ['禾苗'], specialRole: 'none' },
       { entityId: secondId, displayName: '小路', aliases: [], specialRole: 'none' },
     ], floors: [floor] };
@@ -3121,6 +3121,8 @@ test('人工原文知情人物按实体ID搜索多选，默认不含user或原�
   const knowledge = flatten(editorContent()).find(node => node.tag === 'details' && node.className.includes('qqj-exact-anchor-knowledge'));
   assert.ok(knowledge, '人工原文有独立的知情人物选择器');
   openDetails(knowledge);
+  assert.ok(flatten(knowledge).some(node => node.textContent === '你'));
+  assert.ok(!flatten(knowledge).some(node => node.textContent.includes('{{user}}')));
   const choices = () => flatten(knowledge).filter(node => node.type === 'checkbox');
   assert.deepEqual(choices().map(node => node.attributes['data-entity-id']).sort(), [ownerId, selectedId, userId, secondId].sort());
   assert.equal(choices().find(node => node.attributes['data-entity-id'] === ownerId).checked, false, '原说话人不会自动成为知情人');

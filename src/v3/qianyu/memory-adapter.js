@@ -56,6 +56,7 @@ export function createMemoryAdapter({ store, memoryRuntime, peopleRuntime = null
     const order=new Map(displayOrder.map((id,index)=>[id,index])),selected=new Set(data?.selectedEntityIds??[]);
     const people=await Promise.all((memoryRuntime.getQianshiEditPeople?.()??[]).map(async person=>({
       ref:`R:${person.entityId}`,entityId:person.entityId,name:person.name,aliases:person.aliases??[],
+      ...(person.specialRole === 'user' ? { specialRole: 'user', aliasesEditable: true, manualUserAliases: data?.userAliasesByEntityId?.[person.entityId] ?? null } : {}),
       profile:data?.profilesByEntityId?.[person.entityId]??null,profileEditable:order.has(person.entityId),
       hasAvatar:!!data?.avatarsByEntityId?.[person.entityId],
       avatarBinding:data?.avatarsByEntityId?.[person.entityId]?await sha256(data.avatarsByEntityId[person.entityId]):null,
@@ -540,6 +541,11 @@ export function createMemoryAdapter({ store, memoryRuntime, peopleRuntime = null
       return {status:'saved'};
     }
     if(kind==='profile_update'){
+      if (snapshot.people.find(row => row.entityId === data.entityId)?.specialRole === 'user') {
+        const result = await writePeopleBatch(snapshot, [entry]);
+        if (result.failed.length) throw Error(result.failed[0].message);
+        return { status: 'saved' };
+      }
       const original=(await peopleStore.read(target)).data?.profilesByEntityId?.[data.entityId]??null;
       check();await peopleRuntime.saveProfile(data.entityId,fields,{manualFields:Object.keys(fields),original,expectedRevision:snapshot.identity.peopleRevision});
       return {status:'saved'};

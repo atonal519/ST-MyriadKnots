@@ -5961,7 +5961,7 @@ export function createV3MemoryRuntime({ foundationRuntime, getRecallRuntime = nu
     if (!reachable?.root) return Object.freeze([]);
     return Object.freeze(buildEntityIdentityDirectory({ entities: reachable.entities ?? [], identityProjection })
       .filter(entry => entry.entityType === 'person')
-      .map(entry => Object.freeze({ entityId: entry.entityId, name: entry.displayName, aliases: entry.aliases })));
+      .map(entry => Object.freeze({ entityId: entry.entityId, name: entry.displayName, aliases: entry.aliases, ...(entry.specialRole === 'user' ? { specialRole: 'user' } : {}) })));
   }
 
   function planQianshiTodo(source,fields,{expectedFloorId=null,eventId=newUuid(),matterId=newUuid()}={}){

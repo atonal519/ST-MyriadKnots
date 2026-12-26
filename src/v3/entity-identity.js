@@ -41,7 +41,8 @@ export function entitiesThroughFloorIds(entities = [], floorIds = null, identity
 function manualAliasProjection(value) {
   // 人工别名是既有档案的全集决定；空清单也必须覆盖自动累计。
   const source = Object.hasOwn(value ?? {}, 'profilesByEntityId')
-    ? Object.fromEntries(Object.entries(value.profilesByEntityId ?? {}).filter(([, profile]) => profile?.manualFields?.includes('aliases')).map(([id, profile]) => [id, profile.aliases]))
+    ? { ...value.userAliasesByEntityId,
+        ...Object.fromEntries(Object.entries(value.profilesByEntityId ?? {}).filter(([, profile]) => profile?.manualFields?.includes('aliases')).map(([id, profile]) => [id, profile.aliases])) }
     : value?.manualAliasesByEntityId ?? {};
   return normalizeAliasLists(source);
 }

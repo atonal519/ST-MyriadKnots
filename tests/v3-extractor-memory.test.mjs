@@ -3763,7 +3763,7 @@ test('Extractor 输入只含浅层语义提示，不暴露作用域、UUID 或�
   assertSummaryGuidance(call.systemPrompt);
   assertSummaryGuidance(buildHighFloorExtractorSystemPrompt('用户自定义偏好'));
   assert.equal(EXTRACTOR_PROMPT_VERSION, 'qqj-v3-extractor-prompt-86');
-  assert.equal(EXTRACTOR_VERSION, 'qqj-v3-extractor-prompt-86/schema-3/semantic-compiler-46');
+  assert.equal(EXTRACTOR_VERSION, 'qqj-v3-extractor-prompt-86/schema-3/semantic-compiler-47');
   for (const field of ['actions', 'informationTransfers', 'privateThoughts']) {
     const item = EXTRACTOR_RESPONSE_SCHEMA.properties[field].items;
     assert.equal(item.properties.exactQuote.type, 'string');
@@ -22227,5 +22227,28 @@ test('摘要完整回复只修数组对象外唯一无歧义的多余右括号�
     [bad.replace('[]}},', '[]}}},'), 'stop']]) {
     await assert.rejects(normalizeExtractorResponse({ floor, envelope, expectedScope: envelope.scope, response, finishReason, now: NOW }),
       error => error.code === 'V3_EXTRACTOR_SUMMARY_INVALID');
+  }
+});
+
+test('旁人混入第二人称仍按独立主体绑定，正常用户保留自己的昵称', async () => {
+  const result = await direct({ summary: '林岚遇到老周。', people: [
+    { name: '老周', aliases: ['你', '{{user}}', '周叔'] },
+    { name: '你', aliases: ['小岚'], role: 'user' },
+  ] });
+  const npc = result.newEntities.find(row => row.displayName === '老周');
+  const user = result.newEntities.find(row => row.specialRole === 'user');
+  assert.deepEqual(npc.aliases.map(alias => alias.name), ['周叔']);
+  assert.ok(user.aliases.some(alias => alias.name === '小岚'));
+  assert.ok(!user.aliases.some(alias => alias.name === '周叔'));
+});
+
+test('user 的昵称单独作为主体可精确指回本人，目录错别名不会劫持用户正名', async () => {
+  const seeded = await direct({ summary: '林岚遇见小荷。', people: [{ name: '林岚', aliases: ['小岚'] }, { name: '小荷' }] });
+  const user = seeded.newEntities.find(row => row.specialRole === 'user');
+  const npc = seeded.newEntities.find(row => row.specialRole === 'none');
+  const entities = [user, { ...npc, aliases: [{ name: '你' }, { name: '林岚' }] }];
+  for (const person of [{ name: '小岚' }, { name: '小岚', sameAsEntityKey: 'catalog-1' }, { name: '你' }, { name: '林岚' }]) {
+    const result = await direct({ summary: '林岚停下。', people: [person] }, { entities, batchId: '45454545-1111-4111-8111-454545454545' });
+    assert.equal(result.memory.participants[0]?.entityId, user.id);
   }
 });

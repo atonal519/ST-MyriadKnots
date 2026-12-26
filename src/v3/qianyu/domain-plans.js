@@ -48,7 +48,9 @@ export function placePath(snapshot, id) {
   }
   return names.join(' / ') || '未登记地点';
 }
-function profileValues(row) { return row.profile ?? {}; }
+function profileValues(row) {
+  return row.specialRole === 'user' ? { aliases: row.manualUserAliases ?? row.aliases.join('、') } : row.profile ?? {};
+}
 function placeValues(row, fields) {
   return Object.fromEntries(fields.map(key => [key, own(row.manual, key) ? row.manual[key] : key === 'name' ? row.displayName : key === 'description' ? (row.features ?? []).map(item => item.text).join('\n') : key === 'relations' ? (row.relations ?? []).map(item => item.text).join('\n') : row[key] ?? null]));
 }
@@ -97,12 +99,13 @@ function makeState(snapshot, input) {
 }
 function makeProfile(snapshot, input) {
   const row = person(snapshot, input.ref);
-  if (!snapshot.profileWritable || row.profileEditable === false) fail('该人物资料当前不可编辑');
-  const fields = checkedFields(input.fields, PEOPLE_PROFILE_FIELDS);
+  const user = row.specialRole === 'user';
+  if (!snapshot.profileWritable || !user && row.profileEditable === false) fail('该人物资料当前不可编辑');
+  const fields = checkedFields(input.fields, user ? ['aliases'] : PEOPLE_PROFILE_FIELDS);
   const changes = Object.fromEntries(Object.entries(fields).map(([key, value]) => [key, key === 'aliases' && Array.isArray(value) ? [...new Set(value.map(alias => text(alias, 500)).filter(Boolean))].join('、') : text(value)]));
   if (own(changes, 'name') && (!changes.name || snapshot.people.some(item => item.entityId !== row.entityId && [item.name, ...item.aliases].includes(changes.name)))) fail('姓名为空或已经属于其他人物');
   const before = Object.fromEntries(Object.keys(changes).map(key => [key, profileValues(row)[key] ?? (key === 'name' ? row.name : '')]));
-  return { data: { entityId: row.entityId, fields: changes }, label: row.name, from: formatFields(before, profileLabels), to: formatFields(changes, profileLabels), effects: ['所选字段保存为人工资料，其余字段保留。'] };
+  return { data: { entityId: row.entityId, fields: changes }, label: row.name, from: formatFields(before, profileLabels), to: formatFields(changes, profileLabels), effects: [user ? '替换当前聊天的用户别名，空清单会清除全部旧称。' : '所选字段保存为人工资料，其余字段保留。'] };
 }
 function makePeopleMerge(snapshot, input) {
   const source = person(snapshot, input.ref), target = person(snapshot, input.targetRef);
@@ -355,7 +358,10 @@ export function verifyDomain(snapshot, entry, result) {
   if(MANUAL_KINDS.includes(kind))return verifyManual(snapshot,entry,result);
   const personRow=id=>snapshot.people.find(p=>p.entityId===id),placeRow=id=>snapshot.places.find(p=>p.entityId===id),eventRow=id=>snapshot.events.find(e=>e.id===id);
   const matches=(actual,expected)=>!!actual&&Object.entries(expected).every(([key,value])=>same(actual[key]??null,value));
-  if(kind==='profile_update')return matches(personRow(data.entityId)?.profile,data.fields);
+  if(kind==='profile_update'){
+    const row = personRow(data.entityId);
+    return row?.specialRole === 'user' ? matches({ aliases: row.manualUserAliases }, data.fields) : matches(row?.profile,data.fields);
+  }
   if(kind==='people_delete') {
     const workspace = snapshot.peopleWorkspace;
     if (snapshot.profileReadable === false || !workspace?.deletedEntityIds.includes(data.entityId)) return false;

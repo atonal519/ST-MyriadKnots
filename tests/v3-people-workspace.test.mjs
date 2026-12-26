@@ -2939,3 +2939,77 @@ test('人物整理只接受外部绑定的人物键，字段包装保留旧值�
   assert.equal(profile.hair, '深棕短发');
   assert.equal(profile.notes, '人工笔记');
 });
+
+test('整理按原始身份隔离别人的整稿，重整能脱离旧错档并保留人工', async () => {
+  let reply, request;
+  const h = harness({ generate: async options => {
+    request = JSON.parse(options.taskMessages[0].content);
+    return { jsonData: { profiles: reply } };
+  } });
+  const [father, other] = h.peopleEntities;
+  father.aliases.push({ name: '剧情标题' });
+  await h.runtime.refresh();
+  await h.runtime.setSelectedEntityIds([father.id, other.id]);
+  reply = [
+    { personKey: 'person-1', name: '剧情标题', aliases: ['人物1'], occupation: '错稿' },
+    { personKey: 'person-2', name: '新真名', aliases: ['剧情标题', '二哥'], occupation: '医生' },
+  ];
+  await h.runtime.generateMissingProfiles();
+  let state = h.runtime.getState();
+  assert.equal(state.profilesByEntityId[father.id], undefined);
+  assert.equal(state.profilesByEntityId[other.id].aliases, '二哥');
+  assert.equal(state.profilesByEntityId[other.id].name, '新真名');
+  assert.equal(state.lastGenerationReport.conflicts, 1);
+  await h.runtime.saveProfile(father.id, { name: '剧情标题', occupation: '错稿', notes: '人工备注' }, { manualFields: ['notes'] });
+  reply = [{ personKey: 'person-1', name: '剧情标题', aliases: ['卡主'], hair: '错发色' }];
+  await assert.rejects(h.runtime.regenerateProfile(father.id), /没有可保存/);
+  assert.equal(request.people[0].currentName, father.displayName);
+  assert.ok(!request.people[0].aliases.includes('剧情标题'));
+  assert.deepEqual(request.people[0].existingProfile, {});
+  assert.equal(h.runtime.getState().profilesByEntityId[father.id].hair, '');
+  reply = [{ personKey: 'person-1', name: '本名', aliases: ['家父'], notes: '尝试替代' }];
+  await h.runtime.regenerateProfile(father.id);
+  state = h.runtime.getState();
+  assert.equal(state.profilesByEntityId[father.id].name, '本名');
+  assert.equal(state.profilesByEntityId[father.id].occupation, '');
+  assert.equal(state.profilesByEntityId[father.id].notes, '人工备注');
+});
+
+test('千语通过本档人物批量确认编辑及清空 user 别名，回读不产生千人档案', async () => {
+  const { createMemoryAdapter } = await import('../src/v3/qianyu/memory-adapter.js');
+  const { createProposalBook } = await import('../src/v3/qianyu/plans.js');
+  const { verifyDomain } = await import('../src/v3/qianyu/domain-plans.js');
+  const h = harness();
+  await h.runtime.refresh();
+  const identity = { chatId: CHAT_A };
+  h.reachable.rootRevision = 1;
+  const peopleStore = createPeopleWorkspaceStore({ client: h.db.client });
+  const user = entity(USER, '用户', { specialRole: 'user', aliases: [{ name: '旧称' }] });
+  const adapter = createMemoryAdapter({
+    store: { readReachable: async () => null, readRoot: async () => ({ status: 'ready', revision: 1, data: { chatId: CHAT_A, narrativeGeneration: 1 } }) },
+    memoryRuntime: {
+      getQianshiSnapshot: () => ({}),
+      getState: () => ({ chatId: CHAT_A, rootRevision: 1, narrativeGeneration: 1 }),
+      getQianshiEditPeople: () => buildEntityIdentityDirectory({ entities: [user], identityProjection: h.runtime.getIdentityProjection() })
+        .map(row => ({ entityId: row.entityId, name: row.displayName, aliases: row.aliases, specialRole: row.specialRole })),
+    },
+    identity: () => identity, peopleStore, peopleRuntime: h.runtime,
+  });
+  const read = () => adapter.read({ peopleOnly: true });
+  for (const aliases of [['阿青'], []]) {
+    const snapshot = await read();
+    const book = createProposalBook();
+    const add = fields => book.addDomain(snapshot, { kind: 'profile_update', ref: 'R:' + USER, fields, reason: '修正用户别名' });
+    assert.throws(() => add({ name: '改名' }));
+    add({ aliases });
+    const preview = book.makePreview(snapshot);
+    const result = await adapter.writePeopleBatch(snapshot, preview.entries);
+    assert.deepEqual(result.failed, []);
+    const after = await read();
+    assert.equal(verifyDomain(after, preview.entries[0]), true);
+    assert.deepEqual(after.people[0].aliases, aliases);
+    const record = (await peopleStore.read(identity)).data;
+    assert.equal(record.profilesByEntityId[USER], undefined);
+    assert.deepEqual(normalizeIdentityProjection(record).manualAliasesByEntityId[USER], aliases);
+  }
+});

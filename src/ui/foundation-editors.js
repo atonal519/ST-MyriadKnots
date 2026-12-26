@@ -46,6 +46,22 @@ export function createFoundationEditors({ documentRef, element, runtime, customI
           const clear = element('button', 'secondary-action', '清空选择'); clear.type = 'button';
           const list = element('div', 'qqj-exact-anchor-knowledge-list');
           const empty = element('p', 'qqj-exact-anchor-knowledge-empty', '没有匹配的人物。'); empty.hidden = true;
+          const groups = new Map();
+          for (const person of peopleOptions) {
+            if (!groups.has(person.displayName)) groups.set(person.displayName, []);
+            groups.get(person.displayName).push(person);
+          }
+          const labels = new Map();
+          for (const [name, group] of groups) {
+            if (group.length < 2) continue;
+            const counts = new Map();
+            for (const person of group) for (const alias of person.aliases ?? []) counts.set(alias, (counts.get(alias) ?? 0) + 1);
+            group.forEach((person, index) => {
+              const role = person.specialRole === 'user' ? '自己' : person.specialRole === 'char' ? '卡主' : '';
+              const alias = person.aliases?.find(value => counts.get(value) === 1 && value !== '你' && !/\{\{user\}\}/iu.test(value) && value.length <= 12);
+              labels.set(person.entityId, name + '（' + (role || alias || index + 1) + '）');
+            });
+          }
           const options = peopleOptions.map(person => {
             const choice = element('label', 'qqj-exact-anchor-knowledge-choice');
             const checkbox = element('input', ''); checkbox.type = 'checkbox'; checkbox.checked = item.knownEntityIds.includes(person.entityId); checkbox.setAttribute('data-entity-id', person.entityId);
@@ -53,7 +69,8 @@ export function createFoundationEditors({ documentRef, element, runtime, customI
               item.knownEntityIds = checkbox.checked ? [...new Set([...item.knownEntityIds, person.entityId])] : item.knownEntityIds.filter(id => id !== person.entityId);
               knowledge.children[0].textContent = `知情人物（${item.knownEntityIds.length}）`;
             });
-            choice.append(checkbox, element('span', '', `${person.displayName}${person.aliases?.length ? `（${person.aliases.join('、')}）` : ''}`)); list.append(choice); controls.push(checkbox);
+            const label = labels.get(person.entityId) ?? person.displayName;
+            choice.append(checkbox, element('span', '', label)); list.append(choice); controls.push(checkbox);
             return { choice, person, checkbox };
           });
           search.addEventListener('input', () => {

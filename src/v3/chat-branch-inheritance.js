@@ -233,6 +233,7 @@ export async function copyLatestPeople({ peopleStore, sourceIdentity, targetIden
     profilesByEntityId: Object.fromEntries(Object.entries(pickMap(source.data.profilesByEntityId)).map(([id, profile]) => [
       id, profile.aliasesComplete ? { ...profile, aliasesReviewedThrough: reviewedAliasThrough(source.data, id) } : profile,
     ])),
+    ...(source.data.userAliasesByEntityId ? { userAliasesByEntityId: pickMap(source.data.userAliasesByEntityId) } : {}),
     avatarsByEntityId: pickMap(source.data.avatarsByEntityId),
     ...(source.data.avatarSourcesByEntityId ? { avatarSourcesByEntityId: pickMap(source.data.avatarSourcesByEntityId) } : {}),
     identityRedirectsByEntityId: redirects,
@@ -241,7 +242,7 @@ export async function copyLatestPeople({ peopleStore, sourceIdentity, targetIden
     updatedAt: now,
   };
   const hasContent = workspace.selectedEntityIds.length || workspace.personOrderEntityIds.length
-    || Object.keys(workspace.profilesByEntityId).length || Object.keys(workspace.avatarsByEntityId).length
+    || Object.keys(workspace.userAliasesByEntityId ?? {}).length || Object.keys(workspace.profilesByEntityId).length || Object.keys(workspace.avatarsByEntityId).length
     || Object.keys(workspace.identityRedirectsByEntityId).length || workspace.deletedEntityIds.length;
   if (!hasContent) return snapshotIds ? Object.freeze({ workspace: null, snapshotIds }) : null;
   try {
