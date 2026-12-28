@@ -46,6 +46,9 @@ export function readRecallSelectionTransfers(memory) {
 // Ephemeral provenance for automatic state replacement only. No extra keys in
 // persisted receipts or the public projection. A detached copy has no proof.
 const stateSources = new WeakMap();
+// 保留选材时有正文依据的楼集合，区分旧档引用与应当存在却缺少核验信息的楼。
+const recallBodyFloors = new WeakMap();
+export const recallBodyFloorIds = source => recallBodyFloors.get(source?.bodyMatchRefs);
 export const stateSourceProof = source => stateSources.get(source?.bodyMatchRefs);
 
 export function readRecallSelectionUserEvidence(memory, characterBudget = 300) {
@@ -316,36 +319,42 @@ export async function projectRecallSource(first, now, sourceReadAttempts = null,
   const partition = migrationPartition(first);
   const readiness = hostSnapshot ? await assessMemoryCoverageFromHost({ reachable: first, snapshot: hostSnapshot, sanitizerOptions, captureGuard: true, realtimeOrigin }) : null;
   const hostBindings = memoryCoverageHostBindings(readiness);
-  const unmatchedFloorIds = new Set(hostBindings?.unmatchedFloorIds ?? []);
+
   const selected = selectRecallMemories(first);
   const { floors, floorById, memoryGroups, activeMemoryIds } = selected;
-  let activeMemories = selected.activeMemories.flatMap(memory => {
-    if (!memorySourceFloorIds(memory).some(floorId => unmatchedFloorIds.has(floorId))) return [memory];
-    const provenance = first.run?.diagnostics?.floorProvenance?.[memory.floorId] ?? {};
-    const manualTime = provenance.timeEdited === true;
-    const manualLocations = provenance.locationsEdited === true;
-    const manualParticipants = provenance.participantsEdited === true;
-    if (memory.summary?.effectiveSource !== 'user' && !manualTime && !manualLocations && !manualParticipants) return [];
-    // A saved manual summary remains authoritative while its body is updating.
-    // Automatic facts from the unconfirmed body do not accompany that summary.
-    return [{ ...memory, summary: memory.summary?.effectiveSource === 'user' ? memory.summary : { effectiveSource: 'user', userText: '' },
-      chronology: manualTime ? memory.chronology : [], locations: manualLocations ? memory.locations : [], participants: manualParticipants ? memory.participants : [], actions: [], observations: [], informationTransfers: [],
-      privateCognition: [], commitments: [], eventFragments: [], openLoops: [], spatialFacts: null,
-      exactAnchors: (memory.exactAnchors ?? []).filter(anchor => anchor.manual === true) }];
-  });
-  const confirmedFloors = floors.filter(floor => !unmatchedFloorIds.has(floor.id));
+
+  const unmatchedFloorIds = new Set(hostBindings?.unmatchedFloorIds ?? []);
   const eligibleFloors = floors.filter(floor => !isMemoryExcludedFloor(
     hostBindings?.candidateByFloorId.has(floor.id) ? { ...floor, hostLocator: hostBindings.candidateByFloorId.get(floor.id).hostLocator } : floor,
     unmatchedFloorIds.has(floor.id) ? null : hostSnapshot?.chat, first.checkpoint, {
     frozen: partition.isFrozenFloor(floor.id),
   }));
   const eligibleFloorIds = new Set(eligibleFloors.map(floor => floor.id));
-  activeMemories = activeMemories.filter(memory => eligibleFloorIds.has(memory.floorId));
+  // 后楼快照和合并摘要可能仍引用已经退出本轮记忆图的旧楼。
+  const confirmedFloors = eligibleFloors.filter(floor => !unmatchedFloorIds.has(floor.id));
+  const bodyFloorIds = new Set(confirmedFloors.map(floor => floor.id));
+  const available = id => bodyFloorIds.has(id);
+  const usableState = item => !item?.sourceFloorId || ['manual', 'baseline'].includes(item.origin) || available(item.sourceFloorId);
+  const activeMemories = selected.activeMemories.filter(memory => eligibleFloorIds.has(memory.floorId)).flatMap(memory => {
+    if (!memorySourceFloorIds(memory).some(floorId => !available(floorId))) return [memory];
+    const provenance = first.run?.diagnostics?.floorProvenance?.[memory.floorId] ?? {};
+    const manualTime = provenance.timeEdited === true;
+    const manualLocations = provenance.locationsEdited === true;
+    const manualParticipants = provenance.participantsEdited === true;
+    const manualAnchors = (memory.exactAnchors ?? []).filter(anchor => anchor.manual === true);
+    if (memory.summary?.effectiveSource !== 'user' && !manualTime && !manualLocations && !manualParticipants && !manualAnchors.length) return [];
+    // A saved manual summary remains authoritative while its body is updating.
+    // Automatic facts from the unconfirmed body do not accompany that summary.
+    return [{ ...memory, summary: memory.summary?.effectiveSource === 'user' ? memory.summary : { effectiveSource: 'user', userText: '' },
+      chronology: manualTime ? memory.chronology : [], locations: manualLocations ? memory.locations : [], participants: manualParticipants ? memory.participants : [], actions: [], observations: [], informationTransfers: [],
+      privateCognition: [], commitments: [], eventFragments: [], openLoops: [], spatialFacts: null,
+      exactAnchors: manualAnchors }];
+  });
   const degradedReasons = first.cseUnavailable === true ? ['cseReplayUnavailable'] : [];
   let trustedDeltas = [], replayed = null, cseTimeline = [];
   try {
     if (first.cseUnavailable === true) throw new TypeError('V3_RECALL_CSE_UNAVAILABLE');
-    trustedDeltas = projectCseDeltasForSources({ floors, stateDeltas: first.stateDeltas ?? [], confirmedFloorIds: new Set(confirmedFloors.map(floor => floor.id)) });
+    trustedDeltas = projectCseDeltasForSources({ floors, stateDeltas: first.stateDeltas ?? [], confirmedFloorIds: bodyFloorIds });
     cseTimeline = deriveCseTimeline(trustedDeltas);
     if (first.baseline) {
       const timestamp = now();
@@ -392,8 +401,15 @@ export async function projectRecallSource(first, now, sourceReadAttempts = null,
   const projectedMemories = activeMemories.map(memory => projectFloorMemoryIdentityReferences(view.projectRecord(memory), identityProjection));
   if (projectedMemories.some(memory => memory.unavailableSources?.includes('places'))) identityProjection = { ...identityProjection,
     unavailableSources: [...new Set([...(identityProjection.unavailableSources ?? []), 'places'])] };
-  const manualChangeTargets = new Set(trustedDeltas.flatMap(delta => (delta.source?.manualSubjectEntityIds ?? [])
-    .map(id => `${delta.id}:${resolveIdentityEntityId(id, identityProjection)}`)));
+  const manualByDelta = new Map(trustedDeltas.map(delta => [delta.id, new Set(delta.source?.manualSubjectEntityIds ?? [])]));
+  const changes = cseChangesDto(cseTimeline, entities, floorSeq, identityProjection, personaCoreIds, manualByDelta);
+  const visibleChanges = changes.flatMap(change => {
+    if (change.origin === 'manual') {
+      // 人工清空和改写独立生效，失效的旧值不再用于检索或回显。
+      return [usableState(change.before) ? change : Object.freeze({ ...change, before: null })];
+    }
+    return available(change.floorId) && usableState(change.before) && usableState(change.after) ? [change] : [];
+  });
   const baselineId = first.baseline?.id;
   const blockedFloors = new Set();
   const projected = isolateRecallAuxiliarySources(Object.freeze({
@@ -412,7 +428,7 @@ export async function projectRecallSource(first, now, sourceReadAttempts = null,
     coverage,
     degradedReasons: Object.freeze(degradedReasons),
     entities,
-    bodyMatchRefs: Object.freeze([...confirmedFloors.filter(floor => eligibleFloorIds.has(floor.id)).map(floor => {
+    bodyMatchRefs: Object.freeze([...confirmedFloors.map(floor => {
       const memory = (memoryGroups.get(floor.id) ?? []).find(value => activeMemoryIds.has(value.id)) ?? null;
       const locator = hostBindings?.candidateByFloorId.get(floor.id)?.hostLocator ?? floor.hostLocator;
       if (baselineId && (floor.recordStatus !== 'active' || !memory || isMemoryExcludedFloor(floor, null, first.checkpoint))) {
@@ -430,17 +446,16 @@ export async function projectRecallSource(first, now, sourceReadAttempts = null,
     floorMemories: Object.freeze(projectedMemories.map((memory, index) => {
       const floor = floorById.get(memory.floorId);
       const members = memorySourceFloorIds(memory);
-      const userEvidenceAllowed = !members.some(id => unmatchedFloorIds.has(id));
+      const userEvidenceAllowed = members.every(available);
       return memoryDto(memory, floor, { floorSeqById: floorSeq, floorById, sanitizerOptions, original: activeMemories[index],
-        userEvidenceAllowed, transferEvidenceAllowed: userEvidenceAllowed && members.every(id => eligibleFloorIds.has(id)), view, manualFacts,
+        userEvidenceAllowed, transferEvidenceAllowed: userEvidenceAllowed, view, manualFacts,
         resolve: id => resolveIdentityEntityId(id, identityProjection) });
     })),
     ...vectors,
-    rawSources: Object.freeze(vectors.rawSources.filter(source => !unmatchedFloorIds.has(source.floorId))),
+    rawSources: Object.freeze(vectors.rawSources.filter(source => available(source.floorId))),
     currentState: Object.freeze(stateDto(projectCseStateIdentityReferences(replayed, identityProjection), entities, floorSeq, personaCoreIds).map(subject => Object.freeze({ ...subject,
-      ...Object.fromEntries(['core', 'adaptive', 'situational'].map(layer => [layer, Object.freeze(subject[layer].filter(item => item.origin === 'manual' || !unmatchedFloorIds.has(item.sourceFloorId)))])) }))),
-    cseChanges: Object.freeze(cseChangesDto(cseTimeline, entities, floorSeq, identityProjection, personaCoreIds, new Map(first.stateDeltas.map(delta => [delta.id, new Set(delta.source?.manualSubjectEntityIds ?? [])]))).filter(change =>
-      manualChangeTargets.has(`${change.deltaId}:${change.subjectEntityId}`) || ![change.floorId, change.before?.sourceFloorId, change.after?.sourceFloorId].some(floorId => unmatchedFloorIds.has(floorId)))),
+      ...Object.fromEntries(['core', 'adaptive', 'situational'].map(layer => [layer, Object.freeze(subject[layer].filter(usableState))])) }))),
+    cseChanges: Object.freeze(visibleChanges),
     identityProjection,
     placeWorkspace: identityProjection.placeWorkspace ?? null,
     effectiveMemory: { ...view.material, summaryForSearch: new Map(view.byMemory.size ? activeMemories
@@ -448,6 +463,7 @@ export async function projectRecallSource(first, now, sourceReadAttempts = null,
     placeCorrectionLinks: view.byMemory,
     placeWorkspaceDependency: placeWorkspaceDependency(first.root.chatId,identityProjection.placeWorkspaceRevision,identityProjection.placeWorkspace),
   }), identityProjection);
+  recallBodyFloors.set(projected.bodyMatchRefs, bodyFloorIds);
   if (baselineId && first.root.baselineId === baselineId && !first.migrationDescriptor && !first.root.migrationDescriptorId) {
     stateSources.set(projected.bodyMatchRefs, { baselineId, blockedFloors });
   }

@@ -5420,7 +5420,12 @@ test('未选尾楼的 foreign marker 不全局阻断；已选远期楼删除/换
     assert.equal(aborted, invalid, scenario);
     if (invalid) {
       assert.equal(result.lastRecall.status, 'stale', scenario);
-      if (scenario !== 'hidden') assert.deepEqual(result.lastRecall.skipReasons, ['selectedRefsChanged']);
+      if (scenario !== 'hidden') {
+        assert.deepEqual(result.lastRecall.skipReasons, ['selectedRefsChanged']);
+        const failure = result.lastRecall.finalVerification.failure;
+        assert.equal(failure.reference.messageIndex, 0);
+        assert.equal(failure.reason, { duplicate: 'duplicateMarker', selectedForeign: 'foreignMarker', selectedDeleted: 'replyUnavailable' }[scenario]);
+      }
       assert.ok(harness.prompts.every(call => call[1] === ''), scenario);
     } else {
       assert.equal(result.lastRecall.status, 'ready', `${scenario}:${JSON.stringify(result.lastRecall.skipReasons)}`);
@@ -5447,7 +5452,7 @@ test('聚合摘要会守住全部成员楼，非锚点在选材中删除或提�
     }],
     entities: [], stateDeltas: [], currentStates: [],
   };
-  for (const scenario of ['memberDeletedDuringSelection', 'memberReplacedAtCommit']) {
+  for (const scenario of ['memberDeletedDuringSelection', 'memberReplacedAtCommit', 'excludedAtCommit', 'swipeAtCommit']) {
     let selectorFinished = false, snapshotsAfterSelection = 0;
     const harness = createRuntimeHarness({
       sourceReader: options => readRecallSource(options),
@@ -5461,9 +5466,12 @@ test('聚合摘要会守住全部成员楼，非锚点在选材中删除或提�
         return selection;
       },
       snapshotHook: () => {
-        if (!selectorFinished || scenario !== 'memberReplacedAtCommit') return;
+        if (!selectorFinished || !scenario.endsWith('AtCommit')) return;
         snapshotsAfterSelection += 1;
-        if (snapshotsAfterSelection === 2) harness.chat[0] = structuredClone(harness.chat[0]);
+        if (snapshotsAfterSelection !== 2) return;
+        if (scenario === 'excludedAtCommit') harness.chat[0].extra.qianqianjie_memory_excluded = true;
+        else if (scenario === 'swipeAtCommit') Object.assign(harness.chat[0], { swipe_id: 1, swipes: [texts[0], texts[0]] });
+        else harness.chat[0] = structuredClone(harness.chat[0]);
       },
     });
     harness.chat.splice(0, harness.chat.length,
@@ -5474,6 +5482,10 @@ test('聚合摘要会守住全部成员楼，非锚点在选材中删除或提�
     const result = await harness.runtime.intercept([structuredClone(harness.userMessage)], 12000, null, 'normal');
     assert.equal(result.lastRecall.status, 'stale', scenario);
     assert.deepEqual(result.lastRecall.skipReasons, ['selectedRefsChanged'], scenario);
+    const { reason, reference } = result.lastRecall.finalVerification.failure;
+    assert.equal(reference.messageIndex ?? reference.previousMessageIndex, 0);
+    assert.equal(reason, { memberDeletedDuringSelection: 'replyUnavailable', memberReplacedAtCommit: 'replyReplaced',
+      excludedAtCommit: 'sourceExcluded', swipeAtCommit: 'swipeChanged' }[scenario]);
     assert.ok(harness.prompts.every(call => call[1] === ''), scenario);
   }
 });
@@ -13074,4 +13086,62 @@ test('未知月长下的跨月期限按人工标题和原期限检索，普通�
     assert.equal(result.injectionText.includes('河岸装车'), expected);
     assert.doesNotMatch(result.injectionText, /还有\d+天/u);
   }
+});
+
+test('后楼继承已删除楼的人物状态，仅保留人工、人设和无楼来源，健康摘要仍能注入', async () => {
+  const { raw, messages } = await partialBindingFixture();
+  const original = reachable();
+  raw.entities = original.entities;
+  raw.baseline = original.baseline;
+  const delta = original.stateDeltas[0];
+  raw.floors[0].id = raw.floorMemories[0].floorId = FLOOR2;
+  delta.floorId = raw.floors[0].id;
+  delta.floorMemoryId = raw.floorMemories[0].id;
+  const item = delta.subjectSnapshots[0].situational[0];
+  delta.subjectSnapshots[0].situational = ['manual', 'baseline', 'floor', 'reasonableProgression'].map((origin, index) =>
+    ({ ...item, id: ITEM.slice(0, -1) + index, origin, text: '钟楼旧约' + origin }));
+  delta.subjectSnapshots[0].situational.push({ ...item, id: ITEM, sourceFloorId: null });
+  raw.stateDeltas = [delta];
+  let projection;
+  const h = createRuntimeHarness({ sourceReader: options => readRecallSource(options), reachableReader: async () => structuredClone(raw),
+    selector: input => { projection = input.source; return selectRecall(input); } });
+  h.chat.splice(0, h.chat.length, ...messages, h.userMessage);
+  const result = await h.runtime.intercept([structuredClone(h.userMessage)], 12000, null, 'normal');
+  assert.deepEqual(projection.currentState[0].situational.map(value => value.origin), ['manual', 'baseline', 'floor']);
+  assert.deepEqual(projection.cseChanges, []);
+  assert.ok(result.lastRecall.selectedStates.some(state => state.sourceFloorId === FLOOR1));
+  assert.equal(result.lastRecall.status, 'ready');
+  assert.match(result.lastRecall.injectionText, /钟楼/u);
+});
+
+test('人工校准不携带已失效的自动旧文，同人物的其他自动变更仍按来源核验', async () => {
+  const raw = reachable();
+  raw.floors.shift();
+  const delta = raw.stateDeltas[0];
+  delta.floorId = FLOOR2;
+  delta.source = { manualSubjectEntityIds: [PERSON] };
+  const before = delta.subjectSnapshots[0].situational[0];
+  const after = { ...before, id: ITEM.slice(0, -1) + '6', origin: 'manual', text: '人工校准', sourceFloorId: FLOOR2 };
+  delta.subjectSnapshots[0].situational = [after];
+  delta.fixedChanges[0].items = [
+    { category: 'situational', action: 'update', before, after },
+    { category: 'situational', action: 'remove', before, after: null },
+    { category: 'situational', action: 'add', before: null, after: before },
+  ];
+  const projection = await projectRecallSource(raw, () => new Date(NOW));
+  assert.deepEqual(projection.cseChanges.map(value => [value.action, value.before, value.after?.text]),
+    [['update', null, '人工校准'], ['remove', null, undefined]]);
+});
+
+test('合并摘要旧成员已被排除时，独立保留健康楼的人工原句，隔离旧自动稿', async () => {
+  const { raw, messages } = await partialBindingFixture();
+  messages[0].extra = { qianqianjie_memory_excluded: true };
+  const [, memory] = raw.floorMemories.splice(0, 2);
+  memory.sourceFloorIds = raw.floors.slice(0, 2).map(floor => floor.id);
+  memory.exactAnchors = [{ manual: true, sourceFloorId: memory.floorId, exactText: '钟楼重逢', kind: 'quote', anchorId: 'manual' }];
+  raw.floorMemories.unshift(memory);
+  const source = await projectRecallSource(raw, () => new Date(NOW), null, { context: { chatMetadata: { qianqianjie: { chatId: CHAT } } }, chat: messages });
+  assert.equal(source.floorMemories[0].summary, '');
+  assert.equal(source.floorMemories[0].exactAnchors[0].exactText, '钟楼重逢');
+  assert.equal(source.rawSources.some(source => source.floorId === raw.floors[0].id), false);
 });

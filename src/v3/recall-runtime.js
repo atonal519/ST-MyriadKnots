@@ -5,7 +5,7 @@ import { identityProjectionMembers, resolveIdentityEntityId, isIdentityDeleted }
 import { readManualArtifactBlocks, RECALL_KNOWLEDGE_GUIDANCE, RECALL_COMPACT_KNOWLEDGE_GUIDANCE } from './recall-text.js';
 import { rawWitnessValid, summaryWitnessShape, summaryWitnessValid } from './vector-source.js';
 import { sanitizeTaskMetadata } from './safe-metadata.js';
-import { projectRecallSource, readRecallSource, stateSourceProof, isolateRecallAuxiliarySources, withFrozenPlaceCorrections,
+import { projectRecallSource, readRecallSource, recallBodyFloorIds, stateSourceProof, isolateRecallAuxiliarySources, withFrozenPlaceCorrections,
   shouldRefreshRecallPlaceCorrections } from './recall-source.js';
 import { placeWorkspaceDependency } from './place-foundation.js';
 import { buildRecallQueryContext, buildRecallQueryFrame, estimateRecallTokens, recallBudget, CSE_RECALL_KNOWLEDGE_BOUNDARY, LEGACY_CSE_RECALL_KNOWLEDGE_BOUNDARY } from './recall-selector.js';
@@ -276,29 +276,38 @@ async function sourceRefsValid(receipt, source, original, onInvalid = () => {}, 
   return true;
 }
 
-function selectedSourceFloorIds({ selectedFloors = [], selectedStates = [], selectedCseChanges = [] }, source) {
-  const floorIds = new Set();
+function selectedSourceFloors({ selectedFloors = [], selectedStates = [], selectedCseChanges = [] }, source) {
+  const floorIds = new Map();
+  let reference;
+  const addId = id => {
+    if (typeof id === 'string' && id && !floorIds.has(id)) floorIds.set(id, reference);
+  };
   const deltaFloorIds = new Map((source?.cseChanges ?? []).map(change => [change.deltaId, change.floorId]));
   const memoriesByAnchor = new Map((source?.floorMemories ?? []).map(memory => [memory.floorId, memory]));
   const memoriesByRef = new Map((source?.floorMemories ?? []).map(memory => [`${memory.floorId}|${memory.floorMemoryId}`, memory]));
   const addMemory = memory => {
     for (const floorId of memory?.sourceFloorIds?.length ? memory.sourceFloorIds : [memory?.floorId]) {
-      if (typeof floorId === 'string' && floorId) floorIds.add(floorId);
+      addId(floorId);
     }
   };
   const addFloor = value => {
     if (typeof value !== 'string' || !value) return;
-    floorIds.add(value);
+    addId(value);
     addMemory(memoriesByAnchor.get(value));
   };
   const addDelta = value => addFloor(deltaFloorIds.get(value));
-  for (const value of selectedFloors) {
-    if (value?.rawWitnesses?.length) { for (const witness of value.rawWitnesses) floorIds.add(witness.floorId); }
+  for (const [index, value] of selectedFloors.entries()) {
+    reference = { kind: 'floor', index };
+    if (value?.rawWitnesses?.length) { for (const witness of value.rawWitnesses) addId(witness.floorId); }
     const memory = memoriesByRef.get(`${value?.floorId}|${value?.floorMemoryId}`);
     if (memory) addMemory(memory); else addFloor(value?.floorId);
   }
-  for (const value of selectedStates) { addFloor(value?.sourceFloorId); addDelta(value?.sourceDeltaId); }
-  for (const value of selectedCseChanges) {
+  for (const [index, value] of selectedStates.entries()) {
+    reference = { kind: 'state', index };
+    addFloor(value?.sourceFloorId); addDelta(value?.sourceDeltaId);
+  }
+  for (const [index, value] of selectedCseChanges.entries()) {
+    reference = { kind: 'cseChange', index };
     addFloor(value?.floorId);
     addFloor(value?.before?.sourceFloorId); addDelta(value?.before?.sourceDeltaId);
     addFloor(value?.after?.sourceFloorId); addDelta(value?.after?.sourceDeltaId);
@@ -306,81 +315,121 @@ function selectedSourceFloorIds({ selectedFloors = [], selectedStates = [], sele
   return floorIds;
 }
 
-async function captureSelectedSourceGuards(receipt, source, snapshot) {
-  if (source?.readiness?.hostConfirmed !== true) return Object.freeze([]);
-  const expectedFloorIds = selectedSourceFloorIds(receipt, source);
-  const vectorFloors = new Set(receipt.selectedFloors.flatMap(item => (item.rawWitnesses ?? []).map(witness => witness.floorId)));
-  const candidates = memoryCoverageHostBindings(source.readiness)?.candidateByFloorId;
-  if (!expectedFloorIds.size) return Object.freeze([]);
-  if (!Array.isArray(snapshot?.chat)) return null;
-  const sourceRefs = new Map((source.bodyMatchRefs ?? []).map(ref => [ref.floorId, ref]));
-  const partition = migrationPartition(source);
-  const guards = [];
-  for (const floorId of expectedFloorIds) {
-    // Unbound manual summaries are checked against their saved memory revision.
-    if (source.readiness.unmatchedFloorIds?.includes(floorId)) continue;
-    const ref = sourceRefs.get(floorId);
-    if (partition.isFrozenFloor(floorId)) {
-      // The frozen record is verified against the immutable reachable graph;
-      // B's optional carried copy is checked separately when body matching uses it.
-      continue;
-    }
-    const messageIndex = ref?.hostLocator?.messageIndex;
-    const message = Number.isSafeInteger(messageIndex) ? snapshot.chat[messageIndex] : null;
-    const selected = selectAssistantMessage(message);
-    if (!ref || !selected || selected.swipeId !== ref.hostLocator.swipeId
-      || selected.selectedSwipeIndex !== ref.hostLocator.selectedSwipeIndex) return null;
-    const anchor = inspectMessageFloorAnchor(message, source.chatId);
-    // 选中的原文向量额外核对正文；单纯的摘要召回继续沿用永久楼标。
-    const vectorBody = vectorFloors.has(floorId) ? candidates?.get(floorId)?.rawContent : undefined;
-    if (vectorBody !== undefined && selected.rawContent !== vectorBody) return null;
-    if (anchor.status === 'valid' && anchor.anchor.floorId === floorId) {
-      guards.push(Object.freeze({ mode: 'marker', floorId, message, vectorBody }));
-    } else if (anchor.status === 'none') {
-      guards.push(Object.freeze({ mode: 'locator', floorId, message, hostLocator: ref.hostLocator, vectorBody }));
-    } else return null;
+function markerPositions(chat, chatId, floorIds) {
+  const positions = new Map();
+  if (!floorIds.size) return positions;
+  for (const [index, message] of chat.entries()) {
+    if (!selectAssistantMessage(message)) continue;
+    const marker = inspectMessageFloorAnchor(message, chatId);
+    if (marker.status !== 'valid' || !floorIds.has(marker.anchor.floorId)) continue;
+    const matches = positions.get(marker.anchor.floorId) ?? [];
+    matches.push(index);
+    positions.set(marker.anchor.floorId, matches);
   }
-  const markedFloorIds = new Set(guards.filter(guard => guard.mode === 'marker').map(guard => guard.floorId));
-  if (markedFloorIds.size) {
-    const counts = new Map([...markedFloorIds].map(floorId => [floorId, 0]));
-    for (const message of snapshot.chat) {
-      if (!selectAssistantMessage(message)) continue;
-      const anchor = inspectMessageFloorAnchor(message, source.chatId);
-      if (anchor.status === 'valid' && counts.has(anchor.anchor.floorId)) counts.set(anchor.anchor.floorId, counts.get(anchor.anchor.floorId) + 1);
-    }
-    if ([...counts.values()].some(count => count !== 1)) return null;
-  }
-  return Object.freeze(guards);
+  return positions;
 }
 
-function selectedSourceGuardsCurrent(guards, chatId, snapshot) {
-  if (!Array.isArray(guards) || !Array.isArray(snapshot?.chat)) return false;
-  const markedFloorIds = new Set(guards.filter(guard => guard.mode === 'marker').map(guard => guard.floorId));
-  const markerMatches = new Map([...markedFloorIds].map(floorId => [floorId, []]));
-  if (markedFloorIds.size) {
-    for (const message of snapshot.chat) {
-      if (!selectAssistantMessage(message)) continue;
-      const anchor = inspectMessageFloorAnchor(message, chatId);
-      if (anchor.status === 'valid' && markerMatches.has(anchor.anchor.floorId)) markerMatches.get(anchor.anchor.floorId).push(message);
-    }
+function swipeChanged(selected, locator) {
+  return selected.swipeId !== locator.swipeId || selected.selectedSwipeIndex !== locator.selectedSwipeIndex;
+}
+
+function replyIssue(message, chatId, floorId, locator, vectorBody) {
+  if (isMemoryExcludedMessage(message)) return 'sourceExcluded';
+  const selected = selectAssistantMessage(message);
+  if (!selected) return 'replyUnavailable';
+  if (swipeChanged(selected, locator)) return 'swipeChanged';
+  if (vectorBody !== undefined && selected.rawContent !== vectorBody) return 'vectorBodyChanged';
+  const marker = inspectMessageFloorAnchor(message, chatId);
+  if (marker.status === 'foreign') return 'foreignMarker';
+  if (marker.status === 'invalid') return 'invalidMarker';
+  if (marker.status === 'valid' && marker.anchor.floorId !== floorId) return 'markerRebound';
+  return null;
+}
+
+function missingSourceIssue(floorId, previous, snapshot, chatId, matches = []) {
+  if (!previous) return { reason: 'missingBodyRef' };
+  if (!Array.isArray(snapshot?.chat)) return { reason: 'chatUnavailable' };
+  if (matches.length > 1) return { reason: 'duplicateMarker', messageIndex: matches[0], otherMessageIndex: matches[1] };
+  const previousMessageIndex = previous.hostLocator.messageIndex;
+  const position = matches[0] ?? previousMessageIndex;
+  const issue = replyIssue(snapshot.chat[position], chatId, floorId, previous.hostLocator);
+  return { reason: issue ?? 'bindingLost', ...(matches.length ? { messageIndex: position } : { previousMessageIndex }) };
+}
+
+function failedReferenceIssue(reference, receipt, original, current, snapshot) {
+  if (!reference || !Number.isSafeInteger(reference.index)) return {};
+  const key = { state: 'selectedStates', cseChange: 'selectedCseChanges', floor: 'selectedFloors',
+    rawWitness: 'selectedFloors', summaryWitness: 'selectedFloors' }[reference.kind];
+  const item = receipt[key]?.[reference.index];
+  if (!item) return {};
+  // 合并稿或状态可能实际失去了某个成员楼，锚点仍正常。
+  const dependencies = selectedSourceFloors({ [key]: [item] }, original);
+  const currentRefs = new Map((current.bodyMatchRefs ?? []).map(ref => [ref.floorId, ref]));
+  const lost = original.bodyMatchRefs?.find(ref => dependencies.has(ref.floorId) && !currentRefs.has(ref.floorId));
+  if (lost) {
+    const matches = markerPositions(snapshot?.chat ?? [], original.chatId, new Set([lost.floorId])).get(lost.floorId);
+    return missingSourceIssue(lost.floorId, lost, snapshot, original.chatId, matches);
   }
-  return guards.every(guard => {
-    if (guard.vectorBody !== undefined && selectAssistantMessage(guard.message)?.rawContent !== guard.vectorBody) return false;
-    if (guard.mode === 'alias') {
-      const matches = snapshot.chat.filter(message => message?.extra?.[MIGRATION_ALIAS_KEY] === guard.aliasId);
-      return matches.length === 1 && matches[0] === guard.message
-        && selectAssistantMessage(matches[0])?.rawContent === guard.rawContent;
+  const ref = currentRefs.get(reference.floorId ?? reference.sourceFloorId);
+  return ref ? { messageIndex: ref.hostLocator.messageIndex } : {};
+}
+
+function captureSelectedSourceGuards(receipt, source, snapshot, original) {
+  if (source?.readiness?.hostConfirmed !== true) return { guards: [] };
+  const expected = selectedSourceFloors(receipt, source);
+  const initial = selectedSourceFloors(receipt, original);
+  const initialBodies = recallBodyFloorIds(original);
+  const currentBodies = recallBodyFloorIds(source);
+  // 人工稿可独立于原楼存在。选材时有正文依据的项在提交时仍须核验。
+  for (const [id, reference] of initial) {
+    if (initialBodies?.has(id) && !expected.has(id)) expected.set(id, reference);
+  }
+  const vectorFloors = new Set(receipt.selectedFloors.flatMap(item => (item.rawWitnesses ?? []).map(witness => witness.floorId)));
+  const candidates = memoryCoverageHostBindings(source.readiness)?.candidateByFloorId;
+  const refs = new Map((source.bodyMatchRefs ?? []).map(ref => [ref.floorId, ref]));
+  const priorRefs = new Map((original.bodyMatchRefs ?? []).map(ref => [ref.floorId, ref]));
+  const partition = migrationPartition(source);
+  const guards = [];
+  if (expected.size && !Array.isArray(snapshot?.chat)) return { reason: 'chatUnavailable' };
+  for (const [floorId, reference] of expected) {
+    if (partition.isFrozenFloor(floorId)) continue;
+    if (currentBodies && !currentBodies.has(floorId) && initialBodies && !initialBodies.has(floorId)
+      && initial.has(floorId) && !vectorFloors.has(floorId)) continue;
+    const ref = refs.get(floorId);
+    if (!ref) {
+      const matches = markerPositions(snapshot.chat, original.chatId, new Set([floorId])).get(floorId);
+      const { reason, ...position } = missingSourceIssue(floorId, priorRefs.get(floorId), snapshot, original.chatId, matches);
+      return { reason, reference: { ...reference, ...position } };
     }
-    if (guard.mode === 'marker') {
-      const values = markerMatches.get(guard.floorId) ?? [];
-      return values.length === 1 && values[0] === guard.message;
-    }
-    const message = snapshot.chat[guard.hostLocator.messageIndex];
-    const selected = selectAssistantMessage(message);
-    return message === guard.message && inspectMessageFloorAnchor(message, chatId).status === 'none'
-      && selected?.swipeId === guard.hostLocator.swipeId
-      && selected?.selectedSwipeIndex === guard.hostLocator.selectedSwipeIndex;
-  });
+    const { messageIndex } = ref.hostLocator;
+    const message = snapshot.chat[messageIndex];
+    const vectorBody = vectorFloors.has(floorId) ? candidates?.get(floorId)?.rawContent : undefined;
+    const previous = priorRefs.get(floorId);
+    const reason = replyIssue(message, source.chatId, floorId, ref.hostLocator, vectorBody)
+      ?? (previous && swipeChanged(previous.hostLocator, ref.hostLocator) ? 'swipeChanged' : null);
+    if (reason) return { reason, reference: { ...reference, messageIndex } };
+    const marked = inspectMessageFloorAnchor(message, source.chatId).status === 'valid';
+    guards.push({ marked, floorId, message, vectorBody, hostLocator: ref.hostLocator, reference });
+  }
+  return { guards };
+}
+
+function selectedSourceIssue(guards, chatId, snapshot) {
+  if (!Array.isArray(snapshot?.chat)) return { reason: 'chatUnavailable' };
+  const marked = new Set(guards.filter(guard => guard.marked).map(guard => guard.floorId));
+  const positions = markerPositions(snapshot.chat, chatId, marked);
+  for (const guard of guards) {
+    const { floorId, hostLocator, vectorBody, reference } = guard;
+    const matches = positions.get(floorId) ?? [];
+    if (matches.length > 1) return { reason: 'duplicateMarker', reference: { ...reference, messageIndex: matches[0], otherMessageIndex: matches[1] } };
+    const messageIndex = matches[0] ?? hostLocator.messageIndex;
+    const message = snapshot.chat[messageIndex];
+    let reason = replyIssue(message, chatId, floorId, hostLocator, vectorBody);
+    if (!reason && message !== guard.message) reason = 'replyReplaced';
+    if (!reason && guard.marked !== (inspectMessageFloorAnchor(message, chatId).status === 'valid')) reason = 'markerChanged';
+    if (reason) return { reason, reference: { ...reference, messageIndex } };
+  }
+  return null;
 }
 
 function waitForRecallOperation(value, operation) {
@@ -1701,7 +1750,8 @@ export function createV3RecallRuntime({ store, hostAdapter, generateUtilityTask 
     const checkedStates = rebind ? selectedStates.slice() : selectedStates;
     let failedReference = null;
     if (!await sourceRefsValid({ selectedFloors, selectedStates: checkedStates, selectedCseChanges }, currentSource, source, reference => { failedReference = reference; }, selectedFloorsForValidation, rebind)) {
-      markVerificationFailure(failedReference?.step ?? 'selectedReference', 'changed', failedReference);
+      const { reason, ...position } = failedReferenceIssue(failedReference, { selectedFloors, selectedStates, selectedCseChanges }, source, currentSource, before);
+      markVerificationFailure(failedReference?.step ?? 'selectedReference', reason ?? 'changed', failedReference && { ...failedReference, ...position });
       return { ok: false, reason: 'selectedRefsChanged' };
     }
     const rebound = rebind ? checkedStates.filter((item, index) => item !== selectedStates[index]).length : 0;
@@ -1710,8 +1760,11 @@ export function createV3RecallRuntime({ store, hostAdapter, generateUtilityTask 
       finalReceipt = { ...finalReceipt, selectedStates, rootRevision: currentSource.rootRevision, headCheckpointId: currentSource.headCheckpointId };
     }
     const bodyGuardSanitizer = operation.sanitizerOptions;
-    const selectedSourceGuards = await captureSelectedSourceGuards({ selectedFloors, selectedStates, selectedCseChanges }, currentSource, before);
-    if (selectedSourceGuards === null) { markVerificationFailure('sourceBodyGuard', 'changed'); return { ok: false, reason: 'selectedRefsChanged' }; }
+    const selected = captureSelectedSourceGuards({ selectedFloors, selectedStates, selectedCseChanges }, currentSource, before, source);
+    if (selected.reason) {
+      markVerificationFailure('sourceBodyGuard', selected.reason, selected.reference);
+      return { ok: false, reason: 'selectedRefsChanged' };
+    }
     const coveredBodyGuards = await captureCoveredBodyGuards(source, currentSource, before, bodyGuardSanitizer, fingerprint);
     if (coveredBodyGuards === null) { markVerificationFailure('coveredBodyGuard', 'changed'); return { ok: false, reason: 'narrativeChanged' }; }
     if (operation.token !== epoch || operation.controller.signal.aborted) return { ok: false, reason: abortReason(operation) };
@@ -1724,7 +1777,8 @@ export function createV3RecallRuntime({ store, hostAdapter, generateUtilityTask 
     // inserted between the host-visible snapshot checks and setExtensionPrompt.
     const after = hostAdapter.snapshot();
     const afterUser = latestUser(after);
-    const selectedSourcesCurrent = selectedSourceGuardsCurrent(selectedSourceGuards, source.chatId, after)
+    const issue = selectedSourceIssue(selected.guards, source.chatId, after);
+    const selectedSourcesCurrent = !issue
       && reboundFloorsCurrent(reboundGuards, source.chatId, after);
     const current = operation.token === epoch
       && !operation.controller.signal.aborted
@@ -1741,7 +1795,7 @@ export function createV3RecallRuntime({ store, hostAdapter, generateUtilityTask 
       if (operation.token !== epoch || operation.controller.signal.aborted) return { ok: false, reason: abortReason(operation) };
       if (currentChatId(after) !== source.chatId) return { ok: false, reason: 'chatChanged' };
       if (afterUser?.index !== userIndex || afterUser?.message !== hostGuard.userMessage || afterUser?.message?.mes !== hostGuard.userText) return { ok: false, reason: 'userChanged' };
-      if (!selectedSourcesCurrent) { markVerificationFailure('finalSync', 'selectedSourceChanged'); return { ok: false, reason: 'selectedRefsChanged' }; }
+      if (!selectedSourcesCurrent) { markVerificationFailure('finalSync', issue?.reason ?? 'selectedSourceChanged', issue?.reference); return { ok: false, reason: 'selectedRefsChanged' }; }
       markVerificationFailure('finalSync', 'narrativeChanged');
       return { ok: false, reason: 'narrativeChanged' };
     }

@@ -2522,7 +2522,7 @@ test('.31 回执和状态诊断标明失效材料、版本和宿主拦截结果�
   const record = { status: 'stale', hostStop: 'requested', userMessageIndex: 4, createdAt: '2026-10-02T11:46:51Z', generationType: 'normal',
     receiptPersistence: 'none', selectedFloors: [], selectedStates: [], timings: {}, skipReasons: ['selectedRefsChanged'], injectionText: '',
     sourceVerification: { selectedSource: { revision: 19, chatId: 'PRIVATE_SOURCE' }, checkedRoot: { revision: 20 }, rootVerified: true },
-    finalVerification: { failure: { step: 'selectedReference', reason: 'changed', reference: { kind: 'state', index: 1, stateId: 'PRIVATE_ID', text: 'PRIVATE_TEXT' } } } };
+    finalVerification: { failure: { step: 'sourceBodyGuard', reason: 'duplicateMarker', reference: { kind: 'state', index: 1, messageIndex: 0, otherMessageIndex: 213, previousMessageIndex: 'PRIVATE_POSITION', stateId: 'PRIVATE_ID', text: 'PRIVATE_TEXT' } } } };
   const copied = [], container = new Node('main');
   createV3FoundationView({ runtime: { getState: () => foundation, refreshStatus: async () => foundation, confirmLatest: async () => foundation },
     recallRuntime: { getState: () => ({ recallStatus: 'stale', lastRecall: record }) }, documentRef,
@@ -2531,10 +2531,10 @@ test('.31 回执和状态诊断标明失效材料、版本和宿主拦截结果�
     await flatten(container).find(node => node.textContent === action).click();
     await new Promise(resolve => setImmediate(resolve));
   }
-  assert.match(copied[0], /提交核验详情.*记忆版本 19 → 20.*人物当前态第 2 条.*已请求宿主停止本轮正文/u);
+  assert.match(copied[0], /提交核验详情.*记忆版本 19 → 20.*人物当前态第 2 条.*酒馆第 0 楼.*酒馆第 213 楼.*两条回复使用了同一楼标.*已请求宿主停止本轮正文/u);
   assert.match(copied[0], /实际注入：无/u);
   assert.deepEqual(JSON.parse(copied[1]).recall.verification, { selectedRevision: 19, checkedRevision: 20, rootVerified: true,
-    step: 'selectedReference', reason: 'changed', reference: 'state', index: 1, reboundStates: 0, hostStop: 'requested' });
+    step: 'sourceBodyGuard', reason: 'duplicateMarker', reference: 'state', index: 1, messageIndex: 0, otherMessageIndex: 213, reboundStates: 0, hostStop: 'requested' });
   assert.doesNotMatch(copied.join(''), /PRIVATE_/u);
 });
 

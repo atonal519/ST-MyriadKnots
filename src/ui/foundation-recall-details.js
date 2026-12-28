@@ -6,7 +6,13 @@ import { projectionDiagnostic } from '../v3/recall-time-check.js';
 const VERIFY_STEP = { selectedReference: '已选材料', shape: '材料格式', sourcePreparation: '来源准备', rootVerification: '记忆版本',
   sourceBodyGuard: '来源楼正文', coveredBodyGuard: '覆盖正文', finalSync: '注入前复核', timeDependencies: '时间依赖', timeBodyWitness: '时间来源正文' };
 const VERIFY_REFERENCE = { floor: '旧楼', state: '人物当前态', cseChange: '人物历史变化', rawWitness: '原文见证', summaryWitness: '摘要见证' };
-const VERIFY_REASON = { changed: '发生变化', timeout: '超时', invalid: '无效', recheckFailed: '新版本复核未通过',
+const VERIFY_REASON = {
+  chatUnavailable: '无法读取酒馆消息列表', missingBodyRef: '缺少正文核验记录，无法定位原楼',
+  duplicateMarker: '两条回复使用了同一楼标', bindingLost: '原楼与当前回复无法匹配', replyUnavailable: '找不到可用的 AI 回复',
+  swipeChanged: '选中的候选回复已切换', sourceExcluded: '该楼已排除出记忆', vectorBodyChanged: '原文向量对应的正文已更改',
+  foreignMarker: '楼标属于其他聊天', invalidMarker: '楼标格式无效', markerRebound: '楼标已指向其他楼',
+  markerChanged: '楼标已添加或移除', replyReplaced: '消息已替换',
+  changed: '发生变化', timeout: '超时', invalid: '无效', recheckFailed: '新版本复核未通过',
   sourceStale: '来源已失效', sourceUnavailable: '版本未核实', selectedSourceChanged: '来源楼变化', narrativeChanged: '正文变化' };
 const HOST_STOP = { requested: '已请求宿主停止本轮正文', unavailable: '宿主未提供停止回调，请手动停止', failed: '停止回调失败，请手动停止' };
 
@@ -18,7 +24,12 @@ export function recallVerificationDiagnostic(record) {
   const key = (map, value) => typeof value === 'string' && Object.hasOwn(map, value) ? value : null;
   const count = value => Number.isSafeInteger(value) && value >= 0 ? value : null;
   const reference = key(VERIFY_REFERENCE, failure?.reference?.kind);
-  return { selectedRevision: count(source?.selectedSource?.revision), checkedRevision: count(source?.checkedRoot?.revision),
+  const positions = {};
+  for (const field of ['messageIndex', 'previousMessageIndex', 'otherMessageIndex']) {
+    const value = count(failure?.reference?.[field]);
+    if (value !== null) positions[field] = value;
+  }
+  return { ...positions, selectedRevision: count(source?.selectedSource?.revision), checkedRevision: count(source?.checkedRoot?.revision),
     rootVerified: typeof source?.rootVerified === 'boolean' ? source.rootVerified : null,
     step: key(VERIFY_STEP, failure?.step), reason: key(VERIFY_REASON, failure?.reason), reference,
     index: reference ? count(failure.reference.index) : null, reboundStates: count(record.reboundStates) ?? 0,
@@ -30,6 +41,9 @@ function recallVerificationCopy(value) {
   const { selectedRevision, checkedRevision, rootVerified, step, reason, reference, index, reboundStates, hostStop } = value;
   return [selectedRevision != null && checkedRevision != null ? `记忆版本 ${selectedRevision} → ${checkedRevision}` : '',
     rootVerified === false ? '版本核验未通过' : '', VERIFY_STEP[step], VERIFY_REFERENCE[reference] && VERIFY_REFERENCE[reference] + (index == null ? '' : `第 ${index + 1} 条`),
+    value.messageIndex != null ? `酒馆第 ${value.messageIndex} 楼` : '',
+    value.otherMessageIndex != null ? `酒馆第 ${value.otherMessageIndex} 楼` : '',
+    value.previousMessageIndex != null ? `选材时在酒馆第 ${value.previousMessageIndex} 楼` : '',
     VERIFY_REASON[reason], reboundStates ? `已核实同楼同内容的人物状态 ${reboundStates} 条，已更新引用` : '', HOST_STOP[hostStop]].filter(Boolean).join(' · ');
 }
 

@@ -44,8 +44,9 @@ const selectorSteps = ['semanticQuery', 'candidateBuild', 'utilityTask', 'respon
 const activeSteps = ['input', 'source', 'identity', 'root', 'prepare', 'read', 'projection', 'timeProjection', 'bodyWitness', 'qianshiProgress', 'queryContext', 'prequelSelection', 'receiptValidation', 'receiptSourceVerification', ...selectorSteps,
   'qianshiSeal', 'commitVerification', 'deletionWitness', 'receiptSeal', 'receiptSaveCall', 'receiptSaveWait', 'receiptSaveReturned', 'receiptSaveFailed', 'complete'];
 const verificationSteps = ['root', 'identity', 'prepare', 'read', 'projection', 'sourcePreparation', 'rootVerification', 'timeDependencies', 'selectedReference', 'sourceBodyGuard', 'coveredBodyGuard', 'finalSync', 'timeBodyWitness', 'shape'];
-const verificationReasons = ['invalid', 'changed', 'sourceUnavailable', 'sourceStale', 'selectedSourceChanged', 'narrativeChanged'];
-const verificationKinds = ['floor', 'rawWitness', 'state', 'cseChange'];
+const verificationReasons = ['chatUnavailable', 'missingBodyRef', 'duplicateMarker', 'bindingLost', 'replyUnavailable', 'swipeChanged',
+  'sourceExcluded', 'vectorBodyChanged', 'foreignMarker', 'invalidMarker', 'markerRebound', 'markerChanged', 'replyReplaced', 'timeout', 'recheckFailed', 'invalid', 'changed', 'sourceUnavailable', 'sourceStale', 'selectedSourceChanged', 'narrativeChanged'];
+const verificationKinds = ['floor', 'rawWitness', 'summaryWitness', 'state', 'cseChange'];
 const querySteps = ['configIdentity', 'indexLoad', 'eligibility', 'queryCache', 'queryRequest', 'scoring', 'witnessVerification', 'complete'];
 const queryStatuses = ['running', 'complete', 'ready', 'cached', 'timeout', 'cancelled', 'changed', 'disabled', 'busy', 'unavailable', 'unindexed', 'dimensionMismatch', 'error', 'VECTOR_TIMEOUT', 'VECTOR_QUERY_BUDGET_EXHAUSTED'];
 const requestPhases = ['request', 'response', 'validation', 'complete', 'request_prepared', 'fetch_call_start', 'fetch_called', 'response_headers', 'response_body', 'aborted'];
@@ -124,8 +125,12 @@ function verification(value) {
     selectedSource: sourceVersion(value.selectedSource), checkedRoot: sourceVersion(value.checkedRoot) };
   if (value.failure && typeof value.failure === 'object') {
     const raw = value.failure, reference = raw.reference && typeof raw.reference === 'object' ? raw.reference : null;
+    const positions = {};
+    for (const field of ['messageIndex', 'previousMessageIndex', 'otherMessageIndex']) {
+      if (Number.isSafeInteger(reference?.[field]) && reference[field] >= 0) positions[field] = reference[field];
+    }
     result.failure = { step: choose(raw.step, verificationSteps), reason: choose(raw.reason, verificationReasons),
-      ...(reference ? { reference: { kind: choose(reference.kind, verificationKinds), index: number(reference.index), witnessIndex: number(reference.witnessIndex),
+      ...(reference ? { reference: { ...positions, kind: choose(reference.kind, verificationKinds), index: number(reference.index), witnessIndex: number(reference.witnessIndex),
         floorId: uuid(reference.floorId), floorMemoryId: uuid(reference.floorMemoryId), assistantSeq: number(reference.assistantSeq), memoryFloorId: uuid(reference.memoryFloorId),
         subjectEntityId: uuid(reference.subjectEntityId), layer: choose(reference.layer, ['core', 'adaptive', 'situational']), stateId: uuid(reference.stateId),
         sourceFloorId: uuid(reference.sourceFloorId), sourceDeltaId: uuid(reference.sourceDeltaId), sourceAssistantSeq: number(reference.sourceAssistantSeq),

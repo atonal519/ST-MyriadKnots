@@ -137,6 +137,13 @@ test('失败来源核验只投影版本、固定失败引用，排除文本、UR
     sourceFloorId: '11111111-1111-4111-8111-111111111111', sourceDeltaId: '22222222-2222-4222-8222-222222222222',
     sourceAssistantSeq: null, deltaId: null, action: null,
   });
+  state.lastTerminated.finalVerification.failure = { step: 'sourceBodyGuard', reason: 'duplicateMarker',
+    reference: { kind: 'floor', messageIndex: 0, otherMessageIndex: 213, previousMessageIndex: 'PRIVATE BODY' } };
+  const failure = projectPrivateRecallDiagnostic(state, null).lastTerminated.finalVerification.failure;
+  assert.equal(failure.reason, 'duplicateMarker');
+  assert.equal(failure.reference.messageIndex, 0);
+  assert.equal(failure.reference.otherMessageIndex, 213);
+  assert.equal(failure.reference.previousMessageIndex, undefined);
   assert.doesNotMatch(JSON.stringify(safe), /PRIVATE BODY|PRIVATE REASON|SECRET|https:\/\//u);
   state.lastTerminated.finalVerification.failure.reference = { kind: 'cseChange', index: 1, deltaId: '11111111-2222-4222-8222-111111111111',
     floorId: '22222222-3333-4333-8333-222222222222', assistantSeq: 7, subjectEntityId: 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee', layer: 'situational', action: 'update' };
