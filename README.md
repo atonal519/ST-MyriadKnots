@@ -1,6 +1,6 @@
 # Myriad Knots（千千结）
 
-千千结是 SillyTavern 的长期剧情记忆扩展。它逐楼保存摘要、人物关系与状态、事件、待办和地点，在需要时选出旧事供正文生成参考。当前版本 **2.0.3**。见[更新说明](CHANGELOG.md)。
+千千结是 SillyTavern 的长期剧情记忆扩展。它逐楼保存摘要、人物关系与状态、事件、待办和地点，在需要时选出旧事供正文生成参考。当前版本 **2.0.4**。见[更新说明](CHANGELOG.md)。
 
 ## TauriTavern
 
@@ -17,7 +17,7 @@ Windows 和 Android 支持单聊天加速、检查点继承和本机维护。若
 
 1. 安装[白鳥数据后端 ST-BaiNiaoData](https://github.com/atonal519/ST-BaiNiaoData)。Luker 可使用后台服务端插件管理。原生酒馆默认目录为 `plugins/ST-BaiNiaoData/index.mjs`，应直接包含入口文件。
 2. 在实际酒馆根目录的 `config.yaml` 中将已有的 `enableServerPlugins` 设为 `true`。如修改过 `serverPluginsPath`，按配置的目录安装后端。
-3. 完整重启酒馆服务并刷新网页。在第三方扩展入口安装 [ST-MyriadKnots](https://github.com/atonal519/ST-MyriadKnots)，魔法棒菜单进入千千结。也可在设置中开启悬浮球。
+3. 完整重启酒馆服务并刷新网页。在第三方扩展入口安装 [ST-MyriadKnots](https://github.com/atonal519/ST-MyriadKnots)，魔法棒菜单进入千千结。也可在设置中开启悬浮球。手机和桌面分别记住拖动后的位置，刷新页面后自动恢复。
 
 **TauriTavern（TT）**
 
