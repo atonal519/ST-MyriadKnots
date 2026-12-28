@@ -136,7 +136,7 @@ function equivalentStateRebinder(original, current, verification, time, snapshot
     || current.chatId !== original.chatId || current.narrativeGeneration !== original.narrativeGeneration) return null;
   const before = stateSourceProof(original), after = stateSourceProof(current);
   if (!before || before.baselineId !== after?.baselineId || original.migrationDescriptor || current.migrationDescriptor) return null;
-  let previousSubjects, oldNames, newNames, refsBefore, refsAfter;
+  let oldNames, newNames, refsBefore, refsAfter;
   const sameIdentity = id => {
     const left = original.identityProjection, right = current.identityProjection;
     if (isIdentityDeleted(id, left) || isIdentityDeleted(id, right)
@@ -146,11 +146,10 @@ function equivalentStateRebinder(original, current, verification, time, snapshot
     return oldIds.size === newIds.length && newIds.every(item => oldIds.has(item)
       && left?.identityRedirectsByEntityId?.[item] === right?.identityRedirectsByEntityId?.[item]);
   };
-  return async (value, items) => {
+  return async (value, previousItems, items, sameQuantification) => {
     if (!value.stateId || !value.sourceFloorId || !value.sourceDeltaId || !Number.isSafeInteger(value.sourceAssistantSeq)
       || !['floor', 'reasonableProgression'].includes(value.origin) || !Array.isArray(items)) return null;
     if (time?.corrections?.some(item => item.key.startsWith(value.stateId + '|'))) return null;
-    previousSubjects ??= new Map(original.currentState.map(subject => [subject.subjectEntityId, subject]));
     oldNames ??= new Map(original.entities.map(entity => [entity.entityId, entity.displayName]));
     newNames ??= new Map(current.entities.map(entity => [entity.entityId, entity.displayName]));
     const named = (id, name) => name && oldNames.get(id) === name && newNames.get(id) === name && sameIdentity(id);
@@ -158,8 +157,8 @@ function equivalentStateRebinder(original, current, verification, time, snapshot
     const same = item => item.sourceFloorId === value.sourceFloorId && item.origin === value.origin
       && item.sourceAssistantSeq === value.sourceAssistantSeq && item.towardEntityId === (value.towardEntityId ?? null)
       && item.text === value.text && item.visibility === value.visibility && item.reason === value.reason
-      && JSON.stringify(item.quantification ?? null) === JSON.stringify(value.quantification ?? null);
-    const previous = previousSubjects.get(value.subjectEntityId)?.[value.layer]?.filter(same);
+      && sameQuantification(item);
+    const previous = previousItems?.filter(same);
     const next = items.filter(same);
     if (previous?.length !== 1 || next.length !== 1 || previous[0].stateId !== value.stateId
       || previous[0].sourceDeltaId !== value.sourceDeltaId || !next[0].stateId || !next[0].sourceDeltaId
@@ -197,7 +196,7 @@ function reboundFloorsCurrent(guards, chatId, snapshot) {
   return true;
 }
 
-async function sourceRefsValid(receipt, source, onInvalid = () => {}, selectedFloorsForValidation = null, rebindState = null) {
+async function sourceRefsValid(receipt, source, original, onInvalid = () => {}, selectedFloorsForValidation = null, rebindState = null) {
   // 失败回调只附带首个可定位引用，不参与下面的布尔判定或读取链。
   const fail = reference => { try { onInvalid(reference); } catch { /* 诊断不能改变来源校验结果。 */ } return false; };
   if (!Array.isArray(source?.floorMemories) || !Array.isArray(source?.currentState) || !Array.isArray(receipt?.selectedFloors) || !Array.isArray(receipt?.selectedStates) || !Array.isArray(receipt?.selectedCseChanges)) return fail({ step: 'shape' });
@@ -232,19 +231,29 @@ async function sourceRefsValid(receipt, source, onInvalid = () => {}, selectedFl
     }
   }
   const subjects = new Map(source.currentState.map(subject => [subject.subjectEntityId, subject]));
+  const originalSubjects = new Map(original.currentState.map(subject => [subject.subjectEntityId, subject]));
   for (let index = 0; index < receipt.selectedStates.length; index += 1) {
     const value = receipt.selectedStates[index];
     let valid = Boolean(value && typeof value === 'object' && ['core', 'adaptive', 'situational'].includes(value.layer));
     const subject = value && typeof value === 'object' ? subjects.get(value.subjectEntityId) : null;
+    // 预算可撤掉回执里的数字，核验仍以选材时同一条状态为准。
+    const previousItems = valid ? originalSubjects.get(value.subjectEntityId)?.[value.layer] : null;
+    const originalState = value?.stateId && !value.quantification
+      ? previousItems?.find(item => item.stateId === value.stateId
+        && (item.sourceFloorId ?? null) === (value.sourceFloorId ?? null) && (item.sourceDeltaId ?? null) === (value.sourceDeltaId ?? null))
+      : null;
+    const quantity = value?.quantification ?? originalState?.quantification;
+    const sameQuantification = item => !(quantity || item.quantification)
+      || JSON.stringify(quantity ?? null) === JSON.stringify(item.quantification ?? null);
     valid = valid && Array.isArray(subject?.[value.layer]) && subject[value.layer].some(item => (
       item.text === value.text && item.visibility === value.visibility && item.reason === value.reason
       && (value.origin === undefined || item.origin === value.origin)
       && item.towardEntityId === (value.towardEntityId ?? null) && item.sourceAssistantSeq === (value.sourceAssistantSeq ?? null)
-      && (!(value.quantification || item.quantification) || JSON.stringify(value.quantification ?? null) === JSON.stringify(item.quantification ?? null))
+      && sameQuantification(item)
       && (!value.stateId || (item.stateId === value.stateId && (item.sourceFloorId ?? null) === (value.sourceFloorId ?? null) && (item.sourceDeltaId ?? null) === (value.sourceDeltaId ?? null)))
     ));
     if (!valid && value && rebindState) {
-      const replacement = await rebindState(value, subject?.[value.layer]);
+      const replacement = await rebindState(value, previousItems, subject?.[value.layer], sameQuantification);
       if (replacement) { receipt.selectedStates[index] = replacement; valid = true; }
     }
     if (!valid) return fail({ step: 'selectedReference', kind: 'state', index, subjectEntityId: value?.subjectEntityId, layer: value?.layer,
@@ -1691,7 +1700,7 @@ export function createV3RecallRuntime({ store, hostAdapter, generateUtilityTask 
     const rebind = equivalentStateRebinder(source, currentSource, operation.sourceVerification, finalReceipt.timeDependencies, before, reboundGuards);
     const checkedStates = rebind ? selectedStates.slice() : selectedStates;
     let failedReference = null;
-    if (!await sourceRefsValid({ selectedFloors, selectedStates: checkedStates, selectedCseChanges }, currentSource, reference => { failedReference = reference; }, selectedFloorsForValidation, rebind)) {
+    if (!await sourceRefsValid({ selectedFloors, selectedStates: checkedStates, selectedCseChanges }, currentSource, source, reference => { failedReference = reference; }, selectedFloorsForValidation, rebind)) {
       markVerificationFailure(failedReference?.step ?? 'selectedReference', 'changed', failedReference);
       return { ok: false, reason: 'selectedRefsChanged' };
     }

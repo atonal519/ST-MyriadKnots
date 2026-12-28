@@ -131,6 +131,46 @@ test('可选量化：DTO到最终注入与回执恢复保数字，数字更新�
   assert.equal(h.runtime.getState().lastRecall.status, 'ready'); assert.equal(h.runtime.getState().lastRecall.selectedStates[0].quantification, undefined, '坏可选数字不使整份已签回执失效');
 });
 
+test('可选量化：提交按原状态核验，紧预算注入和回执只保留文字', async () => {
+  for (const mode of ['tight', 'wide', 'change', 'remove']) {
+    const raw = reachable();
+    const state = raw.stateDeltas[0].subjectSnapshots[0].situational[0];
+    state.quantification = { emotions: { 亲近: 75, 担忧: 52 }, expression: 0 };
+    state.text += '雨'.repeat(420);
+    let calls = 0;
+    const h = createRuntimeHarness({
+      sourceReader: async () => readRecallSource({ store: { readReachable: async () => structuredClone(raw) }, now: () => new Date(NOW) }),
+      reachableReader: async () => structuredClone(raw),
+      recallTokenLimit: () => mode === 'wide' ? 4000 : 800,
+      useDefaultSelector: true,
+      generateUtilityTask: async () => {
+        calls++;
+        if (mode === 'change') state.quantification.expression = 35;
+        if (mode === 'remove') delete state.quantification;
+        return { jsonData: { history_exclude_keys: [], state_exclude_keys: [], qianshi_exclude_keys: [] } };
+      },
+    });
+    const { lastRecall } = await h.runtime.intercept(h.chat, 32000, null, 'regenerate');
+    assert.equal(calls, 1);
+    if (mode === 'change' || mode === 'remove') {
+      assert.deepEqual(lastRecall.skipReasons, ['selectedRefsChanged'], mode);
+      continue;
+    }
+    assert.equal(lastRecall.status, 'ready', mode);
+    const receipt = h.userMessage.extra[RECALL_RECEIPT_KEY];
+    assert.equal(receipt.selectedStates.length, 1);
+    assert.deepEqual(receipt.selectedStates[0].quantification, mode === 'wide' ? state.quantification : undefined);
+    assert.ok(receipt.injectionText.includes(state.text));
+    assert.equal(receipt.injectionText.includes('亲近75'), mode === 'wide');
+    assert.equal(latestPromptValue(h.prompts, RECALL_PROMPT_SLOT), receipt.injectionText);
+    h.runtime.clearCurrent();
+    await h.runtime.restorePersistedReceipt();
+    assert.equal(h.runtime.getState().lastRecall.restoredReceipt, true);
+    assert.equal(h.runtime.getState().lastRecall.injectionText, receipt.injectionText);
+    assert.equal(calls, 1);
+  }
+});
+
 test('可选量化：预算不足先撤数字保文字，时间校正文字不携旧量化', () => {
   const quantification = { emotions: Object.fromEntries(['亲近', '满足', '兴奋', '松弛', '期待', '担忧', '恐惧', '失望', '悲伤', '不满', '反感', '羞怯', '愧疚', '嫉妒'].map(key => [key, 50])), expression: 100 };
   const source = selectorSource({ memories: [], currentState: [{ subjectEntityId: PERSON, core: [], adaptive: [], situational: [{ stateId: 'q-state', text: '阿裴仍愿一起赴约', visibility: 'private', reason: '明确表达', sourceFloorId: FLOOR1, sourceAssistantSeq: 1, quantification }] }] });
@@ -7244,7 +7284,7 @@ test('root 变化后 fresh winner 已删除选中楼时拒绝旧选择，正常�
 });
 
 test('.31 后台根推进后只接续同楼同内容的唯一自动状态，复核再变化则阻断，选材不重发', async t => {
-  for (const mode of ['unrelated', 'id', 'text', 'visibility', 'reason', 'ambiguous', 'manual', 'quantity', 'unverified', 'advancedAgain', 'noCallback', 'brokenCallback',
+  for (const mode of ['unrelated', 'id', 'text', 'visibility', 'reason', 'ambiguous', 'manual', 'quantity', 'trimmed', 'trimmedChanged', 'unverified', 'advancedAgain', 'noCallback', 'brokenCallback',
     'baseline','baselineAgain','identity','migrated','excluded','inactive','missing','memoryReplaced','swipe','raw','canonical',
     'excludedDuringRoot','swipeDuringRoot','unverifiedFloor','bodyMismatch','multipleRevisions']) await t.test(mode, async () => {
     const initial = reachable(), updated = reachable({ revision: initial.rootRevision + 1, head: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa' });
@@ -7274,6 +7314,10 @@ test('.31 后台根推进后只接续同楼同内容的唯一自动状态，复�
     if (mode === 'visibility') after.visibility = 'observable';
     if (mode === 'reason') after.reason = '改变原因';
     if (mode === 'quantity') after.quantification = { expression: 35 };
+    if (mode.startsWith('trimmed')) {
+      initial.stateDeltas[0].subjectSnapshots[0].situational[0].quantification = { expression: 0 };
+      after.quantification = { expression: mode === 'trimmed' ? 0 : 35 };
+    }
     if (mode === 'manual') after.origin = 'manual';
     updated.stateDeltas[0].fixedChanges[0].items[0].after = structuredClone(after);
     let reads = 0, roots = 0, selections = 0;
@@ -7302,7 +7346,8 @@ test('.31 后台根推进后只接续同楼同内容的唯一自动状态，复�
       selector: input => {
         selections++;
         const selected = selectRecall(input);
-        const state = input.source.currentState[0].situational[0];
+        const state = { ...input.source.currentState[0].situational[0] };
+        if (mode.startsWith('trimmed')) delete state.quantification;
         return { ...selected, injectionText: state.text, states: [{ ...state, subjectEntityId: PERSON,
           subject: '裴晚生', layer: 'situational', toward: null, storylineId: '88888888-9999-4999-8999-888888888888' }] };
       },
@@ -7310,7 +7355,7 @@ test('.31 后台根推进后只接续同楼同内容的唯一自动状态，复�
     const stop = mode === 'noCallback' ? null : flag => { stops.push(flag); if (mode === 'brokenCallback') throw new Error('host'); };
     const { lastRecall: record, lastTerminated } = await h.runtime.intercept(h.chat, 12000, stop, 'normal');
     assert.equal(reads, 2); assert.equal(selections, 1);
-    const allowedId = mode === 'id' || mode === 'multipleRevisions';
+    const allowedId = mode === 'id' || mode === 'multipleRevisions' || mode === 'trimmed';
     const recheck = ['advancedAgain','baselineAgain','excludedDuringRoot','swipeDuringRoot'].includes(mode);
     assert.equal(roots, mode === 'unverified' ? 0 : allowedId || recheck ? 2 : 1, JSON.stringify(record.finalVerification));
     if (allowedId || mode === 'unrelated') {
@@ -7319,6 +7364,7 @@ test('.31 后台根推进后只接续同楼同内容的唯一自动状态，复�
       const saved = h.userMessage.extra[RECALL_RECEIPT_KEY];
       assert.equal(record.reboundStates, allowedId ? 1 : 0);
       assert.equal(saved.selectedStates[0].stateId, after.id);
+      if (mode === 'trimmed') assert.equal(saved.selectedStates[0].quantification, undefined);
       assert.equal(saved.receiptFingerprint, await receiptFingerprint(saved));
       if (allowedId) {
         assert.equal(saved.rootRevision, updated.rootRevision);

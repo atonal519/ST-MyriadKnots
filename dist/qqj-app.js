@@ -38505,7 +38505,7 @@ async function vF({ store: e, targetIdentity: t, cachedReachable: n = null, getR
 }
 //#endregion
 //#region manifest.json
-var yF = "2.0.4", bF = "CHANGELOG.md", xF = [
+var yF = "2.0.5", bF = "CHANGELOG.md", xF = [
 	"key",
 	"annual",
 	"publication",
@@ -84173,28 +84173,28 @@ function XQ(e, t, n, r, i, a) {
 	if (n?.rootVerified !== !0 || !Number.isSafeInteger(e.rootRevision) || !Number.isSafeInteger(t.rootRevision) || t.rootRevision <= e.rootRevision || t.chatId !== e.chatId || t.narrativeGeneration !== e.narrativeGeneration) return null;
 	let o = jx(e), s = jx(t);
 	if (!o || o.baselineId !== s?.baselineId || e.migrationDescriptor || t.migrationDescriptor) return null;
-	let c, l, u, d, f, p = (n) => {
+	let c, l, u, d, f = (n) => {
 		let r = e.identityProjection, i = t.identityProjection;
 		if (bd(n, r) || bd(n, i) || vd(n, r) !== n || vd(n, i) !== n) return !1;
 		let a = new Set(yd(n, r)), o = yd(n, i);
 		return a.size === o.length && o.every((e) => a.has(e) && r?.identityRedirectsByEntityId?.[e] === i?.identityRedirectsByEntityId?.[e]);
 	};
-	return async (n, m) => {
+	return async (n, p, m, h) => {
 		if (!n.stateId || !n.sourceFloorId || !n.sourceDeltaId || !Number.isSafeInteger(n.sourceAssistantSeq) || !["floor", "reasonableProgression"].includes(n.origin) || !Array.isArray(m) || r?.corrections?.some((e) => e.key.startsWith(n.stateId + "|"))) return null;
-		c ??= new Map(e.currentState.map((e) => [e.subjectEntityId, e])), l ??= new Map(e.entities.map((e) => [e.entityId, e.displayName])), u ??= new Map(t.entities.map((e) => [e.entityId, e.displayName]));
-		let h = (e, t) => t && l.get(e) === t && u.get(e) === t && p(e);
-		if (!h(n.subjectEntityId, n.subject) || n.towardEntityId && !h(n.towardEntityId, n.toward)) return null;
-		let g = (e) => e.sourceFloorId === n.sourceFloorId && e.origin === n.origin && e.sourceAssistantSeq === n.sourceAssistantSeq && e.towardEntityId === (n.towardEntityId ?? null) && e.text === n.text && e.visibility === n.visibility && e.reason === n.reason && JSON.stringify(e.quantification ?? null) === JSON.stringify(n.quantification ?? null), _ = c.get(n.subjectEntityId)?.[n.layer]?.filter(g), v = m.filter(g);
-		if (_?.length !== 1 || v.length !== 1 || _[0].stateId !== n.stateId || _[0].sourceDeltaId !== n.sourceDeltaId || !v[0].stateId || !v[0].sourceDeltaId || m.some((e) => e !== v[0] && (e.stateId === n.stateId || e.stateId === v[0].stateId))) return null;
-		let y = n.sourceFloorId;
-		if (o.blockedFloors.has(y) || s.blockedFloors.has(y)) return null;
-		d ??= new Map(e.bodyMatchRefs.map((e) => [e.floorId, e])), f ??= new Map(t.bodyMatchRefs.map((e) => [e.floorId, e]));
-		let b = d.get(y), x = f.get(y);
-		if (!s$(b, x) || b.frozen || x.frozen || x.assistantSeq !== n.sourceAssistantSeq || !x.floorMemoryId || x.floorMemoryId !== b.floorMemoryId) return null;
-		if (!a.has(y)) {
-			let e = x.hostLocator, n = i.chat?.[e.messageIndex], r = In(n), o = Xt(n, t.chatId);
-			if (!r || xt(n) || r.swipeId !== e.swipeId || r.selectedSwipeIndex !== e.selectedSwipeIndex || !(o.status === "none" || o.status === "valid" && o.anchor.floorId === y) || await Lw(r.rawContent) !== x.rawFingerprint) return null;
-			a.set(y, {
+		c ??= new Map(e.entities.map((e) => [e.entityId, e.displayName])), l ??= new Map(t.entities.map((e) => [e.entityId, e.displayName]));
+		let g = (e, t) => t && c.get(e) === t && l.get(e) === t && f(e);
+		if (!g(n.subjectEntityId, n.subject) || n.towardEntityId && !g(n.towardEntityId, n.toward)) return null;
+		let _ = (e) => e.sourceFloorId === n.sourceFloorId && e.origin === n.origin && e.sourceAssistantSeq === n.sourceAssistantSeq && e.towardEntityId === (n.towardEntityId ?? null) && e.text === n.text && e.visibility === n.visibility && e.reason === n.reason && h(e), v = p?.filter(_), y = m.filter(_);
+		if (v?.length !== 1 || y.length !== 1 || v[0].stateId !== n.stateId || v[0].sourceDeltaId !== n.sourceDeltaId || !y[0].stateId || !y[0].sourceDeltaId || m.some((e) => e !== y[0] && (e.stateId === n.stateId || e.stateId === y[0].stateId))) return null;
+		let b = n.sourceFloorId;
+		if (o.blockedFloors.has(b) || s.blockedFloors.has(b)) return null;
+		u ??= new Map(e.bodyMatchRefs.map((e) => [e.floorId, e])), d ??= new Map(t.bodyMatchRefs.map((e) => [e.floorId, e]));
+		let x = u.get(b), S = d.get(b);
+		if (!s$(x, S) || x.frozen || S.frozen || S.assistantSeq !== n.sourceAssistantSeq || !S.floorMemoryId || S.floorMemoryId !== x.floorMemoryId) return null;
+		if (!a.has(b)) {
+			let e = S.hostLocator, n = i.chat?.[e.messageIndex], r = In(n), o = Xt(n, t.chatId);
+			if (!r || xt(n) || r.swipeId !== e.swipeId || r.selectedSwipeIndex !== e.selectedSwipeIndex || !(o.status === "none" || o.status === "valid" && o.anchor.floorId === b) || await Lw(r.rawContent) !== S.rawFingerprint) return null;
+			a.set(b, {
 				message: n,
 				locator: e,
 				body: r.rawContent,
@@ -84203,8 +84203,8 @@ function XQ(e, t, n, r, i, a) {
 		}
 		return {
 			...n,
-			stateId: v[0].stateId,
-			sourceDeltaId: v[0].sourceDeltaId
+			stateId: y[0].stateId,
+			sourceDeltaId: y[0].sourceDeltaId
 		};
 	};
 }
@@ -84215,78 +84215,78 @@ function ZQ(e, t, n) {
 	}
 	return !0;
 }
-async function QQ(e, t, n = () => {}, r = null, i = null) {
-	let a = (e) => {
+async function QQ(e, t, n, r = () => {}, i = null, a = null) {
+	let o = (e) => {
 		try {
-			n(e);
+			r(e);
 		} catch {}
 		return !1;
 	};
-	if (!Array.isArray(t?.floorMemories) || !Array.isArray(t?.currentState) || !Array.isArray(e?.selectedFloors) || !Array.isArray(e?.selectedStates) || !Array.isArray(e?.selectedCseChanges)) return a({ step: "shape" });
-	let o = Array.isArray(t.cseChanges) ? t.cseChanges : [], s = new Map(t.floorMemories.map((e) => [`${e.floorId}|${e.floorMemoryId}|${e.assistantSeq}`, e]));
+	if (!Array.isArray(t?.floorMemories) || !Array.isArray(t?.currentState) || !Array.isArray(e?.selectedFloors) || !Array.isArray(e?.selectedStates) || !Array.isArray(e?.selectedCseChanges)) return o({ step: "shape" });
+	let s = Array.isArray(t.cseChanges) ? t.cseChanges : [], c = new Map(t.floorMemories.map((e) => [`${e.floorId}|${e.floorMemoryId}|${e.assistantSeq}`, e]));
 	for (let n = 0; n < e.selectedFloors.length; n += 1) {
-		let i = e.selectedFloors[n];
-		if (!i || typeof i != "object") return a({
+		let r = e.selectedFloors[n];
+		if (!r || typeof r != "object") return o({
 			step: "selectedReference",
 			kind: "floor",
 			index: n
 		});
-		if (i.rawWitnesses?.length) {
-			for (let e = 0; e < i.rawWitnesses.length; e += 1) {
-				let r = i.rawWitnesses[e];
-				if (r.floorId !== i.floorId || r.assistantSeq !== i.assistantSeq || r.floorMemoryId !== i.floorMemoryId || !await fx(r, t)) return a({
+		if (r.rawWitnesses?.length) {
+			for (let e = 0; e < r.rawWitnesses.length; e += 1) {
+				let i = r.rawWitnesses[e];
+				if (i.floorId !== r.floorId || i.assistantSeq !== r.assistantSeq || i.floorMemoryId !== r.floorMemoryId || !await fx(i, t)) return o({
 					step: "selectedReference",
 					kind: "rawWitness",
 					index: n,
 					witnessIndex: e,
-					floorId: i.floorId,
-					floorMemoryId: i.floorMemoryId,
-					assistantSeq: i.assistantSeq,
-					memoryFloorId: r?.memoryFloorId
+					floorId: r.floorId,
+					floorMemoryId: r.floorMemoryId,
+					assistantSeq: r.assistantSeq,
+					memoryFloorId: i?.memoryFloorId
 				});
 			}
-			if ((r?.find((e) => e?.floorId === i.floorId)?.items ?? []).some((e) => !e.rawWitness) && !s.has(`${i.floorId}|${i.floorMemoryId}|${i.assistantSeq}`)) return a({
+			if ((i?.find((e) => e?.floorId === r.floorId)?.items ?? []).some((e) => !e.rawWitness) && !c.has(`${r.floorId}|${r.floorMemoryId}|${r.assistantSeq}`)) return o({
 				step: "selectedReference",
 				kind: "floor",
 				index: n,
-				floorId: i.floorId,
-				floorMemoryId: i.floorMemoryId,
-				assistantSeq: i.assistantSeq
+				floorId: r.floorId,
+				floorMemoryId: r.floorMemoryId,
+				assistantSeq: r.assistantSeq
 			});
-		} else if (!s.has(`${i.floorId}|${i.floorMemoryId}|${i.assistantSeq}`)) return a({
+		} else if (!c.has(`${r.floorId}|${r.floorMemoryId}|${r.assistantSeq}`)) return o({
 			step: "selectedReference",
 			kind: "floor",
 			index: n,
-			floorId: i.floorId,
-			floorMemoryId: i.floorMemoryId,
-			assistantSeq: i.assistantSeq
+			floorId: r.floorId,
+			floorMemoryId: r.floorMemoryId,
+			assistantSeq: r.assistantSeq
 		});
-		for (let e = 0; e < (i.summaryWitnesses ?? []).length; e += 1) {
-			let r = i.summaryWitnesses[e];
-			if (!cx(r) || r.floorId !== i.floorId || r.assistantSeq !== i.assistantSeq || r.floorMemoryId !== i.floorMemoryId || !s.has(`${r.memoryFloorId}|${r.floorMemoryId}|${r.memoryAssistantSeq}`) || !await px(r, t)) return a({
+		for (let e = 0; e < (r.summaryWitnesses ?? []).length; e += 1) {
+			let i = r.summaryWitnesses[e];
+			if (!cx(i) || i.floorId !== r.floorId || i.assistantSeq !== r.assistantSeq || i.floorMemoryId !== r.floorMemoryId || !c.has(`${i.memoryFloorId}|${i.floorMemoryId}|${i.memoryAssistantSeq}`) || !await px(i, t)) return o({
 				step: "selectedReference",
 				kind: "summaryWitness",
 				index: n,
 				witnessIndex: e,
-				floorId: i.floorId,
-				floorMemoryId: i.floorMemoryId,
-				assistantSeq: i.assistantSeq,
-				memoryFloorId: r?.memoryFloorId
+				floorId: r.floorId,
+				floorMemoryId: r.floorMemoryId,
+				assistantSeq: r.assistantSeq,
+				memoryFloorId: i?.memoryFloorId
 			});
 		}
 	}
-	let c = new Map(t.currentState.map((e) => [e.subjectEntityId, e]));
+	let l = new Map(t.currentState.map((e) => [e.subjectEntityId, e])), u = new Map(n.currentState.map((e) => [e.subjectEntityId, e]));
 	for (let t = 0; t < e.selectedStates.length; t += 1) {
 		let n = e.selectedStates[t], r = !!(n && typeof n == "object" && [
 			"core",
 			"adaptive",
 			"situational"
-		].includes(n.layer)), o = n && typeof n == "object" ? c.get(n.subjectEntityId) : null;
-		if (r = r && Array.isArray(o?.[n.layer]) && o[n.layer].some((e) => e.text === n.text && e.visibility === n.visibility && e.reason === n.reason && (n.origin === void 0 || e.origin === n.origin) && e.towardEntityId === (n.towardEntityId ?? null) && e.sourceAssistantSeq === (n.sourceAssistantSeq ?? null) && (!(n.quantification || e.quantification) || JSON.stringify(n.quantification ?? null) === JSON.stringify(e.quantification ?? null)) && (!n.stateId || e.stateId === n.stateId && (e.sourceFloorId ?? null) === (n.sourceFloorId ?? null) && (e.sourceDeltaId ?? null) === (n.sourceDeltaId ?? null))), !r && n && i) {
-			let a = await i(n, o?.[n.layer]);
-			a && (e.selectedStates[t] = a, r = !0);
+		].includes(n.layer)), i = n && typeof n == "object" ? l.get(n.subjectEntityId) : null, s = r ? u.get(n.subjectEntityId)?.[n.layer] : null, c = n?.stateId && !n.quantification ? s?.find((e) => e.stateId === n.stateId && (e.sourceFloorId ?? null) === (n.sourceFloorId ?? null) && (e.sourceDeltaId ?? null) === (n.sourceDeltaId ?? null)) : null, d = n?.quantification ?? c?.quantification, f = (e) => !(d || e.quantification) || JSON.stringify(d ?? null) === JSON.stringify(e.quantification ?? null);
+		if (r = r && Array.isArray(i?.[n.layer]) && i[n.layer].some((e) => e.text === n.text && e.visibility === n.visibility && e.reason === n.reason && (n.origin === void 0 || e.origin === n.origin) && e.towardEntityId === (n.towardEntityId ?? null) && e.sourceAssistantSeq === (n.sourceAssistantSeq ?? null) && f(e) && (!n.stateId || e.stateId === n.stateId && (e.sourceFloorId ?? null) === (n.sourceFloorId ?? null) && (e.sourceDeltaId ?? null) === (n.sourceDeltaId ?? null))), !r && n && a) {
+			let o = await a(n, s, i?.[n.layer], f);
+			o && (e.selectedStates[t] = o, r = !0);
 		}
-		if (!r) return a({
+		if (!r) return o({
 			step: "selectedReference",
 			kind: "state",
 			index: t,
@@ -84298,10 +84298,10 @@ async function QQ(e, t, n = () => {}, r = null, i = null) {
 			sourceAssistantSeq: n?.sourceAssistantSeq
 		});
 	}
-	let l = (e, t) => e === null ? t === null : !!(t && e.text === t.text && e.visibility === t.visibility && e.reason === t.reason && e.origin === t.origin && (e.towardEntityId ?? null) === (t.towardEntityId ?? null) && (e.sourceAssistantSeq ?? null) === (t.sourceAssistantSeq ?? null) && (!e.stateId || e.stateId === t.stateId && (e.sourceFloorId ?? null) === (t.sourceFloorId ?? null) && (e.sourceDeltaId ?? null) === (t.sourceDeltaId ?? null))), u = new Map((t.entities ?? []).map((e) => [e.entityId, e.displayName]));
+	let d = (e, t) => e === null ? t === null : !!(t && e.text === t.text && e.visibility === t.visibility && e.reason === t.reason && e.origin === t.origin && (e.towardEntityId ?? null) === (t.towardEntityId ?? null) && (e.sourceAssistantSeq ?? null) === (t.sourceAssistantSeq ?? null) && (!e.stateId || e.stateId === t.stateId && (e.sourceFloorId ?? null) === (t.sourceFloorId ?? null) && (e.sourceDeltaId ?? null) === (t.sourceDeltaId ?? null))), f = new Map((t.entities ?? []).map((e) => [e.entityId, e.displayName]));
 	for (let t = 0; t < e.selectedCseChanges.length; t += 1) {
 		let n = e.selectedCseChanges[t];
-		if (!(n.subject === u.get(n.subjectEntityId) && o.some((e) => e.deltaId === n.deltaId && e.floorId === n.floorId && e.assistantSeq === n.assistantSeq && e.subjectEntityId === n.subjectEntityId && e.layer === n.layer && e.action === n.action && l(n.before, e.before) && l(n.after, e.after)))) return a({
+		if (!(n.subject === f.get(n.subjectEntityId) && s.some((e) => e.deltaId === n.deltaId && e.floorId === n.floorId && e.assistantSeq === n.assistantSeq && e.subjectEntityId === n.subjectEntityId && e.layer === n.layer && e.action === n.action && d(n.before, e.before) && d(n.after, e.after)))) return o({
 			step: "selectedReference",
 			kind: "cseChange",
 			index: t,
@@ -85934,7 +85934,7 @@ function u$({ store: e, hostAdapter: t, generateUtilityTask: n = null, processin
 			selectedFloors: i,
 			selectedStates: k,
 			selectedCseChanges: c
-		}, x, (e) => {
+		}, x, n, (e) => {
 			A = e;
 		}, a, D)) return _(A?.step ?? "selectedReference", "changed", A), {
 			ok: !1,
