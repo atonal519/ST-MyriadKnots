@@ -114,7 +114,7 @@ function confirmationEvent(report){
   return {role:'user',content:'【界面确认事件】用户点击确认保存了本批草案。以下是该次原生执行实际结果：'+JSON.stringify({status:report.status,items,readbackComplete:report.readbackComplete})+'。更完整的草案与确认记录可通过 current_proposals 查阅。'};
 }
 
-export function createQianyuAgent({ adapter, complete, personaPrompt = () => '', isCurrent = () => true, restored = null, tokenFactory = undefined } = {}) {
+export function createQianyuAgent({ adapter, complete, onConfirming = () => {}, personaPrompt = () => '', isCurrent = () => true, restored = null, tokenFactory = undefined } = {}) {
   if (!adapter?.read || typeof complete !== 'function') throw new TypeError('千语工具与模型依赖无效');
   const messages=structuredClone(restored?.messages??[]);
   const history=messages.flatMap(({role,content,confirmation})=>confirmation?[confirmationEvent(confirmation),{role:'assistant',content}]:[{role,content}]);
@@ -365,7 +365,10 @@ export function createQianyuAgent({ adapter, complete, personaPrompt = () => '',
     const selected=structuredClone(book.active().filter(item=>ids.includes(item.id)));
     let continuation=null;
     try{
-      latestResult=await executeConfirmed(adapter,book,token,ids,(completed,total)=>{progress=`已完成 ${completed}/${total} 项`;emit();});
+      onConfirming(1);
+      try {
+        latestResult=await executeConfirmed(adapter,book,token,ids,(completed,total)=>{progress=`已完成 ${completed}/${total} 项`;emit();});
+      } finally { onConfirming(-1); }
       lastConfirmation=confirmationReport(latestResult,selected);
       let reviewFailure='',satisfied=[];
       try{

@@ -1,3 +1,5 @@
+import { errorFields } from './error-diagnostic.js';
+import { studioRequestScope } from './studio-rewrite-blocker.js';
 import { timeRecallProjection } from './time-recall-projection.js';
 import { storyIdentityKey } from './entity-identity.js';
 import { calendarKey } from './calendar-rules.js';
@@ -337,10 +339,8 @@ export function createTimeRuntime({ store, foundationStore, hostAdapter, session
     fragments: fragments.map(({ floorId, canonicalFingerprint, timeSourceFingerprint, userInputFingerprint, from, to, totalCharacters }) => ({ floorId, canonicalFingerprint, timeSourceFingerprint, ...(userInputFingerprint ? { userInputFingerprint } : {}), from, to, totalCharacters })),
   });
   const failureDiagnostic = (error, phase) => {
-    const code = /^(?:QQJ|V3|CHAT_SESSION|QIANSHI)_[A-Z0-9_]{1,80}$/.test(error?.code ?? '') || error?.code === 'BACKEND_TIMEOUT' ? error.code : null;
-    const name = ['Error', 'TypeError', 'RangeError', 'SyntaxError', 'AbortError', 'TimeoutError'].includes(error?.name) ? error.name : null;
-    const status = error?.httpStatus ?? error?.status;
-    return { phase, code, name, httpStatus: Number.isInteger(status) && status >= 100 && status <= 599 ? status : null, at: Date.now() };
+    const { code = null, name = null, httpStatus = null } = errorFields(error);
+    return { phase, code, name, httpStatus, at: Date.now() };
   };
   const sameBodyAttempt = (attempt, fragments, prepared = null) => Array.isArray(attempt?.fragments)
     ? JSON.stringify(attempt.fragments) === JSON.stringify(bodyAttempt(fragments).fragments)
@@ -361,7 +361,7 @@ export function createTimeRuntime({ store, foundationStore, hostAdapter, session
     const fields = [message.is_user, message.is_system, message.is_hidden, message.hidden, isMemoryExcludedMessage(message),
       message.mes, message.swipe_id, Array.isArray(message.swipes) ? message.swipes[Number.isSafeInteger(message.swipe_id) ? message.swipe_id : 0] : null,
       message.send_date, message.name, message.gen_started, message.gen_finished, extra?.model, extra?.api, extra?.token_count, extra?.finish_reason,
-      JSON.stringify([extra?.type, extra?.qianqianjie_floor, extra?.qianqianjieAutoHide, extra?.qianqianjie_migration_alias,
+      JSON.stringify([extra?.type, extra?.auto_rewrite_temporary?.id, extra?.auto_rewrite_temporary?.kind, extra?.auto_rewrite_temporary?.sourceIndex, extra?.qianqianjie_floor, extra?.qianqianjieAutoHide, extra?.qianqianjie_migration_alias,
         message.mes === '...' ? [message.swipes?.length, message.swipe_info?.[0]?.extra?.qianqianjie_floor] : null])];
     const previous = timeMessageKeys.get(message);
     if (previous && fields.every((value, index) => value === previous.fields[index])) return previous.revision;
@@ -454,7 +454,7 @@ export function createTimeRuntime({ store, foundationStore, hostAdapter, session
   const clearAutomaticFailure = () => {
     if (!last?.automaticFailure) return;
     if (last.reason === 'automatic') { last = null; return; }
-    const { automaticFailure: _automaticFailure, automaticFailureMessage: _automaticFailureMessage, ...previous } = last;
+    const { automaticError: _automaticError, automaticFailure: _automaticFailure, automaticFailureMessage: _automaticFailureMessage, ...previous } = last;
     last = previous;
   };
   const lastKnownClock = (visible, floors) => {
@@ -917,6 +917,30 @@ export function createTimeRuntime({ store, foundationStore, hostAdapter, session
     return current(operation) && fragments.every(fragment => latest.bodyFloors.some(body => body.floorId === fragment.floorId
       && body.canonicalFingerprint === fragment.canonicalFingerprint && (!fragment.timeSourceFingerprint || body.timeSourceFingerprint === fragment.timeSourceFingerprint) && (body.userInputFingerprint ?? null) === (fragment.userInputFingerprint ?? null) && (!fragment.rawFingerprint || body.rawFingerprint === fragment.rawFingerprint) && body.content.length === fragment.totalCharacters));
   }
+  // 时间任务还会查人物目录、跨批事项、状态和千事关联，不能只使用本批的截止楼。
+  function timeScope(operation, source, witnesses, budget) {
+    const scope = studioRequestScope(operation.host, operation.owner, source, budget);
+    if (!scope || source.root.chatId !== scope.chatId) return null;
+    const unresolved = new Set(witnesses.map(row => row.floorId));
+    if (source.migrationDescriptor) {
+      for (const floor of migrationPartition(source).frozenFloors) unresolved.delete(floor.id);
+    }
+    for (const body of source.bodyFloors) {
+      if (!body.floorId) continue;
+      const position = body.hostLocator?.messageIndex;
+      // 手动确认的旧楼没有下一条 USER，沿用目录中的稳定语义，再核实现场的实际位置。
+      const through = body.proofIndex ?? position;
+      if (!Number.isSafeInteger(position) || position < 0 || !Number.isSafeInteger(through) || through < position) return null;
+      scope.through = Math.max(scope.through, through);
+      unresolved.delete(body.floorId);
+    }
+    return unresolved.size ? null : scope;
+  }
+  async function requestTimeModel(operation, source, witnesses, options) {
+    operation.studioWait = timeScope(operation, source, witnesses, options.transportBudget);
+    try { return await generateTimeTask(options); }
+    finally { operation.studioWait = null; }
+  }
   async function runAnnualSetting(operation, source, stored, plan) {
     const annual = plan.annualSetting;
     if (!annual?.ready || !annual.shouldRequest && !annual.removed?.length) return stored;
@@ -940,16 +964,19 @@ export function createTimeRuntime({ store, foundationStore, hostAdapter, session
     let head = { ...stored.head, settingAttempt: attempt };
     const attempted = await store.putHead(operation.chatId, head, stored.revision, operation.controller.signal);
     stored = { ...stored, head, revision: attempted.revision };
+    let annualPhase = 'request';
     try {
       const transportBudget = { remaining: 1, used: 0 }; operation.requests += 1;
-      const result = await generateTimeTask({ systemPrompt: withBaseProcessingPrompt(ANNUAL_SETTING_SYSTEM_PROMPT, operation.processingPrompt), taskMessages: [{ role: 'user', content: JSON.stringify(annual.request) }],
+      const result = await requestTimeModel(operation, source, [], { systemPrompt: withBaseProcessingPrompt(ANNUAL_SETTING_SYSTEM_PROMPT, operation.processingPrompt), taskMessages: [{ role: 'user', content: JSON.stringify(annual.request) }],
         temperature: 0, includeCharacterCard: false, worldInfoSource: 'none', parseMode: 'semantic', transportBudget, transportRetries: 0, signal: operation.controller.signal });
       if (!await stillCurrent()) return stored;
+      annualPhase = 'compile';
       const compiled = compileAnnualSettingResponse(result, { sources: annual.sources });
       if (!await stillCurrent()) return stored;
       const records = remove(head);
       for (const record of compiled.succeeded) records[record.sourceKey] = record;
       const status = compiled.errors.length || annual.pending ? 'partial' : 'completed';
+      annualPhase = 'saving';
       head = { ...head, settingAnnualSources: records, settingAttempt: { ...attempt, status, pending: compiled.errors.length + annual.pending } };
       const saved = await store.putHead(operation.chatId, head, stored.revision, operation.controller.signal);
       stored = { ...stored, head, revision: saved.revision }; operation.progress.completed += 1;
@@ -961,7 +988,8 @@ export function createTimeRuntime({ store, foundationStore, hostAdapter, session
       if (await stillCurrent()) {
         head = { ...head, settingAttempt: { ...attempt, status: 'failed' } };
         try { const saved = await store.putHead(operation.chatId, head, stored.revision, operation.controller.signal); stored = { ...stored, head, revision: saved.revision }; } catch { /* UI still reports the failed attempt. */ }
-        last = { status: 'failed', items: itemCount(stored.batches, source), message: '年度设定补读失败；本次不会自动连发，下次新正文或手动补查可重试。', persisted: true };
+        operation.annualFailure = failureDiagnostic(error, annualPhase);
+        last = { status: 'failed', annualFailure: operation.annualFailure, items: itemCount(stored.batches, source), message: '年度设定补读失败；本次不会自动连发，下次新正文或手动补查可重试。', persisted: true };
         operation.annualMessage = last.message;
         notify();
       }
@@ -976,6 +1004,8 @@ export function createTimeRuntime({ store, foundationStore, hostAdapter, session
     active = operation; notify();
     operation.promise = (async () => {
       try {
+        operation.host = hostAdapter.snapshot();
+        operation.owner = identity();
         let source = await bodySource(), stored = await store.read(operation.chatId);
         if (!current(operation) || source.root.narrativeGeneration !== plan.narrativeGeneration) return;
         assertCalendarUnchanged(plan.calendarKey, source.calendar);
@@ -1045,7 +1075,7 @@ export function createTimeRuntime({ store, foundationStore, hostAdapter, session
           let result, batch;
           operation.failurePhase = 'request';
           try {
-            result = await generateTimeTask({ systemPrompt: withBaseProcessingPrompt(prepared.systemPrompt, operation.processingPrompt), taskMessages: [{ role: 'user', content: serializeTimeRequest(prepared.request) }],
+            result = await requestTimeModel(operation, source, [...preparedWitnesses, ...(prepared.futureContextRefs ?? [])], { systemPrompt: withBaseProcessingPrompt(prepared.systemPrompt, operation.processingPrompt), taskMessages: [{ role: 'user', content: serializeTimeRequest(prepared.request) }],
               temperature: 0, includeCharacterCard: false, worldInfoSource: 'none', parseMode: 'semantic', transportBudget, transportRetries: 0, signal: operation.controller.signal });
             if (!current(operation)) return;
             operation.phase = 'saving'; notify();
@@ -1091,7 +1121,7 @@ export function createTimeRuntime({ store, foundationStore, hostAdapter, session
           const freshAnnual = await annualSnapshot();
           if (!current(operation)) return;
           cacheItems(stored.batches, source, currentAnnualRecords(stored.head, freshAnnual)); coverage = planTimeBody(source, stored.batches, { start: stored.head.bodyStart });
-          const visibleCompleted = operation.annualMessage ? { ...completed, status: 'partial', message: [completed.message, operation.annualMessage].filter(Boolean).join(' ') } : completed;
+          const visibleCompleted = operation.annualMessage ? { ...completed, ...(operation.annualFailure ? { annualFailure: operation.annualFailure } : {}), status: 'partial', message: [completed.message, operation.annualMessage].filter(Boolean).join(' ') } : completed;
           last = { ...visibleCompleted, requests: operation.requests, api: sanitizeTaskMetadata(result?.taskMetadata) };
           projectionCache = null; onInvalidate(); notify();
         }
@@ -1110,7 +1140,7 @@ export function createTimeRuntime({ store, foundationStore, hostAdapter, session
           const saved = await store.putHead(operation.chatId, nextHead, stored.revision, operation.controller.signal);
           operation.publishingHead = null;
           stored = { ...stored, head: nextHead, revision: saved.revision };
-          last = { ...aggregate, requests: operation.requests, persisted: true }; statusKey = null; notify();
+          last = { ...aggregate, ...(operation.annualFailure ? { annualFailure: operation.annualFailure } : {}), requests: operation.requests, persisted: true }; statusKey = null; notify();
         }
         if (historyAuthorization?.chatId === operation.chatId) {
           const remaining = planTimeBody({ ...source, bodyFloors: source.bodyFloors.filter(body => body.assistantSeq <= historyAuthorization.through) }, stored.batches, { history: true });
@@ -1266,9 +1296,10 @@ export function createTimeRuntime({ store, foundationStore, hostAdapter, session
       if (token === epoch && !controller.signal.aborted && enabled() && identity().chatId === receipt?.chatId && error?.name !== 'AbortError'
         ) {
         const failureMessage = publicErrorMessage(error, { fallback: '自动时间推演本次未能完成。' });
+        const automaticError = failureDiagnostic(error, 'preparing');
         last = ['failed', 'partial'].includes(last?.status)
-          ? { ...last, automaticFailure: true, automaticFailureMessage: '本次自动时间推演也未能完成。' }
-          : { status: 'failed', automaticFailure: true, reason: 'automatic', message: failureMessage };
+          ? { ...last, automaticError, automaticFailure: true, automaticFailureMessage: '本次自动时间推演也未能完成。' }
+          : { status: 'failed', automaticError, automaticFailure: true, reason: 'automatic', message: failureMessage };
         notify();
       }
       return getState();
@@ -1428,7 +1459,11 @@ export function createTimeRuntime({ store, foundationStore, hostAdapter, session
   return Object.freeze({ subscribeActivity: activity.subscribeActivity, runBatch, prepareHistoryPlan, organize, authorizeHistory, createItem, editItem, editItems, deleteItems, refreshStatus, recallProjection, currentStoryContext,
     readManualItems, readReplacementItems, applyManualChanges: (changes, expected) => saveItems([], null, expected, changes), replaceItems: (edits, expected) => saveItems(edits, null, expected),
     // Status reads and waiting for an existing summary do not start time writes.
-    hasStudioBlockingActivity: () => Boolean(active || (startingController && startingController !== summaryWaitController)),
+    getStudioRewriteWaits() {
+      if (startingController && startingController !== summaryWaitController) return null;
+      if (!active) return [];
+      return active.studioWait && !active.controller.signal.aborted ? [active.studioWait] : null;
+    },
     getQianshiTimeEdits, getQianshiReferences: () => qianshiReferences?.map(({ id, qianshiRef }) => ({ id, qianshiRef: { ...qianshiRef } })) ?? null, getQianshiReferencesForChat, getState, getActivityState, invalidate, stop, bind,
     subscribe(listener) { subscribers.add(listener); return () => subscribers.delete(listener); } });
 }

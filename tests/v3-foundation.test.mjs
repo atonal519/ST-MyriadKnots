@@ -1055,14 +1055,16 @@ test('成功 fresh read 与 adopt 清除旧读取错误，失败 adopt 不洗绿
   await h.runtime.start();
   const verified = structuredClone(h.runtime.getReachable());
   h.backend.setBeforeGet(({ key }) => {
-    if (key === 'v3-root') throw new Error('projection failed');
+    if (key === 'v3-root') throw Object.assign(new TypeError('projection failed'), { code: 'V3_GRAPH_RUN_MISMATCH' });
   });
   let state = await h.runtime.inspect('failedProjection', { allowCached: false });
+  assert.deepEqual(state.lastErrorDiagnostic, { step: 'readRoot', name: 'TypeError', code: 'V3_GRAPH_RUN_MISMATCH' });
   assert.equal(state.status, 'error');
   assert.equal(state.lastError, '读取聊天记忆失败。请稍后重试；仍失败时，请到“记忆管理”页点击“复制状态诊断”反馈。');
 
   h.backend.setBeforeGet(null);
   state = await h.runtime.inspect('cacheOnly', { allowCached: true });
+  assert.equal(state.lastErrorDiagnostic, null);
   assert.equal(state.status, 'ready', '存在旧读取错误时必须跳过缓存快路并执行新鲜读取');
   assert.equal(state.lastError, null);
   h.backend.setBeforeGet(({ key }) => { if (key === 'v3-root') throw new Error('projection failed again'); });
@@ -4190,6 +4192,7 @@ test('提交前索引超时保留目标楼号和核对原因，根不发布', as
   const result = await h.runtime.start();
   assert.equal(result.status, 'error');
   assert.match(result.lastError, /第 0 楼.*核对楼层索引超时/);
+  assert.deepEqual(result.lastErrorDiagnostic, { step: 'checkingIndexes', name: 'Error', code: 'V3_COMMIT_INDEX_TIMEOUT', causeCode: 'BACKEND_TIMEOUT' });
   assert.equal(h.backend.records.has(`chat-${CHAT}/v3-root`), false);
 });
 
@@ -4404,4 +4407,24 @@ for (const platform of ['Android', 'Windows']) test(platform + ' TT 冻结楼清
     assert.deepEqual(fetched, misses < 32 ? expected : [...expected.slice(0, misses),
       ...expected.slice(misses).sort((a, b) => address(a).localeCompare(address(b)))]);
   }
+});
+
+
+test('基础诊断仅保留当前异常的安全字段，成功和切聊清除', async () => {
+  const h = harness();
+  const failure = Object.assign(new TypeError('PRIVATE_BODY'), { name: 'PrivateName', code: 'BACKEND_HTTP', status: 413,
+    response: 'PRIVATE_BODY', stack: 'PRIVATE_BODY', cause: { code: 'PRIVATE_BODY' } });
+  h.backend.setBeforeGet(({ key }) => { if (key === 'v3-root') throw failure; });
+  let state = await h.runtime.start();
+  assert.equal(state.status, 'error');
+  assert.deepEqual(state.lastErrorDiagnostic, { step: 'readReachable', code: 'BACKEND_HTTP', httpStatus: 413 });
+  delete failure.status;
+  failure.code = 'UNKNOWN_PRIVATE';
+  state = await h.runtime.refreshStatus();
+  assert.deepEqual(state.lastErrorDiagnostic, { step: 'readReachable' });
+  h.runtime.invalidate();
+  assert.equal(h.runtime.getState().lastErrorDiagnostic, null);
+  assert.equal(h.runtime.getState().lastError, null);
+  h.backend.setBeforeGet(null);
+  assert.equal((await h.runtime.start()).lastErrorDiagnostic, null);
 });

@@ -1,3 +1,4 @@
+import { studioRequestScope, studioInputBoundary } from './studio-rewrite-blocker.js';
 import { manualFactLookup } from './fact-provenance.js';
 import { deliveryRecipients } from './delivery-evidence.js';
 import { normalizeModelFields, readModelTaskPacket } from './model-output.js';
@@ -1638,6 +1639,8 @@ export function createPeopleWorkspaceRuntime({
       const rebuilding = replaceExisting && !automatic && !firstInitialization;
       operation.firstInitializationEntityIds = firstInitialization ? [] : undefined;
       const initialReachable = operation.reachable;
+      const studioHost = hostAdapter?.snapshot?.();
+      const materialBoundary = studioInputBoundary(initialReachable, studioHost?.chat);
       // 只记取材时已经看到的别名来源，避免收齐回复后把期间新学到的称谓也算进审理。
       const aliasSources = new Map();
       if (!automatic) for (const entity of initialReachable?.entities ?? []) {
@@ -1736,16 +1739,22 @@ export function createPeopleWorkspaceRuntime({
           person.manualFields = current?.profile?.manualFields ?? [];
         }
         notify(); assertActive(operation);
+        const transportBudget = { remaining: 3, used: 0 };
+        const scope = studioRequestScope(studioHost, operation.identity, requestReachable, transportBudget);
+        if (scope && materialBoundary !== null && initialReachable?.root?.chatId === scope.chatId && requestReachable?.root?.chatId === scope.chatId) {
+          // 历史、状态和世界书匹配取自开工图，当前人物与人工字段取自派发前的图。
+          operation.studioWait = { ...scope, through: Math.max(scope.through, materialBoundary) };
+        }
         let result;
         try {
-          result = await generateUtilityTask({ systemPrompt, taskMessages: [{ role: 'user', content: JSON.stringify(request) }],
+          result = await generateUtilityTask({ systemPrompt, transportBudget, taskMessages: [{ role: 'user', content: JSON.stringify(request) }],
             maxTokens: 30000, temperature: 0, signal: operation.controller.signal, includeCharacterCard: false, worldInfoSource: 'none' });
         } catch (error) {
           if (rebuilding && isProfileInputLimitError(error)) {
             throw errorWith('QQJ_PEOPLE_INPUT_TOO_LARGE', '本次材料超过所选模型可接收范围，未保存。');
           }
           throw error;
-        }
+        } finally { operation.studioWait = null; }
         assertActive(operation);
         if (rebuilding || firstInitialization) incompleteProfileResult(result);
         const completionInputs = automatic ? await targetInputs(operation) : null;
@@ -1900,6 +1909,15 @@ export function createPeopleWorkspaceRuntime({
   const unsubscribeFoundation = typeof foundationRuntime.subscribe === 'function' ? foundationRuntime.subscribe(() => observeStableFloors()) : null;
   return Object.freeze({ refresh, start: () => enabled() ? refresh() : Promise.resolve(getState()), setSelectedEntityIds, setPersonOrderEntityIds, saveProfile, saveAvatar, prepareAvatarGeneration, generateAvatar, mergePeople, deletePerson, applyManualChanges, syncReadWorkspace, generateMissingProfiles, regenerateProfile, readArchivedProfileHistory, invalidate, abortAll: invalidate, setEnabled,
     getIdentityProjection: () => identityProjection(viewIsCurrent() ? workspace : null),
+    getStudioRewriteWaits() {
+      const waits = [];
+      for (const operation of operations()) {
+        if (operation.kind === 'generatingAvatar') continue;
+        if (!operation.studioWait || operation.controller.signal.aborted) return null;
+        waits.push(operation.studioWait);
+      }
+      return waits;
+    },
     getActivityState: () => { const phase = active?.kind ?? concurrentWrites.values().next().value?.kind ?? null; return { busy: Boolean(active || concurrentWrites.size), phase: phase === 'deleting' ? 'deletingPerson' : phase }; },
     getState, getPeopleAvatars, subscribe(listener) { if (typeof listener !== 'function') throw new TypeError('人物工作区 listener 无效'); subscribers.add(listener); return () => subscribers.delete(listener); },
     wakeAutomaticMaintenance: scheduleAutomaticMaintenance,

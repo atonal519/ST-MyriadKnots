@@ -2,7 +2,7 @@ import { scanAssistantCandidates } from '../src/v3/foundation-domain.js';
 import { assessMemoryCoverageFromHost, coverageHostGuardCurrent } from '../src/v3/memory-coverage.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { matchFloorCandidates } from '../src/v3/floor-binding.js';
+import { matchFloorCandidates, preserveAggregateGaps } from '../src/v3/floor-binding.js';
 
 const floor = (id, messageIndex, raw, canonical = raw) => ({
   id,
@@ -17,6 +17,26 @@ const candidate = (messageIndex, raw, canonical = raw, messageAnchor = { status:
   rawFingerprint: raw,
   canonicalFingerprint: canonical,
   sanitizerFingerprint: 'sanitizer-new',
+});
+
+test('仅合并内按原位、原文和清洗规则变更确认的历史空隙保留旧成员', () => {
+  const floors = [floor('a', 0, 'a'), floor('b', 3, 'b'), floor('c', 5, 'c'), floor('d', 7, 'd')];
+  const graph = { floors, floorMemories: [{ sourceFloorIds: ['a', 'b'] }, { sourceFloorIds: ['c', 'd'] }] };
+  const values = ['a', 'gap1', 'gap2', 'b', 'between', 'c', 'gap3', 'd', 'tail'].map((raw, i) => candidate(i, raw));
+  const projected = preserveAggregateGaps(graph, values);
+  assert.deepEqual(projected.map(item => item.hostLocator.messageIndex), [0, 3, 4, 5, 7, 8]);
+  assert.deepEqual(projected.map(item => item.assistantSeq), [1, 2, 3, 4, 5, 6]);
+  assert.equal(preserveAggregateGaps({ floors, floorMemories: [] }, values), values);
+  for (const changes of [
+    { 1: { memoryExcluded: true } },
+    { 1: { messageAnchor: { status: 'invalid' } } },
+    { 3: { hostLocator: { ...values[3].hostLocator, messageIndex: 4 } } },
+    { 3: { rawFingerprint: 'edited' } },
+    { 3: { sanitizerFingerprint: 'sanitizer-old' } },
+  ]) {
+    const changed = values.map((item, index) => ({ ...item, ...changes[index] }));
+    assert.ok(preserveAggregateGaps(graph, changed).includes(changed[1]));
+  }
 });
 
 test('共享绑定按 marker、同位置 canonical、移动后唯一指纹依次证明对应', () => {

@@ -64,7 +64,8 @@ export function timeRecallProjection(items, source, currentTime, annualRecords =
       const overdue = item.type === 'deadline' && distance < 0;
       const alwaysRemind = item.type === 'deadline' && (linkedMatter?.trackingOverride === true || item.manualFields?.includes('status'));
       const advanced = linkedMatter?.title && linkedMatter.title !== linkedMatter.origin.title;
-      const qianshiContext = linkedMatter ? `${linkedMatter.title || linkedMatter.origin.title}${linkedMatter.object ? `（${linkedMatter.object}）` : ''}${advanced ? `；起始记录：${linkedMatter.origin.title}` : ''}` : null;
+      const currentTitle = linkedMatter && (linkedMatter.title || linkedMatter.origin.title).replace(/[。；]+$/u, '');
+      const qianshiContext = linkedMatter ? `${currentTitle}${linkedMatter.object ? `（${linkedMatter.object}）` : ''}${advanced ? `；原题（仅当时）：${linkedMatter.origin.title}` : ''}` : null;
       const manualLabel = item.manualFields?.includes('label') || Object.hasOwn(edits.get(item.id)?.fields ?? {}, 'label');
       const deadlineLabel = advanced && !manualLabel && !deadline.independent && !deadline.alternateSchedule ? item.mergeDescription : sourceState;
       const schedule = deadline.alternateSchedule;

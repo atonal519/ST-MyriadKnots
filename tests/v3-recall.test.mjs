@@ -12930,7 +12930,7 @@ test('共同发起且互为对象的约定只送一项，保留双方，未参�
 });
 
 test('首次提交只撤改变或消失的千事行，保持原选择顺序、来源和重生签名', async () => {
-  const initial = { anchor:{narrativeGeneration:GEN,headCheckpointId:'head'}, projectionVersion:8,
+  const initial = { anchor:{narrativeGeneration:GEN,headCheckpointId:'head'}, projectionVersion:QIANSHI_RECALL_PROJECTION_VERSION,
     eventIds:['e'], matterIds:['a','b','c','d'], text:'[相关时间线]\n- 起因\n\n[相关跟进事项]\n- 甲\n- 乙\n- 丙\n- 丁' };
   const later = { ...initial, verificationRows:{eventIds:{e:'- 起因'},matterIds:{a:'- 甲'}}, matterIds:['d','b','x'], text:'[相关时间线]\n- 起因（事项状态：进行中）\n\n[相关跟进事项]\n- 丁\n- 乙更新\n- 新增' };
   let calls = 0;

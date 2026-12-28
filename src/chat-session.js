@@ -1,6 +1,6 @@
 import { selectAssistantMessage, selectUserStabilityAnchor } from './v3/foundation-domain.js';
 import { createActivitySignal } from './plugin-activity.js';
-import { cloneHostJsonMetadata, ensureChatUuid, isUuid, readHostState } from './host-context.js';
+import { identityWaitStep, cloneHostJsonMetadata, ensureChatUuid, isUuid, readHostState } from './host-context.js';
 import { captureTargetChatCoordinates } from './v3/host-adapter.js';
 import { markPreparationFailure, preparationFailureDiagnostic } from './v3/preparation-diagnostic.js';
 
@@ -26,6 +26,10 @@ export function createChatSession({ contextProvider, isEnabled = true, ensureCha
   let active = null;
   const activity = createActivitySignal(() => ({ busy: active !== null, phase: active ? active.progress?.phase ?? 'preparing' : null, ...(active?.progress ?? {}) }));
   let suspension = null;
+  const getState = () => {
+    const hostStep = identityWaitStep(active?.controller.signal);
+    return hostStep ? { ...state, hostStep } : state;
+  };
   let state = Object.freeze({ status: 'idle' });
   const failPreparation = (error, step, entryPoint) => {
     markPreparationFailure(error, step, entryPoint);
@@ -109,7 +113,8 @@ export function createChatSession({ contextProvider, isEnabled = true, ensureCha
       catch (error) { throw failPreparation(error, 'snapshotClone', entryPoint); }
     };
     const operation = { host: context.host, controller: new AbortController() };
-    state = Object.freeze({ status: 'preparing' });
+    const preparing = Object.freeze({ status: 'preparing' });
+    state = preparing;
     operation.promise = (async () => {
       try {
         // 无身份的新空档先同步观察；正式输入仍按需捕获。
@@ -135,7 +140,7 @@ export function createChatSession({ contextProvider, isEnabled = true, ensureCha
       } catch (error) {
         if (operation.controller.signal.aborted) return Object.freeze({ status: enabled() ? 'cancelled' : 'disabled' });
         markPreparationFailure(error, 'identityDirectory', entryPoint);
-        try { if (sameHost(operation.host, capture().host)) state = Object.freeze({ status: 'error', error, preparationFailure: preparationFailureDiagnostic(error, 'identityDirectory') }); } catch { /* Keep the current page state independent. */ }
+        try { if (state === preparing && sameHost(operation.host, capture().host)) state = Object.freeze({ status: 'error', error, preparationFailure: preparationFailureDiagnostic(error, 'identityDirectory') }); } catch { /* Keep the current page state independent. */ }
         throw error;
       }
     })();
@@ -156,7 +161,8 @@ export function createChatSession({ contextProvider, isEnabled = true, ensureCha
     try { taskInputs = captureTaskSnapshot(context); }
     catch (error) { return Promise.reject(error); }
     const operation = { host: context.host, controller: new AbortController() };
-    state = Object.freeze({ status: 'preparing' });
+    const preparing = Object.freeze({ status: 'preparing' });
+    state = preparing;
     operation.promise = (async () => {
       try {
         const chatId = await identityCoordinator.rename(context.raw, context.host, {
@@ -173,7 +179,7 @@ export function createChatSession({ contextProvider, isEnabled = true, ensureCha
         return result;
       } catch (error) {
         if (operation.controller.signal.aborted) return Object.freeze({ status: enabled() ? 'cancelled' : 'disabled' });
-        try { if (sameHost(operation.host, capture().host)) state = Object.freeze({ status: 'error', error }); } catch { /* Keep current page state independent. */ }
+        try { if (state === preparing && sameHost(operation.host, capture().host)) state = Object.freeze({ status: 'error', error }); } catch { /* Keep current page state independent. */ }
         throw error;
       }
     })();
@@ -248,5 +254,5 @@ export function createChatSession({ contextProvider, isEnabled = true, ensureCha
     return true;
   }
 
-  return Object.freeze({ getActivityState: activity.getActivityState, subscribeActivity: activity.subscribeActivity, prepare, rename, renameCharacter, identity, invalidate, suspend, resume, getState: () => state });
+  return Object.freeze({ getActivityState: activity.getActivityState, subscribeActivity: activity.subscribeActivity, prepare, rename, renameCharacter, identity, invalidate, suspend, resume, getState });
 }

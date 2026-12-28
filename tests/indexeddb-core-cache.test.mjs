@@ -713,3 +713,24 @@ test('同一份已核验清单跨批和单读只遍历一次楼目录，普通�
   refs.floor.length = 0;
   assert.equal(await cache.readRecord(scope, witness, 'floor', last.recordId, refs), null);
 });
+
+
+test('缓存诊断仅保留内部固定错误码，拒绝任意异常正文', async () => {
+  const identity = { chatId: '123e4567-e89b-42d3-a456-426614174000' };
+  for (const [error, expected] of [
+    [Object.assign(new Error('private'), { code: 'IDB_CACHE_DATABASE_BLOCKED' }), 'IDB_CACHE_DATABASE_BLOCKED'],
+    [new Error('IDB_CACHE_TRANSACTION_ABORTED'), 'IDB_CACHE_TRANSACTION_ABORTED'],
+    [new Error('IDB_CACHE_PRIVATE'), null],
+  ]) {
+    const h = localForageHarness();
+    const cache = createIndexedDbCoreRecordCache({ localForage: h.localForage, ...cacheOptions(h),
+      accountHandleProvider: () => 'neutral', originProvider: () => 'https://tavern.invalid' });
+    const scope = await cache.scopeFor(identity);
+    await cache.readManifest(scope, witness);
+    h.failNextPut(error, 'r:');
+    await cache.publish(scope, witness, [{ recordId: 'v3-floor-floor-a', envelope: floorEnvelope() }], { floor: ['v3-floor-floor-a'] });
+    assert.equal(cache.getStats().firstFailure.code, expected);
+    assert.equal(cache.getStats().lastFailure.code, expected);
+    assert.doesNotMatch(JSON.stringify(cache.getStats()), /private/iu);
+  }
+});

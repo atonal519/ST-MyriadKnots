@@ -1095,7 +1095,10 @@ test('状态诊断在无可刷新状态与同步删除灰态仍可复制即时�
   };
   let identityState = { status: 'preparing', identity: { chatId: rawChatId, hostChatId: privateText }, error: Object.assign(new Error(privateText), { code: 'QQJ_CHAT_BINDING_CONFLICT', httpStatus: 409 }) };
   let recallState = { recallStatus: 'running', activeRecall: { phase: 'selecting', token: privateText, chatId: rawChatId }, lastRecallError: Object.assign(new Error(privateText), { code: 'QQJ_TIMEOUT', httpStatus: 504 }) };
-  const vectorState = { status: 'error', buildDiagnostic: { status: 'failed', phase: 'embedding', batchNumber: 2, completedChunks: 16, totalChunks: 57,
+  const vectorState = { status: 'error',
+    query: { chatId: rawChatId, status: 'unavailable', pendingStep: 'indexLoad', queryId: privateText,
+      load: { exitReason: 'readFailed', backendCode: 'BACKEND_HTTP', httpStatus: 502, message: privateText } },
+    buildDiagnostic: { status: 'failed', phase: 'embedding', batchNumber: 2, completedChunks: 16, totalChunks: 57,
     inputCount: 16, inputCharacters: 6400, longestInputCharacters: 400, errorCode: 'VECTOR_HTTP_ERROR', httpStatus: 400,
     request: { requestId: 'b5c5f920-53b0-4c6c-9be0-2b7b', phase: 'response', pendingStage: 'response_headers', elapsedMs: 91, deadlineMs: 30000,
       httpStatus: 400, providerRequestId: 'sc_trace_20261010_12345678', providerError: { code: 'invalid_dimensions', type: 'invalid_request_error', param: 'dimensions', message: privateText },
@@ -1174,6 +1177,8 @@ test('状态诊断在无可刷新状态与同步删除灰态仍可复制即时�
     { messageIndex: 'unknown', assistantSeq: 89, status: 'skipped', reasonCode: null },
     { messageIndex: 'unknown', assistantSeq: 90, status: 'failed', reasonCode: null },
   ]);
+  assert.deepEqual(diagnostic.vector.queryError, { code: 'BACKEND_HTTP', httpStatus: 502, step: 'indexLoad' });
+  vectorState.query.chatId = 'another-chat';
   assert.deepEqual(diagnostic.vector.build, { status: 'failed', phase: 'embedding', batchNumber: 2, completedChunks: 16, totalChunks: 57,
     inputCount: 16, inputCharacters: 6400, longestInputCharacters: 400, errorCode: 'VECTOR_HTTP_ERROR', httpStatus: 400,
     request: { requestId: 'b5c5f920-53b0-4c6c-9be0-2b7b', phase: 'response', pendingStage: 'response_headers', elapsedMs: 91, deadlineMs: 30000,
@@ -1187,13 +1192,22 @@ test('状态诊断在无可刷新状态与同步删除灰态仍可复制即时�
   memoryState = { ...memoryState, activeMemoryWork: { ...memoryState.activeMemoryWork, phase: 'committing' }, activeAutoMemory: { ...memoryState.activeAutoMemory, phase: privateText } };
   identityState = { status: 'error', error: { name: 'RangeError', code: 'CHAT_SESSION_PERSIST_FAILED', message: privateText } };
   recallState = { ...recallState, activeRecall: { ...recallState.activeRecall, phase: 'receipt' } };
-  managementState = { ...managementState, status: 'failed', phase: null };
+  memoryState = { ...memoryState, lastError: privateText,
+    lastErrorDiagnostic: { code: 'V3_COMMIT_INDEX_TIMEOUT', causeCode: 'BACKEND_TIMEOUT', name: 'Error', step: 'checkingIndexes', stack: privateText },
+    memorySyncError: { code: 'BACKEND_HTTP', step: 'readReachable', httpStatus: 503, response: privateText } };
+  managementState = { ...managementState, status: 'failed', phase: null, error: privateText,
+    errorDiagnostic: { code: 'BACKEND_HTTP', httpStatus: 409, message: privateText } };
   qianshiState = { ...qianshiState, history: { ...qianshiState.history, status: 'failed', commitStatus: 'unknown', outcomes: [
     { floorId: 'private-floor', messageIndex: 8, status: 'failed', reasonCode: 'QIANSHI_HISTORY_COMMIT_AMBIGUOUS', message: privateText },
   ] } };
   backendState = { ...backendState, latestRead: { sequence: 4, method: 'GET', recordType: 'root', elapsedMs: 7, completedAt: '2026-09-12T00:00:00.000Z', outcome: 'success' } };
   copyState = flatten(container).find(node => node.textContent === '复制状态诊断'); copyState.click(); await new Promise(resolve => setImmediate(resolve));
   fallback = flatten(container).find(node => node.className === 'v3-diagnostic-fallback'); diagnostic = JSON.parse(fallback.value);
+  assert.equal(diagnostic.vector.queryError, undefined);
+  assert.deepEqual(diagnostic.foundation.lastError, { present: true, code: 'V3_COMMIT_INDEX_TIMEOUT', causeCode: 'BACKEND_TIMEOUT', name: 'Error', step: 'checkingIndexes' });
+  assert.deepEqual(diagnostic.memory.syncError, { present: true, code: 'BACKEND_HTTP', step: 'readReachable', httpStatus: 503 });
+  assert.deepEqual(diagnostic.management.error, { present: true, code: 'BACKEND_HTTP', httpStatus: 409 });
+  assert.equal(JSON.stringify(diagnostic).includes(privateText), false);
   assert.equal(diagnostic.identity.status, 'error'); assert.equal(diagnostic.identity.identityPresent, false); assert.equal(diagnostic.identity.error.code, 'CHAT_SESSION_PERSIST_FAILED');
   assert.equal(diagnostic.memory.activeMemoryWork.phase, 'committing'); assert.equal(diagnostic.memory.activeAutoMemory.phase, 'unknown'); assert.equal(diagnostic.recall.active.phase, 'receipt');
   assert.equal(diagnostic.management.status, 'failed'); assert.equal(diagnostic.management.phase, null); assert.equal(diagnostic.ui.deletePending, true);
@@ -1203,6 +1217,14 @@ test('状态诊断在无可刷新状态与同步删除灰态仍可复制即时�
   assert.equal(diagnostic.qianshi.history.commitStatus, 'unknown');
   assert.equal(diagnostic.qianshi.history.outcomes[0].reasonCode, 'QIANSHI_HISTORY_COMMIT_AMBIGUOUS');
   assert.deepEqual(diagnostic.backend, backendState, '每次复制都应读取最新后端安全快照');
+  backendState.lastFailure = { outcome: 'httpError', httpStatus: 400, backendMessage: privateText, backendError: 'validation' };
+  runtime.getState = () => { throw Object.assign(new TypeError(privateText), { code: 'V3_FLOOR_INVALID' }); };
+  flatten(container).find(node => node.textContent === '复制状态诊断').click();
+  await new Promise(resolve => setImmediate(resolve));
+  diagnostic = JSON.parse(flatten(container).find(node => node.className === 'v3-diagnostic-fallback').value);
+  assert.deepEqual(diagnostic.collectionErrors.memory, { name: 'TypeError', code: 'V3_FLOOR_INVALID' });
+  assert.deepEqual(diagnostic.backend.lastFailure, { outcome: 'httpError', httpStatus: 400, code: 'BACKEND_HTTP', backendError: 'validation' });
+  assert.equal(JSON.stringify(diagnostic).includes(privateText), false);
 });
 
 test('复制状态诊断区分基础空闲与独立历史owner，安全摘要读取最新状态', async () => {
@@ -5143,4 +5165,23 @@ test('TT 双端可单独复制加载与存储计时，不复制聊天、错误�
     }
     view.deactivate();
   }
+});
+
+test('身份超时后手动刷新先核对当前聊天，再加载当前身份的记忆', async () => {
+  const calls = [];
+  const state = { status: 'uninitialized', memorySnapshotStatus: 'syncing', memorySyncStatus: 'syncing', floors: [] };
+  let session = { status: 'error', error: { code: 'QQJ_HOST_TIMEOUT', hostStep: 'identityVerify' } };
+  const runtime = { getState: () => state, confirmLatest() {}, refreshStatus() { calls.push('load'); return state; } };
+  const view = createV3FoundationView({ runtime, documentRef, sessionStateProvider: () => session,
+    prepareSession: async () => { calls.push('prepare'); return session = { status: 'ready' }; } });
+  const container = new Node('main');
+  view.mount(container);
+  await view.activate();
+  assert.deepEqual(calls, []);
+  const button = flatten(container).find(node => node.textContent === '刷新状态');
+  assert.equal(button.disabled, false);
+  button.click();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(calls, ['prepare', 'load']);
+  view.deactivate();
 });

@@ -89,7 +89,9 @@ export function createIndexedDbCoreRecordCache({
   // Tokens tie one late settlement to its own first/last diagnostic row without retaining the Error or cache payload.
   const diagnosedErrors = new WeakSet();
   let failureToken = 0;
-  const safeCodes = new Set(['IDB_CACHE_TIMEOUT']);
+  const safeCodes = new Set(['IDB_CACHE_TIMEOUT', 'IDB_CACHE_DATABASE_BLOCKED', 'IDB_CACHE_DATABASE_OPEN_FAILED',
+    'IDB_CACHE_TRANSACTION_FAILED', 'IDB_CACHE_TRANSACTION_ABORTED', 'IDB_CACHE_KEY_RANGE_UNAVAILABLE',
+    'IDB_CACHE_TRANSACTION_UNAVAILABLE']);
   const safeNames = new Set(['Error', 'TypeError', 'RangeError', 'ReferenceError', 'SyntaxError', 'URIError', 'EvalError', 'AggregateError',
     'AbortError', 'ConstraintError', 'DataError', 'InvalidAccessError', 'InvalidStateError', 'NotAllowedError', 'NotFoundError',
     'QuotaExceededError', 'ReadOnlyError', 'TimeoutError', 'TransactionInactiveError', 'UnknownError', 'VersionError', 'SecurityError']);
@@ -101,7 +103,7 @@ export function createIndexedDbCoreRecordCache({
       diagnosedErrors.add(error);
     }
     const token = ++failureToken;
-    const row = Object.freeze({ token, phase, code: safeCode(error?.code), name: safeName(error?.name) ?? (error ? 'Error' : null),
+    const row = Object.freeze({ token, phase, code: safeCode(error?.code) ?? safeCode(error?.message), name: safeName(error?.name) ?? (error ? 'Error' : null),
       elapsedMs: Number.isFinite(elapsedMs) ? Math.max(0, Math.round(elapsedMs)) : 0,
       deadlineLatenessMs: Number.isFinite(deadlineLatenessMs) ? Math.max(0, Math.round(deadlineLatenessMs)) : 0,
       lateResult: ['pending', 'fulfilled', 'rejected'].includes(lateResult) ? lateResult : 'rejected', lateElapsedMs: null, lateAt: null, at: Date.now() });

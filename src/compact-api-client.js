@@ -423,13 +423,13 @@ export function createCompactApiClient({ fetchImpl, headers = () => ({}), retryW
   if (fetchImpl !== undefined && typeof fetchImpl !== 'function') throw new Error('fetch 不可用');
   let activeRequests = 0;
   const studioRequests = new Map();
-  async function trackStudioRequest(budget, task) {
+  async function trackStudioRequest(budget, task, readOnly = false) {
     let active = studioRequests.get(budget);
     if (!active) {
       active = new Set();
       studioRequests.set(budget, active);
     }
-    const request = { waitingSignal: null };
+    const request = { waitingSignal: null, readOnly };
     active.add(request);
     try { return await task(request); }
     finally {
@@ -444,7 +444,8 @@ export function createCompactApiClient({ fetchImpl, headers = () => ({}), retryW
     return Boolean(signal && !signal.aborted);
   }
   function hasStudioBlockingActivity(allowedBudgets) {
-    for (const budget of studioRequests.keys()) {
+    for (const [budget, requests] of studioRequests) {
+      if ([...requests].every(request => request.readOnly)) continue;
       if (!allowedBudgets?.has(budget) || !isWaitingForReply(budget)) return true;
     }
     return false;
@@ -531,11 +532,13 @@ export function createCompactApiClient({ fetchImpl, headers = () => ({}), retryW
       changeBusy(-1);
     }
   };
-  const generateTask = async (options = {}) => {
+  const dispatch = async (options, readOnly) => {
     const transportBudget = options.transportBudget ?? { remaining: 1 + (normalizeRetryCount(options.config?.qqjRetryCount) ?? 2), used: 0 };
-    return trackStudioRequest(transportBudget, studioRequest => generateWithBudget(options, transportBudget, studioRequest));
+    return trackStudioRequest(transportBudget, studioRequest => generateWithBudget(options, transportBudget, studioRequest), readOnly);
   };
-  const generateToolTask = options => generateTask({ ...options, toolMode: true });
+  const generateTask = (options = {}) => dispatch(options, false);
+  // 工具对话只产生查询或草案，确认写入由千语单独申报。
+  const generateToolTask = options => dispatch({ ...options, toolMode: true }, true);
   const generateWithBudget = async ({ config, taskMessages, jsonSchema, signal, maxTokens = 12000, temperature = 0.2, systemPrompt, parseMode = 'strict', toolMode = false, tools, toolChoice = 'auto' }, transportBudget, studioRequest) => {
     requestProgress(transportBudget, 'preparing', { outcome: 'running', error: null, endedAt: null, attemptStartedAt: null, attemptEndedAt: null, timeoutMs: null });
     const compactMessages = [
@@ -599,7 +602,7 @@ export function createCompactApiClient({ fetchImpl, headers = () => ({}), retryW
     }
   };
   const testConnection = async ({ config, signal, processingPrompt = '' } = {}) => {
-    await generateTask({ config, systemPrompt: withBaseProcessingPrompt('This is a plain-text connection check. Reply with a short confirmation.', processingPrompt), taskMessages: [{ role: 'user', content: 'Reply with OK.' }], signal, temperature: 0, parseMode: 'semantic' });
+    await dispatch({ config, systemPrompt: withBaseProcessingPrompt('This is a plain-text connection check. Reply with a short confirmation.', processingPrompt), taskMessages: [{ role: 'user', content: 'Reply with OK.' }], signal, temperature: 0, parseMode: 'semantic' }, true);
     return { ok: true, model: config?.model || DEFAULT_MODEL };
   };
   const fetchModels = async ({ config, signal } = {}) => trackStudioRequest(null, async studioRequest => {
@@ -609,7 +612,7 @@ export function createCompactApiClient({ fetchImpl, headers = () => ({}), retryW
       .map(item => typeof item === 'string' ? item : item?.id).filter(Boolean).map(String).sort();
     if (!models.length) throw safeError('models');
     return [...new Set(models)];
-  });
+  }, true);
   return { generateTask, generateToolTask, testConnection, fetchModels, isWaitingForReply, hasStudioBlockingActivity,
     getActivityState: activity.getActivityState, subscribeActivity: activity.subscribeActivity };
 }

@@ -149,8 +149,14 @@ export function createQianshiTimelineView({ runtime, dialog = null, calendarCont
       if (matter.synthetic === true) continue;
       const current = matter.currentEventId ? events.get(matter.currentEventId) : null;
       if (current?.matterId === matter.matterId && current.updatesMatter === true) {
-        if (matter.following !== false && ['planned', 'inProgress'].includes(matter.status)) entries.push({ eventId: matter.currentNarrativeEventId ?? current.id, title: matter.title || current.title, status: matter.status,
-          sourceAssistantSeq: current.sourceAssistantSeq ?? matter.sourceAssistantSeq ?? 0 });
+        if (matter.following !== false && ['planned', 'inProgress'].includes(matter.status)) {
+          const originTitle = matter.origin?.title ?? '';
+          const title = matter.title === matter.description && originTitle && originTitle !== matter.title
+            ? `原题：${originTitle} · 进展：${matter.description.slice(0, 36)}${matter.description.length > 36 ? '…' : ''}`
+            : matter.title || current.title;
+          entries.push({ eventId: matter.currentNarrativeEventId ?? current.id, title, originTitle, status: matter.status,
+            sourceAssistantSeq: current.sourceAssistantSeq ?? matter.sourceAssistantSeq ?? 0 });
+        }
         continue;
       }
       // 没有推进事件时，matter.status只是代表记录状态；沿原事件卡按动作状态逐条列待办。
@@ -557,12 +563,15 @@ export function createQianshiTimelineView({ runtime, dialog = null, calendarCont
     for (const effect of sceneEffects(event)) {
       const section = element('section', 'qqj-qianshi-matter'); section.dataset.effectEventId = effect.id;
       const heading = element('div', 'qqj-qianshi-effect-heading');
-      const title = element('span', 'qqj-qianshi-event-title', effect.title);
+      const matter = (snapshot.matters ?? []).find(row => row.matterId === effect.matterId);
+      const headingTitle = matter?.currentNarrativeEventId === effect.id ? matter.title : effect.title;
+      const title = element('span', 'qqj-qianshi-event-title', headingTitle);
       title.append(statusBadge(effect, { currentMatter: true }));
       heading.append(title);
       const menu = eventOperationMenu(effect, { cardId: event.id, currentMatter: () => true });
       if (menu) heading.append(menu);
-      section.append(heading, element('p', 'qqj-qianshi-description', effect.description));
+      section.append(heading);
+      if (headingTitle !== effect.description) section.append(element('p', 'qqj-qianshi-description', effect.description));
       const note = statusSaveNote(effect.id); if (note) section.append(note);
       const history = matterHistory(effect, matterEvents); if (history) section.append(history);
       body.append(section);
@@ -745,7 +754,7 @@ export function createQianshiTimelineView({ runtime, dialog = null, calendarCont
     const refresh = nextEntries => {
       if (Array.isArray(nextEntries)) allEntries = [...nextEntries].sort((left, right) => right.sourceAssistantSeq - left.sourceAssistantSeq);
       const needle = text(searchTextValue).trim();
-      const matches = allEntries.filter(entry => text(`${entry.title} ${STATUS_BADGE_COPY[entry.status]}`).includes(needle));
+      const matches = allEntries.filter(entry => text(`${entry.title} ${entry.originTitle ?? ''} ${STATUS_BADGE_COPY[entry.status]}`).includes(needle));
       todoCount = allEntries.length;
       page = Math.min(page, Math.max(0, Math.ceil(matches.length / 50) - 1));
       const start = page * 50;

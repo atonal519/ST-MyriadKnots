@@ -50,30 +50,61 @@ export function newUuid() {
   throw new Error('宿主缺少 UUID 生成能力');
 }
 
+const waiting = new WeakMap();
+export const identityWaitStep = signal => waiting.get(signal) ?? null;
+
+// Bound each host call, including body consumption. Some host bridges ignore abort.
+export async function identityRequest(signal, step, request, pendingId = null) {
+  if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+  const controller = new AbortController();
+  let timer, cancel;
+  if (signal) waiting.set(signal, step);
+  const deadline = new Promise((_, reject) => {
+    const stop = error => {
+      reject(error);
+      controller.abort();
+    };
+    cancel = () => stop(new DOMException('Aborted', 'AbortError'));
+    signal?.addEventListener('abort', cancel, { once: true });
+    timer = setTimeout(() => stop(Object.assign(new Error('酒馆响应超时。'), { code: 'QQJ_HOST_TIMEOUT', hostStep: step })), 60_000);
+  });
+  try {
+    return await Promise.race([deadline, request(controller.signal)]);
+  } catch (error) {
+    if (pendingId && error && typeof error === 'object') error.pendingIdentity = pendingId;
+    throw error;
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener('abort', cancel);
+    if (signal) waiting.delete(signal);
+  }
+}
+
 export function createHostChatList({ fetchImpl = globalThis.fetch, headers = () => ({}) } = {}) {
   return async function listHostChats(characterAvatar, { signal } = {}) {
     const avatar = String(characterAvatar ?? '').trim();
-    let response;
-    try {
-      response = await fetchImpl('/api/characters/chats', {
-        method: 'POST',
-        headers: headers(),
-        body: JSON.stringify({ avatar_url: avatar, simple: true }),
-        signal,
-      });
-    } catch (cause) {
-      throw Object.assign(new Error('读取宿主聊天列表失败，未变更千千结身份。', { cause }), { code: 'QQJ_HOST_CHAT_LIST_FAILED' });
-    }
-    if (!response.ok) {
-      throw Object.assign(new Error(`读取宿主聊天列表失败（HTTP ${response.status}），未变更千千结身份。`), {
-        code: 'QQJ_HOST_CHAT_LIST_FAILED', status: response.status,
-      });
-    }
-    let data;
-    try { data = await response.json(); }
-    catch (cause) {
-      throw Object.assign(new Error('宿主聊天列表响应无效，未变更千千结身份。', { cause }), { code: 'QQJ_HOST_CHAT_LIST_INVALID' });
-    }
+    const data = await identityRequest(signal, 'chatList', async requestSignal => {
+      let response;
+      try {
+        response = await fetchImpl('/api/characters/chats', {
+          method: 'POST',
+          headers: headers(),
+          body: JSON.stringify({ avatar_url: avatar, simple: true }),
+          signal: requestSignal,
+        });
+      } catch (cause) {
+        throw Object.assign(new Error('读取宿主聊天列表失败，未变更千千结身份。', { cause }), { code: 'QQJ_HOST_CHAT_LIST_FAILED' });
+      }
+      if (!response.ok) {
+        throw Object.assign(new Error(`读取宿主聊天列表失败（HTTP ${response.status}），未变更千千结身份。`), {
+          code: 'QQJ_HOST_CHAT_LIST_FAILED', status: response.status,
+        });
+      }
+      try { return await response.json(); }
+      catch (cause) {
+        throw Object.assign(new Error('宿主聊天列表响应无效，未变更千千结身份。', { cause }), { code: 'QQJ_HOST_CHAT_LIST_INVALID' });
+      }
+    });
     if (!Array.isArray(data)) {
       throw Object.assign(new Error('宿主聊天列表响应无效，未变更千千结身份。'), { code: 'QQJ_HOST_CHAT_LIST_INVALID' });
     }
@@ -97,37 +128,48 @@ export const chatFileFromHost = host => Object.freeze({
 
 // File ownership is auxiliary metadata. Native ST saves the whole chat through
 // saveMetadata, so let its next normal save carry this small addition instead.
-export async function persistChatFile(raw, host) {
+export async function persistChatFile(raw, host, signal) {
   const metadata = raw.chatMetadata ??= {};
   const qqj = metadata.qianqianjie;
   if (!isUuid(qqj?.chatId)) return false;
   const file = chatFileFromHost(host);
   if (qqj.file?.hostChatId === file.hostChatId && qqj.file?.characterLocator === file.characterLocator && qqj.schemaVersion === 2) return false;
-  metadata.qianqianjie = { ...qqj, schemaVersion: 2, file };
+  const next = metadata.qianqianjie = { ...qqj, schemaVersion: 2, file };
   if (typeof raw.saveChatMetadata === 'function') {
-    const saved = await raw.saveChatMetadata();
-    if (saved === false) throw new Error('聊天文件归属未能保存。');
+    try {
+      const saved = await identityRequest(signal, 'metadataSave', () => raw.saveChatMetadata(), qqj.chatId);
+      if (saved === false) throw new Error('聊天文件归属未能保存。');
+    } catch (error) {
+      if (metadata.qianqianjie === next) metadata.qianqianjie = qqj;
+      throw error;
+    }
   }
   return true;
 }
 
-export async function persistChatId(ctx, chatId) {
+export async function persistChatId(ctx, chatId, _snapshot, signal) {
   const metadata = ctx.chatMetadata ??= {};
   const host = readHostState(ctx);
   const file = host.ok ? chatFileFromHost(host) : null;
   if (metadata.qianqianjie?.chatId === chatId && metadata.qianqianjie.schemaVersion === 2) {
-    if (file) await persistChatFile(ctx, host);
+    if (file) await persistChatFile(ctx, host, signal);
     return false;
   }
   if (typeof ctx.saveMetadata !== 'function' && typeof ctx.saveChatMetadata !== 'function') throw new Error('宿主不支持聊天元数据保存');
   const previous = metadata.qianqianjie;
-  metadata.qianqianjie = { ...previous, schemaVersion: 2, chatId, ...(file ? { file } : {}) };
+  const next = metadata.qianqianjie = { ...previous, schemaVersion: 2, chatId, ...(file ? { file } : {}) };
   try {
     if (typeof ctx.saveChatMetadata === 'function') {
-      const saved = await ctx.saveChatMetadata();
+      const saved = await identityRequest(signal, 'metadataSave', () => ctx.saveChatMetadata(), chatId);
       if (saved !== true) throw new Error('聊天元数据未能持久化');
-    } else await ctx.saveMetadata();
-  } catch (error) { if (previous === undefined) delete metadata.qianqianjie; else metadata.qianqianjie = previous; throw error; }
+    } else await identityRequest(signal, 'metadataSave', () => ctx.saveMetadata(), chatId);
+  } catch (error) {
+    if (metadata.qianqianjie === next) {
+      if (previous === undefined) delete metadata.qianqianjie;
+      else metadata.qianqianjie = previous;
+    }
+    throw error;
+  }
   return true;
 }
 

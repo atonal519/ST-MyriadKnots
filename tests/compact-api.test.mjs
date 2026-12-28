@@ -992,3 +992,27 @@ test('千语历史非法 arguments 按有效对象重放，原工具错误仍与
  const result=await client.generateToolTask({config:config({qqjRetryCount:0}),systemPrompt:'使用工具',tools:[{type:'function',function:{name:'lookup',parameters:{type:'object'}}}],taskMessages:[{role:'user',content:'查资料'},{role:'assistant',content:'',tool_calls:[{id:'bad',type:'function',function:{name:'lookup',arguments:'{"ref":'}}]},{role:'tool',tool_call_id:'bad',content:'参数 JSON 不完整，请修正'}]});
  assert.equal(body.messages[2].tool_calls[0].function.arguments,'{}');assert.deepEqual(body.messages[3],{role:'tool',tool_call_id:'bad',content:'参数 JSON 不完整，请修正'});assert.equal(result.message.content,'我会修正参数。');
 });
+
+test('Studio 并发测试连接、模型列表与千语读取不拦截，未知任务仍拦截且插件忙信号不变', async () => {
+  const gate = Promise.withResolvers(), entered = Promise.withResolvers(), other = Promise.withResolvers();
+  let count = 0;
+  const client = createCompactApiClient({ fetchImpl: async (url, options) => {
+    if (++count === 3) entered.resolve();
+    if (JSON.parse(options.body).messages?.at(-1).content === '普通') await other.promise;
+    else await gate.promise;
+    return url.endsWith('status') ? Response.json({ data:[{id:'fixture'}] }) : Response.json({choices:[{message:{content:'OK'}}]});
+  } });
+  const pending = [client.fetchModels({ config: config() }), client.testConnection({ config: config() }),
+    client.generateToolTask({ config: config(), taskMessages:[{role:'user',content:'查资料'}], tools:[{type:'function',function:{name:'lookup',parameters:{type:'object'}}}] })];
+  try {
+    await entered.promise;
+    assert.equal(client.hasStudioBlockingActivity(new Set()), false);
+    assert.equal(client.getActivityState().busy, true);
+    const ordinary = client.generateTask({config: config(), taskMessages:[{role:'user',content:'普通'}], parseMode:'semantic'});
+    assert.equal(client.hasStudioBlockingActivity(new Set()), true);
+    other.resolve();
+    await ordinary;
+    assert.equal(client.hasStudioBlockingActivity(new Set()), false);
+  } finally { gate.resolve(); other.resolve(); await Promise.all(pending); }
+  assert.equal(client.getActivityState().busy, false);
+});

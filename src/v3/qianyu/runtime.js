@@ -15,6 +15,7 @@ export function createQianyuRuntime({ identity, prepareSession, isEnabled = () =
     const context = contextProvider?.() ?? {};
     return replaceCseSourceMacros(persona, { user: context.name1 || '用户', char: context.name2 || '角色' });
   };
+  let confirmations = 0;
   const conversations = new Map(), pending = new Map(), writes = new Map(), queuedWrites=new Map(), lastSaved = new Map(), storageErrors = new Map(), clearing = new Set(), listeners = new Set();
   const currentIdentity = () => { try { return isEnabled() ? identity() : null; } catch { return null; } };
   const currentKey=()=>{const key=keyOf(currentIdentity());return key?JSON.stringify([String(accountHandle()??''),key]):null;};
@@ -70,7 +71,7 @@ export function createQianyuRuntime({ identity, prepareSession, isEnabled = () =
       }
       if(currentKey()!==key)return null;
       const adapter=adapterFactory({store,memoryRuntime,peopleRuntime,peopleStore,placeStore,timeRuntime,recallRuntime,settings,echoStore,hostSnapshot,identity:()=>target,sanitizerOptions,isCurrent:()=>currentKey()===key});
-      const agent=createQianyuAgent({adapter,complete:model,personaPrompt,isCurrent:()=>currentKey()===key,restored,tokenFactory});
+      const agent=createQianyuAgent({adapter,complete:model,onConfirming:delta=>{confirmations+=delta;},personaPrompt,isCurrent:()=>currentKey()===key,restored,tokenFactory});
       conversations.set(key,agent);
       agent.subscribe(()=>{persist(key,agent);notify();});
       if(restored?.proposals.some(p=>['active','stale'].includes(p.status)))await agent.restorePreview();
@@ -100,7 +101,7 @@ export function createQianyuRuntime({ identity, prepareSession, isEnabled = () =
       return true;
     } finally {clearing.delete(key);notify();}
   }
-  return {getState,send,clear,stop:()=>getAgent()?.stop(),confirm:(token,ids)=>getAgent()?.confirm(token,ids),cancel:()=>getAgent()?.cancel(),recheck:()=>getAgent()?.recheck(),
+  return {hasStudioBlockingActivity:()=>confirmations>0,getState,send,clear,stop:()=>getAgent()?.stop(),confirm:(token,ids)=>getAgent()?.confirm(token,ids),cancel:()=>getAgent()?.cancel(),recheck:()=>getAgent()?.recheck(),
     refresh(){void ensureAgent().catch(()=>{storageErrors.set(currentKey(),'千语历史暂时无法读取。');notify();});notify();return getState();},
     subscribe(listener){listeners.add(listener);return()=>listeners.delete(listener);},invalidate(){getAgent()?.stop();notify();},};
 }

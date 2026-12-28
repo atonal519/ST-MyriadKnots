@@ -1,3 +1,4 @@
+import { identityRequest } from '../host-context.js';
 import { branchTargetDifferenceDiagnostic, identityReadDiagnostic } from './preparation-diagnostic.js';
 import { isUuid } from '../identity.js';
 import { MESSAGE_MEMORY_EXCLUSION_KEY, isMemoryExcludedMessage } from './memory-exclusion.js';
@@ -215,10 +216,15 @@ const targetReadMismatch = (target, payload, reason, readPhase, acceptedIds, all
 export async function readTargetChatFile(target, { signal, fetchImpl = globalThis.fetch, readPhase = 'readTargetChat' } = {}) {
   if (!target?.hostChatId || !target?.characterName || !target?.avatarUrl) throw fail('V3_MESSAGE_ANCHOR_TARGET_INVALID', '原聊天存档定位信息无效。');
   if (typeof fetchImpl !== 'function') throw fail('V3_MESSAGE_ANCHOR_READ_UNAVAILABLE', '宿主不支持读取指定聊天。');
-  const response = await fetchImpl('/api/chats/get', { method: 'POST', cache: 'no-cache', headers: target.requestHeaders ?? {},
-    body: JSON.stringify({ ch_name: target.characterName, file_name: target.hostChatId, avatar_url: target.avatarUrl }), signal });
-  if (!response?.ok) throw Object.assign(fail('V3_MESSAGE_ANCHOR_READ_FAILED', '无法读取原聊天存档。'), { status: response?.status });
-  const payload = await response.json();
+  const read = async requestSignal => {
+    const response = await fetchImpl('/api/chats/get', { method: 'POST', cache: 'no-cache', headers: target.requestHeaders ?? {},
+      body: JSON.stringify({ ch_name: target.characterName, file_name: target.hostChatId, avatar_url: target.avatarUrl }), signal: requestSignal });
+    if (!response?.ok) throw Object.assign(fail('V3_MESSAGE_ANCHOR_READ_FAILED', '无法读取原聊天存档。'), { status: response?.status });
+    return response.json();
+  };
+  const payload = readPhase.startsWith('identity')
+    ? await identityRequest(signal, readPhase, read, readPhase === 'identityVerify' ? target.chatId : null)
+    : await read(signal);
   if (payload?.new_chat === true) throw Object.assign(fail('V3_MESSAGE_ANCHOR_READ_FAILED', '目标聊天文件尚未创建。'), { missing: true });
   if (payload?.corrupted === true) throw fail('V3_MESSAGE_ANCHOR_READ_FAILED', '目标聊天文件已损坏。');
   if (!Array.isArray(payload) || !payload[0] || !payload[0].chat_metadata) {
@@ -234,7 +240,9 @@ export async function readTargetChat(target, { signal, fetchImpl = globalThis.fe
   const id = result.header.chat_metadata.qianqianjie?.chatId;
   const acceptedIds = Array.isArray(allowedChatIds) ? allowedChatIds : [target.chatId];
   if (id ? !acceptedIds.includes(id) : !allowMissingIdentity) {
-    throw targetReadMismatch(target, [result.header], id ? 'identityDifferent' : 'identityMissing', readPhase, acceptedIds, allowMissingIdentity);
+    const mismatch = targetReadMismatch(target, [result.header], id ? 'identityDifferent' : 'identityMissing', readPhase, acceptedIds, allowMissingIdentity);
+    if (readPhase === 'identityVerify') mismatch.pendingIdentity = target.chatId;
+    throw mismatch;
   }
   return result;
 }
@@ -477,7 +485,7 @@ export async function persistBranchedMessageMetadata({
   }
   if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
   const allowedChatIds = [sourceChatId, targetChatId];
-  const before = await readTargetChat(target, { signal, fetchImpl, allowedChatIds });
+  const before = await readTargetChat(target, { signal, fetchImpl, readPhase: 'identityBeforeSave', allowedChatIds });
   checkCheckpoint?.(before);
   const capturedSnapshot = { chat, chatMetadata: chatMetadata ?? initialSnapshot?.header?.chat_metadata ?? before.header?.chat_metadata ?? {} };
   assertCapturedBranchTargetMatches(capturedSnapshot, before, sourceChatId, targetChatId, { expectedBindings: bindings });
@@ -540,14 +548,18 @@ export async function persistBranchedMessageMetadata({
     return Object.freeze({ status: 'unchanged', persisted: 0, header: before.header, chat: before.chat });
   }
   if (typeof fetchImpl !== 'function') throw fail('V3_BRANCH_MESSAGE_SAVE_UNAVAILABLE', '宿主不支持保存分支消息标识。');
-  const response = await fetchImpl('/api/chats/save', {
-    method: 'POST', cache: 'no-cache', headers: target.requestHeaders ?? {},
-    body: JSON.stringify({ ch_name: target.characterName, file_name: target.hostChatId, avatar_url: target.avatarUrl, chat: [header, ...targetChat], force: false }),
-    signal,
-  });
+  const response = await identityRequest(signal, 'identitySave', async requestSignal => {
+    const response = await fetchImpl('/api/chats/save', {
+      method: 'POST', cache: 'no-cache', headers: target.requestHeaders ?? {},
+      body: JSON.stringify({ ch_name: target.characterName, file_name: target.hostChatId, avatar_url: target.avatarUrl, chat: [header, ...targetChat], force: false }),
+      signal: requestSignal,
+    });
+    if (response?.ok) await response.text?.();
+    return response;
+  }, targetChatId);
   if (!response?.ok) throw fail([400, 409].includes(response?.status) ? 'V3_BRANCH_MESSAGE_SAVE_CONFLICT' : 'V3_BRANCH_MESSAGE_SAVE_FAILED', '分支消息标识未能保存到固定目标。');
   if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
-  const persisted = await readTargetChat(target, { signal, fetchImpl, allowedChatIds });
+  const persisted = await readTargetChat(target, { signal, fetchImpl, readPhase: 'identityVerify', allowedChatIds });
   const persistedQqj = persisted.header?.chat_metadata?.qianqianjie;
   const expectedQqj = header.chat_metadata?.qianqianjie;
   try {
@@ -619,11 +631,15 @@ export async function persistTargetChatIdentity({ coordinates, raw, snapshot, ch
     ...(header.chat_metadata.qianqianjie && typeof header.chat_metadata.qianqianjie === 'object' ? header.chat_metadata.qianqianjie : {}),
     schemaVersion: 2, chatId, file: { characterLocator: coordinates.characterLocator ?? coordinates.avatarUrl, hostChatId: coordinates.hostChatId },
   };
-  const response = await fetchImpl('/api/chats/save', {
-    method: 'POST', cache: 'no-cache', headers: target.requestHeaders ?? {},
-    body: JSON.stringify({ ch_name: target.characterName, file_name: target.hostChatId, avatar_url: target.avatarUrl,
-      chat: [header, ...before.chat], force: false }), signal,
-  });
+  const response = await identityRequest(signal, 'identitySave', async requestSignal => {
+    const response = await fetchImpl('/api/chats/save', {
+      method: 'POST', cache: 'no-cache', headers: target.requestHeaders ?? {},
+      body: JSON.stringify({ ch_name: target.characterName, file_name: target.hostChatId, avatar_url: target.avatarUrl,
+        chat: [header, ...before.chat], force: false }), signal: requestSignal,
+    });
+    if (response?.ok) await response.text?.();
+    return response;
+  }, chatId);
   if (!response?.ok) throw fail([400, 409].includes(response?.status) ? 'V3_TARGET_CHAT_CHANGED' : 'V3_TARGET_CHAT_SAVE_FAILED', '千千结身份未能保存到聊天。请确认当前聊天仍可正常保存，再重新打开当前聊天。');
   const persisted = await readTargetChat(target, { signal, fetchImpl, readPhase: 'identityVerify' });
   if ((independent && !sameChatQqjData(before.chat, persisted.chat))

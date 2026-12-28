@@ -25,11 +25,11 @@ import { normalizeLocationReference } from './location-reference.js';
 import { compileIdentityFacts, identityFactBindings, identityFactsForPrompt, identityFactsText, sameIdentityFacts } from './identity-brief.js';
 
 export const EXTRACTOR_SCHEMA_VERSION = 3;
-export const EXTRACTOR_PROMPT_VERSION = 'qqj-v3-extractor-prompt-86';
-export const EXTRACTOR_VERSION = `${EXTRACTOR_PROMPT_VERSION}/schema-${EXTRACTOR_SCHEMA_VERSION}/semantic-compiler-47`;
+export const EXTRACTOR_PROMPT_VERSION = 'qqj-v3-extractor-prompt-87';
+export const EXTRACTOR_VERSION = `${EXTRACTOR_PROMPT_VERSION}/schema-${EXTRACTOR_SCHEMA_VERSION}/semantic-compiler-48`;
 const FACT_SOURCE_GUIDANCE = '按场景理清谁看见谁做了什么，谁把哪部分告诉了谁，谁据此作出判断。例如甲看见乙离开，告诉丙，丙怀疑乙有急事。亲见者是甲，丙听到的是甲的转述，急事只是丙的推断。不同来源提供不同线索时，逐条写清归属。';
-export const QIANSHI_GOAL_GUIDANCE = `先看 origin 中最初要办成什么，再看 latestProgress 中已推进到哪一步。暂时拿掉最近的旁支经过，本楼结果能推进或兑现原目标吗？同一线索引出的另一件事可以独立成败，只有实际改变原目标的进度、条件或结果才算它的进展。旧记录若已把旁支混入，不沿最近一条顺势结案。例如为查清失踪原因而修好一台旧电台，修好只完成维修；收到能说明去向的消息才推进调查。${FACT_SOURCE_GUIDANCE}沿用旧事的目标，不沿用旧叙述替代本次消息的来源。状态和跟进用字段表示。事件和 progress 的 description 写实际进展，止于最后一个有据的动作、问话或准备；只调跟进时写调整依据。保留明确否定、拒绝、落空及有据的推断，省去对下文空白的评论。`;
-export const QIANSHI_LINK_GUIDANCE = `${QIANSHI_GOAL_GUIDANCE}同一场景影响多个旧事项时，场景只记一条，links 逐项填写各自判断：{"candidateKey":"candidate-1","kind":"progress","description":"该事项本次具体改变了什么","status":"inProgress","following":true}。每个 progress 都独立给 description、status、following；即使只接续一个事项，也把它的进展与场景叙事分清。该事项明确改期时在对应 progress 写 scheduledTime，未变可省略；status 判断该候选整件事，局部已做但整体仍有剩余目标用 inProgress，可另填 actionStatus=completed。不得把场景 completed 复制给全部事项。仅相关、回忆或背景用 kind=context，无须状态，也不改变候选状态。先按兑现目标区分并行承诺与同一目标的准备、执行、结果。立新事项前通看候选池，按实际对象、目的、约定时间与前后文核对。称谓随说话人变化时写明是谁的亲属或关系人，有明确同一指向才关联，视角不明保留原称呼和使用者。同一目标的准备步骤或细节确认用 progress，不重复立项。新目标只借用旧线作背景时，另记 matter=true、following=true 的计划，以 context 引用背景。能分别兑现、取消或仍未交付的承诺分开判断；已完成其中一个，只更新该承诺，其他承诺的状态和期限照旧。旧线曾混写时，可推进旧线仍待完成的目标，同时为另一目标独立记录本楼结果。followUpIntent=true 是旧楼明确留下跟进意向的事件。本楼确认它已独立兑现或取消时，可用 progress 指向该意向，并独立填写 description、status=completed/cancelled 和 following:false。原场景仍按自身证据记录。另开独立新约用 matter=true 的独立事件并以 context 指向该意向。证据不足用 context，不替原事项结案。逐项核对正文已兑现或取消的候选。换说法、转场回顾、略写经过或只呈现结果也可能明确交代履行，逐项链接并给独立结果。主目标已兑现就按完成处理。独立目标仍在继续时保留跟进。证据不足沿用原状态，不按词语重复或时间经过认定完成。`;
+export const QIANSHI_GOAL_GUIDANCE = `先看 origin 的最初目标，再看 latestProgress 的最新进展。拿掉最近的旁支，本楼能推进或兑现原目标吗？同一线索引出的另一件事可独立成败，只有改变原目标的进度、条件或结果才算进展。旧记录混入旁支时别顺势结案。例如为查清失踪原因而修好一台旧电台，修好只完成维修；收到能说明去向的消息才推进调查。${FACT_SOURCE_GUIDANCE}原推测仅属当时，旧叙述不替代本次消息的来源。状态和跟进用字段表示。事件和 progress 的 description 写实际进展，止于最后一个有据的动作、问话或准备；只调跟进时写调整依据。保留明确否定、拒绝、落空及有据的推断，省去对下文空白的评论。`;
+export const QIANSHI_LINK_GUIDANCE = `${QIANSHI_GOAL_GUIDANCE}同一场景影响多个旧事项时，场景只记一条，links 逐项填写各自判断：{"candidateKey":"candidate-1","kind":"progress","title":"失踪调查取得线索","description":"该事项本次具体改变了什么","status":"inProgress","following":true}。每个 progress 都独立给 title、description、status、following。title 保留整件事的目标，按最新证据更新过时判断，别用场景名或局部动作代替目标。该事项明确改期时在对应 progress 写 scheduledTime，未变可省略；status 判断该候选整件事，局部已做但整体仍有剩余目标用 inProgress，可另填 actionStatus=completed。不得把场景 completed 复制给全部事项。仅相关、回忆或背景用 kind=context，无须状态，也不改变候选状态。先按兑现目标区分并行承诺与同一目标的准备、执行、结果。立新事项前通看候选池，按实际对象、目的、约定时间与前后文核对。称谓随说话人变化时写明是谁的亲属或关系人，有明确同一指向才关联，视角不明保留原称呼和使用者。同一目标的准备步骤或细节确认用 progress，不重复立项。新目标只借用旧线作背景时，另记 matter=true、following=true 的计划，以 context 引用背景。能分别兑现、取消或仍未交付的承诺分开判断；已完成其中一个，只更新该承诺，其他承诺的状态和期限照旧。旧线曾混写时，可推进旧线仍待完成的目标，同时为另一目标独立记录本楼结果。followUpIntent=true 是旧楼明确留下跟进意向的事件。本楼确认它已独立兑现或取消时，可用 progress 指向该意向，并独立填写 description、status=completed/cancelled 和 following:false。原场景仍按自身证据记录。另开独立新约用 matter=true 的独立事件并以 context 指向该意向。证据不足用 context，不替原事项结案。逐项核对正文已兑现或取消的候选。换说法、转场回顾、略写经过或只呈现结果也可能明确交代履行，逐项链接并给独立结果。主目标已兑现就按完成处理。独立目标仍在继续时保留跟进。证据不足沿用原状态，不按词语重复或时间经过认定完成。`;
 export const QIANSHI_OUTPUT_CAPACITY_GUIDANCE = '每个千事保存单元最多输出 160 条事件、320 条不同有效关系，每条事件最多 40 位人物；order 不要重复关系。';
 const SEMANTIC_ITEM_SOURCE = {
   sourceFloorKey: { type: 'string' },
@@ -123,6 +123,7 @@ export const EXTRACTOR_RESPONSE_SCHEMA = Object.freeze({
         links: { type: 'array', items: { type: 'object', properties: {
           candidateKey: { type: 'string', description: '只可复制 payload.qianshiCandidates 中的 candidate-N' },
           kind: { type: 'string', enum: ['progress', 'context'] },
+          title: { type: 'string', description: '该事项的整体目标与当前进展。' },
           description: { type: 'string', description: '只写对此事的实际影响或跟进调整依据。' },
           scheduledTime: { type: ['string', 'null'], description: '该事项明确变更后的预计时间。' },
           scheduleChange: { type: 'string', enum: ['cleared', 'replaced'] },

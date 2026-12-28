@@ -1,3 +1,4 @@
+import { errorFields } from './error-diagnostic.js';
 import { createEffectiveMemoryView, effectivePlaceNotes } from './effective-memory.js';
 import { compileQianshiFollowup, createQianshiBatchPlanner, prepareQianshiHistoryBatches, qianshiEventSemanticSignature, qianshiRejudgeRecords } from './qianshi-batch-planner.js';
 import { applyQianshiEventEdit, planQianshiEventEdit, prepareQianshiEventEdit, qianshiManualOverrideKey, qianshiText } from './qianshi-event-edit.js';
@@ -319,6 +320,21 @@ const unknownCoverage = total => Object.freeze({ status: 'unknown', completed: 0
 const emptyCaughtUpCoverage = () => Object.freeze({ status: 'caughtUp', completed: 0, total: 0, nextAssistantSeq: null, pendingFloorIds: Object.freeze([]), realtimeProtected: true, hasPartialWork: false, summaryStatus: 'caughtUp', summaryCompleted: 0, summaryNextAssistantSeq: null, summaryPendingFloorIds: Object.freeze([]), summaryRealtimeProtected: true, summaryHasPartialWork: false });
 const normalizedName = value => String(value ?? '').trim().normalize('NFKC').toLocaleLowerCase('zh-Hans-CN');
 
+function latestFailureEntry(failures) {
+  return Object.entries(failures).reduce((latest, current) =>
+    !latest || String(current[1].lastFailedAt).localeCompare(String(latest[1].lastFailedAt)) >= 0 ? current : latest, null);
+}
+
+function syncFailureDetails(error, step, fallback = 'V3_MEMORY_SYNC_FAILED') {
+  const fields = errorFields(error, step);
+  return { ...fields, code: error?.code ?? fields.code ?? fallback };
+}
+
+function foundationSyncFailure(state) {
+  if (!state?.lastError) return null;
+  return Object.freeze({ code: 'V3_FOUNDATION_NOT_READY', ...state.lastErrorDiagnostic, message: safeErrorMessage(state.lastError) });
+}
+
 function errorWith(code, message = code) { const error = new Error(message); error.code = code; return error; }
 const qianshiFloorLabel = floor => Number.isSafeInteger(floor?.hostLocator?.messageIndex)
   ? `第 ${floor.hostLocator.messageIndex} 楼` : Number.isSafeInteger(floor?.messageIndex)
@@ -508,10 +524,7 @@ export function createV3MemoryRuntime({ foundationRuntime, getRecallRuntime = nu
   const finishQianshiRequest = (operation, outcome, error = null) => {
     const diagnostic = operation?.transportBudget?.diagnostic;
     if (!diagnostic || !operation.requestActive) return;
-    const safeCode = /^(?:QQJ|V3|CHAT_SESSION|QIANSHI)_[A-Z0-9_]{1,80}$/u.test(error?.code ?? '') || error?.code === 'BACKEND_TIMEOUT' ? error.code : null;
-    const safeName = ['Error', 'TypeError', 'RangeError', 'SyntaxError', 'AbortError', 'TimeoutError'].includes(error?.name) ? error.name : null;
-    const status = error?.httpStatus ?? error?.status;
-    const safeError = error ? { code: safeCode, name: safeName, httpStatus: Number.isInteger(status) && status >= 100 && status <= 599 ? status : null, at: Date.now() } : null;
+    const safeError = error ? { ...errorFields(error), at: Date.now() } : null;
     Object.assign(diagnostic, { outcome, error: safeError, endedAt: Date.now() });
     operation.requestActive = false;
   };
@@ -1856,7 +1869,7 @@ export function createV3MemoryRuntime({ foundationRuntime, getRecallRuntime = nu
       const frozen = !liveFloorIds.has(item.floorId);
       return Object.freeze({ ...item, frozen, status: frozen && item.status === 'pending' ? 'archived' : item.status === 'pending' && savedFailure ? 'failed' : item.status, error: item.error ?? savedFailureMessage(savedFailure) });
     });
-    const latestSavedCse = Object.entries(savedCseFailures).reduce((latest, current) => !latest || String(current[1].lastFailedAt).localeCompare(String(latest[1].lastFailedAt)) >= 0 ? current : latest, null);
+    const latestSavedCse = latestFailureEntry(savedCseFailures);
     const savedCseError = latestSavedCse ? Object.freeze({ floorId: latestSavedCse[0], code: latestSavedCse[1].code, count: latestSavedCse[1].count, lastFailedAt: latestSavedCse[1].lastFailedAt,
       ...Object.fromEntries(['name', 'runId', 'httpStatus'].filter(key => latestSavedCse[1][key] !== undefined).map(key => [key, latestSavedCse[1][key]])), message: savedFailureMessage(latestSavedCse[1]), phase: 'retryableError',
       diagnostics: Object.freeze({ subjectResolution: latestSavedCse[1].subjectResolution }) }) : null;
@@ -1923,9 +1936,11 @@ export function createV3MemoryRuntime({ foundationRuntime, getRecallRuntime = nu
               : coverage.status === 'realtimeTail' ? 'waitingRealtime'
               : coverage.status === 'historicalDebt' ? 'pendingRebuild' : 'notReady';
     const savedAutomation = failureScopeMatches(reachable?.root, failureScope) ? failureScope.automationFailure : null;
-    const lastAutomationError = savedAutomation ? Object.freeze({ code: savedAutomation.code, name: savedAutomation.name, message: savedFailureMessage(savedAutomation), phase: savedAutomation.phase, prepareStep: savedAutomation.prepareStep, detail: savedAutomation.detail, location: savedAutomation.location, count: savedAutomation.count, lastFailedAt: savedAutomation.lastFailedAt }) : null;
+    const savedExtraction = !lastFailure && failureScopeMatches(reachable?.root, failureScope)
+      ? latestFailureEntry(failureScope.failures)?.[1] : null;
+    const lastAutomationError = savedAutomation ? Object.freeze({ code: savedAutomation.code, name: savedAutomation.name, ...(savedAutomation.httpStatus != null ? { httpStatus: savedAutomation.httpStatus } : {}), message: savedFailureMessage(savedAutomation), phase: savedAutomation.phase, prepareStep: savedAutomation.prepareStep, detail: savedAutomation.detail, location: savedAutomation.location, count: savedAutomation.count, lastFailedAt: savedAutomation.lastFailedAt }) : null;
     const activity = projectActivityState(foundation, cse, stableCount, view.memorySnapshotStatus);
-    return Object.freeze({ ...foundation, ...cse, ...activity, contentIssues: visibleContentIssues(foundation), ...(migrationAliases ? { migrationAliases } : {}), rootRevision: reachable?.rootRevision ?? null, narrativeGeneration: reachable?.root?.narrativeGeneration ?? null, rememberedCount, summaryCoverageStatus: coverage.summaryStatus, summaryCompletedCount, summaryNextAssistantSeq: coverage.summaryNextAssistantSeq, unprocessedCount: Math.max(0, stableCount - rememberedCount), failedCount, floors: combinedFloors, memoryEntities, memoryPlaceEntities, memoryGroupEntities, lastExtractorError: lastFailure, lastAutomationError, autoMemoryEnabled: auto.enabled, autoMemoryBatchSize: auto.batchSize, rebuildStatus, rebuildCompletedCount, rebuildTotalCount: stableCount, rebuildNextAssistantSeq, rebuildHasActionableWork, highFloorHistoricalActive: workRun?.aggregateHistorical === true, cseRebuildStatus: cseRebuildPlan?.status ?? 'idle', cseRebuildCompletedCount: cseRebuildPlan?.completedFloorIds?.length ?? 0, cseRebuildTotalCount: cseRebuildPlan?.targets.length ?? rememberedCount, cseRebuildNextAssistantSeq: cseRebuildPlan?.targets[cseRebuildPlan.nextIndex]?.assistantSeq ?? null, cseRebuildError: cseRebuildPlan?.error ?? null, lastAutoMemory: lastAutoRun, promptVersion: EXTRACTOR_PROMPT_VERSION, extractorVersion: EXTRACTOR_VERSION });
+    return Object.freeze({ ...foundation, ...cse, ...activity, contentIssues: visibleContentIssues(foundation), ...(migrationAliases ? { migrationAliases } : {}), rootRevision: reachable?.rootRevision ?? null, narrativeGeneration: reachable?.root?.narrativeGeneration ?? null, rememberedCount, summaryCoverageStatus: coverage.summaryStatus, summaryCompletedCount, summaryNextAssistantSeq: coverage.summaryNextAssistantSeq, unprocessedCount: Math.max(0, stableCount - rememberedCount), failedCount, floors: combinedFloors, memoryEntities, memoryPlaceEntities, memoryGroupEntities, lastExtractorError: lastFailure, ...(savedExtraction ? { savedExtractorDiagnostic: { ...errorFields(savedExtraction), count: savedExtraction.count, lastFailedAt: savedExtraction.lastFailedAt } } : {}), lastAutomationError, autoMemoryEnabled: auto.enabled, autoMemoryBatchSize: auto.batchSize, rebuildStatus, rebuildCompletedCount, rebuildTotalCount: stableCount, rebuildNextAssistantSeq, rebuildHasActionableWork, highFloorHistoricalActive: workRun?.aggregateHistorical === true, cseRebuildStatus: cseRebuildPlan?.status ?? 'idle', cseRebuildCompletedCount: cseRebuildPlan?.completedFloorIds?.length ?? 0, cseRebuildTotalCount: cseRebuildPlan?.targets.length ?? rememberedCount, cseRebuildNextAssistantSeq: cseRebuildPlan?.targets[cseRebuildPlan.nextIndex]?.assistantSeq ?? null, cseRebuildError: cseRebuildPlan?.error ?? null, lastAutoMemory: lastAutoRun, promptVersion: EXTRACTOR_PROMPT_VERSION, extractorVersion: EXTRACTOR_VERSION });
   }
 
   const projectActivityState = (foundation, cse, stableCount, snapshotStatus = memorySnapshotStatus) => {
@@ -1936,6 +1951,7 @@ export function createV3MemoryRuntime({ foundationRuntime, getRecallRuntime = nu
       status: workRun || active || cse.activeCse || refreshing ? 'running' : foundation.status,
       chatId: foundation.chatId,
       lastError: refreshing ? null : foundation.lastError,
+      lastErrorDiagnostic: refreshing ? null : foundation.lastErrorDiagnostic,
       memorySnapshotStatus: snapshotStatus,
       memorySyncStatus: refreshing ? 'syncing' : memorySyncStatus,
       memorySyncError: refreshing ? null : memorySyncError,
@@ -2003,13 +2019,15 @@ export function createV3MemoryRuntime({ foundationRuntime, getRecallRuntime = nu
     const cse = cseRuntime.getDiagnosticState();
     const saved = failureScopeMatches(reachable?.root) ? failureScope.cseFailures : {};
     const latest = Object.entries(saved).reduce((prior, entry) => !prior || String(entry[1].lastFailedAt) > String(prior[1].lastFailedAt) ? entry : prior, null);
+    const extraction = failureScopeMatches(reachable?.root) ? failureScope.failures : {};
+    const savedExtraction = lastFailure ? null : latestFailureEntry(extraction);
     const cseFailure = cse.lastCseError ? { ...(saved[cse.lastCseError.floorId] ?? {}), ...cse.lastCseError }
       : latest ? { ...latest[1], floorId: latest[0], phase: 'retryableError' } : null;
     return { chatId: reachable?.root?.chatId ?? null,
       activeExtraction: active ? { floorId: active.floorId, runId: active.runId, phase: active.phase } : null,
       extractorRequest: request ? { ...request, runId: active?.runId ?? lastExtractorRequest?.runId ?? null } : null,
       activeCse: cse.activeCse, cseRequest: cse.cseRequest, lastCseError: failure(cseFailure),
-      lastExtractorError: failure(lastFailure ? { ...(failureScopeMatches(reachable?.root) ? failureScope.failures[lastFailure.floorId] ?? {} : {}), ...lastFailure } : null), lastAutomationError: failure(failureScopeMatches(reachable?.root) ? failureScope.automationFailure : null) };
+      lastExtractorError: failure(lastFailure ? { ...(extraction[lastFailure.floorId] ?? {}), ...lastFailure } : savedExtraction ? { ...savedExtraction[1], floorId: savedExtraction[0], phase: 'retryableError' } : null), lastAutomationError: failure(failureScopeMatches(reachable?.root) ? failureScope.automationFailure : null) };
   }
 
   let coverageReads = 0;
@@ -2035,21 +2053,27 @@ export function createV3MemoryRuntime({ foundationRuntime, getRecallRuntime = nu
   }
   async function synchronizeMemoryView(source, expectedEpoch, { ttOpen, reuseVerifiedState = false, readOnlyReview = false, skipSavedAnchors = false, skipCoverage = false, revision = syncRevision } = {}) {
     let syncFailure = null;
+    let failedStep;
     const steps = [['cseMs', () => cseRuntime.load(source, { reuseVerifiedState })],
       ...(!readOnlyReview && !skipSavedAnchors ? [['anchorsMs', () => ensureSavedAnchors(source, expectedEpoch)]] : []),
       ...(!skipCoverage ? [['coverageMs', () => refreshCoverage(expectedEpoch)]] : [])];
     for (const [label, step] of steps) {
       if (expectedEpoch !== epoch || reachable !== source || revision !== syncRevision) return false;
       const begin = ttOpen && monotonic();
-      try { await step(); } catch (error) { syncFailure ??= error; }
+      try { await step(); } catch (error) {
+        if (!syncFailure) {
+          syncFailure = error;
+          failedStep = label.slice(0, -2);
+        }
+      }
       ttOpen?.stage(label, begin);
     }
     if (expectedEpoch !== epoch || reachable !== source || revision !== syncRevision) return false;
     if (syncFailure) {
       memorySyncStatus = 'error';
-      memorySyncError = Object.freeze({ code: syncFailure?.code ?? 'V3_MEMORY_SYNC_FAILED', message: safeErrorMessage(syncFailure?.message) });
+      memorySyncError = Object.freeze({ ...syncFailureDetails(syncFailure, failedStep), message: safeErrorMessage(syncFailure?.message) });
       if (!lastFailure || ['load', 'foundation'].includes(lastFailure.phase)) {
-        lastFailure = Object.freeze({ floorId: null, runId: null, phase: 'load', code: memorySyncError.code, attempts: 0, validationErrors: [], api: null, message: memorySyncError.message });
+        lastFailure = Object.freeze({ floorId: null, runId: null, phase: 'load', ...memorySyncError, attempts: 0, validationErrors: [], api: null });
       }
       notify();
       return false;
@@ -2508,9 +2532,9 @@ export function createV3MemoryRuntime({ foundationRuntime, getRecallRuntime = nu
     }).catch(error => {
       if (expectedEpoch !== epoch || reachable !== source || revision !== syncRevision) return;
       memorySyncStatus = 'error';
-      memorySyncError = Object.freeze({ code: error?.code ?? 'V3_MEMORY_SYNC_FAILED', message: safeErrorMessage(error?.message) });
+      memorySyncError = Object.freeze({ ...syncFailureDetails(error, 'sync'), message: safeErrorMessage(error?.message) });
       if (!lastFailure || ['load', 'foundation'].includes(lastFailure.phase)) {
-        lastFailure = Object.freeze({ floorId: null, runId: null, phase: 'load', code: memorySyncError.code, attempts: 0, validationErrors: [], api: null, message: memorySyncError.message });
+        lastFailure = Object.freeze({ floorId: null, runId: null, phase: 'load', ...memorySyncError, attempts: 0, validationErrors: [], api: null });
       }
       notify();
     }).finally(() => {
@@ -2585,7 +2609,7 @@ export function createV3MemoryRuntime({ foundationRuntime, getRecallRuntime = nu
     if (recoverTailDeletion && reconcileFoundation && foundation.status === 'error') {
       if (!stillCurrent()) return getState();
       memorySyncStatus = 'error';
-      memorySyncError = foundation.lastError ? Object.freeze({ code: 'V3_FOUNDATION_NOT_READY', message: safeErrorMessage(foundation.lastError) }) : null;
+      memorySyncError = foundationSyncFailure(foundation);
       if (!reachable) memorySnapshotStatus = 'error';
       return notify();
     }
@@ -2604,7 +2628,7 @@ export function createV3MemoryRuntime({ foundationRuntime, getRecallRuntime = nu
       foundation = await foundationRuntime.refreshStatus('manualRefresh', { verifyRoot: true });
     }
     if (!stillCurrent()) return getState();
-    if (!enabled() || foundation.status === 'disabled') { reachable = null; memorySnapshotStatus = 'unavailable'; memorySyncStatus = 'idle'; return notify(); }
+    if (!enabled() || foundation.status === 'disabled') { reachable = null; memorySnapshotStatus = 'unavailable'; memorySyncStatus = 'idle'; memorySyncError = null; return notify(); }
     const foundationReachable = foundationRuntime.getReachable?.() ?? null;
     const reviewReadable = foundation.status === 'needsReview'
       && foundation.chatId === expectedChatId
@@ -2613,7 +2637,7 @@ export function createV3MemoryRuntime({ foundationRuntime, getRecallRuntime = nu
     if (reviewReadable) return load(expectedEpoch, foundationReachable, { ttOpen, task, readOnlyReview: true, forceClocks });
     if (!['ready', 'uninitialized'].includes(foundation.status)) {
       memorySyncStatus = foundation.status === 'error' ? 'error' : 'needsReview';
-      memorySyncError = foundation.lastError ? Object.freeze({ code: 'V3_FOUNDATION_NOT_READY', message: safeErrorMessage(foundation.lastError) }) : null;
+      memorySyncError = foundationSyncFailure(foundation);
       if (!reachable) memorySnapshotStatus = foundation.status === 'error' ? 'error' : 'unavailable';
       return notify();
     }
@@ -2704,7 +2728,7 @@ export function createV3MemoryRuntime({ foundationRuntime, getRecallRuntime = nu
       } catch (error) {
         if ((!task || matchesOpen(task)) && expectedEpoch === epoch && expectedChatId === currentHostChatId()) {
           memorySyncStatus = 'error';
-          memorySyncError = Object.freeze({ code: error?.code ?? 'V3_MEMORY_SYNC_FAILED', message: safeErrorMessage(error?.message) });
+          memorySyncError = Object.freeze({ ...syncFailureDetails(error, 'refresh'), message: safeErrorMessage(error?.message) });
           if (!reachable || entry.displayPreparing) memorySnapshotStatus = 'error';
         }
       }
@@ -3828,7 +3852,7 @@ export function createV3MemoryRuntime({ foundationRuntime, getRecallRuntime = nu
       const isArchivedInput = id => isFrozenFloor(id, source) || Boolean(extractionTarget && confirmed && !confirmed.has(id) && id !== floorId);
       const inputSource = localReview ? confirmedInputView(source, confirmed) : source;
       const inputMemoryMap = currentMemoryMap(inputSource);
-      const memoryMap = currentMemoryMap(source);
+      const memoryMap = selectNext ? coveredMemoryMap(source) : currentMemoryMap(source);
       const liveFloors = liveFloorsFor(source);
       const eligibilityFloors = !selectNext && !floorIds?.length && floorId ? liveFloors.filter(item => item.id === floorId) : liveFloors;
       const eligibleFloorIds = new Set(eligibilityFloors.filter(item => {
@@ -3995,7 +4019,7 @@ export function createV3MemoryRuntime({ foundationRuntime, getRecallRuntime = nu
         userIdentity, promptGuidanceSnapshot, processingPromptSnapshot, dependencySnapshot, runId, expectedScope, scopedEntities,
         envelope, semanticInputFingerprint, selectedRawContent: selected.rawContent, sourceSelections: Object.freeze(sourceFloors.map(entry => Object.freeze({ floorId: entry.floor.id, rawContent: entry.selected.rawContent }))),
         studioScope: !localReview ? { chat: hostSnapshot.chat, hostChatId: hostSnapshot.chatId,
-          chatId: source.root.chatId, through: studioInputBoundary(source.floors) } : null,
+          chatId: source.root.chatId, through: studioInputBoundary(source, hostSnapshot.chat) } : null,
         sourceFloorIds: Object.freeze(aggregateFloors.map(item => item.id)), aggregate,
         qianshiUnavailable, qianshiDependency: qianshiCandidates ? clone({ request: qianshiCandidates.request, bindings: qianshiCandidates.bindings }) : null,
         preflightTiming: Object.freeze({ prepareMs: elapsedMs(manualWork.startedMonotonic), rootChecks, reprepareCount: attempt }),
@@ -4578,7 +4602,7 @@ export function createV3MemoryRuntime({ foundationRuntime, getRecallRuntime = nu
                   cseGlobalFailure = true;
                   cseSyncFailure = { floor, serial: attemptSerial, message: safeErrorMessage(error?.message ?? '人物状态读取失败。') };
                   memorySyncStatus = 'error';
-                  memorySyncError = Object.freeze({ code: String(error?.code ?? 'V3_MEMORY_SYNC_FAILED').slice(0, 120), message: cseSyncFailure.message });
+                  memorySyncError = Object.freeze({ ...syncFailureDetails(error, 'cseSync'), message: cseSyncFailure.message });
                   operation.phase = 'syncing';
                   notify();
                   if (requestedMaintenance) notifyOnce(`cseSync:${reason}:${capturedInputKey ?? currentInputKey()}:${floor.id}:${summarySyncSerial}`,
@@ -4604,7 +4628,7 @@ export function createV3MemoryRuntime({ foundationRuntime, getRecallRuntime = nu
                 if (!allowed()) return;
                 cseSyncFailure = { floor: syncFloor, serial: coverageAttemptSerial, message: safeErrorMessage(error?.message ?? '人物状态保存后同步失败。') };
                 memorySyncStatus = 'error';
-                memorySyncError = Object.freeze({ code: String(error?.code ?? 'V3_MEMORY_SYNC_FAILED').slice(0, 120), message: cseSyncFailure.message });
+                memorySyncError = Object.freeze({ ...syncFailureDetails(error, 'cseSync'), message: cseSyncFailure.message });
                 operation.phase = 'syncing';
                 notify();
                 if (requestedMaintenance) notifyOnce(`cseSync:${reason}:${capturedInputKey ?? currentInputKey()}:${syncFloor.id}:${summarySyncSerial}`,
@@ -4630,6 +4654,7 @@ export function createV3MemoryRuntime({ foundationRuntime, getRecallRuntime = nu
               foundationRecoveryUsed = true;
               continue;
             }
+            operation.foundationFailure = foundation.lastErrorDiagnostic;
             throw errorWith('V3_MEMORY_FOUNDATION_NOT_READY', safeErrorMessage(foundation.lastError ?? '后端数据尚未就绪。'));
           }
           const foundationReachable = foundationRuntime.getReachable?.() ?? null;
@@ -4938,9 +4963,9 @@ export function createV3MemoryRuntime({ foundationRuntime, getRecallRuntime = nu
           if (manualHistorical && historicalAuthorization === authorizedChatId) historicalAuthorization = null;
           lastAutomaticInputKey = capturedInputKey ?? currentInputKey();
           const didCommit = processed > 0 || cseProcessed > 0;
-          const diagnostic = preparationFailureDiagnostic(error);
+          const diagnostic = operation.foundationFailure ?? preparationFailureDiagnostic(error);
           lastAutoRun = Object.freeze({ status: didCommit ? 'partial' : 'failed', reason, phase: operation.phase, batchSize: config.batchSize, floorId: operation.floorIds[0] ?? null, assistantSeq: null, processed, cseProcessed, failedItems: Object.freeze([...summaryFailures]), message: safeErrorMessage(publicErrorMessage(error, { fallback: '自动记忆失败，将在下一次稳定回复后重试。' })) });
-          rememberAutomationFailure(reachable, { message: safeErrorMessage(error?.message ?? lastAutoRun.message), code: diagnostic.code ?? 'V3_AUTO_MEMORY_FAILED', name: diagnostic.name, phase: operation.phase, prepareStep: diagnostic.prepareStep, detail: diagnostic.detail, location: diagnostic.location });
+          rememberAutomationFailure(reachable, { message: safeErrorMessage(error?.message ?? lastAutoRun.message), code: diagnostic.code ?? 'V3_AUTO_MEMORY_FAILED', name: diagnostic.name, httpStatus: diagnostic.httpStatus, phase: operation.phase, prepareStep: diagnostic.prepareStep, detail: diagnostic.detail, location: diagnostic.location });
           const diagnosticCode = diagnostic.code ?? diagnostic.name ?? 'V3_AUTO_MEMORY_FAILED';
           logger?.warn?.('[qianqianjie] V3 automatic memory failed', { code: diagnosticCode });
           if (requestedMaintenance || error?.code !== 'V3_MEMORY_PREFIX_CHANGED') notifyOnce(`outer:${reason}:${capturedInputKey ?? currentInputKey()}:${operation.phase}:${diagnosticCode}`, { kind: didCommit ? 'warning' : 'error', text: `千千结自动记忆${didCommit ? '部分完成' : '未完成'}：已新增摘要 ${processed} 楼、补齐人物状态 ${cseProcessed} 楼；${lastAutoRun.message}${error?.code === 'V3_MEMORY_PREFIX_CHANGED' ? '' : ' 当前未完成摘要楼数无法可靠确认；相同内容不会自动重试，请在记忆管理中点击继续。'}` });
@@ -5307,7 +5332,7 @@ export function createV3MemoryRuntime({ foundationRuntime, getRecallRuntime = nu
             }
           } catch (error) {
             if (reloadEpoch !== epoch) continue;
-            lastFailure = Object.freeze({ floorId: null, runId: null, phase: 'load', code: error?.code ?? 'V3_MEMORY_LOAD_FAILED', attempts: 0, validationErrors: [], api: null, message: safeErrorMessage(error?.message) });
+            lastFailure = Object.freeze({ floorId: null, runId: null, phase: 'load', ...syncFailureDetails(error, 'refresh', 'V3_MEMORY_LOAD_FAILED'), attempts: 0, validationErrors: [], api: null, message: safeErrorMessage(error?.message) });
             memorySyncStatus = 'error';
             memorySyncError = lastFailure;
             if (!reachable) memorySnapshotStatus = 'error';
@@ -5337,7 +5362,7 @@ export function createV3MemoryRuntime({ foundationRuntime, getRecallRuntime = nu
       if (!['running', 'idle'].includes(state?.status)) {
         awaitingFoundation = false;
         memorySyncStatus = state?.status === 'error' ? 'error' : 'needsReview';
-        memorySyncError = state?.lastError ? Object.freeze({ code: 'V3_FOUNDATION_NOT_READY', message: safeErrorMessage(state.lastError) }) : null;
+        memorySyncError = foundationSyncFailure(state);
         if (!reachable) memorySnapshotStatus = state?.status === 'error' ? 'error' : 'unavailable';
         notify();
       }
@@ -6295,6 +6320,7 @@ export function createV3MemoryRuntime({ foundationRuntime, getRecallRuntime = nu
         savedPartialFloors: rows.filter(row => row.status === 'saved-partial').length,
         skippedFloors: rows.filter(row => row.status === 'skipped').length,
         failedFloors: rows.filter(row => row.status === 'failed').length,
+        ...(operation.failure ? { failure: operation.failure } : {}),
         outcomes: rows.map(row => ({ ...row })), message, request: qianshiRequestSnapshot() };
     };
       const setOutcome = (floorId, status, reasonCode, message, attempted = null) => {
@@ -6412,6 +6438,7 @@ export function createV3MemoryRuntime({ foundationRuntime, getRecallRuntime = nu
           packet = Array.isArray(response.floors) ? { floors: response.floors.map(normalizeQianshiFloorPacket) } : response;
         } catch (error) {
           if (controller.signal.aborted) { finishQianshiRequest(operation, 'cancelled', error); break; }
+          operation.failure = { stage: 'history', ...errorFields(error) };
           failures += prepared.length;
           for (const value of prepared) setOutcome(value.item.floorId, 'failed', error?.code ?? 'QIANSHI_HISTORY_BATCH_FAILED', safeErrorMessage(error?.message), true);
           finishQianshiRequest(operation, controller.signal.aborted ? 'cancelled' : 'failed', error);
@@ -6579,6 +6606,7 @@ export function createV3MemoryRuntime({ foundationRuntime, getRecallRuntime = nu
       return structuredClone(qianshiHistoryState);
     })().catch(error => {
       finishQianshiRequest(operation, controller.signal.aborted ? 'cancelled' : 'failed', error);
+      if (!controller.signal.aborted) operation.failure = { stage: operation.committing ? 'saving' : 'preparing', ...errorFields(error) };
       const failedState = historyState(controller.signal.aborted ? 'stopped' : 'failed', controller.signal.aborted ? '已停止。' : safeErrorMessage(error?.message));
       publishHistory(failedState);
       return structuredClone(failedState);
@@ -6908,12 +6936,13 @@ export function createV3MemoryRuntime({ foundationRuntime, getRecallRuntime = nu
           } catch (error) {
             if (controller.signal.aborted) throw error;
             await verifyCurrent();
+            operation.failure = { stage: 'history', ...errorFields(error) };
             await retainFailed(currentBatchItems, error);
             finishQianshiRequest(operation, 'failed', error);
             currentItem = null; currentBatchItems = [];
             if (channelUnavailable(error)) {
               await retainFailed(plan.batches.slice(batchIndex + 1).flatMap(value => value.items), error);
-              operation.failure = { stage: 'history', code: error?.code ?? null, name: error?.name ?? null,
+              operation.failure = { stage: 'history', code: error?.code ?? null, name: error?.name ?? null, httpStatus: errorFields(error).httpStatus,
                 message: publicErrorMessage(error, { fallback: '模型通道暂不可用，后续批次未发送。' }),
                 detail: sanitizeSensitiveText(error?.message).slice(0, 500) };
               break;
@@ -6934,6 +6963,7 @@ export function createV3MemoryRuntime({ foundationRuntime, getRecallRuntime = nu
                 ? [{ floorKey: prepared[0].item.input.floorKey, ...single }] : null;
             if (!returnedFloors) throw errorWith('QIANSHI_REJUDGE_RESPONSE_INVALID', '本批没有可对应的逐楼结果，原记录保留。');
           } catch (error) {
+            operation.failure = { stage: 'history', ...errorFields(error) };
             await retainFailed(currentBatchItems, error);
             finishQianshiRequest(operation, 'failed', error);
             currentItem = null; currentBatchItems = [];
@@ -7322,7 +7352,7 @@ export function createV3MemoryRuntime({ foundationRuntime, getRecallRuntime = nu
             message: safeErrorMessage(publicErrorMessage({ code: error?.code, name: error?.name,
               httpStatus: error?.httpStatus ?? error?.status, message: sanitizeSensitiveText(error?.message) }, { fallback: '跟进复核未成。' })), totalMatters: error.totalMatters ?? followupResult.totalMatters,
             missing: error.totalMatters ?? followupResult.totalMatters ?? plan.followup.totalMatters };
-          operation.failure = { stage: 'followup', code: followupResult.reasonCode, name: error?.name ?? null,
+          operation.failure = { stage: 'followup', code: followupResult.reasonCode, name: error?.name ?? null, httpStatus: errorFields(error).httpStatus,
             message: followupResult.message, detail: sanitizeSensitiveText(error?.message).slice(0, 500) };
           finishQianshiRequest(operation, 'failed', error);
         }
@@ -7382,7 +7412,7 @@ export function createV3MemoryRuntime({ foundationRuntime, getRecallRuntime = nu
           httpStatus: error?.httpStatus ?? error?.status, message: sanitizeSensitiveText(error?.message) },
         { fallback: ['TypeError', 'ReferenceError', 'RangeError', 'SyntaxError'].includes(error?.name)
           ? '整理发生程序异常。' : '本次未记录到具体原因。' });
-        const failure = { stage, code: error?.code ?? null, name: error?.name ?? null, message: reason,
+        const failure = { stage, code: error?.code ?? null, name: error?.name ?? null, httpStatus: errorFields(error).httpStatus, message: reason,
           detail: sanitizeSensitiveText(error?.message).slice(0, 500) };
         const failedState = (status, processedFloors, message, results) => ({
           ...makeState(status, processedFloors, message, results), failure,

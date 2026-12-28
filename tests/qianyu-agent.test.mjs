@@ -654,3 +654,26 @@ test('千语确认后自主工具对话可以停止，仅留一条实际结果�
   assert.match(agent.state().messages.at(-1).content,/已停止后续核对/);
   assert.equal(agent.state().plan,null);assert.equal(agent.state().proposals[0].status,'deferred');
 });
+
+test('Studio 千语查阅和拟稿可并行，确认写入到读回完成才释放', async () => {
+  const {createQianyuRuntime}=await import('../src/v3/qianyu/runtime.js');
+  const h=fixture(), entered=Promise.withResolvers(), save=Promise.withResolvers();
+  const commit=h.adapter.applySelected;
+  h.adapter.applySelected=async plan=>{entered.resolve();await save.promise;return commit(plan);};
+  let calls=0;
+  const runtime=createQianyuRuntime({identity:()=>({chatId:'chat',hostChatId:'host'}),adapterFactory:()=>h.adapter,
+    complete:async()=>{
+      assert.equal(runtime.hasStudioBlockingActivity(),false);
+      return ++calls===1?{tool_calls:[toolCall('save-guard','propose_edit',{kind:'summary',ref:'M1',from:'并担心挡路',to:'乙担心挡路',reason:'原文',locationEffect:'preserve'})]}:{content:'草案已生成。'};
+    }});
+  await runtime.send('核查摘要');
+  const plan=runtime.getState().plan;
+  assert.equal(runtime.hasStudioBlockingActivity(),false);
+  const confirming=runtime.confirm(plan.token,['P1']);
+  try {
+    await entered.promise;
+    assert.equal(runtime.hasStudioBlockingActivity(),true);
+  } finally { save.resolve();await confirming; }
+  assert.equal(h.writes(),1);
+  assert.equal(runtime.hasStudioBlockingActivity(),false);
+});

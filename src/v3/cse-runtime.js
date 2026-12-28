@@ -1,3 +1,4 @@
+import { errorFields } from './error-diagnostic.js';
 import { manualFactLookup } from './fact-provenance.js';
 import { deliveryRecipients } from './delivery-evidence.js';
 import { effectiveSummary } from './memory-snapshot.js';
@@ -1127,7 +1128,7 @@ export function createCseRuntime({ store, hostAdapter, generateAnalysisTask, isE
       // Persona extraction also inspects previously saved deltas beyond the target prefix.
       if (!cseRebuild && (!targetIdentity?.hostChatId || targetIdentity.hostChatId === liveHost.chatId)) {
         operation.studioWait = { chat: liveHost.chat, hostChatId: liveHost.chatId, chatId: value.root.chatId,
-          through: studioInputBoundary(value.floors), budget: operation.transportBudget };
+          through: studioInputBoundary(value, liveHost.chat), budget: operation.transportBudget };
       }
       trace.inputThroughFloor = operation.studioWait?.through;
       const requestTiming = { ...trace };
@@ -1244,7 +1245,7 @@ export function createCseRuntime({ store, hostAdapter, generateAnalysisTask, isE
     } catch (error) {
       if (error && typeof error === 'object') Object.assign(error, { runId: operation.runId, floorId: operation.floorId ?? anchorFloorId });
       lastFailure = { floorId: operation.floorId ?? anchorFloorId, runId: operation.runId ?? null,
-        code: String(error?.code ?? 'V3_CSE_MANUAL_SAVE_FAILED').slice(0, 120), message: sanitizeSensitiveText(error?.message ?? '人物状态纠正保存失败。').slice(0, 500), phase: 'retryableError' };
+        ...errorFields(error), code: String(error?.code ?? 'V3_CSE_MANUAL_SAVE_FAILED').slice(0, 120), message: sanitizeSensitiveText(error?.message ?? '人物状态纠正保存失败。').slice(0, 500), phase: 'retryableError' };
       throw error;
     } finally {
       targetStore.release?.();

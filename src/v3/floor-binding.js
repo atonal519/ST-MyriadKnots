@@ -166,6 +166,39 @@ export function matchFloorCandidates(floors = [], candidates = []) {
 }
 
 
+// A saved aggregate requires contiguous source floors. A wider sanitizer can
+// reveal earlier replies in the original host gaps. Keep that batch's membership
+// only while its two neighbours still prove the same location and raw reply.
+export function preserveAggregateGaps(graph, candidates, floors = graph?.floors ?? []) {
+  const aggregates = graph?.floorMemories?.filter(memory => memory.sourceFloorIds?.length > 1);
+  if (!aggregates?.length || !candidates.length) return candidates;
+  const sanitizer = candidates.find(candidate => !candidate.archiveCandidate)?.sanitizerFingerprint;
+  if (!sanitizer || !floors.some((floor, index) => contentOf(floor).sanitizerFingerprint !== sanitizer
+    && !sameLocator(floor.hostLocator, candidates[index]?.hostLocator))) return candidates;
+  const bindings = matchFloorCandidates(floors, candidates);
+  if (bindings.issue || !bindings.unmatchedCandidateIndexes.length) return candidates;
+  const byId = new Map(bindings.matches.map(match => [match.floor.id, match]));
+  const original = match => match?.locatorMatches && match.rawFingerprintMatches
+    && !match.sanitizerFingerprintMatches && !match.candidate.archiveCandidate;
+  const skipped = new Set();
+  for (const memory of aggregates) {
+    const ids = memory.sourceFloorIds;
+    for (let i = 1; i < ids.length; i += 1) {
+      const left = byId.get(ids[i - 1]), right = byId.get(ids[i]);
+      if (!original(left) || !original(right) || right.candidateIndex <= left.candidateIndex + 1) continue;
+      const gap = candidates.slice(left.candidateIndex + 1, right.candidateIndex);
+      if (gap.every((candidate, offset) => candidate.messageAnchor?.status === 'none' && !candidate.memoryExcluded
+        && !bindings.candidateMatches.has(left.candidateIndex + 1 + offset))) {
+        for (const candidate of gap) skipped.add(candidate);
+      }
+    }
+  }
+  if (!skipped.size) return candidates;
+  const firstSeq = candidates[0].assistantSeq;
+  return Object.freeze(candidates.filter(candidate => !skipped.has(candidate)).map((candidate, index) =>
+    candidate.assistantSeq === firstSeq + index ? candidate : Object.freeze({ ...candidate, assistantSeq: firstSeq + index })));
+}
+
 export function unregisteredTailCandidates(floors, candidates, bindings = matchFloorCandidates(floors, candidates)) {
   const last = floors.length ? bindings.floorMatches.get(floors.length - 1) : null;
   if (floors.length && !last) return [];

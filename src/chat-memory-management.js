@@ -1,3 +1,4 @@
+import { errorFields } from './v3/error-diagnostic.js';
 import { CHAT_IDENTITY_COLLECTION } from './chat-identity.js';
 import { isUuid, readHostSnapshotState } from './host-context.js';
 import { V3_ROOT_RECORD_ID } from './v3/foundation-store.js';
@@ -45,6 +46,7 @@ export function createChatMemoryManagement({
   }
   let active = null;
   let rebuilding = null;
+  let rebuildFailure = null;
   let pending = null;
   let lastResult = null;
   const subscribers = new Set();
@@ -74,10 +76,12 @@ export function createChatMemoryManagement({
       targetChatId: scopedActive?.identity.chatId ?? scopedPending?.identity.chatId ?? (scopedResult ? lastResult.chatId : null),
       phase: scopedActive?.phase ?? null,
       error: scopedPending?.error ?? null,
+      errorDiagnostic: scopedPending?.errorDiagnostic ?? null,
       deletedCount: scopedPending?.deletedCount ?? (scopedResult ? lastResult.deletedCount : 0),
       workBusy: busy() || Boolean(scopedRebuild?.promise) || memoryMigration?.getState?.().status === 'migrating',
       migrationState: memoryMigration?.getState?.() ?? Object.freeze({ status: 'idle' }),
       rebuildState: scopedRebuild?.taskState ?? null,
+      ...(rebuildFailure && inCurrentHost(rebuildFailure.identity) ? { rebuildFailure: rebuildFailure.failure } : {}),
       pauseHistoricalRebuild: scopedRebuild?.taskControl?.pause ?? null,
     });
   };
@@ -337,12 +341,12 @@ export function createChatMemoryManagement({
       if (!pending && !skipSuspend) session.suspend(identity.chatId);
     } catch (error) { return Promise.reject(error); }
     const operation = { identity, target, assertOwner: assertOwner ?? pending?.assertOwner, clearPrequel: clearPrequel || pending?.clearPrequel === true, skipSessionResume: skipSuspend, cleanup: pending?.cleanup ?? null, controller: new AbortController(), phase: 'starting', deletedCount: pending?.deletedCount ?? 0, promise: null };
-    active = operation; pending = null; lastResult = null; notify();
+    active = operation; rebuildFailure = null; pending = null; lastResult = null; notify();
     operation.promise = perform(operation).then(result => {
       lastResult = result;
       return result;
     }).catch(error => {
-      pending = Object.freeze({ identity, target, assertOwner: operation.assertOwner, clearPrequel: operation.clearPrequel, cleanup: operation.cleanup, error: publicError(error), deletedCount: operation.deletedCount });
+      pending = Object.freeze({ identity, target, assertOwner: operation.assertOwner, clearPrequel: operation.clearPrequel, cleanup: operation.cleanup, error: publicError(error), errorDiagnostic: errorFields(error), deletedCount: operation.deletedCount });
       logger?.warn?.('[qianqianjie] current chat memory deletion incomplete', { code: error?.code ?? error?.name ?? 'QQJ_DELETE_FAILED' });
       throw error;
     }).finally(() => { if (active === operation) active = null; notify(); });
@@ -388,6 +392,7 @@ export function createChatMemoryManagement({
       if (busy()) throw errorWith('QQJ_REBUILD_BUSY', '当前记忆管理或生成任务仍在执行，请稍候再重构。');
     } catch (error) { return Promise.reject(error); }
     const operation = { identity, hostChatId: identity.hostChatId, chatId: identity.chatId, taskControl: null, taskState: null, unsubscribeTask: null, promise: null };
+    rebuildFailure = null;
     rebuilding = operation;
     operation.promise = (async () => {
       let cleaned;
@@ -408,6 +413,7 @@ export function createChatMemoryManagement({
         onTaskControl: control => attachTaskControl(operation, control) });
       return finishHistoricalRebuild(operation, identity, target, cleaned, result);
     })().catch(error => {
+      rebuildFailure = { identity: operation.identity, failure: errorFields(error) };
       operation.taskState = operation.taskControl?.getState?.() ?? Object.freeze({ rebuildStatus: 'failed' });
       operation.promise = null;
       if (!operation.taskControl && rebuilding === operation) rebuilding = null;
@@ -484,9 +490,16 @@ export function createChatMemoryManagement({
   }
 
   function continueHistoricalRebuild(operation) {
+    rebuildFailure = null;
     operation.promise = Promise.resolve().then(() => operation.taskControl.start({ aggregate: operation.aggregate === true }))
       .then(result => finishHistoricalRebuild(operation, operation.identity, operation.target, operation.cleaned, result))
-      .catch(error => { operation.taskState = operation.taskControl?.getState?.() ?? Object.freeze({ rebuildStatus: 'failed' }); operation.promise = null; notify(); throw error; });
+      .catch(error => {
+        rebuildFailure = { identity: operation.identity, failure: errorFields(error) };
+        operation.taskState = operation.taskControl?.getState?.() ?? Object.freeze({ rebuildStatus: 'failed' });
+        operation.promise = null;
+        notify();
+        throw error;
+      });
     return operation.promise;
   }
 

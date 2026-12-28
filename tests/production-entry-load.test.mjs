@@ -406,7 +406,7 @@ test('生产入口行为接线：V3 memory 区分分析与摘要 API，session/l
     },
   });
   define('./src/v3/public-memory-bridge.js', { installPublicMemoryBridge: options => { publicMemoryBridgeOptions = options; return { bridge: {}, cleanup() {} }; } });
-  define('./src/v3/studio-rewrite-blocker.js', { createTuiqiaoActivity: () => ({ probe: () => false }), readStudioRewriteBlocker: (_target, { otherActivity }) => otherActivity() ? 'busy' : '' });
+  define('./src/v3/studio-rewrite-blocker.js', { createTuiqiaoActivity: () => ({ probe: () => false }), readStudioRewriteBlocker: (_target, { otherActivity }) => otherActivity(_target.studioWaits) ? 'busy' : '' });
   define('./src/v3/studio-message.js', { timeStudioKnotsStep: (_chat, _operation, task) => task() });
   define('./src/v3/public-qianshi-bridge.js', { installPublicQianshiBridge: options => { publicQianshiBridgeOptions = options; return { bridge: {}, cleanup() {} }; } });
   define('./src/story-clock.js', { createMyKnotsStoryClockController: () => ({ refresh: () => ({ status: 'closed' }), getState: () => ({ status: 'closed' }), clear() {} }), createStoryClockStatusProjection: ({ controller, labelFor }) => options => ({ ...controller.refresh(options), label: labelFor(controller.getState()) }), extensionStoryClockState: () => ({ active: false, custom: false }) });
@@ -839,6 +839,19 @@ test('生产入口行为接线：V3 memory 区分分析与摘要 API，session/l
   assert.equal(publicMemoryBridgeOptions.studioRewriteBlocker({}), 'busy');
   vectorRuntime.isIncrementalOnly = () => true;
   assert.equal(publicMemoryBridgeOptions.studioRewriteBlocker({}), '', '仅增量向量入库和向量请求不占正文写入权');
+  qianyuRuntime.hasStudioBlockingActivity = () => true;
+  assert.equal(publicMemoryBridgeOptions.studioRewriteBlocker({}), 'busy', '千语确认写入占用正文窗口');
+  delete qianyuRuntime.hasStudioBlockingActivity;
+  const timeWait = { budget: {} }, peopleWait = { budget: {} };
+  const concurrentWaits = [];
+  timeRuntime.getStudioRewriteWaits = () => [timeWait];
+  peopleWorkspaceRuntime.getStudioRewriteWaits = () => [peopleWait];
+  assert.equal(publicMemoryBridgeOptions.studioRewriteBlocker({ studioWaits: concurrentWaits }), '');
+  assert.deepEqual(concurrentWaits, [timeWait, peopleWait]);
+  peopleWorkspaceRuntime.getStudioRewriteWaits = () => null;
+  assert.equal(publicMemoryBridgeOptions.studioRewriteBlocker({}), 'busy', '不能证明人物整理正等回包时仍须拦截');
+  delete peopleWorkspaceRuntime.getStudioRewriteWaits;
+  delete timeRuntime.getStudioRewriteWaits;
   storageBlocksStudio = true;
   assert.equal(publicMemoryBridgeOptions.studioRewriteBlocker({}), 'busy');
   delete vectorRuntime.getActivityState;

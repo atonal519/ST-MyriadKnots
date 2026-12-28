@@ -1,6 +1,6 @@
 import { capturePrecedingUserInputFromSnapshot, memoriesBySourceFloor, storedSourceUserInput } from './user-input-source.js';
 import { isConfirmedGenerationPlaceholder, scanAssistantCandidates, selectAssistantMessage } from './foundation-domain.js';
-import { matchFloorCandidates } from './floor-binding.js';
+import { matchFloorCandidates, preserveAggregateGaps } from './floor-binding.js';
 import { floorProvenanceForReachable, migrationPartition, partitionScannedCandidates } from './migration-prefix.js';
 import { resolveStoryClock } from '../story-clock.js';
 import { projectTime, projectTimeSource, storyTimes, timeFingerprint, timeBodyReads, createTimeBodyRequest, estimateTimeRequestTokens, TIME_INPUT_TOKENS, TIME_BODY_AUXILIARY_TOKENS, TIME_SYSTEM_PROMPT, mainlineTimeText } from './time-engine.js';
@@ -111,6 +111,8 @@ export async function readTimeBody(reachable, host, { sanitizerOptions = {}, sto
     if (swipes) swipes[selectedIndex] = message.swipes[selectedIndex];
     const extra = Object.fromEntries(['type', 'qianqianjie_floor', 'qianqianjie_memory_excluded', 'qianqianjieAutoHide', 'qianqianjie_migration_alias', 'model', 'api', 'token_count', 'finish_reason']
       .filter(key => Object.hasOwn(message.extra ?? {}, key)).map(key => [key, structuredClone(message.extra[key])]));
+    const marker = message.extra?.auto_rewrite_temporary;
+    if (marker) extra.auto_rewrite_temporary = { id: marker.id, kind: marker.kind, sourceIndex: marker.sourceIndex };
     const swipeInfo = message.mes === '...' && Array.isArray(message.swipe_info) ? message.swipe_info.map(swipe => ({
       extra: { qianqianjie_floor: structuredClone(swipe?.extra?.qianqianjie_floor) },
     })) : null;
@@ -126,7 +128,8 @@ export async function readTimeBody(reachable, host, { sanitizerOptions = {}, sto
       await new Promise(resolve => setTimeout(resolve, 0));
     } }) });
   if (timeCheck?.cancelled()) return null;
-  const candidates = partitionScannedCandidates(reachable, host.chat ?? [], reachable.root.chatId, scanned).live;
+  const live = partitionScannedCandidates(reachable, host.chat ?? [], reachable.root.chatId, scanned).live;
+  const candidates = preserveAggregateGaps(reachable, live, partition.liveFloors);
   const binding = matchFloorCandidates(partition.liveFloors, candidates);
   if (binding.issue) throw Object.assign(new Error('正文楼绑定不唯一，未完成检查。'), { code: 'QQJ_TIME_BINDING' });
   const manualTimes = storyTimes(reachable.floorMemories ?? [], reachable.floors ?? [], (raw, anchor) => projectTime(raw, anchor, { calendar }));
@@ -185,7 +188,7 @@ export async function readTimeBody(reachable, host, { sanitizerOptions = {}, sto
     }
     const clockWitness = clockContentWitness(candidate.rawContent, storyClockReferenceTags);
     const clockFingerprint = await timeFingerprint(clockWitness);
-    const body = { stable: Boolean(candidate.stabilityProof), timeSourceKind: manual ? 'manual' : summaryRaw ? 'summary' : raw || ambiguous ? 'body' : 'unknown', timeSourceFingerprint, floorId: match?.floor.id ?? null, assistantSeq: candidate.assistantSeq, canonicalFingerprint: candidate.canonicalFingerprint,
+    const body = { stable: Boolean(candidate.stabilityProof), proofIndex: candidate.stabilityProof?.messageIndex, timeSourceKind: manual ? 'manual' : summaryRaw ? 'summary' : raw || ambiguous ? 'body' : 'unknown', timeSourceFingerprint, floorId: match?.floor.id ?? null, assistantSeq: candidate.assistantSeq, canonicalFingerprint: candidate.canonicalFingerprint,
       rawFingerprint: candidate.rawFingerprint, clockContentFingerprint: clockFingerprint, rawContent: candidate.rawContent, canonicalContent: candidate.canonicalContent, clockWitness, clockSignature: clock?.signature ?? null, hostLocator: candidate.hostLocator, content, observationTime: time,
       ...(!memory ? { livePrecedingUserInput: precedingUserInput } : {}), ...(userInputFingerprint ? { userInputFingerprint, sourceParts } : {}) };
     bodies.push(body);

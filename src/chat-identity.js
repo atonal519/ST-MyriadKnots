@@ -1,3 +1,4 @@
+import { snapshotChatQqjData } from './v3/message-floor-anchor.js';
 import { isUuid, newUuid, persistChatId, persistChatFile } from './host-context.js';
 import { deterministicUuid } from './v3/foundation-domain.js';
 
@@ -43,12 +44,15 @@ function validateBindingEnvelope(envelope, expectedChatId) {
 }
 
 export function createChatIdentityCoordinator({ client, persist = persistChatId, persistFile = persistChatFile, readTargetFile = null,
-  branchHooks = null,
+  branchHooks = null, projectRecovered = null,
   freshUuid = newUuid, listHostChats = null, initializeBranch = null, now = () => new Date() } = {}) {
   if (!client?.get || !client?.put || typeof persist !== 'function' || typeof freshUuid !== 'function') throw new TypeError('聊天身份协调器参数无效');
   const key = id => `${BINDING_PREFIX}${id}`;
   const nowIso = () => now().toISOString();
   const assertCurrent = signal => { if (signal?.aborted) throw Object.assign(new Error('聊天身份准备已停止。'), { name: 'AbortError' }); };
+  // A host write can land even when the response never arrives. Keep only its
+  // expected ID and the plugin markers needed to project a confirmed copy.
+  const unconfirmed = new WeakMap();
   let sequence = Promise.resolve();
   const serialized = (task, signal) => { const result = sequence.then(() => { assertCurrent(signal); return task(); }); sequence = result.catch(() => {}); return result; };
   async function read(id) {
@@ -62,19 +66,39 @@ export function createChatIdentityCoordinator({ client, persist = persistChatId,
   }
   async function prepareNow(raw, host, { signal, getTaskInputs, taskInputs, onProgress, onBranchPrepared, joined } = {}) {
     const owner = ownerFrom(host);
+    const uncertain = unconfirmed.get(raw.chatMetadata);
+    const pending = sameOwner(uncertain?.owner, owner) ? uncertain : null;
+    if (pending && (host.chatId ?? null) !== pending.previousId && host.chatId !== pending.id) {
+      throw errorWith('QQJ_HOST_SAVE_UNCONFIRMED', '当前聊天身份已变化，请重新打开聊天核对。');
+    }
     let initialTargetFile;
     let qqj = raw.chatMetadata?.qianqianjie;
     // A missing or legacy page capture is derived input; the fixed file header
     // decides the identity before any new identity or binding can be written.
-    if (readTargetFile && (!isUuid(host.chatId) || qqj?.schemaVersion !== 2)) {
+    if (readTargetFile && (pending || !isUuid(host.chatId) || qqj?.schemaVersion !== 2)) {
       try { initialTargetFile = await readTargetFile(raw, host, { signal }); }
       catch (error) {
-        if (!(error?.missing === true || error?.status === 404) || isUuid(host.chatId)) throw error;
+        if (pending?.existing || !(error?.missing === true || error?.status === 404) || isUuid(host.chatId)) throw error;
         initialTargetFile = null;
       }
       assertCurrent(signal);
       if (initialTargetFile) {
         qqj = initialTargetFile.header.chat_metadata.qianqianjie;
+        if (pending && qqj?.chatId === pending.id && sameOwner(qqj.file, owner)) {
+          if (pending.captured && projectRecovered) {
+            projectRecovered(raw, host, pending.captured, initialTargetFile, pending.id);
+          }
+          const metadata = initialTargetFile.header.chat_metadata;
+          if (Object.hasOwn(metadata, 'integrity')) raw.chatMetadata.integrity = metadata.integrity;
+          else delete raw.chatMetadata.integrity;
+          if (pending.branch) {
+            raw.chatMetadata.qianqianjie = { ...qqj };
+            await finishBranch(owner, pending.branch, onBranchPrepared);
+            return pending.id;
+          }
+        } else if (pending && (qqj?.chatId ?? null) !== pending.previousId) {
+          throw errorWith('QQJ_HOST_SAVE_UNCONFIRMED', '酒馆存档中的聊天身份已变化，请重新打开聊天核对。');
+        }
         raw.chatMetadata ??= {};
         if (qqj === undefined) delete raw.chatMetadata.qianqianjie;
         else raw.chatMetadata.qianqianjie = { ...qqj };
@@ -87,7 +111,7 @@ export function createChatIdentityCoordinator({ client, persist = persistChatId,
     };
     let storedId = isUuid(qqj?.chatId) && [1, 2].includes(qqj.schemaVersion) ? qqj.chatId : null;
     if (!storedId) {
-      const id = freshUuid();
+      const id = pending?.id ?? freshUuid();
       await persist(raw, id, inputs(), signal);
       return id;
     }
@@ -102,14 +126,14 @@ export function createChatIdentityCoordinator({ client, persist = persistChatId,
         const original = await readTargetFile(raw, { ...host, hostChatId: hint.hostChatId, characterAvatar: hint.characterLocator }, { signal });
         assertCurrent(signal);
         if (original.header.chat_metadata.qianqianjie?.chatId === storedId) {
-          const id = freshUuid();
+          const id = pending?.id ?? freshUuid();
           await persist(raw, id, { ...inputs(), independentFrom: storedId }, signal);
           return id;
         }
       }
     }
     if (qqj.file?.hostChatId === owner.hostChatId) {
-      await persistFile(raw, host);
+      await persistFile(raw, host, signal);
       if (branchHooks?.needsParent(storedId)) {
         const parent = (await auxiliaryRead(storedId))?.data;
         assertCurrent(signal);
@@ -140,7 +164,7 @@ export function createChatIdentityCoordinator({ client, persist = persistChatId,
         branchHooks.project(raw, host, joined.file.chat, initialTargetFile, storedId);
       }
       if (!storedId) {
-        const id = freshUuid(); await persist(raw, id, inputs(), signal); return id;
+        const id = pending?.id ?? freshUuid(); await persist(raw, id, inputs(), signal); return id;
       }
       // A file already carrying its own identity is an ordinary read, even if
       // the page still carried a parent's identity before this fixed read.
@@ -148,7 +172,7 @@ export function createChatIdentityCoordinator({ client, persist = persistChatId,
       branching = Boolean(sourceFile && sourceFile !== owner.hostChatId && names.includes(sourceFile));
     }
     if (!branching && !resume) {
-      await persistFile(raw, host);
+      await persistFile(raw, host, signal);
       return storedId;
     }
     if (!initializeBranch) throw errorWith('QQJ_CHAT_BRANCH_INITIALIZER_UNAVAILABLE', '聊天分支记忆继承尚未接入。');
@@ -165,19 +189,45 @@ export function createChatIdentityCoordinator({ client, persist = persistChatId,
     let prepared = resume ? binding : await auxiliaryRead(targetId);
     if (!resume && prepared?.data.state === 'ready') { targetId = freshUuid(); prepared = null; }
     if (!prepared) prepared = await publishAuxiliary(bindingRecord({ chatId: targetId, owner, state: 'preparing', sourceChatId: sourceId, createdAt: nowIso() }));
-    const initialized = await initializeBranch({ raw, host, sourceChatId: sourceId, targetChatId: targetId,
-      createdAt: prepared?.data.createdAt ?? nowIso(), signal, taskInputs: inputs(), onProgress, checkCheckpoint });
-    assertCurrent(signal);
-    if (checkCheckpoint && initialized?.persistedIdentity !== targetId) throw errorWith('QQJ_CHECKPOINT_UNSAVED', '检查点身份尚未写入。');
-    if (initialized?.persistedIdentity !== targetId) await persist(raw, targetId, inputs(), signal);
+    const branch = { sourceId, targetId, prepared };
+    let initialized;
+    try {
+      initialized = await initializeBranch({ raw, host, sourceChatId: sourceId, targetChatId: targetId,
+        createdAt: prepared?.data.createdAt ?? nowIso(), signal, taskInputs: inputs(), onProgress, checkCheckpoint });
+      assertCurrent(signal);
+      if (checkCheckpoint && initialized?.persistedIdentity !== targetId) throw errorWith('QQJ_CHECKPOINT_UNSAVED', '检查点身份尚未写入。');
+      if (initialized?.persistedIdentity !== targetId) await persist(raw, targetId, inputs(), signal);
+    } catch (error) {
+      if (error?.pendingIdentity === targetId) error.pendingBranch = branch;
+      throw error;
+    }
+    await finishBranch(owner, branch, initialized?.status === 'inherited' ? onBranchPrepared : null);
+    return targetId;
+  }
+  async function finishBranch(owner, { sourceId, targetId, prepared }, onBranchPrepared) {
     await publishAuxiliary(bindingRecord({ chatId: targetId, owner, sourceChatId: sourceId, createdAt: prepared?.data.createdAt ?? nowIso() }), prepared);
     branchHooks?.inherit(sourceId, targetId);
-    if (initialized?.status === 'inherited') onBranchPrepared?.();
-    return targetId;
+    onBranchPrepared?.();
   }
   let checkpoint;
   function prepare(raw, host, options = {}) {
-    const open = joined => serialized(() => prepareNow(raw, host, { ...options, joined }), options.signal);
+    const open = joined => serialized(async () => {
+      let captured = options.taskInputs;
+      const getTaskInputs = () => captured ??= options.getTaskInputs?.();
+      try {
+        const result = await prepareNow(raw, host, { ...options, joined, getTaskInputs });
+        unconfirmed.delete(raw.chatMetadata);
+        return result;
+      } catch (error) {
+        if (error?.pendingIdentity && raw.chatMetadata) {
+          const previousId = captured?.chatMetadata?.qianqianjie?.chatId ?? host.chatId ?? null;
+          unconfirmed.set(raw.chatMetadata, { id: error.pendingIdentity, previousId, owner: ownerFrom(host), branch: error.pendingBranch,
+            existing: captured?.initialTargetFile !== null || Boolean(previousId),
+            captured: previousId && previousId !== error.pendingIdentity ? snapshotChatQqjData(captured?.chat) : null });
+        }
+        throw error;
+      }
+    }, options.signal);
     // Wait outside the foreground queue. Opening another chat never waits for this copy.
     if (!checkpoint || !sameOwner(ownerFrom(host), checkpoint.owner)) return open();
     const { promise, file } = checkpoint;

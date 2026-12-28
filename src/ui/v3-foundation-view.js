@@ -1,3 +1,4 @@
+import { diagnosticCode, errorFields } from '../v3/error-diagnostic.js';
 import { ttDaily } from '../tt-daily.js';
 import { projectionDiagnostic } from '../v3/recall-time-check.js';
 import { errorMessage } from './foundation-view-support.js';
@@ -91,6 +92,7 @@ const workPhaseCopy = state => {
   if (state.activeMemoryWork?.kind === 'manual' && phase === 'extracting' && state.activeExtraction?.phase === 'extracting') return '正在等模型回复';
   return ({ checkingFloor: '正在核对本楼', reconciling: '正在同步楼层', syncing: '正在同步记忆状态', extracting: '正在提取摘要', analyzingCse: '正在分析人物状态', revisingCse: '正在保存人物状态', committing: '正在保存结果', resetting: '正在重建后端数据', revising: '正在保存修订' })[phase] ?? '正在处理';
 };
+const IDENTITY_HOST_STEPS = new Set(['identityBeforeSave', 'identitySave', 'identityVerify', 'chatList', 'metadataSave']);
 const DIAGNOSTIC_STATUS = new Set(['idle', 'preparing', 'ready', 'error', 'disabled', 'suspended', 'running', 'uninitialized', 'stale', 'needsReview', 'conflict', 'empty', 'skipped', 'failed', 'partial', 'pending', 'noChange', 'notApplicable', 'unavailable', 'syncing', 'caughtUp', 'waitingRealtime', 'pendingRebuild', 'rebuilding', 'paused', 'completed', 'deleting', 'historicalDebt', 'realtimeTail', 'notReady', 'unknown']);
 const DIAGNOSTIC_PHASE = new Set(['preparing', 'checkingIndexes', 'migrating', 'loading', 'inspecting', 'generating', 'generatingAvatar', 'building', 'sealing', 'savingProfile', 'savingSelection', 'savingAvatar', 'deleting', 'deletingPerson', 'qianshiHistory', 'qianshiRejudge', 'organizingPlaces', 'cleaning', 'scanning', 'trashGc', 'checking', 'updating', 'request', 'capturing', 'completed', 'stale', 'retryableError', 'anchor', 'load', 'foundation', 'checkingFloor', 'extracting', 'validating', 'committing', 'resetting', 'reconciling', 'syncing', 'analyzingCse', 'revisingCse', 'revising', 'baseline', 'analyzing', 'correcting', 'pending', 'input', 'source', 'selecting', 'receipt', 'starting', 'deletingRecords', 'deletingBinding', 'clearingHost', 'unknown']);
 const DIAGNOSTIC_KIND = new Set(['manual', 'auto', 'unknown']);
@@ -102,15 +104,11 @@ const VECTOR_BUILD_STATUS = new Set(['building', 'ready', 'failed', 'cancelled',
 const VECTOR_BUILD_PHASE = new Set(['source', 'cache', 'embedding', 'verification', 'save', 'complete']);
 const VECTOR_REQUEST_PHASE = new Set(['request', 'response', 'validation', 'complete']);
 const VECTOR_REQUEST_STAGE = new Set(['request_prepared', 'fetch_call_start', 'fetch_called', 'response_headers', 'response_body', 'complete', 'aborted']);
-const STANDARD_ERROR_NAMES = new Set(['Error', 'TypeError', 'RangeError', 'ReferenceError', 'SyntaxError', 'URIError', 'AggregateError', 'AbortError', 'DOMException', 'TimeoutError']);
 const DIAGNOSTIC_PREPARE_STEP = new Set(['synchronizing', 'snapshotClone', 'sourceSelection', 'sourceSanitization', 'timeSources', 'identityDirectory', 'qianshiCandidates', 'extractorEnvelope', 'dependencySnapshot', 'rootCheck', 'extractorHandoff']);
 const AUTOMATION_DETAILS = new Set(['Graphology 检测到重复图边。', '结构化复制失败。', '类型检查失败。', '插件内部错误码已记录。', '未分类错误。']);
 const enumDiagnostic = (value, allowed) => allowed.has(value) ? value : 'unknown';
 const booleanDiagnostic = value => typeof value === 'boolean' ? value : 'unknown';
 const countDiagnostic = value => Number.isSafeInteger(value) && value >= 0 ? value : 'unknown';
-const diagnosticCode = value => Number.isSafeInteger(value)
-  ? value
-  : typeof value === 'string' && /^(?:(?:QQJ|V3|CHAT_SESSION|QIANSHI)_[A-Z0-9_]{1,80}|BACKEND_(?:TIMEOUT|NETWORK|HTTP))$/u.test(value) ? value : null;
 const presenceDiagnostic = (source, key) => source && Object.hasOwn(source, key) ? Boolean(source[key]) : 'unknown';
 const operationDiagnostic = (value, { kind = false } = {}) => value
   ? { present: true, ...(kind ? { kind: enumDiagnostic(value.kind, DIAGNOSTIC_KIND) } : {}), phase: enumDiagnostic(value.phase, DIAGNOSTIC_PHASE) }
@@ -138,14 +136,36 @@ function reviewReasonDiagnostic(value, sourceKnown = true) {
     bindingIssue: value.bindingIssue === undefined ? null : enumDiagnostic(value.bindingIssue, DIAGNOSTIC_BINDING_ISSUE),
   };
 }
+const querySteps = new Set(['configIdentity', 'indexLoad', 'eligibility', 'queryCache', 'queryRequest', 'scoring', 'witnessVerification']);
+function vectorQueryFailure(query, chatId) {
+  if (!chatId || query?.chatId !== chatId || !['timeout', 'error', 'unavailable'].includes(query.status)) return null;
+  const loadFailed = query.load?.exitReason === 'readFailed';
+  const code = diagnosticCode(query.errorCode) ?? (loadFailed ? diagnosticCode(query.load.backendCode) : null);
+  if (code == null && !loadFailed && query.status === 'unavailable') return null;
+  const step = query.pendingStep ?? (loadFailed ? 'indexLoad' : query.lastCompletedStep);
+  const httpStatus = loadFailed ? query.load.httpStatus : query.request?.httpStatus;
+  return { ...errorFields({ code, httpStatus }), ...(querySteps.has(step) ? { step } : {}) };
+}
+
+function backendSnapshot(value) {
+  if (!value) return null;
+  const snapshot = { ...value };
+  for (const key of ['latestRead', 'latestWrite', 'lastFailure', 'latestRootRead', 'timedOutRootRead']) {
+    if (!value[key]) continue;
+    const { backendMessage, backendError, ...record } = value[key];
+    if (diagnosticCode(record.code) == null) delete record.code;
+    if (typeof diagnosticCode(backendError) === 'string') record.backendError = backendError;
+    if (record.outcome === 'httpError' && Number.isSafeInteger(record.httpStatus) && record.httpStatus >= 100 && record.httpStatus <= 599) record.code = 'BACKEND_HTTP';
+    snapshot[key] = record;
+  }
+  return snapshot;
+}
 function errorDiagnostic(value, sourceKnown = true) {
   if (!sourceKnown) return { present: 'unknown' };
   if (!value) return { present: false };
   const result = { present: true };
   if (value && typeof value === 'object') {
-    if (STANDARD_ERROR_NAMES.has(value.name)) result.name = value.name;
-    else if (STANDARD_ERROR_NAMES.has(value.code)) result.name = value.code;
-    if (typeof value.code === 'string' && (/^(?:QQJ|V3|CHAT_SESSION|QIANSHI)_[A-Z0-9_]{1,80}$/.test(value.code) || /^BACKEND_(?:TIMEOUT|NETWORK|HTTP)$/u.test(value.code))) result.code = value.code;
+    Object.assign(result, errorFields(value));
     if (typeof value.phase === 'string') result.phase = enumDiagnostic(value.phase, DIAGNOSTIC_PHASE);
     if (Number.isSafeInteger(value.count) && value.count > 0) result.count = value.count;
     if (typeof value.lastFailedAt === 'string' && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/u.test(value.lastFailedAt) && Number.isFinite(Date.parse(value.lastFailedAt))) result.lastFailedAt = value.lastFailedAt;
@@ -153,8 +173,6 @@ function errorDiagnostic(value, sourceKnown = true) {
       const difference = safePrefixDifference(value.prefixDifference);
       if (difference) result.prefixDifference = difference;
     }
-    const httpStatus = value.httpStatus ?? value.status;
-    if (Number.isSafeInteger(httpStatus) && httpStatus >= 100 && httpStatus <= 599) result.httpStatus = httpStatus;
   }
   return result;
 }
@@ -207,6 +225,7 @@ export function createV3FoundationView({ runtime, recallRuntime = null, vectorRu
   let refreshRequestEpoch = null;
   let page = 'management';
   let foundationState = runtime.getState(), recallState = recallRuntime?.getState?.() ?? null, peopleState = peopleRuntime?.getState?.() ?? null, managementState = memoryManagement?.getState?.() ?? null, chatId = foundationState?.chatId ?? null, healthNode = null, pageFeedbackNode = null, managementFeedbackNode = null;
+  let fallbackContainer = null;
   let vectorIndexLink = null, vectorIndexReadErrorNode = null;
   let vectorStatusReadSerial = 0, vectorRefreshQueued = false;
   let vectorBuildState = vectorRuntime?.getState?.() ?? null;
@@ -570,7 +589,7 @@ export function createV3FoundationView({ runtime, recallRuntime = null, vectorRu
       updateManagementVectorIndex(foundationState);
     }, error => {
       if (!active || mine !== epoch || serial !== vectorStatusReadSerial) return;
-      vectorIndexResult = { status: 'error', code: typeof error?.code === 'string' ? error.code : null,
+      vectorIndexResult = { status: 'error', ...errorFields(error),
         ...target, message: publicErrorMessage(error, { fallback: '索引状态暂时无法读取。' }) };
       updateManagementVectorIndex(foundationState);
     });
@@ -609,21 +628,26 @@ export function createV3FoundationView({ runtime, recallRuntime = null, vectorRu
   }
   const readDiagnosticState = provider => { try { return provider?.() ?? null; } catch { return null; } };
   const stateDiagnostic = () => {
-    const memory = readDiagnosticState(() => runtime.getState());
-    const qianshiState = readDiagnosticState(() => runtime.getQianshiStatus?.());
-    const identity = readDiagnosticState(sessionStateProvider);
+    const collectionErrors = {};
+    const collect = (section, provider) => {
+      try { return provider?.() ?? null; }
+      catch (error) { collectionErrors[section] = errorFields(error); return null; }
+    };
+    const memory = collect('memory', () => runtime.getState());
+    const qianshiState = collect('qianshiState', () => runtime.getQianshiStatus?.());
+    const identity = collect('identity', sessionStateProvider);
     const hasPluginDiagnosticProvider = typeof pluginDiagnosticProvider === 'function';
     let pluginDiagnostic = null, pluginDiagnosticReadFailed = false;
     if (hasPluginDiagnosticProvider) {
       try { pluginDiagnostic = pluginDiagnosticProvider(); }
-      catch { pluginDiagnosticReadFailed = true; }
+      catch (error) { collectionErrors.plugin = errorFields(error); pluginDiagnosticReadFailed = true; }
     }
-    const recall = readDiagnosticState(() => recallRuntime?.getState?.());
-    const vector = readDiagnosticState(() => vectorRuntime?.getState?.());
-    const management = readDiagnosticState(() => memoryManagement?.getState?.());
-    const managementActivity = readDiagnosticState(() => memoryManagement?.getActivityState?.());
+    const recall = collect('recall', () => recallRuntime?.getState?.());
+    const vector = collect('vector', () => vectorRuntime?.getState?.());
+    const management = collect('management', () => memoryManagement?.getState?.());
+    const managementActivity = collect('managementActivity', () => memoryManagement?.getActivityState?.());
     const historical = management?.rebuildState;
-    const time = readDiagnosticState(() => typeof timeRuntime?.getActivityState === 'function' ? timeRuntime.getActivityState() : timeRuntime?.getState?.());
+    const time = collect('time', () => typeof timeRuntime?.getActivityState === 'function' ? timeRuntime.getActivityState() : timeRuntime?.getState?.());
     const memoryKnown = memory !== null, identityKnown = identity !== null, recallKnown = recall !== null, managementKnown = management !== null;
     const deleting = management?.status === 'deleting', deletePending = management?.status === 'failed';
     const indexMatchesMemory = Boolean(memory && vectorIndexResult
@@ -633,6 +657,7 @@ export function createV3FoundationView({ runtime, recallRuntime = null, vectorRu
       ? vectorIndexResult.status : 'notChecked';
     const indexStatusDiagnostic = {
       indexCheckStatus,
+      ...(indexCheckStatus === 'error' ? { indexError: errorDiagnostic(vectorIndexResult) } : {}),
       indexChunkCount: ['ready', 'partial'].includes(indexCheckStatus) && Number.isSafeInteger(vectorIndexResult.chunkCount) && vectorIndexResult.chunkCount >= 0 ? vectorIndexResult.chunkCount : null,
       indexChatMatchesMemory: indexMatchesMemory,
     };
@@ -682,7 +707,8 @@ export function createV3FoundationView({ runtime, recallRuntime = null, vectorRu
         formatVersion: 2,
       pluginVersion: diagnosticVersion(pluginVersion),
       capturedAt: new Date().toISOString(),
-      backend: readDiagnosticState(backendDiagnosticProvider),
+      backend: backendSnapshot(collect('backend', backendDiagnosticProvider)),
+      ...(Object.keys(collectionErrors).length ? { collectionErrors } : {}),
       time: (() => {
         const statuses = new Set(['idle', 'running', 'waiting', 'disabled', 'completed', 'empty', 'partial', 'failed', 'interrupted']);
         const rawErrors = Array.isArray(time?.last?.itemErrors) ? time.last.itemErrors : [];
@@ -710,11 +736,15 @@ export function createV3FoundationView({ runtime, recallRuntime = null, vectorRu
               phase: enumDiagnostic(item.failure?.phase, TIME_FAILURE_PHASES), at: countDiagnostic(item.failure?.at), currentReview: booleanDiagnostic(item.currentReview), fromAssistantSeq: countDiagnostic(item.fromAssistantSeq),
               toAssistantSeq: countDiagnostic(item.toAssistantSeq), cutoffAssistantSeq: countDiagnostic(item.cutoffAssistantSeq) })),
             batchFailuresTruncated: failures.length > 12 || time.last.failureDiagnosticsTruncated === true, failureDetails: time.last.failure || failures.some(item => item.failure) ? 'recorded' : 'unknown',
-            error: ['failed', 'partial'].includes(time.last.status) ? { ...errorDiagnostic(time.last.failure ?? time.last.error ?? time.last, true),
+            ...(time.last.annualFailure ? { annualFailure: errorDiagnostic(time.last.annualFailure) } : {}),
+            ...(time.last.automaticError ? { automaticError: errorDiagnostic(time.last.automaticError) } : {}),
+            error: ['failed', 'partial'].includes(time.last.status) ? { ...errorDiagnostic(time.last.failure ?? time.last.error ?? time.last.annualFailure ?? time.last.automaticError ?? time.last, true),
               ...(time.last.failure ? { phase: enumDiagnostic(time.last.failure.phase, TIME_FAILURE_PHASES), at: countDiagnostic(time.last.failure.at) } : {}) } : null } : null };
       })(),
       identity: {
         status: identityKnown ? enumDiagnostic(identity.status, DIAGNOSTIC_STATUS) : 'unknown',
+        ...(IDENTITY_HOST_STEPS.has(identity?.hostStep ?? identity?.error?.hostStep)
+          ? { hostStep: identity.hostStep ?? identity.error.hostStep } : {}),
         identityPresent: identityKnown ? Boolean(identity.identity) : 'unknown',
         error: errorDiagnostic(identity?.error, identityKnown),
         preparationFailure: (() => {
@@ -741,7 +771,7 @@ export function createV3FoundationView({ runtime, recallRuntime = null, vectorRu
           messageIndex: countDiagnostic(issue.messageIndex), assistantSeq: countDiagnostic(issue.assistantSeq),
           markerStatus: enumDiagnostic(issue.markerStatus, DIAGNOSTIC_MARKER_STATUS) })),
         activeRun: memoryKnown ? operationDiagnostic(memory.activeRun) : { present: 'unknown', phase: 'unknown' },
-        lastError: errorDiagnostic(memory?.lastError, memoryKnown),
+        lastError: errorDiagnostic(memory?.lastError && (memory.lastErrorDiagnostic ?? memory.lastError), memoryKnown),
       },
       memory: {
         snapshotStatus: enumDiagnostic(memory?.memorySnapshotStatus, DIAGNOSTIC_STATUS),
@@ -754,7 +784,7 @@ export function createV3FoundationView({ runtime, recallRuntime = null, vectorRu
         activeExtraction: memoryKnown ? operationDiagnostic(memory.activeExtraction) : { present: 'unknown', phase: 'unknown' },
         activeAutoMemory: memoryKnown ? operationDiagnostic(memory.activeAutoMemory) : { present: 'unknown', phase: 'unknown' },
         syncError: errorDiagnostic(memory?.memorySyncError, memoryKnown),
-        lastExtractorError: errorDiagnostic(memory?.lastExtractorError, memoryKnown),
+        lastExtractorError: errorDiagnostic(memory?.lastExtractorError ?? memory?.savedExtractorDiagnostic, memoryKnown),
         request: requestDiagnostic(memory?.extractorRequest),
         lastAutomationError: automationErrorDiagnostic(memory?.lastAutomationError, memoryKnown),
       },
@@ -774,15 +804,19 @@ export function createV3FoundationView({ runtime, recallRuntime = null, vectorRu
       },
       vector: (() => {
         const build = vector?.buildDiagnostic;
-        if (!build) return { status: enumDiagnostic(vector?.status, VECTOR_RUNTIME_STATUS), ...indexStatusDiagnostic, build: null };
+        const queryError = vectorQueryFailure(vector?.query, memory?.chatId);
+        const vectorStatus = { status: enumDiagnostic(vector?.status, VECTOR_RUNTIME_STATUS), ...indexStatusDiagnostic,
+          ...(queryError ? { queryError } : {}) };
+        if (!build) return { ...vectorStatus, build: null };
         const request = build.request;
         const safeField = value => typeof value === 'string' && value.length <= 80 && /^[A-Za-z0-9_.:\-\[\]]+$/u.test(value) ? value : null;
-        return { status: enumDiagnostic(vector?.status, VECTOR_RUNTIME_STATUS), ...indexStatusDiagnostic,
+        return { ...vectorStatus,
           build: {
           status: enumDiagnostic(build.status, VECTOR_BUILD_STATUS),
           phase: enumDiagnostic(build.phase, VECTOR_BUILD_PHASE),
           batchNumber: countDiagnostic(build.batchNumber), completedChunks: countDiagnostic(build.completedChunks), totalChunks: countDiagnostic(build.totalChunks),
           inputCount: countDiagnostic(build.inputCount), inputCharacters: countDiagnostic(build.inputCharacters), longestInputCharacters: countDiagnostic(build.longestInputCharacters),
+          ...(diagnosticCode(build.causeCode) != null ? { causeCode: diagnosticCode(build.causeCode) } : {}),
           errorCode: typeof build.errorCode === 'string' && /^VECTOR_[A-Z0-9_]{1,80}$/u.test(build.errorCode) ? build.errorCode : null,
           httpStatus: Number.isSafeInteger(build.httpStatus) && build.httpStatus >= 100 && build.httpStatus <= 599 ? build.httpStatus : null,
           request: request ? { requestId: typeof request.requestId === 'string' && /^[A-Za-z0-9][A-Za-z0-9._:\-]{7,127}$/u.test(request.requestId) ? request.requestId : null,
@@ -800,12 +834,14 @@ export function createV3FoundationView({ runtime, recallRuntime = null, vectorRu
         status: managementKnown ? enumDiagnostic(management.status, DIAGNOSTIC_STATUS) : 'unknown',
         phase: managementKnown && management.phase !== null ? enumDiagnostic(management.phase, DIAGNOSTIC_PHASE) : managementKnown ? null : 'unknown',
         workBusy: managementKnown ? booleanDiagnostic(management.workBusy) : 'unknown',
-        error: errorDiagnostic(management?.error, managementKnown),
+        error: errorDiagnostic(management?.error && (management.errorDiagnostic ?? management.error), managementKnown),
         activity: {
           busy: booleanDiagnostic(managementActivity?.busy),
           phase: managementActivity?.busy === false ? null : enumDiagnostic(managementActivity?.phase, DIAGNOSTIC_PHASE),
         },
+        ...(management?.rebuildFailure ? { rebuildFailure: errorDiagnostic(management.rebuildFailure) } : {}),
         rebuildState: historical ? {
+          ...(historical.timeRebuild?.failure ? { timeFailure: errorDiagnostic(historical.timeRebuild.failure) } : {}),
           status: enumDiagnostic(historical.status, DIAGNOSTIC_STATUS),
           snapshotStatus: enumDiagnostic(historical.memorySnapshotStatus, DIAGNOSTIC_STATUS),
           syncStatus: enumDiagnostic(historical.memorySyncStatus, DIAGNOSTIC_STATUS),
@@ -850,9 +886,10 @@ export function createV3FoundationView({ runtime, recallRuntime = null, vectorRu
     refreshFeedback = null;
     feedback = await copy(value);
     if (active && container) {
-      if (fallbackText) render(runtime.getState());
-      else if (page === 'management') updateManagementFeedback(foundationState);
-      else updatePageFeedback(foundationState);
+      if (page === 'management') {
+        updateManagementFeedback(foundationState);
+        updateDiagnosticFallback();
+      } else updatePageFeedback(foundationState);
     }
   };
   const refreshSyncing = state => state?.memorySnapshotStatus === 'syncing' || state?.memorySyncStatus === 'syncing';
@@ -1660,6 +1697,17 @@ export function createV3FoundationView({ runtime, recallRuntime = null, vectorRu
     }
     drawer.append(body); return drawer;
   }
+  function updateDiagnosticFallback() {
+    if (!fallbackContainer) return;
+    fallbackContainer.replaceChildren();
+    if (!fallbackText) return;
+    const fallback = element('textarea', 'v3-diagnostic-fallback');
+    fallback.value = fallbackText;
+    fallback.textContent = fallbackText;
+    fallback.readOnly = true;
+    fallbackContainer.append(element('p', 'settings-hint', '诊断文本（长按全选复制）'), fallback);
+  }
+
   function renderDiagnostics(state) {
     const drawer = setDetailsState(element('details', 'qqj-management-drawer'), 'diagnostics', false), summary = element('summary', 'qqj-section-summary'); summary.append(element('strong', '', '详细诊断'), element('span', 'v3-memory-status', '按需展开')); drawer.append(summary);
     const body = element('div', 'qqj-management-drawer-body'), details = element('dl', 'v3-foundation-grid');
@@ -1703,7 +1751,9 @@ export function createV3FoundationView({ runtime, recallRuntime = null, vectorRu
       buildFloorList();
       floorDrawer.append(floorSummary, floorList); body.append(floorDrawer);
     }
-    if (fallbackText) { const fallback = element('textarea', 'v3-diagnostic-fallback'); fallback.value = fallbackText; fallback.textContent = fallbackText; fallback.readOnly = true; body.append(element('p', 'settings-hint', '诊断文本（长按全选复制）'), fallback); }
+    fallbackContainer = element('div');
+    body.append(fallbackContainer);
+    updateDiagnosticFallback();
     drawer.append(body); return drawer;
   }
   function updateManagementFeedback(state) {
@@ -1768,7 +1818,15 @@ export function createV3FoundationView({ runtime, recallRuntime = null, vectorRu
     const deleting = managementState?.status === 'deleting', deletePending = managementState?.status === 'failed';
     const actions = element('div', 'v3-foundation-actions qqj-management-actions'), busy = managementBusy(state);
     const refresh = element('button', 'secondary-action', '刷新状态'); refresh.type = 'button'; refresh.disabled = busy || Boolean(taskState?.rebuildAnchorError);
-    refresh.addEventListener('click', () => { void run('正在刷新状态', () => runtime.refreshStatus({ preferCached: false, recoverTailDeletion: true, reconcileFoundation: true }), { resultCopy: refreshResult, followState: true }); });
+    refresh.addEventListener('click', () => {
+      void run('正在刷新状态', async () => {
+        if (readDiagnosticState(sessionStateProvider)?.status === 'error' && prepareSession) {
+          const prepared = await prepareSession();
+          if (prepared?.status !== 'ready') return runtime.getState();
+        }
+        return runtime.refreshStatus({ preferCached: false, recoverTailDeletion: true, reconcileFoundation: true });
+      }, { resultCopy: refreshResult, followState: true });
+    });
     actions.append(refresh);
     const rebuildActionable = state.rebuildHasActionableWork ?? !['caughtUp', 'waitingRealtime'].includes(state.rebuildStatus);
     const pauseHistoricalRebuild = managementState?.pauseHistoricalRebuild ?? runtime.pauseHistoricalRebuild;
@@ -1998,6 +2056,11 @@ export function createV3FoundationView({ runtime, recallRuntime = null, vectorRu
       }
       if (prepared?.status && prepared.status !== 'ready') return prepared;
     }
+    if (sessionState?.status === 'error' && prepareSession) {
+      feedback = '';
+      render(runtime.getState());
+      return sessionState;
+    }
     if (readDiagnosticState(sessionStateProvider)?.status === 'preparing') {
       feedback = page === 'people' ? '' : '正在读取当前聊天…';
       render(runtime.getState());
@@ -2028,6 +2091,11 @@ export function createV3FoundationView({ runtime, recallRuntime = null, vectorRu
   return Object.freeze({ setActivity(value) {
     const becameIdle = pluginActivity.busy === true && value.busy === false;
     pluginActivity = value;
+    if (becameIdle && sessionErrorCopy()) {
+      feedback = '';
+      if (active && container) render(runtime.getState());
+      return;
+    }
     if (refreshFeedback !== null && refreshRequestEpoch === null && feedback === refreshFeedback) { feedback = refreshResult(foundationState); refreshFeedback = pluginActivity.busy || refreshSyncing(foundationState) ? feedback : null; }
     if (active && container) {
       if (becameIdle && page === 'management' && (foundationState.mainGenerationActive === true || managementState?.workBusy === true)) { render(runtime.getState()); return; }

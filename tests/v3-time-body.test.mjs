@@ -108,7 +108,11 @@ test('Studio can overlap an earlier summary while time waits, then waits for tim
   const blocker = (target = { chat: h.chat, messageId: 2, message: draft }) => readStudioRewriteBlocker(target, {
     currentHost: h.hostAdapter.snapshot(), compactClient,
     memoryRuntime: { getStudioRewriteWaits: () => waits },
-    otherActivity: () => h.runtime.hasStudioBlockingActivity() && 'time',
+    otherActivity: extra => {
+      const pending = h.runtime.getStudioRewriteWaits();
+      if (!pending) return 'time';
+      extra.push(...pending);
+    },
   });
 
   const running = h.runtime.runBatch();
@@ -117,7 +121,7 @@ test('Studio can overlap an earlier summary while time waits, then waits for tim
   try {
     assert.equal(await summaryWait.promise, 'floor-1');
     assert.equal(h.runtime.getActivityState().busy, true);
-    assert.equal(h.runtime.hasStudioBlockingActivity(), false);
+    assert.deepEqual(h.runtime.getStudioRewriteWaits(), []);
     request = compactClient.generateTask({
       config: { url: 'https://fixture.invalid', key: 'test', model: 'test', timeoutSec: 5, stream: false },
       taskMessages: [{ role: 'user', content: 'Earlier floor' }], transportBudget: budget, signal: summaryController.signal,
@@ -141,7 +145,7 @@ test('Studio can overlap an earlier summary while time waits, then waits for tim
     finishSummaryWait.resolve(true);
     await timeReadEntered.promise;
     assert.equal(h.runtime.getActivityState().busy, true);
-    assert.equal(h.runtime.hasStudioBlockingActivity(), true);
+    assert.equal(h.runtime.getStudioRewriteWaits(), null);
     assert.notEqual(blocker(), '', 'preparation for a potentially writing time batch owns the window');
     networkReply.resolve(Response.json({ choices: [{ message: { content: '{"summary":"Earlier floor"}' } }] }));
     await request;
@@ -439,7 +443,7 @@ test('有效千事关联合并刻度当前提醒，明确完成或剧情取消�
     origin:{eventId:'event-origin-1',title:'归还旧书',description:'答应归还',storyTime:'2026-05-01'}};
   const active = timeRecallProjection([item],source,projectTime('2026-05-01'),[],{matters:[matter]});
   assert.equal(active.reminders.length,1); assert.deepEqual(active.reminders[0].qianshiRef,item.qianshiRef);
-  assert.match(active.reminders[0].text,/千事事项 \/ 已从书架取下旧书（旧书）；起始记录：归还旧书；刻度/u);
+  assert.match(active.reminders[0].text,/千事事项 \/ 已从书架取下旧书（旧书）；原题（仅当时）：归还旧书；刻度/u);
   assert.doesNotMatch(active.reminders[0].text, /刻度旧名/u);
   const manual = timeRecallProjection([{ ...item, manualFields:['label'] }],source,projectTime('2026-05-01'),[],{matters:[matter]});
   assert.match(manual.reminders[0].text, /刻度旧名/u);
@@ -458,7 +462,7 @@ test('千事删首条后的旧刻度沿原事项继续，删空后撤提醒；�
   const deletedEvents = [{ eventId: ref.originEventId, matterId: ref.matterId }];
   const next = timeRecallProjection([item], source, projectTime('2026-05-01'), [], { matters: [matter], deletedEvents });
   assert.equal(next.reminders.length, 1); assert.deepEqual(next.reminders[0].qianshiRef, ref);
-  assert.match(next.reminders[0].text, /千事事项 \/ 准备归还；起始记录：取得旧书/u);
+  assert.match(next.reminders[0].text, /千事事项 \/ 准备归还；原题（仅当时）：取得旧书/u);
   assert.equal(timeRecallProjection([item], source, projectTime('2026-05-01'), [], { matters: [], deletedEvents }).reminders.length, 0);
   const unrelated = timeRecallProjection([item], source, projectTime('2026-05-01'), [], { matters: [], deletedEvents: [{ ...deletedEvents[0], matterId: 'other' }] });
   assert.equal(unrelated.reminders.length, 1); assert.equal(unrelated.reminders[0].qianshiRef, undefined);
@@ -3307,4 +3311,93 @@ test('无锚点的空时间保留完整字段且每次返回独立对象', () =>
   assert.deepEqual(projectTime(''), { raw: '时间未知', date: null, day: null, year: null, month: null,
     monthDay: null, minute: null, clock: null });
   assert.notEqual(projectTime(''), projectTime(''));
+});
+
+test('Studio 时间请求需当批和全目录依据均早于目标，回包后恢复核对，临时反馈不作为依据', { timeout: 8000 }, async () => {
+  const entered = Promise.withResolvers(), reply = Promise.withResolvers();
+  const checking = Promise.withResolvers(), finishCheck = Promise.withResolvers();
+  const compactClient = createCompactApiClient({ fetchImpl: () => { entered.resolve(); return reply.promise; } });
+  const h = await harness({ count: 2, generate: async (request, calls, task) => {
+    if (calls !== 1) return bodyModel(request);
+    const result = await compactClient.generateTask({ ...task, config: { url: 'https://fixture.invalid', key: 'test', model: 'test', timeoutSec: 5, stream: false } });
+    checking.resolve();
+    await finishCheck.promise;
+    return result.jsonData;
+  } });
+  const plan = await h.runtime.prepareHistoryPlan();
+  const running = h.runtime.organize(plan);
+  try {
+    await entered.promise;
+    const draft = { is_user:false, is_system:false, mes:'Studio 草稿' };
+    h.chat.push(draft, { is_user:true, is_system:false, mes:'临时意见', extra:{auto_rewrite_temporary:{id:'rewrite-time',sourceIndex:4,kind:'studio-feedback'}} },
+      {is_user:false,is_system:false,mes:'改写预览'});
+    const probe = messageId => readStudioRewriteBlocker({ chat:h.chat,messageId,message:h.chat[messageId] }, {
+      currentHost:h.hostAdapter.snapshot(), memoryRuntime:{getStudioRewriteWaits:()=>[]},compactClient,
+      otherActivity(waits) {
+        const time = h.runtime.getStudioRewriteWaits();
+        if (!time) return 'time';
+        waits.push(...time);
+      },
+    });
+    assert.equal(probe(4), '');
+    assert.notEqual(probe(2), '');
+    const source = await h.body();
+    assert.equal(source.bodyFloors.at(-1).stable, false);
+    assert.equal(source.bodyFloors.length, 3);
+    assert.ok(!source.bodyFloors.some(body => body.content.includes('临时意见')));
+    reply.resolve(Response.json({ choices: [{ message: { content: '{"changes":[]}' } }] }));
+    await checking.promise;
+    assert.notEqual(probe(4), '');
+    finishCheck.resolve();
+    await running;
+    assert.equal(probe(4), '');
+  } finally {
+    finishCheck.resolve();
+    reply.resolve(Response.error());
+    await running.catch(() => {});
+  }
+});
+
+test('Studio 自动时间推演接受手动稳定旧楼，暂时没有稳定凭据的下一条草稿可改写', async () => {
+  const boundaries = [];
+  const h = await harness({ count: 2, generate: (request, _index, task) => {
+    h.chat.push({ is_user:false, mes:'改写草稿' });
+    const [wait] = h.runtime.getStudioRewriteWaits() ?? [];
+    assert.equal(wait?.budget, task.transportBudget);
+    boundaries.push(wait.through);
+    return bodyModel(request);
+  } });
+  h.chat.splice(1, 1);
+  await h.seal();
+  const candidate = (await scanAssistantCandidates(h.chat, { chatId: CHAT }))[0];
+  h.source.floors.unshift(createFloorRecord({ candidate, id:'manual-old', chatId:CHAT, narrativeGeneration:'gen', stabilizedBy:'manual' }));
+  await h.runtime.runBatch();
+  assert.ok(boundaries.length, JSON.stringify([h.runtime.getState().last,h.runtime.getState().coverage,h.calls()]));
+  assert.ok(boundaries.every(value => value === 2));
+});
+
+test('Studio 跨档推演只计算本档实际输入，移动副本以当前唯一标记位置为准', async () => {
+  const h = await harness({ count: 1 });
+  const far = { ...h.source.floors[0], id: 'old-source', hostLocator: { messageIndex: 5000 } };
+  const old = { ...h.source, floors: [far, ...h.source.floors],
+    migrationDescriptor: { frozenFloorIds:[far.id], carriedAliases:[] } };
+  assert.equal(studioInputBoundary(old, h.chat), 1);
+  const alias = { aliasId:'copied-source', floorId:far.id, targetMessageIndex:0 };
+  const carried = { ...old, migrationDescriptor: { ...old.migrationDescriptor, carriedAliases: [alias] } };
+  assert.equal(studioInputBoundary(carried, h.chat), null);
+  const row = { is_user:false, mes:'旧档副本', extra:{ [MIGRATION_ALIAS_KEY]:alias.aliasId } };
+  h.chat.push(row);
+  assert.equal(studioInputBoundary(carried, h.chat), 2);
+  h.chat.push({ ...row });
+  assert.equal(studioInputBoundary(carried, h.chat), null);
+  const bounds = [];
+  const t = await harness({ count: 1, generate: (request) => {
+    t.chat.push({is_user:false,mes:'本档草稿'});
+    bounds.push(t.runtime.getStudioRewriteWaits()?.[0]?.through);
+    return bodyModel(request);
+  } });
+  t.source.floors.unshift(far);
+  t.source.migrationDescriptor = old.migrationDescriptor;
+  await t.runtime.runBatch();
+  assert.deepEqual(bounds, [1], JSON.stringify([t.runtime.getState().last,t.runtime.getState().coverage,t.calls()]));
 });

@@ -80,11 +80,13 @@ test('向量成功但分片保存失败，已保存不增加，新算仍反映�
   const h = await fixture(17);
   const client = {
     async get() { throw Object.assign(new Error('missing'), { status: 404 }); },
-    async put() { throw Object.assign(new Error('offline'), { status: 500 }); },
+    async put() { throw Object.assign(new Error('offline'), { status: 500, code: 'BACKEND_HTTP' }); },
   };
   const index = createVectorIndex({ client, api: { embed: async (_config, texts) => texts.map(() => [1, 0]) }, configProvider: () => config,
     identityProvider: () => ({ chatId: h.source.chatId }), sourceProvider: async () => h.source });
   await assert.rejects(index.build(), { code: 'VECTOR_SAVE_FAILED' });
+  assert.equal(index.getState().buildDiagnostic.causeCode, 'BACKEND_HTTP');
+  assert.equal(index.getState().buildDiagnostic.httpStatus, 500);
   assert.equal(index.getState().completed, 0);
   assert.equal(index.getState().buildDiagnostic.newChunks, 16);
   assert.equal(index.getState().buildDiagnostic.reusedChunks, 0);

@@ -1,3 +1,4 @@
+import { createHostChatList } from '../src/host-context.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createChatSession } from '../src/chat-session.js';
@@ -673,4 +674,103 @@ test('跨角色同名和异名副本独立清理标记，原卡改名或文件�
     assert.equal(result.identity.chatId === UUID, !exists);
     if (exists) { assert.deepEqual(raw.chat[0].extra, { keep: true }); assert.deepEqual(raw.chat[0].swipe_info[0].extra, {}); assert.deepEqual(raw.chat, saved.slice(1)); }
   }
+});
+
+test('身份宿主等待有独立期限，忽略中止的迟到回包不能阻塞后档或改写页面', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const target = { hostChatId: '测试', characterName: '角色', avatarUrl: 'char.png', characterLocator: 'char.png' };
+  for (const step of ['identityBeforeSave', 'chatList', 'identitySave', 'identityVerify', 'metadataSave']) {
+    const raw = chatContext(target.hostChatId);
+    raw.chat = [];
+    raw.chatMetadata = {};
+    let file = [{ chat_metadata: {} }], writes = 0, reads = 0;
+    const late = Promise.withResolvers();
+    const fetchImpl = async (url, { body }) => {
+      if (url === '/api/characters/chats') return { ok: true, json: () => late.promise };
+      if (url === '/api/chats/save') {
+        writes++;
+        file = JSON.parse(body).chat;
+        file[0].chat_metadata.integrity = 'confirmed';
+        return { ok: true };
+      }
+      reads++;
+      if (step === 'identityBeforeSave' && reads === 1) return { ok: true, json: () => late.promise };
+      if (step === 'identityVerify' && reads === 2) return late.promise;
+      return { ok: true, json: () => structuredClone(file) };
+    };
+    if (['chatList', 'metadataSave'].includes(step)) {
+      raw.chatMetadata.qianqianjie = { schemaVersion: 2, chatId: UUID, file: { hostChatId: '旧文件', characterLocator: 'char.png' } };
+      if (step === 'metadataSave') {
+        raw.saveChatMetadata = () => late.promise;
+        file[0].chat_metadata = structuredClone(raw.chatMetadata);
+      }
+    }
+    const coordinator = createChatIdentityCoordinator({ client: recordBackend().client, freshUuid: () => UUID,
+      listHostChats: step === 'chatList' ? createHostChatList({ fetchImpl }) : null,
+      readTargetFile: (_, host, { signal }) => readTargetChatFile(target, { signal, fetchImpl, readPhase: 'identityBeforeSave' }),
+      persist: (context, chatId, snapshot, signal) => persistTargetChatIdentity({ coordinates: target, raw: context, snapshot, chatId, signal,
+        fetchImpl: (url, options) => step === 'identitySave' && url.endsWith('/save') && !writes
+          ? (writes++, late.promise) : fetchImpl(url, options) }),
+    });
+    const session = createChatSession({ contextProvider: () => raw, identityCoordinator: coordinator });
+    const failed = session.prepare();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(session.getState().hostStep, step);
+    const next = chatContext('其他档');
+    next.chatMetadata.qianqianjie = { schemaVersion: 2, chatId: UUID, file: { hostChatId: next.chatId, characterLocator: 'char.png' } };
+    const queued = createChatSession({ contextProvider: () => next, identityCoordinator: coordinator }).prepare();
+    t.mock.timers.tick(60000);
+    await assert.rejects(failed, { code: 'QQJ_HOST_TIMEOUT', hostStep: step });
+    assert.equal(session.getActivityState().busy, false);
+    assert.equal((await queued).status, 'ready');
+    if (step === 'metadataSave') {
+      assert.equal(raw.chatMetadata.qianqianjie.file.hostChatId, '旧文件');
+      raw.saveChatMetadata = async () => true;
+    }
+    if (step !== 'chatList') {
+      assert.equal((await session.prepare()).identity.chatId, UUID);
+      assert.equal(writes, step === 'metadataSave' ? 0 : step === 'identitySave' ? 2 : 1);
+      if (step !== 'metadataSave') assert.equal(raw.chatMetadata.integrity, 'confirmed');
+    }
+    const before = structuredClone(raw.chatMetadata);
+    const requests = { reads, writes };
+    late.resolve({ ok: true, json: async () => [] });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(raw.chatMetadata, before);
+    assert.deepEqual({ reads, writes }, requests);
+  }
+});
+
+test('TT 分支写入后失去回执，核实固定文件后只补交归属并投影保存结果', async () => {
+  const raw = chatContext('子档');
+  raw.chat = [{ mes: '角色消息', extra: {} }];
+  raw.chatMetadata.qianqianjie = { schemaVersion: 2, chatId: UUID, file: { characterLocator: 'char.png', hostChatId: '父档' } };
+  let file = { header: { chat_metadata: structuredClone(raw.chatMetadata) }, chat: structuredClone(raw.chat) };
+  const inherited = [], commits = [], projected = [];
+  const backend = recordBackend();
+  let copies = 0;
+  const coordinator = createChatIdentityCoordinator({ client: backend.client, listHostChats: async () => ['父档', '子档'],
+    readTargetFile: async () => structuredClone(file), branchHooks: {
+      inherit: (...ids) => inherited.push(ids), needsParent: () => false,
+    },
+    projectRecovered: (_, host, captured, saved, id) => projected.push({ captured, id }),
+    initializeBranch: async ({ targetChatId }) => {
+      copies++;
+      const metadata = file.header.chat_metadata;
+      metadata.qianqianjie = { schemaVersion: 2, chatId: targetChatId, file: { characterLocator: 'char.png', hostChatId: raw.chatId } };
+      metadata.integrity = 'new';
+      commits.push(targetChatId);
+      throw Object.assign(new Error('回读超时'), { code: 'QQJ_HOST_TIMEOUT', hostStep: 'identityVerify', pendingIdentity: targetChatId });
+    },
+  });
+  const session = createChatSession({ contextProvider: () => raw, identityCoordinator: coordinator });
+  await assert.rejects(session.prepare(), { code: 'QQJ_HOST_TIMEOUT' });
+  assert.equal(inherited.length, 0);
+  const result = await session.prepare();
+  assert.equal(result.branchPrepared, true);
+  assert.equal(copies, 1);
+  assert.deepEqual(inherited, [[UUID, commits[0]]]);
+  assert.equal(projected.length, 1);
+  assert.equal(projected[0].id, commits[0]);
+  assert.equal(raw.chatMetadata.integrity, 'new');
 });

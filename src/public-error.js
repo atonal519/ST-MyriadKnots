@@ -59,6 +59,11 @@ export function publicErrorMessage(error, { fallback = '' } = {}) {
   if (error === null || error === undefined || error === '') return clean(fallback);
   const message = clean(typeof error === 'string' ? error : error?.message);
   const code = clean(typeof error === 'object' ? error?.code : '');
+  if (code === 'QQJ_HOST_TIMEOUT') {
+    const step = { identityBeforeSave: '读取聊天存档', chatList: '读取聊天列表', identitySave: '保存聊天身份',
+      identityVerify: '读回聊天身份', metadataSave: '保存聊天归属' }[error.hostStep];
+    return `${step || '准备聊天身份'}超时。请在记忆管理中点击“刷新状态”，重新核对当前存档。`;
+  }
   if (code === 'V3_COMMIT_INDEX_TIMEOUT') return message || '核对楼层索引超时，请稍后重试。';
   if (code.startsWith('V3_MEMORY_EXACT_ANCHOR_') && CODE_COPY[code] && CHINESE_TEXT.test(message)) return message;
   // Older browser failure hints have the backend client's operation text but no

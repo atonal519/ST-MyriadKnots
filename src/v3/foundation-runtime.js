@@ -1,3 +1,4 @@
+import { errorFields } from './error-diagnostic.js';
 import { monotonic } from '../tt-timing.js';
 import { createActivitySignal } from '../plugin-activity.js';
 import { preparedFloorBatchSizes, persistFloorBatches } from './prepared-floor-batches.js';
@@ -30,7 +31,7 @@ import { collectFloorMemoryEntityIds, collectStateDeltaEntityIds, memorySourceFl
 import { filterReachableDeltas, replayCurrentState, reusableCurrentState } from './cse-engine.js';
 import { validateCseGraph } from './cse-schema.js';
 import { diagnosticsWithRealtimeOrigin, realtimeOriginFromReachable, pendingMemoryTailFloorId } from './memory-coverage.js';
-import { matchFloorCandidates, unregisteredTailCandidates } from './floor-binding.js';
+import { matchFloorCandidates, preserveAggregateGaps, unregisteredTailCandidates } from './floor-binding.js';
 import { planExcludedFloorRecovery } from './excluded-floor-recovery.js';
 import { isMemoryExcludedMessage } from './memory-exclusion.js';
 import { clearExactMessageFloorAnchor, inspectMessageFloorAnchor, messageFloorAnchorCandidateSnapshot, MESSAGE_FLOOR_ANCHOR_KEY, persistMessageMemoryExclusion, persistMessageFloorAnchors, readTargetChat, snapshotChatCoreAndQqjData, sameChatCoreAndQqjDataSnapshot } from './message-floor-anchor.js';
@@ -307,6 +308,11 @@ export function createFoundationRuntime({
   let bound = false;
   let lastRun = null;
   let lastError = null;
+  let lastErrorDiagnostic = null;
+  function clearError() {
+    lastError = null;
+    lastErrorDiagnostic = null;
+  }
   let reviewReason = null;
   let bindingIssues = Object.freeze([]);
   let excludedFloorRecovery = null;
@@ -319,7 +325,7 @@ export function createFoundationRuntime({
   const migrationInputWitnesses = new WeakMap();
   const candidateContentIssues = new WeakMap();
 
-  async function scanGraphCandidates(chat, chatId, options = {}) {
+  async function scanHostCandidates(chat, chatId, options = {}) {
     const begin = options.ttOpen && monotonic();
     const issues = [];
     const excludedIds = new Set((cache?.checkpoint?.inputFingerprints ?? []).filter(item => item.memoryExcluded === true).map(item => item.floorId));
@@ -327,14 +333,25 @@ export function createFoundationRuntime({
     const excludedEmptyMessageIndexes = new Set((cache?.floors ?? []).filter(floor => excludedIds.has(floor.id) && !anchoredIds.has(floor.id))
       .map(floor => floor.hostLocator.messageIndex));
     const scanned = await scanCandidates(chat, { sanitizerOptions: sanitizerOptions(), chatId, excludedEmptyMessageIndexes, ...options, onContentIssue: issue => issues.push(issue) });
+    options.ttOpen?.stage?.('candidateScanMs', begin);
+    candidateContentIssues.set(scanned, Object.freeze(issues));
+    return scanned;
+  }
+
+  function projectGraphCandidates(chat, chatId, scanned) {
+    if (cache?.root?.chatId !== chatId) return scanned;
     const prepared = partitionScannedCandidates(cache, chat, chatId, scanned);
-    candidateContentIssues.set(prepared.all, Object.freeze(issues));
-    if (prepared.all !== scanned) migrationInputWitnesses.set(prepared.all, Object.freeze({
+    const candidates = preserveAggregateGaps(cache, prepared.all);
+    candidateContentIssues.set(candidates, candidateContentIssues.get(scanned));
+    if (prepared.all !== scanned) migrationInputWitnesses.set(candidates, Object.freeze({
       descriptorId: prepared.descriptorId ?? cache?.migrationDescriptor?.id ?? null,
       aliasWitnesses: prepared.aliasWitnesses,
     }));
-    options.ttOpen?.stage?.('candidateScanMs', begin);
-    return prepared.all;
+    return candidates;
+  }
+
+  async function scanGraphCandidates(chat, chatId, options = {}) {
+    return projectGraphCandidates(chat, chatId, await scanHostCandidates(chat, chatId, options));
   }
 
   async function inputSnapshotForCandidates(candidates, stableCount) {
@@ -370,7 +387,7 @@ export function createFoundationRuntime({
     consecutiveAssistantConfirmation, excludedFloorRecovery,
     headCheckpointId: cache?.root?.headCheckpointId ?? null,
     activeRun: activeOperation ? { id: activeOperation.id, phase: activeOperation.phase, reason: activeOperation.reason } : null,
-    lastRun, lastError, reviewReason: status === 'needsReview' ? reviewReason : null, bindingIssues, unreachableCount, sessionEpoch, metrics,
+    lastRun, lastError, lastErrorDiagnostic, reviewReason: status === 'needsReview' ? reviewReason : null, bindingIssues, unreachableCount, sessionEpoch, metrics,
     inspectedStableCount,
     canInitialize: !cache?.root && inspectedStableCount > 0,
   });
@@ -432,6 +449,7 @@ export function createFoundationRuntime({
   }
   function invalidate() {
     sessionEpoch += 1;
+    clearError();
     activeOperation?.controller.abort();
     inspectionController?.abort();
     inspectionController = null;
@@ -462,10 +480,12 @@ export function createFoundationRuntime({
   async function load(operation, { verifyRoot = false } = {}) {
     if (cache && !verifyRoot) return cache;
     if (cache && cache.status !== 'needsReseal' && !lastError && cache.root && typeof store.readRoot === 'function') {
+      operation.step = 'readRoot';
       const rootResult = await store.readRoot();
       if (current(operation) !== 'current') return null;
       if (sameReachableRoot(cache, rootResult)) return cache;
     }
+    operation.step = 'readReachable';
     let loaded = await store.readReachable({ mode: 'runtime' });
     if (current(operation) !== 'current') return null;
     if (loaded.status === 'uninitialized') {
@@ -476,6 +496,7 @@ export function createFoundationRuntime({
     if (loaded.run?.phase === 'committing'
       && loaded.root?.headCheckpointId === loaded.checkpoint?.id
       && loaded.checkpoint?.runId === loaded.run.id) {
+      operation.step = 'recoverCommit';
       const completed = validateFoundationRun({
         ...loaded.run,
         phase: 'completed',
@@ -496,6 +517,7 @@ export function createFoundationRuntime({
       if (!['saved', 'reused'].includes(settled.status)) throw statusError(settled.status, '继续保存聊天记忆失败。请到“记忆管理”页点击“复制状态诊断”反馈。');
       loaded = { ...loaded, run: settled.data ?? completed, runRevision: settled.revision };
     }
+    operation.step = 'restoreProjection';
     const orderedFloors = [...loaded.floors].sort((left, right) => left.assistantSeq - right.assistantSeq);
     cache = { ...loaded, floors: restoreActiveFloorViews(orderedFloors, loaded.indexes) };
     lastRun = runSummary(loaded.run, 'recovered');
@@ -684,13 +706,16 @@ export function createFoundationRuntime({
     inspectionController = controller;
     const hadError = Boolean(lastError);
     let captured = null;
+    let step = 'capture';
     try {
       captured = capture();
-      lastError = null;
+      clearError();
       if (hadError || !allowCached) publish('running');
       projectedChatId = captured.identity.chatId;
-      let candidates = await scanGraphCandidates(captured.host.chat, captured.identity.chatId, { ttOpen });
+      step = 'scan';
+      const scanned = await scanHostCandidates(captured.host.chat, captured.identity.chatId, { ttOpen });
       if (inspectEpoch !== sessionEpoch) return publicState;
+      let candidates = projectGraphCandidates(captured.host.chat, captured.identity.chatId, scanned);
       if (allowCached && !hadError && cacheMatchesCandidates(candidates)) {
         inspectedStableCount = cache.floors.length;
         updateCandidateProjection(candidates, cache.floors, inspectedStableCount);
@@ -703,6 +728,7 @@ export function createFoundationRuntime({
       if (publicState.status !== 'running') publish('running');
       if (cache?.root?.chatId === captured.identity.chatId && cache.status !== 'needsReseal' && !hadError
         && typeof store.readRoot === 'function') {
+        step = 'readRoot';
         const rootResult = await store.readRoot();
         if (inspectEpoch !== sessionEpoch) return publicState;
         if (sameReachableRoot(cache, rootResult)) {
@@ -712,17 +738,14 @@ export function createFoundationRuntime({
           return publish(reviewReason ? 'needsReview' : 'ready');
         }
       }
+      step = 'readReachable';
       const loaded = await store.readReachable({ mode: 'projection', signal: controller.signal,
         ...(ttOpen && { ttOpen }), ...(deferProjectionCache ? { deferProjectionCache } : {}) });
       if (inspectEpoch !== sessionEpoch) return publicState;
-      inspectedStableCount = stableCountFor(candidates, loaded?.floors ?? []);
+      step = 'restoreProjection';
       if (['ready', 'needsReseal'].includes(loaded.status)) {
         const orderedFloors = [...loaded.floors].sort((left, right) => left.assistantSeq - right.assistantSeq);
         cache = { ...loaded, floors: restoreActiveFloorViews(orderedFloors, loaded.indexes) };
-        if (loaded.migrationDescriptor) {
-          candidates = await scanGraphCandidates(captured.host.chat, captured.identity.chatId, { ttOpen });
-          inspectedStableCount = stableCountFor(candidates, cache.floors);
-        }
         lastRun = runSummary(loaded.run, 'inspected');
       } else if (loaded.status === 'uninitialized') {
         cache = { root: null, rootRevision: 0, checkpoint: null, run: null, floors: [], floorMemories: [], entities: [], indexes: [] };
@@ -730,8 +753,10 @@ export function createFoundationRuntime({
       } else {
         cache = null;
       }
+      candidates = projectGraphCandidates(captured.host.chat, captured.identity.chatId, scanned);
+      inspectedStableCount = stableCountFor(candidates, cache?.floors ?? []);
       updateCandidateProjection(candidates, cache?.floors ?? [], inspectedStableCount);
-      lastError = null;
+      clearError();
       reviewReason = null;
       if (cache?.root && loaded.status === 'needsReseal') { reviewReason = Object.freeze({ code: 'indexNeedsReseal', assistantSeq: null, messageIndex: null, expectedCount: null, actualCount: null }); return publish('needsReview'); }
       if (cache?.root) {
@@ -742,6 +767,7 @@ export function createFoundationRuntime({
     } catch (error) {
       if (inspectEpoch !== sessionEpoch) return publicState;
       if (captured) {
+        lastErrorDiagnostic = errorFields(error, step);
         lastError = publicErrorMessage(error, { fallback: '读取聊天记忆失败。请稍后重试；仍失败时，请到“记忆管理”页点击“复制状态诊断”反馈。' });
         return publish('error');
       }
@@ -758,9 +784,11 @@ export function createFoundationRuntime({
         updateCandidateProjection(candidates, [], inspectedStableCount);
         cache = null;
         lastRun = null;
-        lastError = null;
+        clearError();
         return publish('uninitialized');
       } catch {
+        if (inspectEpoch !== sessionEpoch) return publicState;
+        lastErrorDiagnostic = errorFields(error, step);
         lastError = publicErrorMessage(error, { fallback: '读取聊天记忆失败。请稍后重试；仍失败时，请到“记忆管理”页点击“复制状态诊断”反馈。' });
         return publish('error');
       }
@@ -798,6 +826,7 @@ export function createFoundationRuntime({
   function observeDeferredPreparation(expectedEpoch) {
     void Promise.resolve().then(() => prepareSession()).catch(error => {
       if (expectedEpoch !== sessionEpoch || !enabled()) return;
+      lastErrorDiagnostic = errorFields(error, 'prepareSession');
       lastError = publicErrorMessage(error, { fallback: '聊天身份准备失败。请到“记忆管理”页点击“复制状态诊断”反馈。' });
       publish('error');
     });
@@ -1106,12 +1135,13 @@ export function createFoundationRuntime({
         contentIssuesChatId = targetState.contentIssuesChatId;
         consecutiveAssistantConfirmation = targetState.consecutiveAssistantConfirmation;
         reviewReason = targetState.reviewReason ?? null;
+        lastErrorDiagnostic = targetState.lastErrorDiagnostic ?? null;
         lastError = targetState.lastError ?? null;
         lastRun = targetState.lastRun ?? lastRun;
         publish(targetState.status);
         return result;
       };
-      if (sameCapturedTarget()) { lastError = null; publish('running'); }
+      if (sameCapturedTarget()) { clearError(); publish('running'); }
       const inspected = await fixedRuntime.inspect('orphanTailRecovery', { allowCached: false });
       if (inspected.status !== 'needsReview' || inspected.reviewReason?.code !== 'markerMismatch'
         || inspected.reviewReason?.bindingIssue !== 'markerConflict') {
@@ -1161,8 +1191,9 @@ export function createFoundationRuntime({
       return publishTargetResult(result);
     } catch (error) {
       const message = publicErrorMessage(error, { fallback: '读取原聊天失败，请稍后点击“刷新状态”重试。' });
-      if (sameTarget()) { lastError = message; return publish('error'); }
-      return Object.freeze({ status: 'error', chatId: captured.identity.chatId, lastError: message });
+      const diagnostic = errorFields(error, 'recoverTarget');
+      if (sameTarget()) { lastError = message; lastErrorDiagnostic = diagnostic; return publish('error'); }
+      return Object.freeze({ status: 'error', chatId: captured.identity.chatId, lastError: message, lastErrorDiagnostic: diagnostic });
     } finally {
       releaseActivity?.();
       release?.();
@@ -1260,6 +1291,7 @@ export function createFoundationRuntime({
       return publish(publicState.status);
     } catch (error) {
       if (!currentTarget()) return publicState;
+      lastErrorDiagnostic = errorFields(error, 'recoverExcluded');
       lastError = publicErrorMessage(error, { fallback: '番外楼对应关系未保存，请重新刷新状态。' });
       excludedFloorRecovery = Object.freeze({ chatId: captured.identity.chatId, error: lastError, floors: [] });
       return publish('needsReview');
@@ -1279,6 +1311,7 @@ export function createFoundationRuntime({
   }
 
   async function seal(operation, { candidates, stableCount, confirmLatest = false, stableThrough = operation?.stableThrough ?? null, manualConfirmation = operation?.manualConfirmation ?? null, sourceSnapshot = null, rebaseAttempt = 0 }) {
+    operation.step = 'plan';
     const snapshot = sourceSnapshot ?? await inputSnapshotForCandidates(candidates, stableCount);
     const parent = cache;
     const parentRevision = parent.rootRevision ?? 0;
@@ -1335,7 +1368,7 @@ export function createFoundationRuntime({
     if (!identityChanged && !locatorChanged && !cache.indexesMissing
       && cache.root?.sourceSnapshotFingerprint === snapshot.fingerprint) {
       updateCandidateProjection(candidates, cache.floors, stableCount);
-      lastError = null;
+      clearError();
       lastRun = runSummary(cache.run, 'unchanged');
       reviewReason = cache.root ? graphReviewReason(cache, candidates) : null;
       return publishOperation(operation, reviewReason ? 'needsReview' : cache.root ? 'ready' : 'uninitialized');
@@ -1352,7 +1385,9 @@ export function createFoundationRuntime({
     operation.runRecord = null;
     operation.runRevision = 0;
     operation.resumePreparedRefs = null;
+    operation.step = 'recoverRun';
     const recoveredRun = await recoverPreparedRun(operation, runId, { parentCheckpointId, inputSnapshotFingerprint: snapshot.fingerprint, narrativeGeneration });
+    operation.step = 'buildFloors';
     const nowValue = recoveredRun?.createdAt ?? timestamp(now());
     const floors = [], newFloors = [];
     for (let index = 0; index < floorCandidates.length; index += 1) {
@@ -1388,6 +1423,7 @@ export function createFoundationRuntime({
     }
     operation.targetMessageIndex = newFloors.length === 1 ? newFloors[0].hostLocator.messageIndex : null;
     const excludedFloorIds = new Set(floorCandidates.flatMap((candidate, index) => candidate?.memoryExcluded === true && floors[index] ? [floors[index].id] : []));
+    operation.step = 'projectPrefix';
     const { floorMemories, stateDeltas, entities, baseline, currentState: replayed, capabilities } = await projectFoundationPrefix({
       source: parent,
       floors,
@@ -1403,6 +1439,7 @@ export function createFoundationRuntime({
     // Reuse unchanged floorOrder shards only when the cached graph proves the
     // same layout, a complete index set, and the same chat generation.
     const existingIndexes = !parent.indexesMissing && parent.checkpoint?.indexLayout === V3_INDEX_LAYOUT_FLOOR_ORDER ? parent.indexes ?? [] : [];
+    operation.step = 'buildIndexes';
     const indexes = await buildFoundationIndexes({ chatId: operation.chatId, narrativeGeneration, checkpointId, floors, candidates: floorCandidates, entities, existingIndexes, now: nowValue });
     const indexKeys = indexes.map(index => store.recordKey(index));
     const existingIndexKeys = new Set(existingIndexes.map(index => store.recordKey(index)));
@@ -1425,8 +1462,10 @@ export function createFoundationRuntime({
       mode, sessionEpoch: operation.epoch, inputFloorIds: newFloors.map(floor => floor.id), completedFloorIds: [], failedItems: [], diagnostics: diagnosticsWithRealtimeOrigin(parent.run?.diagnostics, realtimeOrigin),
       preparedRecordRefs: [...newFloors.map(floor => `v3-floor-${floor.id}`), ...newStateDeltas.map(delta => store.recordKey(delta)), ...(currentState ? [store.recordKey(currentState)] : []), ...newIndexKeys, `v3-checkpoint-${checkpointId}`], startedAt: operation.startedAt,
     };
+    operation.step = 'persistRun';
     let run = await persistRunPhase(operation, 'capturing');
     run = await persistRunPhase(operation, 'validating');
+    operation.step = 'validate';
     const stateFingerprint = await hash([narrativeGeneration, floorIds, floors.map(floor => floor.content.canonicalFingerprint)]);
     const checkpointCandidate = {
       ...commonRecord({ recordType: 'checkpoint', id: checkpointId, chatId: operation.chatId, narrativeGeneration, now: nowValue, recordStatus: 'active' }),
@@ -1442,6 +1481,7 @@ export function createFoundationRuntime({
       ...checkpointCandidate,
       validation: { ...actualValidation, stateFingerprint },
     }, { expectedChatId: operation.chatId });
+    operation.step = 'seal';
     run = await persistRunPhase(operation, 'sealing');
     const floorBatch = !recoveredRun && newFloors.length > 1 && preparedFloorBatchSizes.get(store);
     if (floorBatch) {
@@ -1457,6 +1497,7 @@ export function createFoundationRuntime({
     run = await persistRunPhase(operation, 'committing', { completedFloorIds: newFloors.map(floor => floor.id) });
     const freshness = current(operation);
     if (freshness !== 'current') throw statusError(freshness);
+    operation.step = 'verifyInput';
     const beforeCommit = await scanCurrentSnapshot(operation, { stableThrough, manualConfirmation });
     if (beforeCommit.snapshot.fingerprint !== snapshot.fingerprint) {
       const staleRun = await persistRunPhase(operation, 'stale', { completedFloorIds: newFloors.map(floor => floor.id) });
@@ -1476,11 +1517,14 @@ export function createFoundationRuntime({
       indexManifest: { ...emptyIndexManifest(), floor: indexKeys.filter(key => key.includes('-floorOrder-') || key.includes('-fingerprint-')), entity: indexKeys.filter(key => key.includes('-entity-')), reverseRef: indexKeys.filter(key => key.includes('-reverseRef-')) },
       activeStateRefs: currentState ? [currentState.id] : [], activeThreadRefs: [],
     }, { expectedChatId: operation.chatId });
+    operation.step = 'validateGraph';
     await validateCseGraph({ root, checkpoint, run, floors, floorMemories, entities, indexes, indexKeys, baseline, stateDeltas, currentStates: currentState ? [currentState] : [] });
+    operation.step = 'commitRoot';
     const committed = await store.commitRoot(root, parentRevision, { signal: operation.controller.signal,
       onProgress: progress => { operation.phase = progress.phase; publishOperation(operation, 'running'); } });
     if (committed.status === 'conflict') {
       unreachableCount += newFloors.length + newIndexes.length + 2;
+      operation.step = 'resolveConflict';
       const winner = await store.readReachable();
       const currentInput = await scanCurrentSnapshot(operation, { stableThrough, manualConfirmation });
       const samePreparedWinner = winner.status === 'ready'
@@ -1502,7 +1546,7 @@ export function createFoundationRuntime({
         if (winner.root.sourceSnapshotFingerprint === snapshot.fingerprint) {
           updateCandidateProjection(candidates, cache.floors, stableCount);
           lastRun = runSummary(staleRun, 'winnerAlreadyCurrent');
-          lastError = null;
+          clearError();
           reviewReason = graphReviewReason(cache, candidates);
           return publishOperation(operation, reviewReason ? 'needsReview' : 'ready');
         }
@@ -1511,10 +1555,12 @@ export function createFoundationRuntime({
         }
       }
       lastRun = runSummary(staleRun, 'casConflict');
+      lastErrorDiagnostic = errorFields({ code: 'V3_CONFLICT' }, 'resolveConflict');
       lastError = '聊天记忆同时被其他操作更新，当前内容未能保存。请到“记忆管理”页点击“复制状态诊断”反馈。';
       cache = null;
       return publishOperation(operation, 'conflict');
     }
+    operation.step = 'verifyCommit';
     if (committed.status !== 'saved') throw statusError(committed.status, '保存聊天记忆失败。请到“记忆管理”页点击“复制状态诊断”反馈。');
     const committedReachable = committed.reachable;
     if (!committedReachable || committedReachable.status !== 'ready'
@@ -1539,12 +1585,13 @@ export function createFoundationRuntime({
       dirtyReason = 'sourceChangedAfterCommit';
       return publishOperation(operation, 'stale');
     }
+    operation.step = 'completeRun';
     const completedRun = await persistRunPhase(operation, 'completed', { completedFloorIds: newFloors.map(floor => floor.id) });
     cache = { ...cache, run: completedRun };
     emptyRealtimeObservation = floors.length === 0 ? Object.freeze({ chatId: operation.chatId }) : null;
     updateCandidateProjection(afterCommit.candidates, cache.floors, afterCommit.stableCount);
     lastRun = runSummary(completedRun, 'committed');
-    lastError = null;
+    clearError();
     reviewReason = graphReviewReason(cache, afterCommit.candidates);
     return publishOperation(operation, reviewReason ? 'needsReview' : 'ready');
   }
@@ -1560,13 +1607,13 @@ export function createFoundationRuntime({
     let recoveryTarget = null;
     try { recoveryTarget = captureRecoveryTarget(); } catch { /* identity may finish preparing before ordinary work starts */ }
     const operation = {
-      id: newUuid(), chatId: null, epoch: sessionEpoch, controller: new AbortController(), reason, phase: 'capturing',
+      id: newUuid(), chatId: null, epoch: sessionEpoch, controller: new AbortController(), reason, phase: 'capturing', step: 'prepareSession',
       startedAt: timestamp(now()), promise: null, runBase: null, runRecord: null, runRevision: 0, stableThrough, tailDeletion,
       recoveryTarget,
       manualConfirmation: Array.isArray(manualConfirmation) ? Object.freeze(manualConfirmation.map(item => Object.freeze({ ...item }))) : null,
     };
     activeOperation = operation;
-    lastError = null;
+    clearError();
     publishOperation(operation, 'running');
     let settledPublicState = null;
     const runPromise = (async () => {
@@ -1577,6 +1624,7 @@ export function createFoundationRuntime({
           if (prepared?.status && prepared.status !== 'ready') throw statusError(prepared.status, '当前聊天身份尚未准备完成。');
         }
         if (operation.epoch !== sessionEpoch || operation.controller.signal.aborted) return publishOperation(operation, enabled() ? 'stale' : 'disabled');
+        operation.step = 'capture';
         const captured = recoveryTarget ? { identity: recoveryTarget.identity, host: recoveryTarget.host } : capture();
         operation.chatId = captured.identity.chatId;
         projectedChatId = operation.chatId;
@@ -1587,10 +1635,12 @@ export function createFoundationRuntime({
         const scanMetrics = {};
         const started = globalThis.performance?.now?.() ?? Date.now();
         operation.contentMemo = [];
+        operation.step = 'scan';
         let candidates = await scanGraphCandidates(captured.host.chat, captured.identity.chatId, { metrics: scanMetrics, contentMemo: operation.contentMemo });
         const elapsed = (globalThis.performance?.now?.() ?? Date.now()) - started;
         if (current(operation) !== 'current') return publishOperation(operation, 'stale');
         metrics = Object.freeze({ assistantFloors: candidates.length, canonicalCharacters: candidates.reduce((sum, item) => sum + item.canonicalContent.length, 0), scanMs: elapsed, maximumChunkMs: scanMetrics.maximumChunkMs ?? elapsed, algorithm: 'ordered-O(n)' });
+        operation.step = 'matchFloors';
         let candidateBindings = matchFloorCandidates(loaded.floors, candidates);
         const orphanRepair = await findOrphanAnchorRepair(loaded, candidates, candidateBindings,
           { stableThrough, manualConfirmation: operation.manualConfirmation });
@@ -1599,6 +1649,7 @@ export function createFoundationRuntime({
           if (operation.recoveryTarget) return await runOrphanTargetRecovery(operation.recoveryTarget);
         }
         if (orphanRepair && operation.orphanRepairAttempted !== true && targetRecoveryLeaf && targetChatIo) {
+          operation.step = 'repairAnchor';
           operation.orphanRepairAttempted = true;
           await clearExactMessageFloorAnchor({ hostAdapter, targetChat: targetChatIo, ...orphanRepair, signal: operation.controller.signal, fetchImpl });
           if (current(operation) !== 'current') return publishOperation(operation, 'stale');
@@ -1611,7 +1662,7 @@ export function createFoundationRuntime({
           inspectedStableCount = stableCountFor(candidates, loaded.floors, stableThrough, operation.manualConfirmation);
           updateCandidateProjection(candidates, loaded.floors, inspectedStableCount);
           reviewReason = bindingReviewReason(candidateBindings.issue, loaded.floors, candidates);
-          lastError = null;
+          clearError();
         }
         if (operation.manualConfirmation) {
           const ordinaryStableCount = stableCountFor(candidates, loaded.floors, stableThrough, null);
@@ -1620,13 +1671,14 @@ export function createFoundationRuntime({
             throw statusError('stale', '连续 AI 确认范围已经变化，本次操作未写入。');
           }
         }
+        operation.step = 'snapshot';
         const stableCount = stableCountFor(candidates, loaded.floors, stableThrough, operation.manualConfirmation);
         const sourceSnapshot = await inputSnapshotForCandidates(candidates, stableCount);
         if (!loaded.root && stableCount === 0 && !allowEmptyInitialize) {
           emptyRealtimeObservation = Object.freeze({ chatId: operation.chatId });
           updateCandidateProjection(candidates, [], 0);
           lastRun = null;
-          lastError = null;
+          clearError();
           return publishOperation(operation, 'uninitialized');
         }
         return await seal(operation, { candidates, stableCount, confirmLatest, stableThrough, manualConfirmation: operation.manualConfirmation, sourceSnapshot });
@@ -1639,6 +1691,8 @@ export function createFoundationRuntime({
           } catch { /* stale completion is best-effort and must not cross into the new active root */ }
           return publishOperation(operation, enabled() ? 'stale' : 'disabled');
         }
+        // 提交时并行核对多个记录，进度标签不能证明哪个读取失败。
+        const failure = errorFields(error, error?.code === 'V3_COMMIT_INDEX_TIMEOUT' ? 'checkingIndexes' : operation.step);
         if (operation.runBase && operation.runRecord?.phase !== 'retryableError') {
           try {
             const failedRun = await persistRunPhase(operation, 'retryableError', { failedItems: [{ stage: operation.phase, code: error?.code ?? 'V3_FOUNDATION_FAILED', retryCount: 0 }] });
@@ -1647,6 +1701,8 @@ export function createFoundationRuntime({
         } else if (!lastRun || lastRun.id !== operation.id) {
           lastRun = Object.freeze({ id: operation.id, mode: reason, phase: 'retryableError', code: error?.code ?? null });
         }
+        if (operation.epoch !== sessionEpoch) return publicState;
+        lastErrorDiagnostic = failure;
         lastError = error?.code === 'V3_COMMIT_INDEX_TIMEOUT'
           ? `${Number.isSafeInteger(operation.targetMessageIndex) ? `第 ${operation.targetMessageIndex} 楼：` : ''}核对楼层索引超时，本次登记尚未完成。请稍后点击“刷新状态”重试。`
           : publicErrorMessage(error, { fallback: '处理聊天记忆失败。请到“记忆管理”页点击“复制状态诊断”反馈。' });
@@ -1664,7 +1720,13 @@ export function createFoundationRuntime({
           dirtyReason = null;
           dirtyStableThrough = null;
           dirtyTailDeletion = null;
-          Promise.resolve().then(() => reconcile(nextReason, { stableThrough: nextStableThrough, tailDeletion: nextTailDeletion })).catch(error => { lastError = publicErrorMessage(error, { fallback: '同步聊天记忆失败。请到“记忆管理”页点击“复制状态诊断”反馈。' }); publish('error'); });
+          Promise.resolve().then(() => reconcile(nextReason, { stableThrough: nextStableThrough, tailDeletion: nextTailDeletion }))
+            .catch(error => {
+              if (operation.epoch !== sessionEpoch) return;
+              lastErrorDiagnostic = errorFields(error, 'schedule');
+              lastError = publicErrorMessage(error, { fallback: '同步聊天记忆失败。请到“记忆管理”页点击“复制状态诊断”反馈。' });
+              publish('error');
+            });
         }
       }
     })();
@@ -1677,12 +1739,15 @@ export function createFoundationRuntime({
     dirtyReason = reason;
     if (tailDeletion) dirtyTailDeletion = tailDeletion;
     if (scheduled) return scheduled;
+    const scheduledEpoch = sessionEpoch;
     scheduled = Promise.resolve().then(() => {
       scheduled = null;
       const next = dirtyReason; dirtyReason = null;
       const nextTailDeletion = dirtyTailDeletion; dirtyTailDeletion = null;
       return reconcile(next, { tailDeletion: nextTailDeletion });
     }).catch(error => {
+      if (scheduledEpoch !== sessionEpoch) return publicState;
+      lastErrorDiagnostic = errorFields(error, 'schedule');
       lastError = publicErrorMessage(error, { fallback: '同步聊天记忆失败。请到“记忆管理”页点击“复制状态诊断”反馈。' });
       logger?.warn?.('[qianqianjie] V3 foundation schedule failed', { code: error?.code ?? error?.name ?? 'V3_SCHEDULE_FAILED' });
       return publish('error');
@@ -1777,7 +1842,7 @@ export function createFoundationRuntime({
     }
     if (registeredMessageIndexes.has(pending?.hostLocator?.messageIndex)) pending = null;
     lastRun = runSummary(cache.run, 'adopted');
-    lastError = null;
+    clearError();
     publish(reviewReason ? 'needsReview' : 'ready');
     return true;
   }

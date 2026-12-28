@@ -133,7 +133,7 @@ test('生产候选保独立事项题目，人工完成优先且后补旧时间�
  const p=projectQianshiGraph(reachable(d));
  for(const b of candidates.bindings.slice(0,2))assert.equal(p.matters.find(m=>m.matterId===b.matterId).status,'planned','迟到的早期完成不盖晚期现状');
  assert.equal(p.matters.find(m=>m.matterId===prior.events[0].matterId).status,'completed');
- assert.deepEqual(d.events.filter(e=>e.narrativeEventId).map(e=>e.title).sort(),candidates.bindings.slice(0,2).map(b=>b.title).sort());
+ assert.deepEqual(d.events.filter(e=>e.narrativeEventId).map(e=>e.title).sort(),candidates.bindings.slice(0,2).map(b=>`完成${b.title}`).sort());
 });
 test('聚合摘要的逐事项影响仍归真实来源楼，不复制context或场景动作状态',async()=>{
  const {bindings}=await fixture();const d=await compile(2,[{...scene,sourceFloorKey:'floor-3',actionStatus:'completed',links:[{candidateKey:'candidate-1',kind:'progress',status:'completed',description:'烤箱已修好'},{candidateKey:'candidate-2',kind:'progress',status:'inProgress',description:'搬家仍在准备'}]}],bindings,{sourceFloorBindings:[{floorKey:'floor-2',floorId:id(2)},{floorKey:'floor-3',floorId:id(3)}]});
@@ -148,7 +148,7 @@ test('末尾跟进沿每个事项自己的进展说明与题目，回忆叙事�
  const {bindings,reachable}=await fixture();const d=await compile(2,[{...scene,links:[{candidateKey:'candidate-1',kind:'progress',status:'completed',description:'烤箱已修好'},{candidateKey:'candidate-2',kind:'progress',status:'inProgress',description:'仍在整理搬家物品'}]}],bindings);
  const impact=d.events.find(e=>e.matterId===bindings[1].matterId),r={...impact,id:id(99),sourceFloorId:id(3),status:'inProgress',following:true,description:'跟进复核(截至第 3 个 AI 楼):仍有后续',continuesFromEventIds:[impact.id]};delete r.narrativeEventId;
  const source=reachable(d);source.floors.push(floor(3));source.floorMemories.push(memory(3,{...d,events:[r],relations:[{id:id(98),type:'progress',fromEventId:impact.id,toEventId:r.id,certainty:'explicit'}]}));source.followingReviewEventIds=[r.id];
- const p=projectQianshiGraph(source),m=p.matters.find(m=>m.matterId===impact.matterId);assert.equal(m.description,'仍在整理搬家物品');assert.equal(m.title,'搬家');assert.equal(m.currentNarrativeEventId,impact.id);
+ const p=projectQianshiGraph(source),m=p.matters.find(m=>m.matterId===impact.matterId);assert.equal(m.description,'仍在整理搬家物品');assert.equal(m.title,'仍在整理搬家物品');assert.equal(m.currentNarrativeEventId,impact.id);
  const recall=projectQianshiRecall(source,{selectedEventIds:[r.id,impact.id]});assert.deepEqual(recall.eventIds,[d.events[0].id]);
 });
 
@@ -275,7 +275,7 @@ test('单事项接续独立保留场景与进展，热冷候选、同批后楼�
   const index=createQianshiCandidateIndex(), options={canonicalContent:'搬家'};
   const {bindings}=index.prepare(old,options);
   const binding=bindings.find(row=>row.matterId===prior.events[1].matterId);
-  const progress={candidateKey:binding.key,kind:'progress',status:'inProgress',following:true,description:'车辆已到仍要搬完家具。'};
+  const progress={candidateKey:binding.key,kind:'progress',status:'inProgress',following:true,title:'搬家已安排车辆',description:'车辆已到仍要搬完家具。'};
   const raw={...scene,people:['司机'],object:'车票',title:'在路口见面',description:'两人在路口见面时谈及车辆已到。',status:'occurred',matter:false,following:false,scheduledTime:null,links:[progress]};
   const compiledBindings=[];
   const delta=await compile(2,[raw],bindings,{compiledBindings});
@@ -286,7 +286,7 @@ test('单事项接续独立保留场景与进展，热冷候选、同批后楼�
   assert.equal(narrative.status,'occurred');
   assert.equal(narrative.following,false);
   assert.equal(impact.narrativeEventId,narrative.id);
-  assert.equal(impact.title,'搬家');
+  assert.equal(impact.title,progress.title);
   assert.equal(narrative.object,'车票');
   assert.equal(narrative.people[0].name,'司机');
   assert.equal(impact.object,null);
@@ -299,7 +299,7 @@ test('单事项接续独立保留场景与进展，热冷候选、同批后楼�
   const source=reachable(delta);
   const candidates=index.prepare(source,options);
   assert.deepEqual(candidates,prepareQianshiCandidates(source,options));
-  const next=candidates.request.find(row=>row.title==='搬家');
+  const next=candidates.request.find(row=>row.title===progress.title);
   assert.equal(next.latestProgress.description,progress.description);
   assert.equal(next.latestProgress.scheduledTime,prior.events[1].scheduledTime);
   const recall=projectQianshiRecall(source,{selectedEventIds:[narrative.id,impact.id],selectedMatterIds:[impact.matterId]});
@@ -382,4 +382,37 @@ test('同场意向和局部坏值保留有效进展，场景的计划时点不�
   const rejudged = await compile(2, [{ ...plan, key: 'record-1', actionStatus: 'invalid' }], bindings,
     { recordBindings: [{ key: 'record-1', event: priorEvent }] });
   assert.equal(rejudged.events[0].actionStatus, 'planned');
+});
+
+test('旧档复制的分项标题只在起点保留，当前进展用于待办、候选和回执重投影', async () => {
+  const { prior, bindings, reachable } = await fixture();
+  const origin = prior.events[1];
+  origin.title = bindings[1].title = '搬家尚在商议';
+  origin.description = '如能借到货车就搬到河边，租金每月八百。';
+  const index = createQianshiCandidateIndex();
+  const query = { canonicalContent: '搬家尚在商议' };
+  index.prepare({ floors: [floor(1)], floorMemories: [memory(1,prior)], entities: [] }, query);
+  const progress = { candidateKey: bindings[1].key, kind: 'progress', status: 'inProgress', following: true,
+    description: '已启程，今晚在桥边休息。' };
+  const delta = await compile(2, [{ ...scene, title: '路上闲谈', links: [progress] }], bindings);
+  const impact = delta.events.find(event => event.narrativeEventId);
+  impact.title = origin.title;
+  const source = reachable(delta);
+  const raw = structuredClone(source);
+  const current = () => projectQianshiGraph(source).matters.find(row => row.matterId === origin.matterId);
+  assert.equal(current().title, impact.description);
+  assert.equal(current().origin.title, origin.title);
+  const candidates = index.prepare(source, query);
+  assert.deepEqual(candidates, prepareQianshiCandidates(source, query));
+  assert.equal(candidates.request[0].latestProgress.title, impact.description);
+  const pending = projectQianshiRecall(source, { selectedMatterIds: [origin.matterId] });
+  assert.match(pending.text, /已启程,今晚在桥边休息。最近剧情记录/u);
+  assert.match(pending.text, /最初情况（仅供追溯）：如能借到货车.*八百/u);
+  assert.doesNotMatch(pending.text, /尚在商议|路上闲谈/u);
+  const history = projectQianshiRecall(source, { selectedEventIds: [origin.id] });
+  assert.match(history.text, /当时记录.*搬家尚在商议/u);
+  assert.doesNotMatch(history.text, /事项状态：进行中/u);
+  assert.deepEqual(source, raw);
+  delta.manualEventOverrides = [{ eventId: impact.id, title: '人工标题' }];
+  assert.equal(current().title, '人工标题');
 });

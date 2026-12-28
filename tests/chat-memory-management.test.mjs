@@ -695,6 +695,7 @@ test('revision冲突不覆盖并保留捕获UUID，重试重新list后删完剩�
   const f = fixture({ failRemove: 'orphan-old' });
   await assert.rejects(f.manager.deleteCurrent(), error => error.status === 409);
   assert.equal(f.manager.getState().status, 'failed');
+  assert.equal(f.manager.getState().errorDiagnostic.httpStatus, 409);
   assert.equal(f.manager.getState().targetChatId, CHAT_ID);
   assert.deepEqual(f.memoryInvalidations, [{ deletedChatId: CHAT_ID }], '删除失败时只按A身份失效记忆投影');
   assert.deepEqual(f.context.chatMetadata.qianqianjie, { schemaVersion: 2, chatId: CHAT_ID });

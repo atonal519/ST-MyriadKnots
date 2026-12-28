@@ -24,7 +24,7 @@ import { MIGRATION_ALIAS_KEY, migrationPartition, validateMigrationDescriptor } 
 import { createPeopleWorkspaceStore } from './people-workspace.js';
 import { createTimeStore } from './time-runtime.js';
 import { createPlaceWorkspaceStore } from './place-workspace.js';
-import { assertCapturedBranchTargetMatches, inspectMessageFloorAnchor, persistBranchedMessageMetadata, readTargetChat, sameQqjMessageMetadata } from './message-floor-anchor.js';
+import { assertCapturedBranchTargetMatches, sameBranchMessageCore, inspectMessageFloorAnchor, persistBranchedMessageMetadata, readTargetChat, sameQqjMessageMetadata } from './message-floor-anchor.js';
 import { captureTargetChatDescriptor } from './host-adapter.js';
 import { isMemoryExcludedMessage } from './memory-exclusion.js';
 import { memorySourceFloorIds } from './memory-schema.js';
@@ -171,7 +171,7 @@ async function branchInputSnapshot(candidates, stableCount, partitioned, descrip
   });
 }
 
-export function projectSavedBranchMetadata(raw, hostAdapter, hostChatId, capturedChat, savedFile, targetChatId) {
+export function projectSavedBranchMetadata(raw, hostAdapter, hostChatId, capturedChat, savedFile, targetChatId, { recovered = false } = {}) {
   let live;
   try { live = hostAdapter.snapshot(); } catch { return; }
   if (live.chatId !== hostChatId || live.chat !== raw?.chat || live.context?.chatMetadata !== raw?.chatMetadata) return;
@@ -179,6 +179,7 @@ export function projectSavedBranchMetadata(raw, hostAdapter, hostChatId, capture
     const current = live.chat[index], captured = capturedChat[index], saved = savedFile.chat[index];
     if (!current || !captured || !saved
       || !sameQqjMessageMetadata(current.extra, captured.extra)) continue;
+    if (recovered && !sameBranchMessageCore(current, saved)) continue;
     const previousExtra = current.extra;
     const extra = current.extra && typeof current.extra === 'object' && !Array.isArray(current.extra) ? { ...current.extra } : {};
     for (const key of ['qianqianjie_floor', 'qianqianjie_memory_excluded', 'qqj_v3_recall_receipt', 'qianqianjieAutoHide']) {
@@ -293,7 +294,7 @@ export function createChatBranchInitializer({
       throw fail('V3_BRANCH_TARGET_INVALID', '分支目标快照无效。');
     }
     const fixedTarget = { ...snapshot.target, chatId: targetChatId };
-    const targetFile = snapshot.initialTargetFile ?? await readTargetChat(fixedTarget, { signal, fetchImpl, allowedChatIds: [sourceChatId, targetChatId] });
+    const targetFile = snapshot.initialTargetFile ?? await readTargetChat(fixedTarget, { signal, fetchImpl, readPhase: 'identityBeforeSave', allowedChatIds: [sourceChatId, targetChatId] });
     assertCapturedBranchTargetMatches(snapshot, targetFile, sourceChatId, targetChatId, { deferNewTargetAnchors: true });
     const coreRecordCache = coreRecordCacheProvider();
     const sourceStore = createFoundationStore({ client, contextProvider: () => sourceIdentity, coreRecordCache });

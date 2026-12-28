@@ -180,7 +180,8 @@ export function createQianshiBatchPlanner({ qianshiGraphProjector, liveFloorsFor
       ...(matter.trackingOverride === true ? { tracking: 'following' } : {}),
       records: matter.recordIds.filter(id => !events.get(id)?.followingReviewOfEventId).map(id => {
         const event = events.get(id);
-        return { floorKey: `floor-${event.assistantSeq}`, title: event.title, description: event.description,
+        return { floorKey: `floor-${event.assistantSeq}`, title: event.id === matter.currentNarrativeEventId ? matter.title : event.title,
+          description: event.description,
           object: event.object, people: event.people.map(person => person.name), storyTime: event.storyTime,
           scheduledTime: event.scheduledTime, updatesMatter: event.updatesMatter, ...(event.id === matter.origin.eventId ? { isOrigin: true } : {}), isCurrent: event.id === matter.currentEventId };
       }) }));
@@ -273,7 +274,7 @@ export async function compileQianshiFollowup(source, followup, decisions, identi
     candidateBindings.push({ key: decision.key, kind: 'matter', matterId: matter.matterId, latestEventIds: [event.id],
       latestScheduledTime: matter.scheduledTime, scheduleManuallyEdited: matter.scheduleManuallyEdited });
     recordBindings.push({ key: decision.key, event: { id } });
-    additions.push({ key: decision.key, title: event.title, description: `跟进复核（截至第 ${followup.cutoff.assistantSeq} 个 AI 楼）：${decision.reason}`,
+    additions.push({ key: decision.key, title: matter.title, description: `跟进复核（截至第 ${followup.cutoff.assistantSeq} 个 AI 楼）：${decision.reason}`,
       status: decision.status, following: decision.following, storyTime: event.storyTime,
       object: event.object, people: event.people.map(person => person.name), matter: true,
       links: [{ candidateKey: decision.key, kind: 'progress' }] });

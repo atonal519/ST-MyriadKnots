@@ -1,3 +1,4 @@
+import { readTimeBody } from '../src/v3/time-body.js';
 import { projectQianchuangSnapshot } from '../src/v3/qianchuang-domain.js';
 import { createPlaceWorkspaceStore } from '../src/v3/place-workspace.js';
 import { processingTransport } from './fixtures/processing-transport.mjs';
@@ -2204,6 +2205,55 @@ test('CSE 前置读取在途报错保已存摘要，本批停止并由用户继�
   assert.equal(h.runtime.getState().memorySyncError, null);
 });
 
+test('扩大保留标签后，合并批内旧空楼不打断冷读、刷新和新楼提取', async () => {
+  let keepTags = 'now_plot';
+  const options = {
+    modernAnchors: true, sanitizerOptions: () => ({ keepTags }),
+    automation: { enabled: false, batchSize: 1 },
+    utility: options => JSON.parse(options.taskMessages[0].content).task === 'extractFloorSemantics'
+      ? { jsonData: { summary: '范围摘要' } }
+      : { jsonData: reviewedCsePacket(options) },
+  };
+  const h = harness({ ...options, initialChat: Array.from({ length: 18 }, (_, index) => [
+    assistant(index === 6 ? '<content>旧规则漏楼</content>' : `<now_plot>原楼 ${index}</now_plot>`),
+    { ...user(`确认 ${index}`), send_date: `tag-gap-${index}` },
+  ]).flat() });
+  h.context.chatMetadata.integrity = 'complete';
+  await h.runtime.start();
+  await h.runtime.extractFloor(h.runtime.getState().floors.at(-1).floorId);
+  await h.runtime.startHistoricalRebuild({ aggregate: true });
+  await waitFor(() => registeredGraphCaughtUp(h.runtime.getState()) && !h.runtime.getState().activeAutoMemory);
+  const prior = await h.store.readReachable({ mode: 'runtime' });
+  assert.deepEqual(prior.floors.map(floor => floor.hostLocator.messageIndex), Array.from({ length: 18 }, (_, i) => i * 2).filter(i => i !== 12));
+  const aggregate = prior.floorMemories.find(memory => memory.sourceFloorIds?.length === 10);
+  assert.ok(aggregate);
+  await h.runtime.editSummary(aggregate.floorId, '人工确认的聚合摘要。');
+  const before = await h.store.readReachable({ mode: 'runtime' });
+  keepTags = 'now_plot,content';
+  const cold = harness({ ...options, sharedBackend: h.backend, sharedContext: h.context });
+  assert.equal((await cold.foundationRuntime.inspect('cold')).status, 'ready');
+  await cold.runtime.start();
+  for (const current of [h, cold]) {
+    await current.foundationRuntime.refreshStatus();
+    await current.runtime.refreshStatus({ preferCached: false });
+    assert.equal(current.foundationRuntime.getState().status, 'ready');
+    assert.deepEqual(current.foundationRuntime.getState().unregisteredCandidates, []);
+  }
+  assert.equal(cold.calls.length, 0);
+  cold.context.chat.push(assistant('<content>新楼</content>'), user('继续'));
+  await cold.foundationRuntime.refreshStatus();
+  await cold.runtime.refreshStatus({ preferCached: false });
+  await cold.runtime.extractNext();
+  const after = await cold.store.readReachable({ mode: 'runtime' });
+  assert.deepEqual(after.floors.slice(0, -1).map(floor => floor.id), before.floors.map(floor => floor.id));
+  for (const memory of before.floorMemories) assert.deepEqual(after.floorMemories.find(item => item.id === memory.id), memory);
+  for (const delta of before.stateDeltas) assert.deepEqual(after.stateDeltas.find(item => item.id === delta.id), delta);
+  const time = await readTimeBody(after, cold.hostAdapter.snapshot(), { sanitizerOptions: options.sanitizerOptions() });
+  assert.deepEqual(time.bodyFloors.map(body => [body.floorId, body.assistantSeq]), after.floors.map(floor => [floor.id, floor.assistantSeq]));
+  assert.equal(after.floors.at(-1).hostLocator.messageIndex, 36);
+  assert.ok(after.floorMemories.some(memory => memory.floorId === after.floors.at(-1).id));
+});
+
 test('删除压缩批内成员会回退到该批之前，丢弃本批与后续压缩摘要及依赖 CSE', async () => {
   const h = harness({
     modernAnchors: true,
@@ -3762,8 +3812,8 @@ test('Extractor 输入只含浅层语义提示，不暴露作用域、UUID 或�
   assert.match(call.systemPrompt, /summary、承诺与千事description保留原有知情范围/u);
   assertSummaryGuidance(call.systemPrompt);
   assertSummaryGuidance(buildHighFloorExtractorSystemPrompt('用户自定义偏好'));
-  assert.equal(EXTRACTOR_PROMPT_VERSION, 'qqj-v3-extractor-prompt-86');
-  assert.equal(EXTRACTOR_VERSION, 'qqj-v3-extractor-prompt-86/schema-3/semantic-compiler-47');
+  assert.equal(EXTRACTOR_PROMPT_VERSION, 'qqj-v3-extractor-prompt-87');
+  assert.equal(EXTRACTOR_VERSION, 'qqj-v3-extractor-prompt-87/schema-3/semantic-compiler-48');
   for (const field of ['actions', 'informationTransfers', 'privateThoughts']) {
     const item = EXTRACTOR_RESPONSE_SCHEMA.properties[field].items;
     assert.equal(item.properties.exactQuote.type, 'string');
@@ -11785,7 +11835,7 @@ test('千事历史计划只读，显式开始后每批一次请求并逐楼替�
   assert.match(h.calls.at(-1).systemPrompt, /同一人物、同一天或相似主题不足以认定接续/u);
   assert.match(h.calls.at(-1).systemPrompt, /每楼必须检查并返回 qianshi.*qianshi 独立于 summary/u);
   assert.match(h.calls.at(-1).systemPrompt, /事件正文必须放在 description 字段.*不得用 chatSummary 等自造字段替代 description/u);
-  assert.match(h.calls.at(-1).systemPrompt, /同一场景影响多个旧事项时，场景只记一条.*每个 progress 都独立给 description、status、following/u);
+  assert.match(h.calls.at(-1).systemPrompt, /同一场景影响多个旧事项时，场景只记一条.*每个 progress 都独立给 title、description、status、following/u);
   assert.match(h.calls.at(-1).systemPrompt, /不得跨 floorKey 合并事件来源/u);
   assert.doesNotMatch(h.calls.at(-1).systemPrompt, /important|关系转折（确认关系、决裂、重要承诺）/u);
   assert.match(h.calls.at(-1).systemPrompt, /已有故事年份或纪年时必须保留.*不得猜当前故事年或现实年份/u);
@@ -15016,10 +15066,15 @@ test('摘要只依赖实际绑定，人工身份决定保字面摘要且歧义�
 });
 
 test('后台memory诊断快照不读取宿主正文，保安全失败和请求阶段',async()=>{
- const h=harness({utility:()=>{throw Object.assign(new Error('PRIVATE_BODY api_key=PRIVATE_KEY'),{code:'QQJ_TIMEOUT'});}});
+ const storage=browserStorage();const h=harness({failureStorage:storage,utility:()=>{throw Object.assign(new Error('PRIVATE_BODY api_key=PRIVATE_KEY'),{code:'QQJ_TIMEOUT'});}});
  await h.runtime.start();await h.runtime.extractNext({analyzeState:false});const before=h.snapshotCount();
  const snapshot=h.runtime.getDiagnosticState();for(let i=0;i<10;i++)assert.deepEqual(h.runtime.getDiagnosticState(),snapshot);
  assert.equal(h.snapshotCount(),before);assert.equal(snapshot.lastExtractorError.code,'QQJ_TIMEOUT');assert.equal(snapshot.extractorRequest.outcome,'failed');assert.doesNotMatch(JSON.stringify(snapshot),/PRIVATE_BODY|PRIVATE_KEY|裴晚生|canonicalContent|prompt/u);
+ const cold=harness({sharedBackend:h.backend,sharedContext:h.context,failureStorage:storage,utility:()=>assert.fail('冷读取不能重试模型')});
+ await cold.runtime.start();
+ assert.equal(cold.runtime.getDiagnosticState().lastExtractorError.code,'QQJ_TIMEOUT');
+ assert.equal(cold.runtime.getState().savedExtractorDiagnostic.code,'QQJ_TIMEOUT');
+ assert.equal(cold.runtime.getState().lastExtractorError,null);
 });
 
 
@@ -21199,8 +21254,8 @@ test('多事项关联未决只整理该楼，逐项重判后冷读完成并保�
  const before=await h.store.readReachable({mode:'runtime'});assert.equal(before.floorMemories[1].qianshiDelta.associationReviewRequired,true);
  rejudging=true;let plan=await h.runtime.prepareQianshiRejudge({onlyIncomplete:true});assert.equal(plan.totalFloors,1);assert.equal(plan.floors[0].assistantSeq,2);
  let result=await h.runtime.startQianshiRejudge(plan.planId);assert.equal(result.savedFloors,1,JSON.stringify(result));
- let snapshot=h.runtime.getQianshiSnapshot();assert.equal(snapshot.matters.find(m=>m.title==='准备家宴').status,'completed');
- const moving=snapshot.matters.find(m=>m.title==='准备搬家');assert.equal(moving.status,'inProgress');
+ let snapshot=h.runtime.getQianshiSnapshot();assert.equal(snapshot.matters.find(m=>m.origin.title==='准备家宴').status,'completed');
+ const moving=snapshot.matters.find(m=>m.origin.title==='准备搬家');assert.equal(moving.status,'inProgress');
  await h.runtime.setQianshiMatterStatus({matterId:moving.matterId,status:'completed',expectedStatus:moving.status,expectedManualStatus:null});
  plan=await h.runtime.prepareQianshiRejudge({fromMessageIndex:3,toMessageIndex:3});
  result=await h.runtime.startQianshiRejudge(plan.planId);assert.equal(result.failedFloors,0,JSON.stringify(result));assert.equal(hasEffects,true);
@@ -21222,8 +21277,8 @@ test('历史同批先建两件事再同场逐项推进，前楼绑定保各自�
  await h.runtime.start();for(const f of h.runtime.getState().floors)await h.runtime.extractFloor(f.floorId,{analyzeState:false});
  history=true;const plan=await h.runtime.prepareQianshiHistory();assert.equal(plan.batchCount,1);
  const result=await h.runtime.startQianshiHistory(plan.planId);assert.equal(result.status,'completed',JSON.stringify(result));
- const p=h.runtime.getQianshiSnapshot();assert.equal(p.matters.find(m=>m.title==='家宴').status,'completed');assert.equal(p.matters.find(m=>m.title==='搬家').status,'inProgress');
- const saved=await h.store.readReachable({mode:'runtime'});assert.deepEqual(saved.floorMemories[1].qianshiDelta.events.filter(e=>e.narrativeEventId).map(e=>[e.title,e.object,e.people[0]?.name]),[['家宴','餐具','阿森'],['搬家','纸箱','阿岚']]);
+ const p=h.runtime.getQianshiSnapshot();assert.equal(p.matters.find(m=>m.title==='家宴已完成').status,'completed');assert.equal(p.matters.find(m=>m.title==='搬家仍在准备').status,'inProgress');
+ const saved=await h.store.readReachable({mode:'runtime'});assert.deepEqual(saved.floorMemories[1].qianshiDelta.events.filter(e=>e.narrativeEventId).map(e=>[e.title,e.object,e.people[0]?.name]),[['家宴已完成','餐具','阿森'],['搬家仍在准备','纸箱','阿岚']]);
  h.setEnabled(false);h.runtime.invalidate();
 });
 
@@ -22251,4 +22306,23 @@ test('user 的昵称单独作为主体可精确指回本人，目录错别名不
     const result = await direct({ summary: '林岚停下。', people: [person] }, { entities, batchId: '45454545-1111-4111-8111-454545454545' });
     assert.equal(result.memory.participants[0]?.entityId, user.id);
   }
+});
+
+
+test('读取后端错误透传到记忆同步，恢复后两层均清除诊断', async () => {
+  const h = harness({ utility: () => assert.fail('状态诊断不调用模型') });
+  h.backend.setBeforeGet(({ key }) => {
+    if (key === 'v3-root') throw Object.assign(new Error('PRIVATE_BODY'), { code: 'BACKEND_HTTP', status: 503 });
+  });
+  await h.runtime.refreshStatus({ preferCached: false });
+  const state = h.runtime.getState();
+  assert.equal(state.memorySyncStatus, 'error');
+  assert.deepEqual(state.lastErrorDiagnostic, { name: 'Error', code: 'BACKEND_HTTP', httpStatus: 503, step: 'readReachable' });
+  assert.equal(state.memorySyncError.code, 'BACKEND_HTTP');
+  assert.equal(state.memorySyncError.httpStatus, 503);
+  assert.equal(state.memorySyncError.step, 'readReachable');
+  h.backend.setBeforeGet(null);
+  await h.runtime.refreshStatus({ preferCached: false });
+  assert.equal(h.runtime.getState().lastErrorDiagnostic, null);
+  assert.equal(h.runtime.getState().memorySyncError, null);
 });

@@ -2,7 +2,7 @@ import { filterReachableDeltas } from './cse-engine.js';
 import { memorySourceFloorIds } from './memory-schema.js';
 import { isHostNarratorMessage, scanAssistantCandidates, selectAssistantMessage } from './foundation-domain.js';
 import { inspectMessageFloorAnchor } from './message-floor-anchor.js';
-import { matchFloorCandidates, unregisteredTailCandidates } from './floor-binding.js';
+import { matchFloorCandidates, preserveAggregateGaps, unregisteredTailCandidates } from './floor-binding.js';
 import { migrationPartition, partitionScannedCandidates } from './migration-prefix.js';
 import { isMemoryExcludedFloor, isMemoryExcludedMessage } from './memory-exclusion.js';
 
@@ -207,7 +207,7 @@ export async function assessMemoryCoverageFromHost({ reachable, snapshot, saniti
   try {
     const chatId = reachable?.root?.chatId ?? '';
     const scanned = await scanAssistantCandidates(snapshot?.chat, { sanitizerOptions, chatId, coverageRoot: reachable?.root, captureRawContent: captureGuard });
-    const hostCandidates = partitionScannedCandidates(reachable, snapshot?.chat, chatId, scanned).all;
+    const hostCandidates = preserveAggregateGaps(reachable, partitionScannedCandidates(reachable, snapshot?.chat, chatId, scanned).all);
     const bindings = hostCoverageProof(reachable, snapshot, hostCandidates);
     const coverage = coverageFromProof(reachable, snapshot, hostCandidates, realtimeOrigin, bindings);
     const guarded = { ...coverage, ...(bindings?.unmatchedFloorIds.length ? { unmatchedFloorIds: bindings.unmatchedFloorIds } : {}) };

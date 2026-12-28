@@ -1,3 +1,4 @@
+import { readStudioRewriteBlocker } from '../src/v3/studio-rewrite-blocker.js';
 import test from 'node:test';
 import { processingTransport } from './fixtures/processing-transport.mjs';
 import assert from 'node:assert/strict';
@@ -63,7 +64,7 @@ function harness({ generate = async () => ({ jsonData: { profiles: [] } }), many
     foundationRuntime: { getReachable: () => { foundationReads += 1; return reachable; }, getState: () => foundationState, subscribe(fn) { foundationListeners.add(fn); return () => foundationListeners.delete(fn); } }, memoryRuntime, generateUtilityTask: generate, profilePromptGuidance, processingPrompt, avatarGenerator, avatarPrompt, avatarImageStore,
     foundationStore: { async readRecord(type, id) { await foundationReadHook?.(type, id); const value = foundationRecords.get(`${type}/${id}`); return value ? { status: 'ready', data: structuredClone(value) } : { status: 'missing' }; },
       forIdentity(target) { return { async readRoot() { const graph = targetGraphs.get(target.chatId); return graph?.root ? { status: 'ready', revision: graph.rootRevision, data: graph.root } : { status: 'uninitialized' }; }, async readReachable() { fixedGraphReads.push(target.chatId); return targetGraphs.get(target.chatId); }, release() { releasedGraphViews.push(target.chatId); } }; } },
-    hostAdapter: { snapshot: () => ({ context: { chatMetadata: { qianqianjie: { chatId: identity.chatId } } }, chat: hostChat }) },
+    hostAdapter: { snapshot: () => ({ chatId: identity.hostChatId, context: { chatMetadata: { qianqianjie: { chatId: identity.chatId } } }, chat: hostChat }) },
     sourcePermissions: {
       filterCandidates({ chatId, candidates }) { sourceTrace.push(['filter', chatId, candidates.map(item => item.id)]); return permissionSettings ? filterSourcesByPermission({ chatId, candidates, settings: permissionSettings }) : candidates.filter(item => item.id !== 'worldbook:excluded'); },
       filterWorldInfoSources(sources) { return filterWorldInfoSourcesByPermission({ sources, settings: permissionSettings ?? {} }); },
@@ -2378,6 +2379,7 @@ test('真实人物runtime生成头像使用最新保存提示词且不写头像�
   const activity=createPluginActivity([h.runtime]), phases=[];activity.subscribe(state=>phases.push({...state}));
   const choice=h.runtime.prepareAvatarGeneration(ids[0]);assert.equal(choice.selectedIndex,0);
   const before=h.db.calls.length,first=h.runtime.generateAvatar(ids[0],{character:choice.characters[0]});
+  assert.deepEqual(h.runtime.getStudioRewriteWaits(), [], '仅生成预览仍显示忙碌，但不占用正文');
   assert.equal(activity.getState().phase,'generatingAvatar');assert.equal(activity.getState().copy,'正在生成头像');
   assert.equal(h.runtime.getPeopleAvatars([ids[0]]).avatarsByEntityId[ids[0]],'data:image/webp;base64,T0xE');
   assert.equal(requests[0].prompt,DEFAULT_AVATAR_PROMPT);assert.equal(h.db.calls.length,before,'生成本身不写存储');
@@ -3011,5 +3013,56 @@ test('千语通过本档人物批量确认编辑及清空 user 别名，回读�
     const record = (await peopleStore.read(identity)).data;
     assert.equal(record.profilesByEntityId[USER], undefined);
     assert.deepEqual(normalizeIdentityProjection(record).manualAliasesByEntityId[USER], aliases);
+  }
+});
+
+test('Studio 人物整理只在旧楼网络等待期放行，跨聊天、准备、回读和同楼见证拦截', { timeout: 8000 }, async () => {
+  const entered = Promise.withResolvers(), reply = Promise.withResolvers();
+  const checking = Promise.withResolvers(), finishCheck = Promise.withResolvers();
+  const compactClient = createCompactApiClient({ fetchImpl: () => { entered.resolve(); return reply.promise; } });
+  const h = harness({ generate: async task => {
+    const response = await compactClient.generateTask({ ...task, config: { url: 'https://fixture.invalid', key: 'test', model: 'test', timeoutSec: 5, stream: false } });
+    checking.resolve();
+    await finishCheck.promise;
+    return response;
+  } });
+  const chat = [{ is_user: false, mes: '人物1在场。' }, {is_user: true, mes: '继续'}, {is_user:false, mes:'待改写'}];
+  const old = { id: 'cccccccc-cccc-4ccc-8ccc-cccccccccccc', chatId: CHAT_A, assistantSeq: 1, hostLocator: { messageIndex: 0 },
+    stability: { status: 'stable', proof: {messageIndex: 1} } };
+  h.setHostChat(chat);
+  h.setReachable({ ...h.reachable, root: { chatId: CHAT_A }, floors: [old] });
+  await h.runtime.refresh();
+  await h.runtime.setSelectedEntityIds([h.peopleEntities[0].id]);
+  const run = h.runtime.regenerateProfile(h.peopleEntities[0].id);
+  const probe = (messageId=2, hostChatId='host-a') => readStudioRewriteBlocker({ chat, messageId, message: chat[messageId] }, {
+    currentHost: { chat, chatId: hostChatId, context: {chatMetadata:{qianqianjie:{chatId:CHAT_A}}} },
+    compactClient, memoryRuntime: { getStudioRewriteWaits: () => [] },
+    otherActivity(waits) {
+      const people = h.runtime.getStudioRewriteWaits();
+      if (!people) return 'people';
+      waits.push(...people);
+    },
+  });
+  try {
+    assert.notEqual(probe(), '');
+    await entered.promise;
+    assert.equal(probe(), '');
+    assert.notEqual(probe(0), '');
+    assert.notEqual(probe(2, 'other-chat'), '');
+    const saving = h.runtime.saveProfile(h.peopleEntities[0].id, { notes: '本次人工' }, { manualFields: ['notes'] });
+    assert.notEqual(probe(), '');
+    await saving;
+    assert.equal(probe(), '');
+    reply.resolve(Response.json({ choices: [{ message: { content: '{"profiles":[{"personKey":"person-1","occupation":"老师"}]}' } }] }));
+    await checking.promise;
+    assert.notEqual(probe(), '');
+    finishCheck.resolve();
+    await run;
+    assert.equal(probe(), '');
+    assert.equal(h.runtime.getState().profilesByEntityId[h.peopleEntities[0].id].notes, '本次人工');
+  } finally {
+    finishCheck.resolve();
+    reply.resolve(Response.error());
+    await run.catch(() => {});
   }
 });

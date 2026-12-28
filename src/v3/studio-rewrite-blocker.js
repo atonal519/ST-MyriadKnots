@@ -1,3 +1,4 @@
+import { migrationPartition, MIGRATION_ALIAS_KEY } from './migration-prefix.js';
 import { recordStudioKnotsTiming } from './studio-message.js';
 
 // Only the optional TT maintenance scheduler consumes this signal. The job
@@ -35,8 +36,27 @@ export function createTuiqiaoActivity(snapshot, root = globalThis) {
   return { probe, subscribeActivity(listener) { listeners.add(listener); return () => listeners.delete(listener); } };
 }
 
-export function studioInputBoundary(floors) {
+export function studioInputBoundary(source, chat) {
+  // 冻结楼的定位和稳定见证都属于原档。本档若保留副本，只以当前唯一的迁移标记为界。
+  const partition = source?.migrationDescriptor ? migrationPartition(source) : null;
+  const floors = partition?.liveFloors ?? source?.floors ?? source;
+  if (!Array.isArray(floors)) return null;
   let through = -1;
+  const aliases = partition?.descriptor?.carriedAliases;
+  if (partition && (!Array.isArray(aliases) || partition.frozenFloors.length !== partition.frozenFloorIds.size)) return null;
+  if (aliases?.length) {
+    if (!Array.isArray(chat)) return null;
+    const ids = new Set(aliases.map(row => row.aliasId)), found = new Set();
+    if (aliases.some(row => !partition.isFrozenFloor(row.floorId))) return null;
+    for (let index = 0; index < chat.length; index++) {
+      const id = chat[index]?.extra?.[MIGRATION_ALIAS_KEY];
+      if (!ids.has(id)) continue;
+      if (!id || found.has(id) || chat[index].is_user !== false || chat[index].is_system === true) return null;
+      found.add(id);
+      through = index;
+    }
+    if (found.size !== aliases.length) return null;
+  }
   for (const [index, floor] of floors.entries()) {
     const position = floor.hostLocator?.messageIndex;
     const stability = floor.stability;
@@ -50,6 +70,14 @@ export function studioInputBoundary(floors) {
   return through >= 0 ? through : null;
 }
 
+// 在取材或派发时捕获身份和最大依据位置。Studio 探测只核对这份凭据。
+export function studioRequestScope(host, owner, source, budget) {
+  if (!owner?.chatId || !host?.chatId || owner.hostChatId !== host.chatId
+    || owner.chatId !== host.context?.chatMetadata?.qianqianjie?.chatId) return null;
+  const through = studioInputBoundary(source, host.chat);
+  return through === null ? null : { chat: host.chat, hostChatId: host.chatId, chatId: owner.chatId, through, budget };
+}
+
 export function readStudioRewriteBlocker({ chat, messageId, message } = {}, {
   currentHost, memoryRuntime, compactClient, otherActivity,
 }) {
@@ -61,13 +89,14 @@ export function readStudioRewriteBlocker({ chat, messageId, message } = {}, {
     || !message || chat[messageId] !== message || message.is_user !== false || message.is_system === true) {
     return blocked('chat-or-target', '千千结暂时无法核对当前聊天或目标楼。');
   }
-  const other = otherActivity();
+  const additionalWaits = [];
+  const other = otherActivity(additionalWaits);
   if (other) return blocked(typeof other === 'string' ? other : 'other-memory-activity', '千千结正在准备、核对或写入记忆，请稍候。');
   const waiting = memoryRuntime.getStudioRewriteWaits();
   if (!waiting) return blocked(memoryRuntime.getActivityState?.()?.phase ?? 'floor-memory-activity', '千千结正在准备、核对或写入楼层记忆，请稍候。');
   const budgets = new Set();
   const memoryChatId = currentHost.context?.chatMetadata?.qianqianjie?.chatId;
-  for (const task of waiting) {
+  for (const task of [...waiting, ...additionalWaits]) {
     // TT reuses the same array when switching chats.
     if (task.chat !== chat || !currentHost.chatId || task.hostChatId !== currentHost.chatId || !memoryChatId
       || task.chatId !== memoryChatId || !Number.isSafeInteger(task.through) || task.through < 0 || task.through >= messageId) {

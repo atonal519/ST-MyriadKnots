@@ -164,6 +164,7 @@ const initializeChatBranch = createChatBranchInitializer({ client: backendClient
   persistCalendar: (chatId, calendar) => persistStoryCalendar(chatId, calendar),
 });
 const identityCoordinator = createChatIdentityCoordinator({ client: backendClient, freshUuid: newUuid, listHostChats, initializeBranch: initializeChatBranch,
+  projectRecovered: (raw, host, captured, file, id) => projectSavedBranchMetadata(raw, hostAdapter, host.hostChatId, captured, file, id, { recovered: true }),
   branchHooks: backendClient.maintenance ? {
     inherit: inheritChat,
     needsParent: id => !!selectedChat() && !isSoloChat(id),
@@ -185,7 +186,11 @@ const session = createChatSession({ contextProvider, isEnabled: settings.isEnabl
   const revision = pluginLifecycleFailureRevision;
   observeCalendarYear({prepared:result.identity,history:true});
   void v3MemoryRuntime.start({ preparedIdentity: result.identity }).then(() => {
-    if (session.getState().identity === result.identity && pluginLifecycleFailure?.phase === 'identityPrepare') clearPluginLifecycleFailureIfUnchanged(revision);
+    if (session.getState().identity !== result.identity) return;
+    if (pluginLifecycleFailure?.phase === 'identityPrepare'
+      || (pluginLifecycleFailure?.phase === 'startup' && pluginLifecycleFailure.failure?.code === 'QQJ_HOST_TIMEOUT')) {
+      clearPluginLifecycleFailureIfUnchanged(revision);
+    }
   }).catch(error => recordPluginLifecycleFailure(error, 'identityPrepare'));
 }, captureTaskInputs: ({ raw, host, observeOnly = false }) => {
   if (observeOnly) {
@@ -662,9 +667,9 @@ memoryTransfer = createMemoryTransfer({
 });
 const studioActivitySources = [
   ['chat-session', session], ['recall', v3RecallRuntime], ['foundation', foundationRuntime],
-  ['story-time', timeRuntime], ['people-workspace', peopleWorkspaceRuntime], ['vector-index', vectorIndex],
+  ['qianyu-save', qianyuRuntime], ['story-time', timeRuntime], ['people-workspace', peopleWorkspaceRuntime], ['vector-index', vectorIndex],
   ['chat-memory-management', chatMemoryManagement], ['storage-management', storageManagement],
-  ['memory-transfer', memoryTransfer], ['vector-api', vectorApi],
+  ['memory-transfer', memoryTransfer],
 ];
 const publicMemoryBridgeMount = installPublicMemoryBridge({
   session,
@@ -678,10 +683,16 @@ const publicMemoryBridgeMount = installPublicMemoryBridge({
     currentHost: hostAdapter.snapshot(),
     memoryRuntime: v3MemoryRuntime,
     compactClient,
-    otherActivity: () => {
+    otherActivity: (waits = []) => {
       tuiqiaoActivity.probe(target);
       return studioActivitySources.find(([, source]) => {
-        if ((source === vectorIndex || source === vectorApi) && vectorIndex.isIncrementalOnly?.() === true) return false;
+        if (source === vectorIndex && vectorIndex.isIncrementalOnly?.() === true) return false;
+        if (source.getStudioRewriteWaits) {
+          const pending = source.getStudioRewriteWaits();
+          if (!pending) return true;
+          waits.push(...pending);
+          return false;
+        }
         return source.hasStudioBlockingActivity?.() ?? source.getActivityState?.().busy === true;
       })?.[0];
     },

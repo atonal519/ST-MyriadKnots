@@ -16,7 +16,7 @@ export const QIANSHI_CANDIDATE_CHARACTER_BUDGET = 24000;
 export const QIANSHI_PROGRESS_CHARACTER_BUDGET = 3200;
 export const QIANSHI_HISTORY_INPUT_TOKENS = 70000;
 export const QIANSHI_HISTORY_OUTPUT_TOKENS = 30000;
-export const QIANSHI_RECALL_PROJECTION_VERSION = 8;
+export const QIANSHI_RECALL_PROJECTION_VERSION = 9;
 export const QIANSHI_RECALL_PENDING_HEADER = '[相关跟进事项]';
 export const QIANSHI_RECALL_LEGACY_PENDING_HEADER = '[当前待接续]';
 const QIANSHI_RECALL_PENDING_HEADERS = new Set([QIANSHI_RECALL_PENDING_HEADER, '[相关未完事项]', QIANSHI_RECALL_LEGACY_PENDING_HEADER]);
@@ -492,6 +492,17 @@ export async function annotateQianshiFollowingReviews(reachable) {
   return { ...reachable, followingReviewEventIds: ids };
 }
 
+// 旧版分项影响复制候选标题，只有该事项自己的说明记录了新进展。
+// 保留原事件供编辑、追溯。完整投影与逐楼候选共用同一个当前标题。
+function projectedProgressTitle(event, events) {
+  if (!event.narrativeEventId || event.manuallyCreated || event.titleManuallyEdited || !event.continuesFromEventIds.length) return event.title;
+  const parent = events.get(event.continuesFromEventIds[0]);
+  if (!parent || parent.matterId !== event.matterId || parent.title !== event.title || parent.manuallyCreated
+    || parent.titleManuallyEdited || !event.description || event.description === parent.description
+    || event.description.startsWith('事项状态：')) return event.title;
+  return clean(event.description, 500);
+}
+
 function matterQianshiEvent(event, events) {
   const seen = new Set();
   while (event?.followingReviewOfEventId && !seen.has(event.id)) { seen.add(event.id); event = events.get(event.followingReviewOfEventId); }
@@ -569,6 +580,7 @@ export function projectQianshiGraph(reachable, { identityProjection = null, prog
         eventData[key] = key === 'people' ? structuredClone(manualEventOverride[key]) : manualEventOverride[key];
       }
       if (Object.hasOwn(manualEventOverride, 'status') || Object.hasOwn(manualEventOverride, 'actionStatus')) eventData.statusManuallyEdited = true;
+      if (Object.hasOwn(manualEventOverride, 'title')) eventData.titleManuallyEdited = true;
       if (Object.hasOwn(manualEventOverride, 'storyTime')) eventData.timeManuallyEdited = true;
       if (Object.hasOwn(manualEventOverride, 'scheduledTime')) eventData.scheduleManuallyEdited = true;
     }
@@ -735,7 +747,7 @@ export function projectQianshiGraph(reachable, { identityProjection = null, prog
     const manualSchedule = hasManualSchedule(schedule);
     const timeOverride = reachable.recallSchedules?.[matterId];
     const scheduledTime = manualSchedule ? schedule.scheduledTime : timeOverride ? timeOverride.time : schedule.scheduledTime;
-    matterDtos.push(frozen({ matterId, synthetic, title: representative.title, object: representative.object, status: currentStatus,
+    matterDtos.push(frozen({ matterId, synthetic, title: projectedProgressTitle(representative, eventById), object: representative.object, status: currentStatus,
       manualStatusOverride, currentStatusManuallyEdited: Boolean(current?.statusManuallyEdited), currentEventId: current?.id ?? null, currentNarrativeEventId: representative?.id ?? null, trackingOverride, following,
       people: frozen(representative.people.map(person => frozen({ ...person }))), latestEventIds: frozen(current ? [current.id] : []),
       recordIds: frozen(records.map(event => event.id)), eventIds: frozen(records.map(event => event.id)),
@@ -757,7 +769,7 @@ export function projectQianshiGraph(reachable, { identityProjection = null, prog
     const marker = matter.status === 'completed' && matter.trackingOverride === true ? '已完成，仍关注'
       : TERMINAL_STATUSES.has(matter.status) ? '刚完成' : matter.status === 'planned' ? '待办' : '进行中';
     const time = scheduledTimeText(matter) || matter.storyTime;
-    const line = `- [${marker}] ${matter.title}${matter.object ? `（${matter.object}）` : ''}${time ? `；时间：${time}` : ''}：${matter.description}`;
+    const line = `- [${marker}] ${matter.title}${matter.object ? `（${matter.object}）` : ''}${time ? `；时间：${time}` : ''}${matter.title === matter.description ? '' : `：${matter.description}`}`;
     if (progressLines.join('\n').length + line.length > Math.max(0, progressCharacters)) continue;
     progressLines.push(line); progressMatterIds.push(matter.matterId); progressEventIds.push(...matter.latestEventIds);
   }
@@ -803,7 +815,7 @@ export function projectQianshiGraph(reachable, { identityProjection = null, prog
 }
 
 function relevanceText(value) {
-  return clean([value.title, value.object, value.description, value.storyTime, value.scheduledTime, ...(value.people ?? []).map(person => person.name)].filter(Boolean).join(' '), 12000).toLocaleLowerCase('zh-CN');
+  return clean([...new Set([value.title, value.origin?.title, value.object, value.description]), value.storyTime, value.scheduledTime, ...(value.people ?? []).map(person => person.name)].filter(Boolean).join(' '), 12000).toLocaleLowerCase('zh-CN');
 }
 
 const recallQueries = queryContext => [
@@ -1093,26 +1105,32 @@ function recallSelection(projection, queryContext) {
   return { eventById, matterScores, directMatters, pending, independent, matterEventIds };
 }
 
-const eventRecallRow = (event, matterStatus = null, order = 0) => frozen({ eventId: event.id, matterId: event.matterId,
-  assistantSeq: event.assistantSeq, matterStatus, order, line: `- ${formatStoryTime(event.parsedStoryTime, event.storyTime)}：${event.title}` });
+function eventRecallRow(event, matter = null, order = 0) {
+  const historical = matter && matter.currentNarrativeEventId !== event.id;
+  return frozen({ eventId: event.id, matterId: event.matterId, assistantSeq: event.assistantSeq,
+    matterStatus: historical ? null : matter?.status ?? null, order,
+    line: `- ${historical ? '当时记录 · ' : ''}${formatStoryTime(event.parsedStoryTime, event.storyTime)}：${event.title}` });
+}
 const pendingStatusLine = matter => {
   const source = Number.isSafeInteger(matter.narrativeSourceAssistantSeq) ? `（AI #${matter.narrativeSourceAssistantSeq}）` : '';
   const latestTime = formatStoryTime(matter.parsedStoryTime, matter.storyTime);
   const originTime = formatStoryTime(matter.origin?.parsedStoryTime, matter.origin?.storyTime);
   const origin = originTime !== latestTime ? `。起始记录：${originTime}（AI #${matter.origin.sourceAssistantSeq}）` : '';
-  return `- ${matter.title}${matter.object ? `（${matter.object}）` : ''}。最近剧情记录：${latestTime}${source}${origin}${matter.scheduledTime ? `。计划时间：${scheduledTimeText(matter)}` : ''}。记录状态：${({ planned: '待办', inProgress: '进行中', completed: '已完成' })[matter.status] ?? '未知'}。${matter.trackingOverride === true ? '人工关注：持续追踪' : '跟进选择：持续追踪'}。`;
+  const heading = `${matter.title}${matter.object ? `（${matter.object}）` : ''}`;
+  return `- ${heading}${/[。！？.!?]$/u.test(heading) ? '' : '。'}最近剧情记录：${latestTime}${source}${origin}${matter.scheduledTime ? `。计划时间：${scheduledTimeText(matter)}` : ''}。记录状态：${({ planned: '待办', inProgress: '进行中', completed: '已完成' })[matter.status] ?? '未知'}。${matter.trackingOverride === true ? '人工关注：持续追踪' : '跟进选择：持续追踪'}。`;
 };
 const pendingRecallRow = (matter, assistantSeq = matter.sourceAssistantSeq) => {
   const origin = clean(matter.origin?.description, 4000), latest = clean(matter.description, 4000);
-  const context = origin && origin !== latest ? `起因：${origin}。${latest ? `后续：${latest}` : ''}` : latest || origin;
+  const context = [latest && latest !== matter.title ? `最近进展：${latest}` : '',
+    origin && origin !== latest ? `最初情况（仅供追溯）：${origin}` : ''].filter(Boolean).join(' ');
   return frozen({ matterId: matter.matterId, assistantSeq, manualFollowing: matter.trackingOverride === true,
     line: `${pendingStatusLine(matter)}${context ? ` 上下文：${context}` : ''}` });
 };
 
-function recallCurrentMatterStatuses(projection, events) {
+function recallCurrentMatters(projection, events) {
   return new Map(projection.matters.filter(hasTrackableCurrent).flatMap(matter => {
     const current = events.get(matter.currentEventId);
-    return current?.matterId === matter.matterId && current.updatesMatter ? [[matter.matterId, matter.status]] : [];
+    return current?.matterId === matter.matterId && current.updatesMatter ? [[matter.matterId, matter]] : [];
   }));
 }
 
@@ -1169,9 +1187,9 @@ function renderQianshiRows(eventRows, pendingRows, characterBudget, pendingHeade
 function projectSelectedQianshi(projection, eventIds, matterIds, characterBudget, pendingHeader = QIANSHI_RECALL_PENDING_HEADER, scopeLine = null, verifyRows = false) {
   const events = new Map(projection.events.map(event => [event.id, event]));
   const matters = new Map(projection.matters.map(matter => [matter.matterId, matter]));
-  const statusByMatter = recallCurrentMatterStatuses(projection, events);
+  const currentByMatter = recallCurrentMatters(projection, events);
   const selectedEvents = [...new Map((eventIds ?? []).map(id => narrativeQianshiEvent(events.get(id), events)).filter(Boolean).map(event => [event.id, event])).values()];
-  const eventRows = selectedEvents.map((event, order) => eventRecallRow(event, statusByMatter.get(event.matterId) ?? null, order));
+  const eventRows = selectedEvents.map((event, order) => eventRecallRow(event, currentByMatter.get(event.matterId) ?? null, order));
   const pendingRows = [...new Set(matterIds ?? [])].map(id => matters.get(id))
     .filter(matter => matter?.following && ['planned', 'inProgress', 'completed'].includes(matter.status))
     .map(matter => pendingRecallRow(matter, events.get(matter.currentEventId)?.assistantSeq ?? matter.sourceAssistantSeq));
@@ -1217,7 +1235,7 @@ function backgroundLinesFromProjection(projection) {
     const ids = [...new Set([origin.id,...representativeEventIds(matter.eventIds,events).filter(id=>id!==latest.id),latest.id])];
     return [{lineId:matter.matterId,matterId:matter.synthetic?null:matter.matterId,title:matter.title,status:matter.status,
       following:matter.following,trackingOverride:matter.trackingOverride,records:ids.map(id=>events.get(id)).filter(Boolean).map(event=>({eventId:event.id,floorId:event.sourceFloorId,
-        assistantSeq:event.assistantSeq,title:event.title,description:event.description,status:event.actionStatus ?? event.status}))}];
+        assistantSeq:event.assistantSeq,title:event.id === latest.id ? matter.title : event.title,description:event.description,status:event.actionStatus ?? event.status}))}];
   });
 }
 
@@ -1226,9 +1244,9 @@ export function prepareQianshiRecallCandidates(reachable, { queryContext = null,
   characterBudget = QIANSHI_CANDIDATE_CHARACTER_BUDGET } = {}) {
   const projection = projectQianshiGraph(reachable, { identityProjection });
   const selected = recallSelection(projection, queryContext);
-  const statusByMatter = recallCurrentMatterStatuses(projection, selected.eventById);
+  const currentByMatter = recallCurrentMatters(projection, selected.eventById);
   const rowsFor = ids => [...new Set(ids)].map(id => selected.eventById.get(id)).filter(Boolean)
-    .map(event => eventRecallRow(event, statusByMatter.get(event.matterId) ?? null));
+    .map(event => eventRecallRow(event, currentByMatter.get(event.matterId) ?? null));
   const candidates = [], lines = [];
   let usedCharacters = 0;
   const add = candidate => {
@@ -1243,7 +1261,7 @@ export function prepareQianshiRecallCandidates(reachable, { queryContext = null,
     const currentStatusLine = pendingStatusLine(matter);
     const currentAssistantSeq = selected.eventById.get(matter.currentEventId)?.assistantSeq ?? matter.sourceAssistantSeq;
     const pendingRow = pendingRecallRow(matter, currentAssistantSeq);
-    add({ kind: 'pending', fact: { title: matter.title, status: matter.status, people: matter.people.map(person => person.name), object: matter.object, originDescription: matter.origin.description, description: matter.description, storyTime: formatStoryTime(matter.parsedStoryTime, matter.storyTime), originStoryTime: formatStoryTime(matter.origin.parsedStoryTime, matter.origin.storyTime), narrativeSourceAssistantSeq: matter.narrativeSourceAssistantSeq, scheduledTime: scheduledTimeText(matter), tracking: matter.trackingOverride === true ? 'manual' : 'automatic', currentStatusLine },
+    add({ kind: 'pending', fact: { title: matter.title, status: matter.status, people: matter.people.map(person => person.name), object: matter.object, originDescription: matter.origin.description, ...(matter.description !== matter.title ? { description: matter.description } : {}), storyTime: formatStoryTime(matter.parsedStoryTime, matter.storyTime), originStoryTime: formatStoryTime(matter.origin.parsedStoryTime, matter.origin.storyTime), narrativeSourceAssistantSeq: matter.narrativeSourceAssistantSeq, scheduledTime: scheduledTimeText(matter), tracking: matter.trackingOverride === true ? 'manual' : 'automatic', currentStatusLine },
       originSourceAssistantSeq: matter.origin.sourceAssistantSeq,
       sourceFloorIds: frozen([...new Set((matter.eventIds ?? []).map(id => selected.eventById.get(id))
         .filter(event => event && !event.followingReviewOfEventId && !event.narrativeEventId).map(event => event.sourceFloorId).filter(Boolean))]),
@@ -1251,7 +1269,7 @@ export function prepareQianshiRecallCandidates(reachable, { queryContext = null,
   }
   for (const { matter } of selected.directMatters) {
     const eventIds = selected.matterEventIds(matter);
-    const currentStatus = statusByMatter.get(matter.matterId);
+    const currentStatus = currentByMatter.get(matter.matterId)?.status;
     add({ kind: 'history', fact: { title: matter.title, ...(currentStatus ? { status: currentStatus } : {}), people: matter.people.map(person => person.name), object: matter.object,
       events: eventIds.map(id => selected.eventById.get(id)).filter(Boolean).map(event => ({ title: event.title, description: event.description,
         storyTime: event.storyTime, actionStatus: event.actionStatus ?? event.status })) },
@@ -1351,6 +1369,9 @@ function qianshiCandidateQuery(canonicalContent, precedingUserInput) {
   return clean([canonicalContent, ...(precedingUserInput?.messages ?? []).map(message => message.content)].join(' '), 24000).toLocaleLowerCase('zh-CN');
 }
 
+const terminalPhrases = matter => [...new Set([clean(matter.title, 500), clean(matter.origin?.title, 500), clean(matter.object, 1000)]
+  .filter((phrase, index) => phrase && (index < 2 || phrase.length >= 2)).map(phrase => phrase.toLocaleLowerCase('zh-CN')))];
+
 function prepareQianshiCandidatesFromMatters(matters, { canonicalContent = '', precedingUserInput = null, characterBudget = QIANSHI_CANDIDATE_CHARACTER_BUDGET, terminalMatterIds = null } = {}) {
   matters = matters.filter(hasTrackableCurrent);
   const query = clean([canonicalContent, ...(precedingUserInput?.messages ?? []).map(message => message.content)].join(' '), 24000);
@@ -1365,10 +1386,8 @@ function prepareQianshiCandidatesFromMatters(matters, { canonicalContent = '', p
     const rank = ranked.get(matter.matterId);
     const unfinished = matter.following === true;
     if (matter.trackingOverride === false) return { matter, relevant: false, score: 0 };
-    const title = clean(matter.title, 500).toLocaleLowerCase('zh-CN');
-    const object = clean(matter.object, 1000).toLocaleLowerCase('zh-CN');
     const terminalReopen = !manuallyClosed(matter) && (terminalMatterIds ? terminalMatterIds.has(matter.matterId)
-      : Boolean(normalizedQuery && (title && normalizedQuery.includes(title) || object.length >= 2 && normalizedQuery.includes(object))));
+      : Boolean(normalizedQuery && terminalPhrases(matter).some(phrase => normalizedQuery.includes(phrase))));
     return { matter, relevant: unfinished ? (rank?.branchMatchCounts?.targetFloor ?? 0) > 0 : terminalReopen,
       score: Number(unfinished) * 100000 + (rank?.score ?? 0) * 10000 + matter.sourceAssistantSeq };
   }).filter(item => item.matter.trackingOverride !== false && !manuallyClosed(item.matter)
@@ -1411,8 +1430,6 @@ export function createQianshiCandidateIndex({ projector = projectQianshiGraph } 
   };
   const matterCopy = matter => ({ ...matter, people: (matter.people ?? []).map(person => ({ ...person })), latestEventIds: [...(matter.latestEventIds ?? [])],
     recordIds: [...(matter.recordIds ?? matter.eventIds ?? [])], eventIds: [...(matter.recordIds ?? matter.eventIds ?? [])], origin: { ...matter.origin } });
-  const terminalPhrases = matter => [...new Set([clean(matter.title, 500).toLocaleLowerCase('zh-CN'), clean(matter.object, 1000).toLocaleLowerCase('zh-CN')]
-    .filter((phrase, index) => phrase && (index === 0 || phrase.length >= 2)))];
   function updateTerminalIndex(state, matterId, prior, next) {
     if (prior && !prior.following) for (const phrase of state.terminalPhrasesByMatter.get(matterId) ?? []) {
       const postings = phrase.length === 1 ? state.terminalSingleChar : state.terminalBigrams;
@@ -1454,6 +1471,7 @@ export function createQianshiCandidateIndex({ projector = projectQianshiGraph } 
         ['title', 'description', 'object', 'status', 'actionStatus', 'storyTime', 'scheduledTime'].filter(key => Object.hasOwn(manualEventOverride, key)).map(key => [key, manualEventOverride[key]])) : {}),
         ...(manualEventOverride && Object.hasOwn(manualEventOverride, 'people') ? { people: structuredClone(manualEventOverride.people) } : {}),
         ...(manualEventOverride && (Object.hasOwn(manualEventOverride, 'status') || Object.hasOwn(manualEventOverride, 'actionStatus')) ? { statusManuallyEdited: true } : {}),
+        ...(manualEventOverride && Object.hasOwn(manualEventOverride, 'title') ? { titleManuallyEdited: true } : {}),
         ...(manualEventOverride && Object.hasOwn(manualEventOverride, 'storyTime') ? { timeManuallyEdited: true } : {}),
         ...(manualEventOverride && Object.hasOwn(manualEventOverride, 'scheduledTime') ? { scheduleManuallyEdited: true } : {}), assistantSeq };
       projectedEvent.parsedStoryTime = sourceTimeFor(projectedEvent, floorTimes.get(floor.id), { aggregate, calendar });
@@ -1490,7 +1508,7 @@ export function createQianshiCandidateIndex({ projector = projectQianshiGraph } 
       const currentStatusManuallyEdited = Boolean(current?.statusManuallyEdited);
       const next = { ...prior, currentEventId: current?.id ?? null, latestEventIds: current ? [current.id] : [],
         _frontier: current ? [{ id: current.id, assistantSeq: current.assistantSeq }] : [],
-        title: representative.title, object: representative.object, status, manualStatusOverride, currentStatusManuallyEdited,
+        title: projectedProgressTitle(representative, state.events), object: representative.object, status, manualStatusOverride, currentStatusManuallyEdited,
         following: current ? ((currentStatusManuallyEdited && TERMINAL_STATUSES.has(status)
           || manualStatusOverride && TERMINAL_STATUSES.has(manualStatusOverride)) ? false : prior.trackingOverride ?? current.following ?? !TERMINAL_STATUSES.has(status)) : false,
         people: (representative.people ?? []).map(person => ({ ...person })), sourceFloorId: representative.sourceFloorId,
@@ -1622,7 +1640,7 @@ export function normalizeQianshiEventLinks(event) {
       candidateKey: keyText(typeof link === 'string' ? link : link?.candidateKey === MODEL_FIELD_CONFLICT ? '' : link?.candidateKey),
       kind: link?.kind === MODEL_FIELD_CONFLICT ? 'conflict' : keyText(link?.kind).toLowerCase()
         || (implicitProgress ? 'progress' : 'context'),
-      ...Object.fromEntries(['status', 'lineStatus', 'actionStatus', 'description', 'following', 'scheduledTime', 'scheduleChange']
+      ...Object.fromEntries(['status', 'lineStatus', 'actionStatus', 'title', 'description', 'following', 'scheduledTime', 'scheduleChange']
         .filter(key => Object.hasOwn(link ?? {}, key)).map(key => [key, link[key]])),
     };
   });
@@ -1778,7 +1796,9 @@ export async function compileQianshiDelta({ packet, floor, sourceFloorBindings =
             recordBinding ? localKey : clean(raw.object, 1000), title]);
       const people = [...new Set(list(raw.people ?? raw.participants).map(value => clean(typeof value === 'string' ? value : value?.name, 500)).filter(Boolean))]
         .map(name => ({ entityId: resolvePerson(name), name }));
-      const event = { id: eventId, matterId, updatesMatter, ...(typeof following === 'boolean' ? { following } : {}), title, description, status: link?.ownStatus ?? lineStatus, ...(link?.kind === 'progress' && link.actionStatus ? { actionStatus: link.actionStatus } : actionStatus ? { actionStatus } : {}), storyTime,
+      const progressTitle = !recordBinding && link?.kind === 'progress' ? clean(link.title, 500) : '';
+      const event = { id: eventId, matterId, updatesMatter, ...(typeof following === 'boolean' ? { following } : {}),
+        title: progressTitle || title, description, status: link?.ownStatus ?? lineStatus, ...(link?.kind === 'progress' && link.actionStatus ? { actionStatus: link.actionStatus } : actionStatus ? { actionStatus } : {}), storyTime,
         ...(link?.kind === 'progress' ? progressSchedule(link) : { scheduledTime }), people, object: clean(raw.object ?? raw.subject, 1000) || null,
         sourceFloorId, continuesFromEventIds: [...new Set((link?.candidate.latestEventIds ?? []).slice(0, 1))],
         ...(recordBinding?.event?.narrativeEventId ? { narrativeEventId: recordBinding.event.narrativeEventId } : {}),
@@ -1799,8 +1819,13 @@ export async function compileQianshiDelta({ packet, floor, sourceFloorBindings =
         if (events.length >= 160) { associationReviewRequired = true; addIssue(index, 'QIANSHI_EVENT_LIMIT', '事项影响达到单楼上限，场景已保存，剩余关联请在“整理”按楼复核。'); break; }
         const effectMatterId = effect.independentIntent ? await independentIntentMatterId(effect.candidate) : effect.candidate.matterId;
         const effectId = await deterministicUuid(['qianshi-effect-v1', eventId, effectMatterId]);
+        const progressName = clean(effect.title, 500);
+        const previousName = clean(effect.candidate.title, 500);
+        const impactTitle = progressName && progressName !== previousName
+          ? progressName : clean(effect.description, 500) || previousName || title;
         const impact = { ...event, id: effectId, narrativeEventId: event.narrativeEventId ?? eventId, matterId: effectMatterId, updatesMatter: true,
-          title: clean(effect.candidate.title, 500) || title, description: clean(effect.description, 4000) || (separateSingle && description)
+          title: impactTitle,
+          description: clean(effect.description, 4000) || (separateSingle && description)
             || `事项状态：${({ planned: '待办', inProgress: '进行中', completed: '已完成', cancelled: '已取消', occurred: '已发生', unknown: '未知' })[effect.ownStatus ?? lineStatus]}。`,
           ...progressSchedule(effect),
           people: effect.candidate.people ?? [], object: effect.candidate.object ?? null,

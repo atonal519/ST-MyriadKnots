@@ -1,3 +1,4 @@
+import { diagnosticCode } from './error-diagnostic.js';
 import { newIdentityUuid, sha256 } from '../identity.js';
 import { recordWriteBatches } from '../backend-client.js';
 import { normalizeVector, vectorRequestBatchSize } from '../vector-api.js';
@@ -128,6 +129,7 @@ function safeBuildDiagnostic(value) {
     inputCount: Number.isSafeInteger(value.inputCount) && value.inputCount >= 0 ? value.inputCount : 0,
     inputCharacters: Number.isSafeInteger(value.inputCharacters) && value.inputCharacters >= 0 ? value.inputCharacters : 0,
     longestInputCharacters: Number.isSafeInteger(value.longestInputCharacters) && value.longestInputCharacters >= 0 ? value.longestInputCharacters : 0,
+    ...(diagnosticCode(value.causeCode) != null ? { causeCode: diagnosticCode(value.causeCode) } : {}),
     errorCode: typeof value.errorCode === 'string' && /^VECTOR_[A-Z0-9_]{1,80}$/u.test(value.errorCode) ? value.errorCode : null,
     httpStatus: Number.isSafeInteger(value.httpStatus) && value.httpStatus >= 100 && value.httpStatus <= 599 ? value.httpStatus : null,
     request: safeBuildRequest(value.request),
@@ -585,7 +587,8 @@ export function createVectorIndex({ client, api, ttTiming, configProvider, sourc
         : String(error?.code ?? '').startsWith('VECTOR_') ? error : errorWith(`VECTOR_${phase.toUpperCase()}_FAILED`, `${labels[phase]}失败${detail}，请重试。`);
       const reportTerminal = epoch === operation.epoch || operation.userCancelled === true;
       if (reportTerminal) updateBuildDiagnostic(operation, { status: safe.code === 'VECTOR_ABORTED' ? 'cancelled' : 'failed', phase,
-        errorCode: safe.code, httpStatus: Number.isSafeInteger(error?.status) ? error.status : operation.buildDiagnostic?.httpStatus });
+        errorCode: safe.code, causeCode: safe !== error && safe.code !== 'VECTOR_ABORTED' ? diagnosticCode(error?.code) : null,
+        httpStatus: error?.httpStatus ?? error?.status ?? (phase === 'embedding' ? operation.buildDiagnostic?.httpStatus : null) });
       if (incremental && operation.signature) {
         if (safe.code === 'VECTOR_ABORTED') {
           if (operation.userCancelled === true) lastIncrementalCancelledKey = operation.signature;
@@ -1116,7 +1119,7 @@ export function createVectorIndex({ client, api, ttTiming, configProvider, sourc
       else if (code === 'VECTOR_TIMEOUT' || operation.request?.timeoutOrigin === 'vector_api_deadline') operation.timeoutOrigin = 'api';
       const status = code === 'VECTOR_INDEX_LOAD_TIMEOUT' || code === 'VECTOR_TIMEOUT' ? 'timeout'
         : code === 'VECTOR_ABORTED' ? 'cancelled' : code.startsWith('VECTOR_') ? 'error' : 'unavailable';
-      operation.errorCode = /^VECTOR_[A-Z0-9_]{1,80}$/u.test(code) ? code : null;
+      operation.errorCode = diagnosticCode(code) ?? operation.load?.backendCode ?? null;
       const result = complete(status);
       return code.startsWith('VECTOR_') ? { ...result, diagnostic: { ...result.diagnostic, status: code } } : result;
     } finally {

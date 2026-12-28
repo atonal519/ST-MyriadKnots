@@ -255,7 +255,17 @@ test('宿主聊天列表只发送 simple 请求，并优先使用 file_id', asyn
   assert.equal(requests[0][1].method, 'POST');
   assert.deepEqual(requests[0][1].headers, { 'X-CSRF-Token': 'token' });
   assert.deepEqual(JSON.parse(requests[0][1].body), { avatar_url: 'char.png', simple: true });
-  assert.equal(requests[0][1].signal, controller.signal);
+  assert.equal(requests[0][1].signal.aborted, false);
+
+  const stalled = createHostChatList({ fetchImpl: async (_, options) => {
+    requests.push([null, options]);
+    return new Promise(() => {});
+  } });
+  const pending = stalled('char.png', { signal: controller.signal });
+  controller.abort();
+  await assert.rejects(pending, { name: 'AbortError' });
+  assert.equal(requests[1][1].signal.aborted, true, '宿主忽略取消时仍应中断当前请求并解除等待');
+  assert.equal(requests[0][1].signal.aborted, false, '完成的请求已解除取消监听');
 
   for (const payload of [{ error: true }, [{}]]) {
     const invalid = createHostChatList({ fetchImpl: async () => ({ ok: true, status: 200, async json() { return payload; } }) });

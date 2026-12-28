@@ -1,3 +1,4 @@
+import { errorFields } from './error-diagnostic.js';
 import { createChatIdentityCoordinator } from '../chat-identity.js';
 import { createChatSession } from '../chat-session.js';
 import { MESSAGE_FLOOR_ANCHOR_KEY, readTargetChat, sameChatQqjData, sameChatCoreAndQqjDataSnapshot, sameMessageCoreAndQqjData, sameQqjChatMetadata, snapshotChatCoreAndQqjData } from './message-floor-anchor.js';
@@ -273,7 +274,7 @@ export async function runHistoricalRebuildTask({
         completedState = { ...state, timeRebuild: time,
           rebuildStatus: taskPaused ? 'paused' : ['failed', 'partial', 'interrupted', 'waiting'].includes(time.status) ? 'partial' : state.rebuildStatus };
       } catch (error) {
-        completedState = { ...state, rebuildStatus: taskPaused ? 'paused' : 'partial', timeRebuild: { status: 'failed', message: error.message } };
+        completedState = { ...state, rebuildStatus: taskPaused ? 'paused' : 'partial', timeRebuild: { status: 'failed', failure: errorFields(error), message: error.message } };
       } finally { timePhase = false; notifyTask(); }
       return completedState;
     },
