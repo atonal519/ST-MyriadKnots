@@ -4,7 +4,7 @@ import { publicErrorMessage } from '../../public-error.js';
 import { localWrapperDiff } from './wrapper-plans.js';
 import { optionalModule, applyPrequel } from './manual-plans.js';
 import { newUuid } from '../../host-context.js';
-import { DOMAIN_KINDS, createDomainProposal, witnessMatches, domainOverlap, combineDomainProposals, verifyDomain, verifyStateGroup, stateGroup } from './domain-plans.js';
+import { DOMAIN_KINDS, createDomainProposal, witnessMatches, domainOverlap, combineDomainProposals, verifyDomain, verifyStateGroup, stateCorrections } from './domain-plans.js';
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 const fields = new Set(['title', 'description', 'object']);
 const textLimits = { summary: 4000, title: 500, description: 4000, object: 1000, claimText: 2000, content: 2000 };
@@ -615,15 +615,11 @@ export async function executeConfirmed(adapter, book, token, ids, onProgress = (
     const expectedResults=new Map();
     const prepareExpected=()=>{
       expectedResults.clear();
-      const subjects=new Map();
-      for(const entry of group.filter(e=>e.kind==='state_change')){
-        const key=entry.data.entityId;
-        if(!subjects.has(key))subjects.set(key,[]);
-        subjects.get(key).push(entry);
-      }
-      for(const [entityId,items] of subjects){
-        const {expected}=stateGroup(snapshot,items);
-        for(const item of items)expectedResults.set(item.ids[0],{entityId,expected});
+      const states = group.filter(entry => entry.kind === 'state_change');
+      const targets = stateCorrections(snapshot, states).map(({entityId, expected}) => ({entityId, expected}));
+      for (const entry of states) {
+        const relevant = targets.filter(item => [entry.data.entityId, entry.data.moveTo].includes(item.entityId));
+        expectedResults.set(entry.ids[0], {targets:relevant});
       }
     };
     try{
@@ -666,7 +662,7 @@ export async function executeConfirmed(adapter, book, token, ids, onProgress = (
       if(!attempted){reject(group,error,true);continue;}
       // A native write can fail after committing. Observe the actual target
       // before treating an interrupted receipt as a write failure.
-      const creationKinds=new Set(['todo_create','place_create','time_create']);
+      const creationKinds=new Set(['todo_create','place_create','time_create','people_create']);
       try{
         const current=await read(group);assertSameConversation(current);
         snapshot=current;
@@ -707,7 +703,9 @@ export async function executeConfirmed(adapter, book, token, ids, onProgress = (
 
 function readbackEntry(after,entry,result={}) {
     if(DOMAIN_KINDS.includes(entry.kind)){
-      const exact=entry.kind==='state_change'?verifyStateGroup(after,result?.entityId,result?.expected??{}):verifyDomain(after,entry,result);
+      const exact = entry.kind === 'state_change'
+        ? (result.targets ?? [result]).every(target => verifyStateGroup(after, target.entityId, target.expected ?? {}))
+        : verifyDomain(after,entry,result);
       return {kind:entry.kind,ids:entry.ids,ref:entry.ref,exact,label:entry.label,effects:entry.effects,...(result?.alreadySatisfied?{alreadySatisfied:true}:{})};
     }
     let actual, expected = entry.after;

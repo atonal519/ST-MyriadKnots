@@ -7,8 +7,8 @@ import { memorySourceFloorIds } from '../memory-schema.js';
 import { migrationPartition } from '../migration-prefix.js';
 import { isMemoryExcludedFloor } from '../memory-exclusion.js';
 import { sanitizeMemoryContent } from '../../memory-content-sanitizer.js';
-import { stateGroup, witnessMatches, placePath } from './domain-plans.js';
-import { memoryParticipantsForDisplay, memoryParticipantDisplayIndex } from '../memory-participants.js';
+import { stateGroup, stateCorrections, witnessMatches, placePath } from './domain-plans.js';
+import { selectMemoryParticipants, memoryParticipantsForDisplay, memoryParticipantDisplayIndex } from '../memory-participants.js';
 import { mainlineTimeText } from '../time-engine.js';
 import { sha256, newIdentityUuid } from '../../identity.js';
 import { FACT_TYPES, manualFactLookup } from '../fact-provenance.js';
@@ -139,7 +139,7 @@ export function createMemoryAdapter({ store, memoryRuntime, peopleRuntime = null
           ||edit.kind==='memory_metadata'&&['participantNames','exactAnchors','locations'].some(key=>Object.hasOwn(fields??{},key));
       });
     const needPlaces = hasKind(kind => kind.startsWith('place_'));
-    const stateIds = edits?.filter(edit => ['state_change','people_delete'].includes(edit.kind)).map(edit => edit.data.entityId) ?? [];
+    const stateIds = edits?.filter(edit => ['state_change','people_delete'].includes(edit.kind)).flatMap(edit => edit.data.moveTo ? [edit.data.entityId, edit.data.moveTo] : [edit.data.entityId]) ?? [];
     const metadataFloors = new Set(edits?.filter(edit => edit.kind==='memory_metadata').map(edit => edit.data.floorId));
     const evidenceFloors = new Set(edits?.filter(edit => ['evidence_text','evidence_record'].includes(edit.kind)).map(edit => edit.floorId??edit.data?.floorId));
     const needMetadata = !edits || metadataFloors.size>0;
@@ -356,16 +356,11 @@ export function createMemoryAdapter({ store, memoryRuntime, peopleRuntime = null
     const fields=Object.assign({},...entries.map(entry=>entry.data.fields));
     const payload={...fields,expectedMemoryId:row.memoryId};
     if(Object.hasOwn(fields,'timeText'))Object.assign(payload,{originalTimeText:row.metadata.timeText,timeChanged:fields.timeText!==row.metadata.timeText});
-    const normalize=name=>String(name??'').trim().normalize('NFKC').toLocaleLowerCase('zh-Hans-CN');
-    const participantNames=fields.participantNames?.map(name=>{
-      const directory=snapshot.participantDirectory??[];
-      const floorNames=row.metadata.participantNames;
-      const local=directory.filter(p=>floorNames.includes(p.displayName));
-      const exact=p=>normalize(p.displayName)===normalize(name);
-      const match=p=>exact(p)||(p.aliases??[]).some(alias=>normalize(alias)===normalize(name));
-      return (local.find(exact)??local.find(match)??directory.find(exact)??directory.find(match))?.displayName??name;
-    });
-    return { row, payload, participantNames: participantNames?[...new Set(participantNames)]:undefined };
+    const directory = [...(snapshot.participantDirectory ?? [])];
+    const local = directory.filter(person => row.metadata.participantNames.includes(person.displayName));
+    const participantNames = fields.participantNames && selectMemoryParticipants(fields.participantNames, local, directory,
+      name => ({entityId:Symbol(),displayName:name})).map(person => person.displayName);
+    return { row, payload, participantNames };
   }
   async function writeMemoryMetadata(snapshot,entries) {
     check();
@@ -417,6 +412,15 @@ export function createMemoryAdapter({ store, memoryRuntime, peopleRuntime = null
   }
   async function writeStateBatch(snapshot, entries) {
     check();
+    if (entries.some(entry => entry.data.moveTo)) {
+      const groups = stateCorrections(snapshot, entries);
+      const changes = groups.map(({entityId, original, edits}) => ({id:entityId, subjectEntityId:entityId, original, ...edits}));
+      const result = await memoryRuntime.correctSubjectStates(changes, {atomic:true, expectedChatId:snapshot.identity.chatId,
+        expectedRootRevision:snapshot.identity.rootRevision, anchorFloorId:snapshot.cseAnchorFloorId});
+      if (result.failed.length || result.applied.length !== groups.length) throw Error('状态归属变更未完整保存');
+      const targets = groups.map(({entityId, expected}) => ({entityId, expected}));
+      return {applied:entries.map(entry => ({id:entry.ids[0], targets})), failed:[]};
+    }
     const groups=groupEntries(entries,entry=>entry.data.entityId), results=new Map();
     const changes=groups.map(group=>{
       const first=group[0],entityId=first.data.entityId,{original,edits,expected}=stateGroup(snapshot,group);
@@ -539,6 +543,10 @@ export function createMemoryAdapter({ store, memoryRuntime, peopleRuntime = null
       if(kind==='time_delete')await timeRuntime.deleteItems([{itemId:item.id,observationKey:item.observationKey}],expected);
       else await timeRuntime.replaceItems([{itemId:item.id,fields,observationKey:item.observationKey}],expected);
       return {status:'saved'};
+    }
+    if(kind==='people_create'){
+      return peopleRuntime.createPerson(data.name, { expectedChatId:snapshot.identity.chatId,
+        expectedRevision:snapshot.identity.peopleRevision, expectedRootRevision:snapshot.identity.rootRevision });
     }
     if(kind==='profile_update'){
       if (snapshot.people.find(row => row.entityId === data.entityId)?.specialRole === 'user') {

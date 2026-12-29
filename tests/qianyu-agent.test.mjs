@@ -677,3 +677,51 @@ test('Studio 千语查阅和拟稿可并行，确认写入到读回完成才释�
   assert.equal(h.writes(),1);
   assert.equal(runtime.hasStudioBlockingActivity(),false);
 });
+
+test('独立人物确认后仅在授权续查时读取新编号，目录可写的完整快照允许新建', async () => {
+  for (const followup of ['', '复核文学社老师的旧别名']) {
+    const h=fixture();
+    h.data.profileWritable=true;
+    h.data.people=[{ref:'R:old',entityId:'old',name:'周琳',aliases:['周老师'],profile:null}];
+    const replies=[
+      {tool_calls:[toolCall('create','propose_change',{kind:'people_create',fields:{name:'周老师',...(followup?{followup}:{})},reason:'文学社老师是另一人'})]},
+      {content:'请确认建档。'},
+      {tool_calls:[toolCall('query','people',{})]},
+      {content:'已查到新编号。'},
+    ];
+    h.adapter.writeDomain=async (snapshot,entry)=>{
+      h.data.people.push({ref:'R:new',entityId:'new',name:entry.data.name,aliases:[]});
+      h.data.identity.rootRevision++;
+      return {status:'saved',entityId:'new'};
+    };
+    const calls=[];
+    const agent=createQianyuAgent({adapter:h.adapter,complete:async request=>{calls.push(request.messages);return replies.shift();}});
+    await agent.send('新建独立人物周老师'+followup);
+    const plan=agent.state().plan;
+    assert.equal(h.data.people.length,1);
+    assert.ok(plan,JSON.stringify(agent.state().error));
+    await agent.confirm(plan.token,['P1']);
+    assert.equal(h.data.people.length,2);
+    assert.equal(calls.length,followup?4:2);
+    if(followup)assert.ok(calls.at(-1).some(message=>message.role==='tool'&&message.content.includes('R:new')));
+  }
+});
+
+test('双丝网更换主体为单个提案，保留旁人条目且可写入空主体', async () => {
+  const {stateCorrections,verifyStateGroup}=await import('../src/v3/qianyu/domain-plans.js');
+  const {data}=fixture();
+  data.people=['乙','丙','丁'].map((name,i)=>({name,entityId:String(i),ref:'R:'+i}));
+  data.cseAnchorFloorId='anchor';
+  const moved={id:'m',text:'期待交接',visibility:'private',towardEntityId:'2'};
+  const kept={id:'k',text:'等待审批',visibility:'private'};
+  data.currentState=[{subjectEntityId:'0',core:[],adaptive:[],situational:[kept,moved]}];
+  const book=createProposalBook();
+  const entry=book.addDomain(data,{kind:'state_change',ref:'R:0',category:'situational',stateIds:['m'],fields:{subjectRef:'R:1'},reason:'核对归属'});
+  const groups=stateCorrections(data,[entry]);
+  assert.deepEqual(groups.map(group=>group.edits.situational.map(item=>item.text)),[['等待审批'],['期待交接']]);
+  assert.equal(groups[1].edits.situational[0].towardEntityId,'2');
+  assert.equal(groups[1].edits.situational[0].itemId,null);
+  data.currentState[0].situational=[kept];
+  data.currentState.push({subjectEntityId:'1',situational:[{...moved,id:'new'}]});
+  for (const group of groups) assert.ok(verifyStateGroup(data,group.entityId,group.expected));
+});

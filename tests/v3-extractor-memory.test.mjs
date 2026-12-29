@@ -22326,3 +22326,48 @@ test('读取后端错误透传到记忆同步，恢复后两层均清除诊断',
   assert.equal(h.runtime.getState().lastErrorDiagnostic, null);
   assert.equal(h.runtime.getState().memorySyncError, null);
 });
+
+test('人工建立独立人物仅增目录，刷新、继续手改旧楼与冷读均保留', async () => {
+  const h = await manualReextractHarness();
+  const previous = h.foundationRuntime.getReachable();
+  const options = { expectedChatId: previous.root.chatId, expectedRootRevision: previous.rootRevision };
+  const { entityId } = await h.runtime.createPerson('叶栀', options);
+  const read = () => h.runtime.getQianshiEditPeople().find(row => row.entityId === entityId);
+  assert.equal(read().name, '叶栀');
+  const next = h.foundationRuntime.getReachable();
+  assert.deepEqual(next.floorMemories, previous.floorMemories);
+  assert.deepEqual(next.stateDeltas, previous.stateDeltas);
+  assert.equal(next.entities.find(row => row.id === entityId).firstSeenFloorId, null);
+  assert.equal(next.entities.find(row => row.id === entityId).status, 'established');
+  await assert.rejects(h.runtime.createPerson('另一位', options), /变化/);
+  await assert.rejects(h.runtime.createPerson('叶栀', { ...options, expectedRootRevision: next.rootRevision }), /已存在/);
+  await h.runtime.editSummary(next.floors[0].id, '修订第一楼原有摘要');
+  assert.equal(h.calls.length,0);
+  h.context.chat.push(assistant('下一楼继续巡查。'),user('记住这次巡查'));
+  await h.runtime.refreshStatus({preferCached:false});
+  const added=h.runtime.getState().floors.at(-1);
+  await h.runtime.extractFloor(added.floorId, {analyzeState:false});
+  assert.equal(h.foundationRuntime.getReachable().floorMemories.length,next.floorMemories.length+1);
+  const current=h.foundationRuntime.getReachable();
+  assert.equal(current.entities.find(row=>row.id===entityId).status,'established');
+  const branch=await projectFoundationPrefix({
+    source:{...current,entities:current.entities.map(row=>row.id===entityId
+      ? {...row,firstSeenFloorId:added.floorId,lastSeenFloorId:added.floorId}:row)},
+    floors:next.floors, chatId:current.root.chatId,narrativeGeneration:current.root.narrativeGeneration,now:NOW,
+  });
+  assert.equal(branch.entities.find(row=>row.id===entityId).firstSeenFloorId,null);
+  await h.runtime.start();
+  assert.equal(read().name, '叶栀');
+  assert.equal(h.calls.length, 1);
+});
+
+test('指定参与者时新建主名优先本楼旧别名，同时保留两人时分别命中各自编号',async()=>{
+  const {selectMemoryParticipants}=await import('../src/v3/memory-participants.js');
+  const old={entityId:'old',displayName:'周琳',aliases:['周老师','周姐']};
+  const other={entityId:'new',displayName:'周老师',aliases:[]};
+  const resolve=names=>selectMemoryParticipants(names,[old],[old,other],()=>assert.fail('已有身份')).map(entry=>entry.entityId);
+  assert.deepEqual(resolve(['周老师']),['new']);
+  assert.deepEqual(resolve(['周老师','周老师']),['new']);
+  assert.deepEqual(resolve(['周琳','周老师']),['old','new']);
+  assert.deepEqual(resolve(['周姐']),['old']);
+});

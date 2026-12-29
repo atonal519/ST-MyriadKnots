@@ -636,7 +636,7 @@ export function createInlineRenderer({
     unsubscribeMemory = memoryRuntime.subscribe?.(schedulePresentation) ?? null;
     unsubscribeRecall = recallRuntime.subscribe?.(schedulePresentation) ?? null;
     unsubscribeEcho = echoStore?.subscribe(chatId=>{
-      if(showEcho&&(!chatId||memoryRuntime.getStorySourceSnapshot?.()?.reachable.root.chatId===chatId)){echo.invalidate();schedule();}
+      if(showEcho){echo.invalidate(null,chatId);schedule();}
     })??null;
     schedule(); return { status: 'ready' };
   }

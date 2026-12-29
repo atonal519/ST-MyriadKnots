@@ -43,5 +43,9 @@ export function createThreadEchoSession(sourceSnapshot, hostSnapshot, workspace 
       text:row.text,fingerprint:row.fingerprint,summary:row.evidence.summary??'',matters:row.evidence.matters.map(matter=>matter.title),
     }));
   }
-  return { linksAt, chatId, sourceRows };
+  function linksCurrent(messageIndex, links) {
+    const row = index.byId.get(source.byMessageIndex.get(messageIndex));
+    return row?.isCurrent() && links.every(link => link.sources.every(item => index.byId.get(item.sourceId)?.isCurrent()));
+  }
+  return { linksAt, linksCurrent, chatId, sourceRows };
 }

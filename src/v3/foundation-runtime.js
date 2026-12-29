@@ -1,3 +1,4 @@
+import { isEstablishedPerson } from './entity-identity.js';
 import { errorFields } from './error-diagnostic.js';
 import { monotonic } from '../tt-timing.js';
 import { createActivitySignal } from '../plugin-activity.js';
@@ -170,7 +171,7 @@ export async function projectFoundationPrefix({ source, floors, excludedFloorIds
   floorMemories.forEach(memory => collectFloorMemoryEntityIds(memory).forEach(id => referencedEntityIds.add(id)));
   stateDeltas.forEach(delta => collectStateDeltaEntityIds(delta).forEach(id => referencedEntityIds.add(id)));
   if (source.baseline) { referencedEntityIds.add(source.baseline.userPersona.entityId); referencedEntityIds.add(source.baseline.characterCard.entityId); }
-  const entities = projectEntityFloorBounds((source.entities ?? []).filter(entity => referencedEntityIds.has(entity.id)
+  const entities = projectEntityFloorBounds((source.entities ?? []).filter(entity => isEstablishedPerson(entity) || referencedEntityIds.has(entity.id)
     || (entity.firstSeenFloorId && floorIdSet.has(entity.firstSeenFloorId) && !excludedFloorIds.has(entity.firstSeenFloorId))), floors, floorMemories, stateDeltas);
   const entityIds = new Set(entities.map(entity => entity.id));
   const baseline = source.baseline && entityIds.has(source.baseline.userPersona.entityId) && entityIds.has(source.baseline.characterCard.entityId) ? source.baseline : null;

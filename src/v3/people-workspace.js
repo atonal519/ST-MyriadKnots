@@ -15,7 +15,7 @@ import {
   LEGACY_PEOPLE_PROFILE_FIELDS, PEOPLE_PROFILE_DEFINITIONS, PEOPLE_PROFILE_FIELDS,
   PEOPLE_PROFILE_FIELD_SET, PEOPLE_PROFILE_LABELS, emptyPeopleProfileFields, hasPeopleProfileMaterial as hasProfileMaterial,
 } from './people-profile-fields.js';
-import {
+import { isEstablishedPerson,
   buildEntityIdentityDirectory, deriveUserIdentityProjection, identityLabelKey, identityProjectionMembers, isIdentityDeleted,
   normalizeIdentityProjection, projectCseStateIdentityReferences, resolveIdentityEntityId, reviewedAliasThrough,
 } from './entity-identity.js';
@@ -372,7 +372,7 @@ function candidateProjection(reachable, memoryState, workspace) {
     const entity = entry.entity;
     const cse = cseById.get(entity.id);
     const sourcedCse = [...(cse?.core ?? []), ...(cse?.adaptive ?? []), ...(cse?.situational ?? [])].some(item => item.sourceFloorId || item.origin === 'delta');
-    return Boolean(entity.firstSeenFloorId || appearances.has(entity.id) || sourcedCse);
+    return Boolean(isEstablishedPerson(entity) || entity.firstSeenFloorId || appearances.has(entity.id) || sourcedCse);
   }).map(entry => {
     const entity = entry.entity;
     const storedProfile = workspace?.profilesByEntityId?.[entity.id] ?? null;
@@ -1378,6 +1378,27 @@ export function createPeopleWorkspaceRuntime({
     });
     return {applied,failed,revision:state.revision};
   }
+  async function createPerson(name, { expectedChatId, expectedRevision = null, expectedRootRevision = null } = {}) {
+    const operation = begin('creatingPerson');
+    let saved;
+    await settle(operation, async () => {
+      const current = await latest(operation);
+      const root = operation.reachable?.root;
+      if (!root || expectedChatId !== operation.identity.chatId || root.chatId !== expectedChatId
+        || expectedRevision !== null && current.revision !== expectedRevision || !isCurrent(operation)) {
+        throw errorWith('QQJ_PEOPLE_STALE', '聊天或人物资料已变化，请重新确认。');
+      }
+      saved = await memoryRuntime.createPerson(name, {
+        expectedChatId, expectedRootRevision: expectedRootRevision ?? operation.reachable.rootRevision,
+      });
+      if (isCurrent(operation)) {
+        operation.currentReachable = foundationRuntime.getReachable();
+        adopt(operation, current);
+        notify();
+      }
+    });
+    return saved;
+  }
   async function saveProfile(entityId, fields, { manualFields: requestedManualFields = null, original = null, expectedRevision = null } = {}) {
     const operation = begin('savingProfile');
     return settle(operation, async () => {
@@ -1907,7 +1928,7 @@ export function createPeopleWorkspaceRuntime({
     scheduleAutomaticMaintenance();
   }) : null;
   const unsubscribeFoundation = typeof foundationRuntime.subscribe === 'function' ? foundationRuntime.subscribe(() => observeStableFloors()) : null;
-  return Object.freeze({ refresh, start: () => enabled() ? refresh() : Promise.resolve(getState()), setSelectedEntityIds, setPersonOrderEntityIds, saveProfile, saveAvatar, prepareAvatarGeneration, generateAvatar, mergePeople, deletePerson, applyManualChanges, syncReadWorkspace, generateMissingProfiles, regenerateProfile, readArchivedProfileHistory, invalidate, abortAll: invalidate, setEnabled,
+  return Object.freeze({ refresh, start: () => enabled() ? refresh() : Promise.resolve(getState()), setSelectedEntityIds, setPersonOrderEntityIds, createPerson, saveProfile, saveAvatar, prepareAvatarGeneration, generateAvatar, mergePeople, deletePerson, applyManualChanges, syncReadWorkspace, generateMissingProfiles, regenerateProfile, readArchivedProfileHistory, invalidate, abortAll: invalidate, setEnabled,
     getIdentityProjection: () => identityProjection(viewIsCurrent() ? workspace : null),
     getStudioRewriteWaits() {
       const waits = [];

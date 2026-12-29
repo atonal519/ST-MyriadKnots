@@ -1,4 +1,5 @@
 import { visibleAnchorBounds } from './operation-menu-controller.js';
+import { memoryCoverageHostBindings } from '../v3/memory-coverage.js';
 import { storyCoverageKey } from '../v3/story-source.js';
 import { createThreadEchoSession } from '../v3/thread-echo/session.js';
 import { sharedUiCss } from './shared-ui-style.js';
@@ -205,6 +206,7 @@ export function createThreadEchoRenderer({memoryRuntime,echoStore,resolveInlineM
     }
     for (const parent of parents) parent.normalize?.();
     entry.markers = [];
+    entry.links = null;
     entry.state = 'idle';
   }
   function release(messageIndex,body=null){
@@ -232,9 +234,10 @@ export function createThreadEchoRenderer({memoryRuntime,echoStore,resolveInlineM
     style?.remove();
     style = null;
   }
-  function invalidate(messageIndex = null) {
+  function invalidate(messageIndex = null, chatId = null) {
+    if (chatId && sourceKey?.snapshot.reachable.root.chatId !== chatId) return;
     // During streaming, an unregistered tail cannot be a historical source or an echo target.
-    if (Number.isSafeInteger(messageIndex) && sourceKey && !sourceKey.snapshot.reachable.floors.some(floor => floor.hostLocator.messageIndex === messageIndex)) return;
+    if (Number.isSafeInteger(messageIndex) && sourceKey && !sourceKey.history.has(messageIndex)) return;
     clear();
   }
   function ensureStyle() {
@@ -418,8 +421,8 @@ export function createThreadEchoRenderer({memoryRuntime,echoStore,resolveInlineM
     const current = () => stamp === epoch && entries.get(entry.messageIndex) === entry && entry.body.isConnected;
     entry.state = 'pending';
     try{
-      if(!session){
-        workspaceRead??=echoStore?echoStore.read(sourceKey.snapshot.reachable.root).catch(()=>null):Promise.resolve(null);
+      if(!workspaceRead){
+        workspaceRead=echoStore?echoStore.read(sourceKey.snapshot.reachable.root).catch(()=>null):Promise.resolve(null);
         const workspace=await workspaceRead;
         if(stamp!==epoch)return;
         session=createThreadEchoSession(sourceKey.snapshot,hostSnapshot,workspace?.data);
@@ -427,6 +430,13 @@ export function createThreadEchoRenderer({memoryRuntime,echoStore,resolveInlineM
       const links=await session?.linksAt(entry.messageIndex, current)??[];
       if(stamp!==epoch||entries.get(entry.messageIndex)!==entry||!entry.body.isConnected)return;
       if(win.getSelection?.()?.isCollapsed===false){entry.state='idle';return;}
+      // Revalidate against the new graph without detaching an unchanged active word or its dialog.
+      if (entry.markers.length && entry.markers.length === links.length && JSON.stringify(entry.links) === JSON.stringify(links)) {
+        entry.state='ready';
+        return;
+      }
+      clearEntry(entry);
+      entry.links = links;
       for(const link of links)markWord(entry,link);
       entry.state='ready';
       if (entry.markers.length < links.length) waitForBody(entry);
@@ -437,18 +447,41 @@ export function createThreadEchoRenderer({memoryRuntime,echoStore,resolveInlineM
     }
   }
   function onScroll(){for(const entry of entries.values())enqueue(entry);}
+  function mountedLinksCurrent() {
+    for (const entry of entries.values()) {
+      if (entry.markers.length && !session?.linksCurrent(entry.messageIndex, entry.links)) return false;
+    }
+    return true;
+  }
   function reconcile(snapshot,chosen){
     const input = memoryRuntime.getStorySourceSnapshot?.();
-    if (!input) { clear(); return; }
     const chat = snapshot.chat;
-    const revision = input.reachable.root?.headCheckpointId ?? input.reachable;
-    const key = [revision,input.reachable.rootRevision,storyCoverageKey(input.coverage),input.identityProjection,chat,JSON.stringify(input.sanitizerOptions ?? {})];
-    if (!sourceKey || key.some((value,i)=>value!==sourceKey.parts[i])) {
-      clear();
-      sourceKey = {parts:key,snapshot:input};
-      hostSnapshot = snapshot;
-      preferences(input.reachable.root.chatId);
-      ensureStyle();
+    const chatId = snapshot.context?.chatMetadata?.qianqianjie?.chatId;
+    if (!input) {
+      if (!sourceKey || sourceKey.snapshot.reachable.root.chatId !== chatId || !memoryRuntime.isEchoSourceSyncing?.(chatId)
+        || hostSnapshot.chat !== chat) { clear(); return; }
+      if (!sourceKey.syncing && !mountedLinksCurrent()) { clear(); return; }
+      sourceKey.syncing = true;
+    } else {
+      if (input.reachable.root.chatId !== chatId) { clear(); return; }
+      const revision = input.reachable.root.headCheckpointId ?? input.reachable;
+      const key = [revision,input.reachable.rootRevision,storyCoverageKey(input.coverage),input.identityProjection,chat,JSON.stringify(input.sanitizerOptions ?? {})];
+      const changed = !sourceKey || key.some((value,i)=>value!==sourceKey.parts[i]);
+      if (sourceKey && sourceKey.snapshot.reachable.root.chatId !== chatId) clear();
+      if (sourceKey && (changed || sourceKey.syncing) && !mountedLinksCurrent()) clear();
+      if (!sourceKey || changed) {
+        epoch++;
+        workspaceRead = null;
+        activeStep = null;
+        for (const entry of entries.values()) entry.state = 'idle';
+        const bindings = memoryCoverageHostBindings(input.coverage);
+        const history = new Set(Array.from(bindings?.candidateByFloorId.values() ?? [], row => row.hostLocator.messageIndex));
+        sourceKey = {parts:key,snapshot:input,history};
+        hostSnapshot = snapshot;
+        preferences(chatId);
+        ensureStyle();
+      }
+      sourceKey.syncing = false;
     }
     const chatRoot=doc.querySelector('#chat');
     if(!observer&&!scrollRoot&&chatRoot){
@@ -458,6 +491,7 @@ export function createThreadEchoRenderer({memoryRuntime,echoStore,resolveInlineM
     }
     const kept=new Set();
     for(const [messageIndex,candidate] of chosen){
+      if (!sourceKey.history.has(messageIndex)) continue;
       const body=candidate.element.querySelector('.mes_text');if(!body)continue;kept.add(messageIndex);
       let entry=entries.get(messageIndex);
       if(entry&&(entry.body!==body||entry.markers.some(mark=>!body.contains(mark)))){observer?.unobserve(entry.body);clearEntry(entry);entries.delete(messageIndex);entry=null;}

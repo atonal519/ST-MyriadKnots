@@ -13145,3 +13145,131 @@ test('合并摘要旧成员已被排除时，独立保留健康楼的人工原�
   assert.equal(source.floorMemories[0].exactAnchors[0].exactText, '钟楼重逢');
   assert.equal(source.rawSources.some(source => source.floorId === raw.floors[0].id), false);
 });
+
+test('人物候选整合按同一来源保留已结束状态的起止，人工修订独立', () => {
+  const source = selectorSource();
+  const state = recallState('closed', '等待交接钥匙', 1);
+  const base = { subjectEntityId: PERSON, layer: 'situational' };
+  source.cseChanges = [
+    { ...base, deltaId: 'delta-1', floorId: 'floor-1', assistantSeq: 1, action: 'add', after: state },
+    { ...base, deltaId: 'delta-3', floorId: 'floor-3', assistantSeq: 3, action: 'remove', before: state },
+  ];
+  const queryContext = { text: '交接钥匙', latestUserText: '交接钥匙' };
+  const pool = () => buildRecallCseCandidatePool({ source, queryContext });
+  assert.deepEqual(pool().candidates.map(row => row.value.action), ['remove']);
+  assert.equal(pool().groups[0].items[0].before.sourceAssistantSeq, 1);
+  const selected = selectRecall({ source, queryContext, selectedHistoryCandidates: [], selectedCseCandidates: pool().candidates });
+  assert.deepEqual(selected.cseChanges.map(change => change.action), ['remove']);
+  assert.deepEqual(selected.states, []);
+  assert.match(selected.injectionText, /AI #3[\s\S]*移除[\s\S]*交接钥匙[^\n]*来源 AI #1/u);
+  for (const patch of [{ reason: '交接条件改变' }, { towardEntityId: source.entities[1].entityId },
+    { visibility: 'shared' }, { quantification: { expression: 43 } }, { origin: 'manual' }, { stateId: 'new-state' }]) {
+    source.cseChanges[1].before = { ...state, ...patch };
+    assert.equal(pool().candidates.length, 2, JSON.stringify(patch));
+  }
+  source.cseChanges[1].before = state;
+  source.cseChanges[1].origin = 'manual';
+  assert.equal(pool().candidates.length, 2);
+});
+
+test('人物候选整合在无词面命中的向量片段中定位同源人物，区分同楼旁人', () => {
+  const source = selectorSource();
+  source.currentState = source.entities.slice(0, 2).map(({ entityId }) => ({ subjectEntityId: entityId,
+    core: [], adaptive: [recallState(entityId, '想帮助她独立决策', 2)], situational: [] }));
+  const queryContext = { text: '前往议会', latestUserText: '前往议会' };
+  const historyCandidates = [{ key: 'R2', sourceKind: 'semantic', value: { kind: 'sourceFragment', floorId: 'floor-2', _coreText: '阿裴递来委任状。' } }];
+  const pool = buildRecallCseCandidatePool({ source, queryContext, historyCandidates });
+  assert.equal(pool.candidates.length, 0, '单纯同楼出现人名不足以关联无关现态');
+  source.currentState[0].adaptive.push(recallState('speech', '愿意出借委任状', 2));
+  source.currentState[0].adaptive.push(...Array.from({ length: 36 }, (_, i) => recallState('distractor-' + i, '前往旧城' + i, 1)));
+  const limited = buildRecallCseCandidatePool({ source, queryContext, historyCandidates, maxCandidates: 1 });
+  assert.equal(limited.candidates[0].value.stateId, 'speech');
+  assert.deepEqual(limited.candidates[0].historyKeys, ['R2']);
+  const history = [{ key: 'R3', sourceKind: 'matched', value: { kind: 'observation', floorId: 'floor-2', _coreText: '旧委任状',
+    _subjectKey: PERSON, branchScores: { recentAssistant: 0.5 } } }];
+  const sameFloor = buildRecallCseCandidatePool({ source, queryContext: { text: '阿裴', latestUserText: '阿裴' }, historyCandidates: history });
+  assert.deepEqual(sameFloor.candidates.filter(row => row.historyKeys).map(row => row.value.stateId), ['speech']);
+  assert.ok(limited.text.length <= 12000);
+  source.entities[1].aliases = ['阿裴'];
+  assert.ok(!buildRecallCseCandidatePool({ source, queryContext, historyCandidates }).candidates.some(row => row.historyKeys));
+});
+
+test('人物候选整合保留否定摘要下独立状态，并在跨层同文时尊重优先键', () => {
+  const source = selectorSource({ memories: Array.from({ length: 8 }, (_, index) => recallMemory(index + 1, { summary: index === 7 ? '不信任林岚。' : '' })) });
+  source.currentState = [{ subjectEntityId: PERSON, core: [recallState('habit', '信任林岚', 8)], adaptive: [], situational: [recallState('now', '信任林岚', 8)] }];
+  const queryContext = { text: '信任林岚', latestUserText: '信任林岚' };
+  const pool = buildRecallCseCandidatePool({ source, queryContext });
+  const current = pool.candidates.find(row => row.value.stateId === 'now');
+  const run = selectedCseCandidates => selectRecall({ source, queryContext, selectedHistoryCandidates: [], selectedCseCandidates, priorityCandidates: [current] });
+  assert.deepEqual(run([current]).states.map(row => row.stateId), ['now']);
+  source.floorMemories[7] = recallMemory(8, { summary: '' });
+  const selected = run(pool.candidates);
+  assert.ok(selected.states.some(row => row.stateId === 'now'));
+  assert.deepEqual(selected.prioritySelection.selectedKeys, [current.key]);
+});
+
+test('人物排序让本轮明确条件与双向现态在同源向量拥挤时保持可选', () => {
+  const source = selectorSource();
+  const other = source.entities[1].entityId;
+  const subjects = Array.from({ length: 12 }, (_, i) => ({ entityId: 'speaker-' + i, displayName: '周先生' + i, entityType: 'person', aliases: [] }));
+  source.entities.push(...subjects);
+  const keyState = recallState('rule', '原件核验后可以代理表决，须留意委托状的公证日和有效期，并确认授权范围涵盖继任人选举和独立证词备案', 1);
+  source.currentState = [
+    { subjectEntityId: PERSON, core: [], adaptive: [keyState, recallState('form', '原件核验签章', 4)], situational: [recallState('forward', '愿意委托她', 8, { towardEntityId: other })] },
+    { subjectEntityId: other, core: [], adaptive: [], situational: [recallState('reverse', '允许他出面', 7, { towardEntityId: PERSON })] },
+    ...subjects.map(({ entityId }, i) => ({ subjectEntityId: entityId, core: [], adaptive: [],
+      situational: Array.from({ length: 5 }, (_, n) => recallState('scene-' + i + '-' + n, '见证入席仪式第' + n + '步', i + 2,
+        { towardEntityId: subjects[(i + n + 1) % subjects.length].entityId })) })),
+  ];
+  const latestUserText = '阿裴，你带上原件核验签章，然后跟我说一声。';
+  const queryContext = { text: latestUserText, latestUserText };
+  const historyCandidates = subjects.map(({ displayName }, i) => ({ key: 'R' + (i + 1), sourceKind: 'semantic',
+    value: { kind: 'sourceFragment', floorId: 'floor-' + (i + 2), _coreText: displayName + '见证入席仪式。' } }));
+  const pool = buildRecallCseCandidatePool({ source, queryContext, historyCandidates });
+  const offered = new Set(pool.candidates.map(row => row.value.stateId));
+  const direct = cseSelectionContext(source, queryContext).states.find(row => row.stateId === 'rule').branchScores.latestUser;
+  assert.ok(direct > 0 && direct < 1);
+  assert.ok(offered.has('rule') && offered.has('forward') && offered.has('reverse'), [...offered].join(','));
+  assert.ok(pool.candidates.length <= 24 && pool.text.length <= 12000);
+  assert.ok(pool.candidates.some(row => row.historyKeys), '复用向量证据仍可提供相关材料');
+  assert.ok(new Set(pool.candidates.flatMap(row => row.historyKeys ?? [])).size > 1);
+});
+
+test('人物变化线用同一人的后来记录校对旧判断，保持对象、知情与排除边界', () => {
+  const source = selectorSource();
+  const other = source.entities[1].entityId;
+  const before = recallState('earlier', '对风铃预警是否可信尚有疑虑', 1, { towardEntityId: other });
+  const after = recallState('middle', '对风铃预警的准确性仍有保留', 2, { towardEntityId: other });
+  const later = recallState('confirmed', '验明林岚的风铃预警有效，愿意采纳', 6);
+  source.currentState = [
+    { subjectEntityId: PERSON, core: [], adaptive: [], situational: [later,
+      recallState('unrelated', '愿意与林岚一起守城', 7),
+      recallState('different', '相信风铃预警', 7, { towardEntityId: source.entities[2].entityId })] },
+    { subjectEntityId: other, core: [], adaptive: [], situational: [recallState('reverse', '认可风铃预警有效', 8, { towardEntityId: PERSON })] },
+  ];
+  source.cseChanges = [{ deltaId:'older-turn', subjectEntityId: PERSON, action:'update', layer:'situational', floorId:'floor-2', assistantSeq:2, before, after }];
+  const latestUserText = '我拿起风铃问阿裴。';
+  const queryContext = { latestUserText, text: latestUserText };
+  const historyCandidates = [{ key: 'R1', sourceKind: 'semantic', value: { kind: 'sourceFragment', floorId: 'floor-2', _coreText: '阿裴听见风铃预警。' } }];
+  const pool = buildRecallCseCandidatePool({ source, queryContext, historyCandidates });
+  const selected = pool.candidates.find(row => row.value.deltaId === 'older-turn');
+  const latest = pool.candidates.find(row => row.value.stateId === 'confirmed');
+  assert.equal(pool.groups.flatMap(group => group.items).find(row => row.key === selected.key).laterKey, latest.key);
+  const run = (extra = {}) => selectRecall({ source, queryContext, selectedHistoryCandidates: [], selectedCseCandidates:[selected], ...extra });
+  const result = run();
+  assert.deepEqual(result.states.map(item => item.stateId), ['confirmed']);
+  assert.equal(result.states[0].towardEntityId, null);
+  assert.equal(result.states[0].visibility, 'private');
+  assert.equal(result.states[0].storylineId, result.cseChanges[0].storylineId);
+  assert.match(result.injectionText, /仍有保留[\s\S]*愿意采纳/u);
+  assert.equal(run({ excludedCseCandidates: [latest] }).states.length, 0);
+  source.currentState[0].situational[0] = { ...later, text: '风铃预警已经奏效' };
+  assert.equal(run().states.length, 0, '缺明确对象时不能凭同一主题把有向旧事贴给另一条现态');
+  before.text = '与林岚共同核对会场';
+  after.text = '与林岚共同核对会场的流程';
+  source.currentState[0].situational[0] = { ...later, text: '与林岚确定相恋' };
+  assert.equal(run().states.length, 0, '人名前后相连的常用字不能独立构成话题');
+  source.currentState[0].situational[0] = later;
+  source.coverage.cseCurrent = false;
+  assert.equal(run().states.length, 0);
+});

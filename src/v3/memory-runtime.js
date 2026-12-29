@@ -7,7 +7,7 @@ import { monotonic } from '../tt-timing.js';
 import { ttDaily, clockPass } from '../tt-daily.js';
 import { displayWitness, runDisplaySlices } from './tt-display-pass.js';
 import { readCombinedPacket } from './combined-task.js';
-import { buildMemoryParticipantDirectory } from './memory-participants.js';
+import { selectMemoryParticipants, buildMemoryParticipantDirectory } from './memory-participants.js';
 import { identityBriefFields } from './identity-brief.js';
 import { capturePrecedingUserInputFromSnapshot } from './user-input-source.js';
 import { selectPlaceWorldbookSources, mergePlaceFoundation, filterPlaceFoundationSources, expandPlacePaths, effectiveFoundationFacts, placeCurrentFactBindings, placeParentFactBindings, coveredPlaceItemIds, PLACE_CURRENT_GUIDANCE, PLACE_LOCATION_GUIDANCE, PLACE_TREE_GUIDANCE, PLACE_MODEL_RESULT_FIELDS } from './place-foundation.js';
@@ -49,7 +49,7 @@ import { isConfirmedGenerationPlaceholder, isHostNarratorMessage, selectAssistan
 import { normalizeStoryClockReferenceTags, resolveStoryClock } from '../story-clock.js';
 import { MODEL_FIELD_CONFLICT, normalizeModelFields, readModelTaskPacket } from './model-output.js';
 import { sanitizeMemoryContent } from '../memory-content-sanitizer.js';
-import { buildEntityIdentityDirectory, deriveUserIdentityProjection, entitiesThroughFloorIds, identityLabelKey, normalizeIdentityProjection, projectFloorMemoryIdentityReferences, resolveIdentityEntityId, reuseIdentityProjection, storyIdentityKey } from './entity-identity.js';
+import { isEstablishedPerson, buildEntityIdentityDirectory, deriveUserIdentityProjection, entitiesThroughFloorIds, identityLabelKey, normalizeIdentityProjection, projectFloorMemoryIdentityReferences, resolveIdentityEntityId, reuseIdentityProjection, storyIdentityKey } from './entity-identity.js';
 import { matchFloorCandidates } from './floor-binding.js';
 import { inspectMessageFloorAnchor, messageFloorAnchorCandidateSnapshot, persistMessageFloorAnchors } from './message-floor-anchor.js';
 import { captureFloorVariableReference } from './floor-variable-reference.js';
@@ -3618,7 +3618,7 @@ export function createV3MemoryRuntime({ foundationRuntime, getRecallRuntime = nu
     const memoryEntityIds = new Set(floorMemories.flatMap(memory => [...collectFloorMemoryEntityIds(memory)]));
     const stateEntityIds = new Set(provisionalDeltas.flatMap(delta => [...collectStateDeltaEntityIds(delta)]));
     const baselineEntityIds = new Set(current.baseline ? [current.baseline.userPersona.entityId, current.baseline.characterCard.entityId] : []);
-    const entities = [...entitiesById.values()].filter(entity => current.floors.some(item => item.id === entity.firstSeenFloorId) || memoryEntityIds.has(entity.id) || stateEntityIds.has(entity.id) || baselineEntityIds.has(entity.id));
+    const entities = [...entitiesById.values()].filter(entity => isEstablishedPerson(entity) || current.floors.some(item => item.id === entity.firstSeenFloorId) || memoryEntityIds.has(entity.id) || stateEntityIds.has(entity.id) || baselineEntityIds.has(entity.id));
     // No new entities means the retained list is an ordered subset of the old list.
     const qianshiOnlyGraph = qianshiOnly && newEntities.length === 0 && entities.length === current.entities.length;
     const nowValue = operation.commitTimestamp ??= nowIso(now);
@@ -4271,22 +4271,14 @@ export function createV3MemoryRuntime({ foundationRuntime, getRecallRuntime = nu
       const byId = new Map(activeParticipants.map(entry => [entry.entityId, entry]));
       const floorParticipants = projectedParticipants.map(item => byId.get(item.entityId));
       const names = Array.isArray(metadata?.participantNames) ? metadata.participantNames.map(name => String(name ?? '').trim().slice(0, 500)).filter(Boolean).slice(0, 80) : null;
-      const selected = [];
-      for (const name of names ?? []) {
-        const exact = entry => normalizedName(entry.displayName) === normalizedName(name);
-        const matches = entry => exact(entry) || entry.aliases.some(label => normalizedName(label) === normalizedName(name));
-        const available = entry => !selected.some(item => item.entityId === entry.entityId);
-        let entry = floorParticipants.find(entry => available(entry) && exact(entry))
-          ?? floorParticipants.find(entry => available(entry) && matches(entry))
-          ?? activeParticipants.find(entry => available(entry) && exact(entry))
-          ?? activeParticipants.find(entry => available(entry) && matches(entry));
-        if (!entry) {
-          if (selected.some(matches)) continue;
-          const id = await deterministicUuid(['v3-user-person', revisionRunId, normalizedName(name)]);
-          const entity = validateEntityRecord({ schemaVersion: 3, recordType: 'entity', id, chatId: old.chatId, narrativeGeneration: old.narrativeGeneration, entityType: 'person', displayName: name, aliases: [{ name, normalized: normalizedName(name), kind: 'canonical', evidenceRefs: [], baselineClaimIds: [] }], specialRole: 'none', firstSeenFloorId: floor.id, lastSeenFloorId: floor.id, status: 'provisional', mergedIntoEntityId: null, mergeEvidenceRefs: [], baselineClaimIds: [], createdAt: nowValue, updatedAt: nowValue, recordStatus: 'active', supersedes: null }, { expectedChatId: old.chatId });
-          newEntities.push(entity); entry = { entityId: id, displayName: name, aliases: [] }; activeParticipants.push(entry);
-        }
-        selected.push(entry);
+      const selected = selectMemoryParticipants(names, floorParticipants, activeParticipants, name => ({ displayName: name, aliases: [] }));
+      for (const entry of selected) {
+        if (entry.entityId) continue;
+        const name = entry.displayName;
+        const id = await deterministicUuid(['v3-user-person', revisionRunId, normalizedName(name)]);
+        const entity = validateEntityRecord({ schemaVersion: 3, recordType: 'entity', id, chatId: old.chatId, narrativeGeneration: old.narrativeGeneration, entityType: 'person', displayName: name, aliases: [{ name, normalized: normalizedName(name), kind: 'canonical', evidenceRefs: [], baselineClaimIds: [] }], specialRole: 'none', firstSeenFloorId: floor.id, lastSeenFloorId: floor.id, status: 'provisional', mergedIntoEntityId: null, mergeEvidenceRefs: [], baselineClaimIds: [], createdAt: nowValue, updatedAt: nowValue, recordStatus: 'active', supersedes: null }, { expectedChatId: old.chatId });
+        newEntities.push(entity);
+        entry.entityId = id;
       }
       if (names) {
         const unchanged = selected.length === projectedParticipants.length && selected.every((entry, index) => entry.entityId === projectedParticipants[index].entityId);
@@ -6005,6 +5997,78 @@ export function createV3MemoryRuntime({ foundationRuntime, getRecallRuntime = nu
     const delta=validateQianshiDelta({...prior,status:prior.status==='pending'?'pending':['ready','empty'].includes(prior.status)?'ready':'partial',events:[...prior.events,event],manualEventIds:[...(prior.manualEventIds??[]),eventId]},{floorIds:memorySourceFloorIds(old)});
     return {old,event,delta,eventId,matterId,time};
   }
+  // 只创建人物身份。沿用同一检查点中的楼、记忆和状态，不替人物编造出场或证据。
+  async function createPerson(displayName, { expectedChatId, expectedRootRevision } = {}) {
+    const name = String(displayName ?? '').trim();
+    if (!name || name.length > 500 || /[\p{Cc}]/u.test(name) || !identityLabelKey(name)) {
+      throw errorWith('V3_PERSON_NAME_INVALID', '请填写单行人物姓名，最多 500 个字符。');
+    }
+    const initial = getManualReachable();
+    if (!initial || initial.root.chatId !== expectedChatId || !enabled()) {
+      throw errorWith('V3_PERSON_UNAVAILABLE', '请先打开已初始化的当前聊天，再新建人物。');
+    }
+    return runManualWork('revising', operation => commitGate(async trace => {
+      const controller = new AbortController();
+      const current = await latestReachableForCommit({ epoch, controller }, initial, trace);
+      const { root, checkpoint, floors, floorMemories, stateDeltas, currentStates, baseline } = current;
+      const { chatId: targetChat, narrativeGeneration } = root;
+      if (targetChat !== expectedChatId || currentHostChatId() !== targetChat || current.rootRevision !== expectedRootRevision
+        || current.root.headCheckpointId !== initial.root.headCheckpointId) {
+        throw errorWith('V3_PERSON_CHANGED', '当前人物目录或聊天已变化，请重新确认。');
+      }
+      const directory = buildEntityIdentityDirectory({ entities: current.entities, identityProjection });
+      if (directory.some(item => item.entityType === 'person' && identityLabelKey(item.displayName) === identityLabelKey(name))) {
+        throw errorWith('V3_PERSON_NAME_INVALID', '该主名已存在，请用可区分的独立姓名。');
+      }
+      const timestamp = nowIso(now), entityId = newUuid(), checkpointId = newUuid(), runId = newUuid();
+      const entity = validateEntityRecord({
+        schemaVersion: 3, recordType: 'entity', id: entityId, chatId: targetChat, narrativeGeneration, entityType: 'person',
+        displayName: name, aliases: [{ name, normalized: normalizedName(name), kind: 'canonical', evidenceRefs: [], baselineClaimIds: [] }],
+        specialRole: 'none', firstSeenFloorId: null, lastSeenFloorId: null, status: 'established', nameKind: 'named',
+        mergedIntoEntityId: null, mergeEvidenceRefs: [], baselineClaimIds: [], createdAt: timestamp, updatedAt: timestamp,
+        recordStatus: 'active', supersedes: null,
+      });
+      const entities = [...current.entities, entity];
+      const indexes = await buildFoundationIndexes({ chatId: targetChat, narrativeGeneration, checkpointId, floors,
+        candidates: floors.map(item => ({ hostLocator: item.hostLocator, rawFingerprint: item.content.rawFingerprint, canonicalFingerprint: item.content.canonicalFingerprint })),
+        entities, existingIndexes: current.indexesMissing ? [] : current.indexes, now: timestamp });
+      const indexKeys = indexes.map(row => store.recordKey(row));
+      const previous = new Set(checkpoint.producedRefs.indexes);
+      const added = indexes.filter((_, index) => !previous.has(indexKeys[index]));
+      const run = validateFoundationRun({ schemaVersion:3, recordType:'run', id:runId, chatId:targetChat, narrativeGeneration,
+        parentCheckpointId:checkpoint.id, inputSnapshotFingerprint:root.sourceSnapshotFingerprint, mode:'localReextract',
+        sessionEpoch:epoch, inputFloorIds:[], completedFloorIds:[], phase:'completed', failedItems:[],
+        preparedRecordRefs:[store.recordKey(entity), ...added.map(row => store.recordKey(row)), 'v3-checkpoint-' + checkpointId],
+        diagnostics:{ ...diagnosticsWithRealtimeOrigin(null, realtimeOriginFromReachable(current)), kind:'extractor',
+          promptVersion:EXTRACTOR_PROMPT_VERSION, extractorVersion:EXTRACTOR_VERSION, floorProvenance:floorProvenance(current), validationErrors:[] },
+        startedAt:operation.startedAt, createdAt:timestamp, updatedAt:timestamp, recordStatus:'active', supersedes:null });
+      const next = validateFoundationCheckpoint({ ...checkpoint, id:checkpointId, parentCheckpointId:checkpoint.id, runId,
+        producedRefs:{ ...checkpoint.producedRefs, entities:entities.map(row => row.id), indexes:indexKeys },
+        sealedAt:timestamp, createdAt:timestamp, updatedAt:timestamp });
+      const updated = validateFoundationRoot({ ...root, headCheckpointId:checkpointId,
+        indexManifest:{ ...emptyManifest(), floor:indexKeys.filter(key => key.includes('-floorOrder-') || key.includes('-fingerprint-')),
+          entity:indexKeys.filter(key => key.includes('-entity-')), reverseRef:indexKeys.filter(key => key.includes('-reverseRef-')) },
+        updatedAt:new Date(Math.max(Date.parse(timestamp), Date.parse(root.updatedAt))).toISOString() });
+      await validateCseGraph({ root:updated, checkpoint:next, run, floors, floorMemories, entities, indexes, indexKeys, baseline, stateDeltas, currentStates });
+      await persistRecords([entity, ...added], controller.signal);
+      const failure = await persistRunCheckpoint(store, run, next, controller.signal);
+      if (failure) throw persistenceError(failure, failure.status);
+      if (currentHostChatId() !== targetChat || reachable?.root?.chatId !== targetChat || epoch !== run.sessionEpoch) {
+        throw errorWith('V3_PERSON_CHANGED', '聊天已变化，请重新确认要创建人物的聊天。');
+      }
+      const result = await store.commitRoot(updated, current.rootRevision, { signal: controller.signal });
+      if (result.status !== 'saved' || !result.reachable?.entities?.some(item => item.id === entityId && item.displayName === name)) {
+        throw errorWith('V3_PERSON_CHANGED', '保存人物时目录已变化，请刷新核对后再试。');
+      }
+      if (epoch === run.sessionEpoch && currentHostChatId() === targetChat) {
+        reachable = result.reachable;
+        foundationRuntime.adoptReachable?.(reachable);
+        await synchronizeMemoryView(reachable, epoch, { reuseVerifiedState: true, skipSavedAnchors: true });
+      }
+      return { status:'saved', entityId };
+    }, 'memory'));
+  }
+
   async function createQianshiTodo(fields, { expectedRootRevision = null, expectedFloorId = null } = {}) {
     if(workRun||active||qianshiHistoryRun)throw errorWith('QIANSHI_TEXT_EDIT_BUSY','当前有其他记忆操作正在进行，请稍后再试。');
     return runManualWork('creatingQianshiTodo',async manualOperation=>{
@@ -7482,6 +7546,8 @@ export function createV3MemoryRuntime({ foundationRuntime, getRecallRuntime = nu
   }
   return Object.freeze({ subscribeActivity: activity.subscribeActivity, bind, start, setEnabled, refreshAutomation, startHistoricalRebuild, resetLiveMigrationMemoriesForRebuild, pauseHistoricalRebuild, retryAutomation, rebuildCse, resumeCseRebuild, pauseCseRebuild, invalidate, refreshStatus, prepareCurrent, confirmLatest, confirmConsecutiveAssistants, confirmExcludedFloor, setMemoryExcluded, extractNext, captureExtractionTarget, extractFloor, analyzeNextState, retryStateAnalysis, correctSubjectState, correctSubjectStates, editSummary, editMemory, restoreAi, markError, copySafeDiagnostic, copyFullDiagnostic, shouldBlockMainGeneration, allowsRealtimeTailFromEmpty, setIdentityProjection, captureBusinessIdentity: captureTargetIdentity,
     previewTextReplacement, applyTextReplacement, applyCoreChanges, getManualReachable, syncManualReachable, syncReadPlaceWorkspace,
+    // Only the inline echo reader may retain its last verified history during a same-chat sync.
+    isEchoSourceSyncing: chatId => enabled() && memorySyncStatus === 'syncing' && getManualReachable()?.root.chatId === chatId,
     getStorySourceSnapshot: () => {
       const source = getManualReachable();
       return source && enabled() && memorySyncStatus === 'idle' ? { reachable: source, coverage, identityProjection, sanitizerOptions: sanitizerOptions() } : null;
@@ -7502,7 +7568,7 @@ export function createV3MemoryRuntime({ foundationRuntime, getRecallRuntime = nu
     },
     getNonQianshiSourceKey: source => source?.status === 'ready' && source.root?.headCheckpointId ? nonQianshiSourceKey(source) : null,
     getQianshiSnapshot: () => structuredClone(qianshiSnapshot()), getQianshiStatus: qianshiStatus,
-    getQianshiSnapshotVersion: qianshiSnapshotVersion, getQianshiEditPeople, canEditQianshiEventText, createQianshiTodo, editQianshiEventText, deleteQianshiEvent,
+    getQianshiSnapshotVersion: qianshiSnapshotVersion, getQianshiEditPeople, createPerson, canEditQianshiEventText, createQianshiTodo, editQianshiEventText, deleteQianshiEvent,
     // 冻结核验共用当前 Core 的删除标记、整线人工状态和跟进决定。
     getQianshiDeletions: async scope => {
       const chatId = currentHostChatId();

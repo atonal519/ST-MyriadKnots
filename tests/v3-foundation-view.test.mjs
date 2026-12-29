@@ -4036,7 +4036,7 @@ test('双丝网空关系方向只读显示各自最后历史记录与宿主楼�
   assert.equal(lanes.filter(lane => /暂无已保存的关系状态/.test(lane.textContent + flatten(lane).map(node => node.textContent).join('|'))).length, 2);
 });
 
-test('双丝网按实体 ID 展示已有 user 状态，且空状态关系卡仍可从菜单移出重要', async () => {
+test('双丝网按实体 ID 展示已有 user 状态，空状态关系卡可编辑并移出重要', async () => {
   const userId = '11111111-1111-4111-8111-111111111111';
   const characterId = '22222222-2222-4222-8222-222222222222';
   let state = {
@@ -4046,6 +4046,7 @@ test('双丝网按实体 ID 展示已有 user 状态，且空状态关系卡仍�
     cseSubjects: [{ subjectEntityId: userId, displayName: '林岚', core: [{ text: '冷静', reason: '已有状态', visibility: 'authorial' }], adaptive: [], situational: [] }],
   };
   const runtime = { getState: () => state, refreshStatus: async () => state, confirmLatest: async () => state };
+  runtime.correctSubjectState = () => assert.fail('打开和取消编辑不应写入状态');
   const sharedPeople = peopleRuntime([{ entityId: characterId, displayName: '裴晚生', entityDisplayName: '裴晚生' }], []);
   const container = new Node('main'); const view = createV3FoundationView({ runtime, peopleRuntime: sharedPeople, documentRef }); view.setPage('people'); view.mount(container);
   let copy = flatten(container).map(node => node.textContent).join('|');
@@ -4062,9 +4063,19 @@ test('双丝网按实体 ID 展示已有 user 状态，且空状态关系卡仍�
   state = { ...state, cseSubjects: [{ subjectEntityId: userId, displayName: '林岚', core: [], adaptive: [], situational: [] }] };
   view.render(state); copy = flatten(container).map(node => node.textContent).join('|');
   assert.match(copy, /林岚.*裴晚生/); assert.doesNotMatch(copy, /尚未选择重要人物|暂无人物状态/);
-  const menu = flatten(container).find(node => node.className === 'qqj-memory-menu qqj-relation-menu');
-  assert.deepEqual(flatten(menu).filter(node => node.tag === 'button').map(node => node.textContent), ['移出重要']);
-  flatten(menu).find(node => node.textContent === '移出重要').click(); await new Promise(resolve => setImmediate(resolve));
+  const menu = () => flatten(container).find(node => node.className === 'qqj-memory-menu qqj-relation-menu');
+  assert.deepEqual(flatten(menu()).filter(node => node.tag === 'button').map(node => node.textContent), ['编辑状态', '移出重要']);
+  const edit = () => flatten(menu()).find(node => node.textContent === '编辑状态');
+  assert.equal(edit().disabled, true, '缺少当前状态凭证时禁止编辑');
+  state = { ...state, currentStateId: '33333333-3333-4333-8333-333333333333', currentStateFingerprint: `sha256:${'a'.repeat(64)}` };
+  view.render(state);
+  assert.equal(edit().disabled, false);
+  edit().click();
+  assert.equal(activeEditorDialog.options.title, '编辑人物状态 · 裴晚生');
+  assert.ok(flatten(editorContent()).some(node => node.className.split(' ').includes('qqj-cse-edit')));
+  assert.equal(flatten(editorContent()).some(node => node.className.split(' ').includes('qqj-cse-edit-row')), false);
+  cancelEditor();
+  flatten(menu()).find(node => node.textContent === '移出重要').click(); await new Promise(resolve => setImmediate(resolve));
   assert.deepEqual(sharedPeople.getState().selectedEntityIds, []); assert.match(flatten(container).map(node => node.textContent).join('|'), /尚未选择重要人物/);
 });
 

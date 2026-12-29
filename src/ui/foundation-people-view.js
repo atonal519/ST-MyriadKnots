@@ -39,12 +39,12 @@ export function createFoundationPeopleView({ controls, actions, editors, peopleR
     if (draft) card.className += ' qqj-manual-editor-host';
     if (subject) appendSubjectGroups(body, subject, state, ownOnly ? { adaptive: (subject.adaptive ?? []).filter(item => !item.towardEntityId), situational: (subject.situational ?? []).filter(item => !item.towardEntityId), showMeta: false, groupAdaptiveByTarget: false, showSituationalVisibility: true, empty: !relationNote } : { showSituationalVisibility: true });
     else body.append(element('p', 'settings-hint', '这个人物暂无已保存状态。'));
-    if (subject && !draft) {
+    if ((subject || person) && !draft) {
       const edit = element('button', actionsContainer ? 'qqj-memory-menu-action' : 'secondary-action', '编辑状态'); edit.type = 'button'; edit.disabled = workBusy(state) || !editors.canEditCse() || !state.currentStateId || !state.currentStateFingerprint;
       edit.addEventListener('click', () => {
         const copyItems = values => (values ?? []).map(item => ({ itemId: item.id, text: item.text, visibility: item.visibility, towardEntityId: item.towardEntityId ?? null, origin: item.origin }));
-        const original = { core: copyItems(subject.core), adaptive: copyItems(subject.adaptive), situational: copyItems(subject.situational) };
-        editors.openCseEditor(key, { chatId: state.chatId, subjectEntityId: entityId, anchorFloorId: state.replayedCurrentState?.headFloorId, original, expectedCurrentStateId: state.currentStateId, expectedCurrentStateFingerprint: state.currentStateFingerprint, core: copyItems(subject.core), adaptive: copyItems(subject.adaptive), situational: copyItems(subject.situational), saving: false, saveError: '' }, state, `编辑人物状态 · ${displayName}`);
+        const original = { core: copyItems(subject?.core), adaptive: copyItems(subject?.adaptive), situational: copyItems(subject?.situational) };
+        editors.openCseEditor(key, { chatId: state.chatId, subjectEntityId: entityId, anchorFloorId: state.replayedCurrentState?.headFloorId, original, expectedCurrentStateId: state.currentStateId, expectedCurrentStateFingerprint: state.currentStateFingerprint, core: copyItems(subject?.core), adaptive: copyItems(subject?.adaptive), situational: copyItems(subject?.situational), saving: false, saveError: '' }, state, `编辑人物状态 · ${displayName}`);
       });
       actions.append(edit);
     }

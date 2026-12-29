@@ -10,6 +10,7 @@ import { openHelpGuide } from '../src/ui/help-guide.js';
 import { publicErrorMessage } from '../src/public-error.js';
 import { scrollbarCss } from '../src/ui/scrollbar-style.js';
 import { createVectorIndex } from '../src/v3/vector-index.js';
+import { createQianyuView } from '../src/ui/qianyu-view.js';
 
 class Node {
   constructor(tag = 'div') {
@@ -27,6 +28,37 @@ class Node {
   scrollIntoView(options) { this.scrollOptions = options; }
 }
 const flatten = node => [node, ...(node.children ?? []).flatMap(flatten)];
+test('千语手机回车交给输入框换行，电脑只在普通回车时发送', () => {
+  function mount(userAgent, innerWidth, coarse) {
+    const sent = [];
+    const runtime = { getState: () => ({}), send: text => sent.push(text) };
+    const defaultView = { navigator: { userAgent }, innerWidth, matchMedia: () => ({ matches: coarse }) };
+    const documentRef = { defaultView, createElement: tag => new Node(tag) };
+    const view = new Node();
+    createQianyuView({ runtime, documentRef }).mount(view);
+    const input = flatten(view).find(node => node.tag === 'textarea');
+    input.getBoundingClientRect = () => ({ height: 30 });
+    input.value = '第一行\n第二行';
+    return { input, sent, send: flatten(view).find(node => node.textContent === '发送') };
+  }
+  for (const width of [390, 844]) {
+    const { input, sent, send } = mount('Android Mobile', width, true);
+    assert.equal(input.attributes.enterkeyhint, 'enter');
+    input.fire('keydown', { key: 'Enter', preventDefault: () => assert.fail('应保留原生换行') });
+    assert.deepEqual(sent, []);
+    send.fire('click');
+    assert.deepEqual(sent, ['第一行\n第二行']);
+  }
+  const { input, sent } = mount('Windows NT 10.0', 390, true);
+  for (const modifier of [{ shiftKey: true }, { isComposing: true }, { keyCode: 229 }]) {
+    input.fire('keydown', { key: 'Enter', ...modifier, preventDefault: () => assert.fail('应保留默认行为') });
+  }
+  assert.deepEqual(sent, []);
+  let prevented = false;
+  input.fire('keydown', { key: 'Enter', preventDefault: () => { prevented = true; } });
+  assert.equal(prevented, true);
+  assert.deepEqual(sent, ['第一行\n第二行']);
+});
 const waitFor = async (condition, message, timeoutMs = 2000) => {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {

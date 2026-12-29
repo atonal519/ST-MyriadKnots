@@ -45,7 +45,8 @@ export const QIANYU_TOOLS = Object.freeze([
   tool('place_merge_preview', '只读原生千窗合并预览。ref 为来源，targetRef 为保留地点，childRefs 仅填明确要连同匹配下级合并的来源地点；省略时所有未选下级随原关系迁移。返回冲突的两边、允许的选择及连带归属。', {ref:string,targetRef:string,childRefs:strings},['ref','targetRef']),
   tool('propose_change', `提出或修订模块草案，不保存。kind 用以下类型，ref 来自对应读取工具；新增无需 ref。fields 只填待改字段。
 evidence_record：ref 楼层、recordType 为 informationTransfers/privateCognition/observations/actions/commitments，itemId 取原记录 ID。fields 只填要修正的字段，人物/对象引用用 read_floor 的 roles（现有身份也可用 people 或 places 查询）。传话 informationTransfers：fromRef（来源未明确用 null）、toRefs（实际接收者的完整列表，可 []；确认原名单合理但生效名单有差异时可提交原名单修订）、channel(told/shown/written/overheard/discovered)、claimText。内心 privateCognition：ownerRef、kind(thought/emotion/intention/dream/privateDecision/suspicion)、content；仅私密。观察 observations：subjectRef（描述事实的对象，可 null）、kind(physical/injury/object/environment/situational/other)、description。动作 actions：actorRef、targetRefs（完整对象列表）、action、completion(intended/attempted/completed/interrupted/uncertain)、result（不确定用 null）。承诺 commitments：speakerRef、coSpeakerRefs（共同约定中其他承诺者）、targetRefs（对象完整列表）、kind(promise/agreement/command/codePhrase/plan/boundary)、content、status(made/accepted/refused/uncertain)。结合上下文允许合理推断，叙事省略本身不构成错误；明确矛盾或作者指正才修订，保留原证据及非目标字段。确属误录整条事实时 fields={remove:true} 可提出移除。
-state_change：ref 人物、category 为 core/adaptive/situational、stateIds 是当前条目 id 列表，空列表新增，选中后 fields={} 删除，多个 id 加新 text 归纳合并。fields 支持 text、visibility(private/expressed/observable/shared/authorial)、towardRef(人物ref或空)。保留对象、可见性，人工条目有明确意图再改，保留项文字、对象、可见性均不变时沿用其原强度；改写或移除项的旧数值撤下，不按高低或平均值选择。
+state_change：ref 人物、category 为 core/adaptive/situational、stateIds 是当前条目 id 列表，空列表新增，选中后 fields={} 删除，多个 id 加新 text 归纳合并。fields 支持 text、visibility(private/expressed/observable/shared/authorial)、towardRef(指向人物ref或空)、subjectRef(一条已选状态更换主体时填写新人物ref，原主体用ref，移动两端一起保存)。保留对象、可见性，人工条目有明确意图再改，保留项文字、对象、可见性均不变时沿用其原强度；改写或移除项的旧数值撤下，不按高低或平均值选择。
+people_create：fields.name 只填独立主名，先用 people 核对。旧别名误指另一人时，单独提议建人，若用户同时要求纠正归属，fields.followup 填需核查的人物、来源楼和纠正范围，确认建档后再查 people 取新 ref，按证据另提楼层参与者、传话、事项和人物状态的局部更正。不可猜新编号，不要全文替换。单独新建时省略 followup。
 profile_update：ref 人物，fields 使用 ${PEOPLE_PROFILE_FIELDS.join('、')}，aliases 可以为字符串或数组。specialRole 为 user 的人物仅允许修改本档 aliases，先查 people，保留应留的称呼后提交完整清单，明确要求清空时传 []。people_merge：ref 来源、targetRef 保留人物，fields.profileSource 为 source/target，决定保留档案和头像。people_delete：ref 是要移除的人物，包含档案、头像绑定、重要人物选择及当前人物状态展示；剧情正文、摘要、历史状态与磁盘图片保留。依据用户的明确删除或清理意图提出草案，等待整批确认。
 place_create、place_update：fields 可填 name、description、relations、parentRef（地点ref，空为顶层）、mapRole(area/site/interior/null)、mapLevel(city/country/scope/null)。place_delete：ref 地点。place_attach_children：ref 目标上级，fields.childRefs 为要批量挂入的已有地点引用；保留原下级关系。place_merge：ref 来源、targetRef 保留地点，fields.childRefs 可选明确合并的子级，resolutions 依 place_merge_preview 按来源地点 ref -> 字段 -> source/target 处理每项冲突。
 todo_create：fields.title、description、storyTime、scheduledTime、peopleRefs(人物ref数组)；event_update：ref 事件，fields 可填 title、description、object、status、actionStatus、storyTime、scheduledTime（时间可null）、peopleRefs（完整所选已登记人物引用）、retainOriginalNames（需保留的已有未匹配原记录名称，省略保留全部）；event_delete：ref事件，包含该场景下进展；matter_status：ref 必须是真实事项 T:，fields.status 为 planned/inProgress/completed/cancelled/occurred/unknown 或 null 恢复自动；已达到目标无需提案，作者明确要求固定自动状态才加 fixed:true。matter_following：ref 必须是真实事项 T:，fields.following 布尔值。修订历史事件本条状态用 event_update，不替作者猜测整件事项归属。
@@ -262,7 +263,9 @@ export function createQianyuAgent({ adapter, complete, onConfirming = () => {}, 
       for(;;){
         check(work.signal);
         const proposalStatuses=book.active().map(p=>({id:p.id,ref:p.ref,kind:p.kind,label:p.label,status:p.status,ready:plan?.ready?.includes(p.id)??false,...(!ECHO_KINDS.includes(p.kind)?{from:p.from,to:p.to}:{})}));
-        const followup=continuation?'\n本轮是用户已经点击确认后的后续核对。原生执行结果已在对话中记录。主动查明有明确失败且尚未保存的项目，使用工具修订、撤回或提出必要的替代草案，仅涉及原任务失败范围。已保存的项目不能重复提交。不能明确修正时直接说明原因，不要原样重复失败方案，也不把失败或未知结果写成成功。真正改动的草案仍由用户确认，当前工具无保存权限。旧方案历史可通过 current_proposals 查询。':'';
+        const followup=continuation?.reviewPeople
+          ? '用户已确认建立独立人物，请重新查 people 取得有效 ref，仅按已确认的后续范围核查并提出新的更正草案，其他改动仍待用户确认。范围：'+JSON.stringify(continuation.reviewPeople)
+          :continuation?'\n本轮是用户已经点击确认后的后续核对。原生执行结果已在对话中记录。主动查明有明确失败且尚未保存的项目，使用工具修订、撤回或提出必要的替代草案，仅涉及原任务失败范围。已保存的项目不能重复提交。不能明确修正时直接说明原因，不要原样重复失败方案，也不把失败或未知结果写成成功。真正改动的草案仍由用户确认，当前工具无保存权限。旧方案历史可通过 current_proposals 查询。':'';
         const persona=personaPrompt();
         const tone=persona?`\n【千语自定义人格】以下仅调整交流语气，千语的调查、纠错职责、工具权限与确认保存规则仍按原有要求执行。\n${persona}`:'';
         const request=[{role:'system',content:`${instructions}
@@ -390,7 +393,11 @@ export function createQianyuAgent({ adapter, complete, onConfirming = () => {}, 
       if(failures)copies.push(`${failures} 项未保存。`);
       if(unknown)copies.push(`${unknown} 项尚未确认保存结果。`);
       if(reviewFailure||!latestResult.canContinue&&latestResult.error)copies.push(reviewFailure||latestResult.error);
-      if(latestResult.canContinue&&lastConfirmation.items.some(item=>item.outcome==='failed'&&item.actionable)&&!reviewFailure&&isCurrent()){
+      const reviewPeople=selected.filter(item=>item.kind==='people_create' && item.data?.followup
+        && lastConfirmation.items.some(row=>row.id===item.id && row.outcome==='saved')).map(item=>({name:item.data.name,scope:item.data.followup}));
+      if(!reviewFailure && isCurrent() && (reviewPeople.length && latestResult.readbackComplete
+        || latestResult.canContinue && lastConfirmation.items.some(item=>item.outcome==='failed'&&item.actionable))){
+        if(reviewPeople.length)lastConfirmation.reviewPeople=reviewPeople;
         continuation=lastConfirmation;
         pendingConfirmation={summary:copies.join('')};
         history.push(confirmationEvent(lastConfirmation));

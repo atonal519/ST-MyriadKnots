@@ -1168,7 +1168,7 @@ export function createCseRuntime({ store, hostAdapter, generateAnalysisTask, isE
     return result.state;
   }
 
-  async function correctSubjectStates(corrections, { expectedChatId, expectedRootRevision = null, anchorFloorId = replayed?.headFloorId, single = false } = {}) {
+  async function correctSubjectStates(corrections, { expectedChatId, expectedRootRevision = null, anchorFloorId = replayed?.headFloorId, single = false, atomic = false } = {}) {
     if (!enabled()) throw errorWith('V3_CSE_DISABLED', '人物状态功能当前不可用。');
     if (active) throw errorWith('V3_CSE_BUSY', '人物状态正在处理，本次修改未保存，请保留草稿。');
     const targetIdentity = captureTargetIdentity();
@@ -1207,19 +1207,20 @@ export function createCseRuntime({ store, hostAdapter, generateAnalysisTask, isE
           for (const { id, subjectEntityId, original, ...edits } of corrections) {
             try {
               const canonicalId = resolveIdentityEntityId(subjectEntityId, projection);
-              const subject = projectedState.subjects.find(item => item.subjectEntityId === canonicalId);
-              if (!subject || !allowedTowardEntityIds.includes(canonicalId)) throw errorWith('V3_CSE_MANUAL_TARGET_INVALID', '所编辑人物已不可用，本次修改未保存。');
+              const existing = projectedState.subjects.find(item => item.subjectEntityId === canonicalId);
+              const subject = existing ?? { subjectEntityId: canonicalId, core: [], adaptive: [], situational: [] };
+              if (!allowedTowardEntityIds.includes(canonicalId)) throw errorWith('V3_CSE_MANUAL_TARGET_INVALID', '所编辑人物已不可用，本次修改未保存。');
               const manualChanges = (anchor.fixedChanges ?? []).filter(item => anchor.source?.manualSubjectEntityIds?.includes(item.subjectEntityId)
                 && resolveIdentityEntityId(item.subjectEntityId, projection) === canonicalId).flatMap(item => item.items);
               const merged = mergeManualCseEdits({ currentSubject: subject, original, edits, manualChanges });
               const memberIds = prefixState.subjects.filter(item => resolveIdentityEntityId(item.subjectEntityId, projection) === canonicalId).map(item => item.subjectEntityId);
               // All corrections supersede the same persisted anchor and share the final delta ID.
-              const correction = await createManualCseCorrection({ anchorDelta: { ...replacement, id: anchor.id }, currentState: projectedState, subjectEntityId: canonicalId,
+              const correction = await createManualCseCorrection({ anchorDelta: { ...replacement, id: anchor.id }, currentState: existing ? projectedState : { ...projectedState, subjects: [...projectedState.subjects, subject] }, subjectEntityId: canonicalId,
                 subjectMemberEntityIds: memberIds, edits: merged, allowedTowardEntityIds, deltaId, now: nowIso(now) });
               if (correction.status !== 'unchanged') replacement = correction.delta;
               applied.push({ id });
             } catch (error) {
-              if (single) throw error;
+              if (single || atomic) throw error;
               failed.push({ id, code:error?.code, message: sanitizeSensitiveText(error?.message ?? '人物状态纠正失败') });
             }
           }

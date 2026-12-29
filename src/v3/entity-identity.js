@@ -5,6 +5,11 @@ import { filterPlaceMemory, withCreatedPlaces, placeDeletionIdentityIds } from '
 
 const labelKey = value => String(value ?? '').normalize('NFKC').trim().toLocaleLowerCase();
 
+// 已独立确立的人物可以早于首次登场。自动提取的普通人物仍须有出处。
+export function isEstablishedPerson(entity) {
+  return entity.entityType === 'person' && entity.specialRole === 'none' && entity.status === 'established' && entity.nameKind === 'named';
+}
+
 function inFloorPrefix(entity, floorIds) {
   return entity?.firstSeenFloorId === null || floorIds === null || floorIds.has(entity?.firstSeenFloorId);
 }

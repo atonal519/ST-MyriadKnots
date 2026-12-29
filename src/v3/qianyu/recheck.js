@@ -21,6 +21,7 @@ export function recheckInput(snapshot, old) {
       return {...input,ref:person(data.entityId)};
     case 'people_merge':
       return {...input,ref:person(data.entityId),targetRef:person(data.targetId),fields:{profileSource:data.profileSource}};
+    case 'people_create': return { kind, fields: { name:data.name, followup:data.followup }, reason };
     case 'profile_update':
       return {...input,ref:person(data.entityId),fields:data.fields};
     case 'place_delete':
@@ -66,7 +67,7 @@ export function recheckInput(snapshot, old) {
     case 'state_change': {
       const next=data.next;
       return {...input,ref:person(data.entityId),category:data.category,stateIds:data.stateIds,
-        fields:next?{text:next.text,visibility:next.visibility,towardRef:next.towardEntityId?person(next.towardEntityId):null}:{}};
+        fields:next?{...(data.moveTo ? {subjectRef:person(data.moveTo)} : {}),text:next.text,visibility:next.visibility,towardRef:next.towardEntityId?person(next.towardEntityId):null}:{}};
     }
     case 'event_delete':
       return {...input,ref:refOf(snapshot.events,'id',data.eventId)};

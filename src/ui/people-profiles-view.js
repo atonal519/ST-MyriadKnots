@@ -538,6 +538,28 @@ export function createPeopleProfilesView({ runtime, sessionStateProvider = null,
     void openPeopleOrderDialog({ customImpl: options => dialog.custom(options), runtime, people: state.people, documentRef, chatId: operationChatId,
       onSaved: next => { if (chatId !== operationChatId || runtime.getState().chatId !== operationChatId || (next.chatId ?? null) !== operationChatId) return; state = next; feedback = '人物顺序已保存。'; if (active) render(next); } });
   }
+  function openCreatePerson() {
+    const context = { expectedChatId: chatId, expectedRevision: state.revision };
+    const form = element('div'), label = element('label', 'sp-dialog-body');
+    const name = element('input', 'sp-dialog-input');
+    name.type = 'text'; name.maxLength = 500; name.placeholder = '填写独立人物的姓名';
+    label.append(element('span', '', '姓名'), name);
+    const hint = element('p', 'sp-dialog-note');
+    const describe = () => {
+      const key = text => text.trim().normalize('NFKC').toLocaleLowerCase('zh-CN');
+      const conflicts = state.people.filter(row => row.aliases.some(alias => key(alias) === key(name.value)));
+      hint.textContent = conflicts.length ? '这个名字也是' + conflicts.map(item => item.displayName).join('、') + '的别名。新建后请在原人物资料里核对别名，再按楼修正归属。'
+        : '只登记独立人物。原有别名、出场楼、事项和人物状态分别保留。';
+    };
+    name.addEventListener('input', describe); describe(); form.append(label, hint);
+    void dialog.custom({ title: '新建人物', content: form, confirmText: '确认新建', cancelText: '取消', submit: async () => {
+      const saved = await run('新建人物', () => runtime.createPerson(name.value, context), { after: () => {
+        peopleQuery = name.value.trim(); renderedState = null;
+      } });
+      if (saved?.status !== 'saved') throw Error(feedback.text || '新建失败，请重试。');
+      return true;
+    } });
+  }
   function peoplePicker(people) {
     const picker = element('section', 'qqj-profile-picker'), heading = element('header', 'qqj-profile-picker-heading');
     const order = element('button', 'secondary-action qqj-people-order-open', '排序'); order.type = 'button'; order.disabled = Boolean(state.active) || people.length < 2; busyControl(order, () => Boolean(state.active) || people.length < 2); order.addEventListener('click', openOrderDialog);
@@ -653,7 +675,14 @@ export function createPeopleProfilesView({ runtime, sessionStateProvider = null,
     const toolbar = element('div', 'qqj-profile-toolbar'), switchRow = element('div', 'qqj-profile-switch-row'); switchRow.append(nextSwitcher);
     const actions = element('div', 'qqj-profile-toolbar-actions');
     const more = element('button', `secondary-action qqj-profile-more${showMore ? ' active' : ''}`, showMore ? '返回资料' : `更多人物（${moreCount}）`);
-    more.type = 'button'; more.addEventListener('click', () => { closeCrop(); showMore = !showMore; render(state); }); actions.append(more); switchRow.append(actions); toolbar.append(switchRow); page.append(toolbar);
+    more.type = 'button'; more.addEventListener('click', () => { closeCrop(); showMore = !showMore; render(state); }); actions.append(more);
+    if (showMore && runtime.createPerson && dialog?.custom) {
+      const create = element('button', 'secondary-action qqj-profile-create', '新建人物');
+      create.type = 'button'; create.disabled = Boolean(state.active);
+      busyControl(create, () => Boolean(state.active));
+      create.addEventListener('click', openCreatePerson); actions.append(create);
+    }
+    switchRow.append(actions); toolbar.append(switchRow); page.append(toolbar);
     if (showMore) page.append(peoplePicker(state.people));
     else {
       const current = selected.find(person => person.entityId === currentEntityId);

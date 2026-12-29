@@ -180,7 +180,19 @@ ${describe(entry.after)}`));
     actions.append(confirmButton,cancelButton);actions.hidden=true;
     const form=node('form','qqj-history-search qqj-qianyu-input-row');input=node('textarea','settings-input qqj-history-search-input qqj-qianyu-input');input.rows=1;input.placeholder='问千语…';input.setAttribute('aria-label','输入你想查或改的记忆');
     sendButton=button('发送','secondary-action qqj-replace-toggle',submit);input.addEventListener('input',resizeInput);form.addEventListener('submit',event=>{event.preventDefault();void submit();});
-    input.addEventListener('keydown',event=>{if(event.key==='Enter'&&!event.shiftKey&&!event.isComposing&&event.keyCode!==229){event.preventDefault();void submit();}});
+    const browser = documentRef.defaultView;
+    const nav = browser?.navigator;
+    const mobile = nav?.userAgentData?.mobile || /Android|iPhone|iPad|iPod|Mobile/i.test(nav?.userAgent)
+      || (!/Windows/i.test(nav?.userAgent) && browser?.matchMedia?.('(pointer: coarse)')?.matches);
+    if (mobile) {
+      input.setAttribute('enterkeyhint', 'enter');
+    } else {
+      input.addEventListener('keydown', event => {
+        if (event.key !== 'Enter' || event.shiftKey || event.isComposing || event.keyCode === 229) return;
+        event.preventDefault();
+        void submit();
+      });
+    }
     clearButton=button('清空','secondary-action qqj-replace-toggle qqj-qianyu-clear',async()=>{try{const key=runtime.getState().chatKey;const confirmed=await confirmImpl?.({title:'清空千语对话',body:'清空当前聊天的千语历史和未确认草案？',confirmText:'清空',cancelText:'取消'});if(confirmed&&runtime.getState().chatKey===key)await runtime.clear();}catch(error){showError(error);}});
     clearButton.setAttribute('aria-label','清空对话');
     form.append(clearButton,input,sendButton);composer.append(actions,status,form);root.append(transcript,composer);view.replaceChildren(root);

@@ -1,3 +1,7 @@
+import { readyFoundationRecords } from './helpers/production-entry-fixture.mjs';
+import { createFoundationStore } from '../src/v3/foundation-store.js';
+import { assessMemoryCoverageFromHost } from '../src/v3/memory-coverage.js';
+import { deriveUserIdentityProjection } from '../src/v3/entity-identity.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { classifyInlineMessage, projectInlineMemoryFloor, projectInlineRecallReceipt } from '../src/ui/inline-projection.js';
@@ -2578,4 +2582,107 @@ test('万楼聊天仅投影当前十二楼，末楼未登记时也不读未显�
   } finally {
     h.renderer.destroy();
   }
+});
+
+
+test('同档发送和同步保留旧回声，可重挂历史楼，新摘要到达后自动匹配', async () => {
+  const chatId = MARKER_CHAT;
+  const story = ['使者把那枚缺角铜钥匙交给守门人，约好来年归还。', '窗外下了雨。', '船夫正在喝茶。', '庭院里有鸽子。', '来年到了，守门人将那枚缺角铜钥匙交给使者，履行归还约定。'];
+  const chat = story.flatMap((mes,index)=>[
+    {is_user:false,is_system:false,mes,swipes:[mes],swipe_id:0},
+    {is_user:true,mes:'继续'+index,send_date:'2026-09-13T00:00:00.000Z'},
+  ]);
+  const host = {characterId:0,characters:[{avatar:'char.png',name:'角色'}],userAvatar:'me.png',chatId:'host-chat-a',
+    chatMetadata:{qianqianjie:{schemaVersion:2,chatId}},chat,getRequestHeaders:()=>({})};
+  const records = await readyFoundationRecords('Luker',host,false,{expectedFloors:5,summaries:true});
+  const client = {async put(){assert.fail('回声只读')},async get(collection,key){
+    const record = records.get(collection+'/'+key);
+    if (!record) throw Object.assign(Error('missing'),{status:404});
+    return {schemaVersion:1,revision:record.revision,generationId:HISTORY_FLOOR,createdAt:'2026-09-13T00:00:00.000Z',
+      updatedAt:'2026-09-13T00:00:00.000Z',data:structuredClone(record.data)};
+  }};
+  const store = createFoundationStore({client,contextProvider:()=>({hostChatId:host.chatId,chatId,characterLocator:'char.png',personaLocator:'me.png'})});
+  const reachable = await store.readReachable({mode:'runtime'});
+  assert.equal(reachable.status,'ready');
+  const h = createHarness({chat,chatId});
+  const sanitizerOptions = {keepTags:'content'};
+  const coverage = await assessMemoryCoverageFromHost({reachable,snapshot:h.snapshot,sanitizerOptions});
+  const source = {reachable,coverage,identityProjection:deriveUserIdentityProjection(reachable),sanitizerOptions};
+  let input = source;
+  h.memoryRuntime.getStorySourceSnapshot = () => input;
+  h.memoryRuntime.isEchoSourceSyncing = id => id === chatId;
+  const {createThreadEchoSession} = await import('../src/v3/thread-echo/session.js');
+  assert.ok((await createThreadEchoSession(source,h.snapshot).linksAt(8)).length);
+  const doc = h.documentRef;
+  doc.head = doc.body;
+  h.chatRoot.removeEventListener = () => {};
+  let currentMark;
+  doc.createElement = tag => {
+    const element = new FakeNode(tag);
+    element.style.setProperty = () => {};
+    return element;
+  };
+  doc.createTreeWalker = body => {
+    let done = false;
+    return {nextNode:()=>done ? null : (done=true,{nodeValue:body.textContent,parentElement:body})};
+  };
+  doc.createRange = () => ({setStart(){},setEnd(){},getClientRects:()=>[{}],surroundContents(mark){
+    mark.childNodes=[];
+    mark.parentNode = doc.body;
+    mark.replaceWith=()=>{currentMark=null;};
+    currentMark=mark;
+  }});
+  const mount = () => {
+    const element = messageElement(8), body = element.querySelector('.mes_text');
+    body.ownerDocument = doc;
+    body.closest = () => null;
+    body.textContent = story.at(-1);
+    body.getBoundingClientRect = () => ({width:300,top:10,bottom:100});
+    body.contains = mark => currentMark === mark;
+    h.chatRoot.append(element);
+    return element;
+  };
+  const flush = async () => {
+    await h.flushMicrotasks();
+    while(h.runNextTimer()) {
+      await h.flushMicrotasks();
+      await new Promise(resolve=>setTimeout(resolve,10));
+    }
+  };
+  const old = mount();
+  h.renderer.setVisibility({recall:false,memory:false,echo:true});
+  h.renderer.start();
+  await flush();
+  assert.ok(currentMark);
+  const mark = currentMark;
+  input = null;
+  chat.push({is_user:false,mes:'生成中'});
+  h.emit('MESSAGE_UPDATED',10);
+  await flush();
+  assert.equal(currentMark,mark);
+  old.remove();
+  mount();
+  h.emit('MORE_MESSAGES_LOADED');
+  await flush();
+  assert.ok(currentMark);
+  assert.notEqual(currentMark,mark);
+  const restored = currentMark;
+  input = {...source,reachable:{...reachable,rootRevision:reachable.rootRevision+1}};
+  h.emit('GENERATION_ENDED');
+  await flush();
+  assert.equal(currentMark,restored);
+  input = {...source,reachable:{...reachable,rootRevision:reachable.rootRevision+2,floorMemories:reachable.floorMemories.slice(0,-1)}};
+  h.emit('GENERATION_ENDED');
+  await flush();
+  assert.equal(currentMark,null);
+  input = source;
+  h.emit('GENERATION_ENDED');
+  await flush();
+  assert.ok(currentMark);
+  input = null;
+  chat[0].swipes[0] = '另一段故事';
+  h.emit('MESSAGE_RECEIVED');
+  await flush();
+  assert.equal(currentMark,null);
+  h.renderer.destroy();
 });

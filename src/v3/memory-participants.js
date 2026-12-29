@@ -6,6 +6,31 @@ export function buildMemoryParticipantDirectory({ entities = [], identityProject
     .filter(entry => ['person', 'group'].includes(entry.entityType) && entry.entity.recordStatus === 'active'));
 }
 
+// Save and receipt must resolve ambiguous names against the same ordered directory.
+export function selectMemoryParticipants(names, local, directory, create) {
+  const normalize = name => String(name ?? '').trim().normalize('NFKC').toLocaleLowerCase('zh-Hans-CN');
+  const selected = [];
+  for (const name of names ?? []) {
+    const key = normalize(name);
+    const exact = entry => normalize(entry.displayName) === key;
+    const matches = entry => exact(entry) || entry.aliases?.some(alias => normalize(alias) === key);
+    const available = entry => !selected.some(item => item.entityId === entry.entityId);
+    let entry = local.find(item => available(item) && exact(item))
+      ?? directory.find(item => available(item) && exact(item));
+    // 本楼可有同名个人和群体。用完主名后，重复主名不能再退回另一人的别名。
+    if (!entry && selected.some(exact)) continue;
+    entry ??= local.find(item => available(item) && matches(item))
+      ?? directory.find(item => available(item) && matches(item));
+    if (!entry) {
+      if (selected.some(matches)) continue;
+      entry = create(name);
+      directory.push(entry);
+    }
+    selected.push(entry);
+  }
+  return selected;
+}
+
 export function memoryParticipantDisplayIndex(state) {
   const entries = [...(state?.memoryEntities ?? []), ...(state?.memoryGroupEntities ?? [])];
   return new Map(entries.flatMap(entry => [entry.entityId, ...(entry.memberEntityIds ?? [])].map(id => [id, entry])));

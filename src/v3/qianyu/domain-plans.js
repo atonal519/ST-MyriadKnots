@@ -8,7 +8,7 @@ import { identityProjectionMembers } from '../entity-identity.js';
 import { qianshiText } from '../qianshi-event-edit.js';
 import { MANUAL_KINDS, createManualProposal, manualWitness, manualKeys, verifyManual } from './manual-plans.js';
 
-export const DOMAIN_KINDS = Object.freeze(['evidence_record', 'state_change', 'profile_update', 'people_merge', 'people_delete', 'place_create', 'place_update', 'place_delete', 'place_merge', 'todo_create', 'event_update', 'event_delete', 'matter_status', 'matter_following', 'wrapper_update', ...MANUAL_KINDS, ...ECHO_KINDS]);
+export const DOMAIN_KINDS = Object.freeze(['evidence_record', 'state_change', 'profile_update', 'people_create', 'people_merge', 'people_delete', 'place_create', 'place_update', 'place_delete', 'place_merge', 'todo_create', 'event_update', 'event_delete', 'matter_status', 'matter_following', 'wrapper_update', ...MANUAL_KINDS, ...ECHO_KINDS]);
 const categories = ['core', 'adaptive', 'situational'];
 const categoryLabels = { core: '核心特质', adaptive: '长期倾向', situational: '当前情境' };
 const visibilityLabels = { private: '内心', expressed: '已表达', observable: '可观察', shared: '共享', authorial: '作者设定' };
@@ -65,8 +65,8 @@ function stateDisplay(snapshot, item) {
 }
 function readState(snapshot, data) {
   const subject = snapshot.currentState.find(item => item.subjectEntityId === data.entityId);
-  if (!subject || !snapshot.cseAnchorFloorId) fail('人物状态尚无可编辑锚点');
-  return subject[data.category] ?? [];
+  if (!snapshot.cseAnchorFloorId || !subject && !snapshot.people.some(item => item.entityId === data.entityId)) fail('人物状态尚无可编辑锚点');
+  return subject?.[data.category] ?? [];
 }
 function makeState(snapshot, input) {
   const subject = person(snapshot, input.ref), category = input.category;
@@ -75,7 +75,12 @@ function makeState(snapshot, input) {
   const current = readState(snapshot, data);
   const selected = data.stateIds.map(id => current.find(item => item.id === id) ?? fail('人物状态已变化，请重新读取'));
   if (new Set(data.stateIds).size !== data.stateIds.length) fail('状态编号重复');
-  const fields = checkedFields(input.fields, ['text', 'visibility', 'towardRef'], true);
+  const fields = checkedFields(input.fields, ['text', 'visibility', 'towardRef', 'subjectRef'], true);
+  const destination = own(fields, 'subjectRef') ? person(snapshot, fields.subjectRef) : null;
+  if (destination) {
+    if (selected.length !== 1 || destination.entityId === subject.entityId) fail('换主体时请选择一条状态和另一位人物');
+    data.moveTo = destination.entityId;
+  }
   const deleting = !Object.keys(fields).length;
   if (!selected.length && deleting) fail('请填写新增状态或选择删除条目');
   const prior = selected[0];
@@ -87,15 +92,34 @@ function makeState(snapshot, input) {
     towardEntityId: own(fields, 'towardRef') ? fields.towardRef ? person(snapshot, fields.towardRef).entityId : null : prior?.towardEntityId ?? null,
   };
   if (next && (!CSE_VISIBILITIES.includes(next.visibility) || category === 'core' && next.towardEntityId)) fail('状态可见性或对象无效');
-  if (selected.length === 1 && next && same(stateMeaning(prior), { ...stateMeaning(next), quantification: prior.quantification ?? null })) fail('状态没有变化');
+  if (!destination && selected.length === 1 && next && same(stateMeaning(prior), { ...stateMeaning(next), quantification: prior.quantification ?? null })) fail('状态没有变化');
   const effects = [];
   if (selected.some(item => item.origin === 'manual')) effects.push('所选内容包含人工修订。');
-  const kept = prior && next && same({...stateMeaning(prior),quantification:null},stateMeaning(next));
+  const kept = !destination && prior && next && same({...stateMeaning(prior),quantification:null},stateMeaning(next));
   const removedQuantified = selected.filter(item=>item.quantification && !(kept&&item.id===prior.id));
   const strengthEffects=[kept&&prior.quantification?'首条强度数值保留':null,removedQuantified.length?`${removedQuantified.length}条被改写或移除的状态数值撤下`:null].filter(Boolean);
   if(strengthEffects.length)effects.push(strengthEffects.join('，')+'。');
   if (selected.length > 1) effects.push(`${selected.length}条状态${deleting ? '移除' : '整理为1条'}，其他状态保留。`);
-  return { data: { ...data, next }, label: `${subject.name} · ${categoryLabels[category]}`, from: selected.map(item => stateDisplay(snapshot, item)).join('\n') || '新增', to: next ? stateDisplay(snapshot, {...next,quantification:kept?prior.quantification:null}) : '删除', effects };
+  return { data: { ...data, next }, label: `${subject.name}${destination ? ' → ' + destination.name : ''} · ${categoryLabels[category]}`, from: selected.map(item => stateDisplay(snapshot, item)).join('\n') || '新增', to: next ? stateDisplay(snapshot, {...next,quantification:kept?prior.quantification:null}) : '删除', effects };
+}
+function makePerson(snapshot, input) {
+  if (snapshot.memoryAvailable === false || !snapshot.profileWritable) fail('人物目录暂不可写，请先打开本档记忆。');
+  const fields = checkedFields(input.fields, ['name', 'followup']);
+  const name = requireText(fields.name, 500);
+  if (/[\p{Cc}]/u.test(name)) fail('姓名须写在一行内');
+  const followup = own(fields, 'followup') ? text(fields.followup, 500) : '';
+  const conflicts = nameConflicts(snapshot, name);
+  if (conflicts.some(item => item.primary)) fail('同名人物已存在，请核对身份或给新人物填写可区分的主名。');
+  const effects = ['建立独立人物编号，原人物、别名、出场楼、事件和人物状态保持原归属。'];
+  if (conflicts.length) effects.push('同名旧别名属于' + conflicts.map(item => item.name).join('、') + '，需另行核对。');
+  if (followup) effects.push('新建成功后，千语将继续调用模型核查：' + followup + '。其他改动另行确认。');
+  return { data: { name, followup }, label: '新建人物 · ' + name, from: '尚未独立登记', to: name, effects };
+}
+function nameConflicts(snapshot, name) {
+  const normalize = value => value.trim().normalize('NFKC').toLocaleLowerCase('zh-CN');
+  const match = value => normalize(value) === normalize(name);
+  return snapshot.people.filter(row => match(row.name) || (row.aliases ?? []).some(match))
+    .map(row => ({ entityId: row.entityId, name: row.name, primary: match(row.name) }));
 }
 function makeProfile(snapshot, input) {
   const row = person(snapshot, input.ref);
@@ -263,7 +287,8 @@ export function domainWitness(snapshot, proposal) {
   const personRow=id=>snapshot.people.find(p=>p.entityId===id)??fail('人物已变化');
   const placeRow=id=>snapshot.places.find(p=>p.entityId===id)??fail('地点已变化');
   const eventRow=id=>snapshot.events.find(e=>e.id===id)??fail('事件已变化');
-  if(kind==='state_change')return {anchor:snapshot.cseAnchorFloorId,items:readState(snapshot,data).filter(item=>data.stateIds.includes(item.id)).map(stateWitness)};
+  if(kind==='state_change')return {anchor:snapshot.cseAnchorFloorId,...(data.moveTo ? {destination:personRow(data.moveTo).name, targetItems:readState(snapshot,{...data,entityId:data.moveTo}).map(stateWitness)} : {}),items:readState(snapshot,data).filter(item=>data.stateIds.includes(item.id)).map(stateWitness)};
+  if(kind==='people_create')return nameConflicts(snapshot,data.name);
   if(kind==='profile_update')return Object.fromEntries(Object.keys(data.fields).map(key=>[key,profileValues(personRow(data.entityId))[key]??'']));
   if(kind==='people_merge')return [personRow(data.entityId),personRow(data.targetId)].map(personWitness);
   if(kind==='people_delete'){
@@ -283,7 +308,7 @@ export function domainWitness(snapshot, proposal) {
 
 export function createDomainProposal(snapshot,input,native=null) {
   if(!DOMAIN_KINDS.includes(input.kind))fail('未知模块修改类型');
-  const builder=ECHO_KINDS.includes(input.kind)?createEchoProposal:input.kind==='evidence_record'?createFactProposal:input.kind==='wrapper_update'?createWrapperProposal:MANUAL_KINDS.includes(input.kind)?createManualProposal:input.kind==='state_change'?makeState:input.kind==='profile_update'?makeProfile:input.kind==='people_merge'?makePeopleMerge:input.kind==='people_delete'?makePeopleDelete:input.kind.startsWith('place_')?makePlace:makeEvent;
+  const builder=ECHO_KINDS.includes(input.kind)?createEchoProposal:input.kind==='evidence_record'?createFactProposal:input.kind==='wrapper_update'?createWrapperProposal:MANUAL_KINDS.includes(input.kind)?createManualProposal:input.kind==='state_change'?makeState:input.kind==='people_create'?makePerson:input.kind==='profile_update'?makeProfile:input.kind==='people_merge'?makePeopleMerge:input.kind==='people_delete'?makePeopleDelete:input.kind.startsWith('place_')?makePlace:makeEvent;
   const proposal={kind:input.kind,ref:input.ref??'',reason:String(input.reason??''),status:'active',intent:structuredClone(input),...builder(snapshot,input,native)};
   proposal.base=domainWitness(snapshot,proposal);
   return proposal;
@@ -296,6 +321,7 @@ export function domainKeys(proposal) {
   if(kind==='wrapper_update')return ['wrappers'];
   if(MANUAL_KINDS.includes(kind))return manualKeys(proposal);
   if(kind==='state_change')return data.stateIds.map(id=>`state:${data.entityId}:${data.category}:${id}`);
+  if(kind==='people_create')return ['new-person:'+data.name.normalize('NFKC').toLowerCase()];
   if(kind==='profile_update')return Object.keys(data.fields).map(field=>`people:${data.entityId}:${field}`);
   if(kind==='people_merge')return [data.entityId,data.targetId].map(id=>`people:${id}:*`);
   if(kind==='people_delete')return [`people:${data.entityId}:*`];
@@ -310,7 +336,7 @@ const keyOverlap=(a,b)=>a===b||a.endsWith(':*')&&b.startsWith(a.slice(0,-1))||b.
 function identityChangeOverlaps(change, other) {
   if (!['people_merge', 'people_delete'].includes(change.kind)) return false;
   const ids = [change.data.entityId, change.data.targetId].filter(Boolean);
-  if (other.kind === 'state_change') return ids.includes(other.data.entityId) || ids.includes(other.data.next?.towardEntityId);
+  if (other.kind === 'state_change') return ids.includes(other.data.entityId) || ids.includes(other.data.moveTo) || ids.includes(other.data.next?.towardEntityId);
   if (change.kind === 'people_delete' && ['todo_create','event_update'].includes(other.kind)) return (other.data.fields.people??[]).some(person=>ids.includes(person.entityId));
   if (['people_selection','people_order'].includes(other.kind)) return [...other.data.ids,...(other.data.addedIds??[]),...(other.data.removedIds??[])].some(id=>ids.includes(id));
   if (change.kind==='people_delete'&&other.kind.startsWith('time_'))return ids.includes(other.data.fields?.subjectEntityId);
@@ -330,12 +356,28 @@ export function combineDomainProposals(proposals) {
   return entries;
 }
 
+// A reassignment is one selectable proposal. Apply both sides to the same anchor.
+export function stateCorrections(snapshot, entries) {
+  const groups = new Map();
+  function append(data) {
+    if (!groups.has(data.entityId)) groups.set(data.entityId, []);
+    groups.get(data.entityId).push({data});
+  }
+  for (const {data} of entries) {
+    if (data.moveTo) {
+      append({...data, next:null});
+      append({...data, entityId:data.moveTo, stateIds:[], next:{...data.next, itemId:null}});
+    } else append(data);
+  }
+  return [...groups].map(([entityId, group]) => ({entityId, ...stateGroup(snapshot, group)}));
+}
+
 export function stateGroup(snapshot, entries) {
   const subject=snapshot.currentState.find(s=>s.subjectEntityId===entries[0].data.entityId), edits={},original={},expected={};
   for(const category of categories){
     const group=entries.filter(e=>e.data.category===category);
     if(!group.length)continue;
-    const current=subject[category];original[category]=current.map(stateDraft);
+    const current=subject?.[category] ?? [];original[category]=current.map(stateDraft);
     const removed=new Set(group.flatMap(e=>e.data.stateIds));
     const retained=current.filter(item=>!removed.has(item.id));
     const replacements=group.flatMap(e=>e.data.next?[e.data.next]:[]);
@@ -347,7 +389,7 @@ export function stateGroup(snapshot, entries) {
 export function verifyStateGroup(snapshot,entityId,expected) {
   const subject=snapshot.currentState.find(s=>s.subjectEntityId===entityId);
   const canonical=items=>items.map(item=>JSON.stringify(stateMeaning(item))).sort();
-  return !!subject&&Object.entries(expected).every(([category,items])=>same(canonical(subject[category]),canonical(items)));
+  return Object.entries(expected).every(([category,items])=>same(canonical(subject?.[category] ?? []),canonical(items)));
 }
 
 export function verifyDomain(snapshot, entry, result) {
@@ -358,6 +400,7 @@ export function verifyDomain(snapshot, entry, result) {
   if(MANUAL_KINDS.includes(kind))return verifyManual(snapshot,entry,result);
   const personRow=id=>snapshot.people.find(p=>p.entityId===id),placeRow=id=>snapshot.places.find(p=>p.entityId===id),eventRow=id=>snapshot.events.find(e=>e.id===id);
   const matches=(actual,expected)=>!!actual&&Object.entries(expected).every(([key,value])=>same(actual[key]??null,value));
+  if(kind==='people_create')return personRow(result?.entityId)?.name===data.name;
   if(kind==='profile_update'){
     const row = personRow(data.entityId);
     return row?.specialRole === 'user' ? matches({ aliases: row.manualUserAliases }, data.fields) : matches(row?.profile,data.fields);
