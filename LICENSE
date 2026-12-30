@@ -1,24 +1,36 @@
-MIT + NO CLAUDE License (MITNC-1.0)
-SPDX-License-Identifier: LicenseRef-MITNC-1.0
+千千结源码使用许可（第 1 版）
+Myriad Knots Source Available License 1.0
+SPDX-License-Identifier: LicenseRef-MyriadKnots-Source-Available-1.0
 
 Copyright (c) 2026 atonal519
 
-Permission is hereby granted, free of charge, to any person or entity —
-EXCEPT any Excluded Party defined below — obtaining a copy of this
-software, source code, research, prose, documentation, benchmarks,
-datasets, weights, configurations, and associated files (the "Work"),
-to deal in the Work without restriction, including without limitation
-the rights to use, copy, modify, merge, publish, distribute, sublicense,
-and/or sell copies of the Work, and to permit persons to whom the Work
-is furnished to do so, subject to the following conditions:
+一、适用范围
 
-1. NOTICE AND FLOW-DOWN.
-   The above copyright notice, this permission notice, and Section 2
-   (NO CLAUDE EXCLUSION) shall be included in all copies or substantial
-   portions of the Work. Any redistribution, sublicense, or derivative
-   work (including trained weights, datasets, or benchmarks derived from
-   the Work) must remain subject to Section 2. Any purported license or
-   sublicense to an Excluded Party is void.
+本许可适用于千千结（Myriad Knots）自采用本许可的提交起，由 atonal519 享有相应权利或获授权依本许可提供的新增及修改内容，以下称“本作品”。本许可中的 Work 指本作品。
+
+本许可不改变使用者依法或按其他有效许可已经享有的权利。未经贡献者另行同意，其既有贡献继续适用原有条款。
+
+此前按 MITNC-1.0 发布的内容（包括 v2.0.8 中按该许可提供的代码）仍可依该许可使用和分发。完整原许可及版权声明见 docs/LICENSE-MITNC-1.0.txt。第三方组件及素材的授权见 docs/third-party-notices.md 和各自随附的声明。
+
+二、允许使用和私下修改
+
+除下列 NO CLAUDE 条款排除的主体外，使用者可免费查看、下载、安装、运行和备份本作品，可为自己使用而修改、构建、调试和运行修改版。保留原有版权、许可和第三方声明。
+
+可以分享官方仓库链接、撰写使用教程、讨论实现思路、报告错误，以及通过项目维护者指定的渠道向本项目提交修复建议。GitHub 服务条款授予的查看、Fork 等平台内权利不受限制。
+
+三、禁止分发修改版
+
+未经相关权利人事先书面许可，不得将包含本作品或其实质性部分的修改版公开发布、提供下载、出售、转发或以其他方式提供给第三方。此限制同时适用于源码、编译或打包产物、整合包和以插件形式交付的改编版本。改名、换皮、注明原作者、免费分享或只在非公开群组中发送，均不构成例外。
+
+用户自行撰写的设置、提示词、教程、角色卡、聊天和剧情内容，仅因使用本插件而产生或保存的，不因此成为本作品的一部分。独立编写、未复制本作品受保护内容的兼容扩展不受上述限制。
+
+四、原版分发
+
+可以原样分享官方发布的完整版本。须保留版权、版本、全部许可和第三方声明，不得冒充官方或暗示获得官方背书。另有独立许可的素材仍须符合相应条件。
+
+五、NO CLAUDE 条款
+
+沿用原许可第 2 节全文，保留原编号。文中 Section 2 均指下列英文条款。独立用户为自身目的使用工具的自由不构成向被排除方授予权利，也不扩大以上分发许可。
 
 2. NO CLAUDE EXCLUSION AND RESERVATION OF RIGHTS.
    This Section 2 is a limitation on the scope of the license grant and
@@ -78,11 +90,8 @@ is furnished to do so, subject to the following conditions:
        is granted to any Excluded Party to the maximum extent permitted by
        law, and all remaining provisions remain in full effect.
 
-3. DISCLAIMER.
-   THE WORK IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS
-   OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
-   MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
-   IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
-   CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
-   TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE WORK
-   OR THE USE OR OTHER DEALINGS IN THE WORK.
+六、其他条款
+
+本许可未明示授予的权利由相应权利人保留。违反第三节时，本许可对违反者的授权自动终止。上述 NO CLAUDE 条款的终止与恢复按其原文适用。任何条款部分无效时，其余可独立执行的条款继续适用。
+
+在适用法律允许的范围内，本作品按现状提供，不承诺持续可用、无错误、符合特定目的或保全全部数据。使用者应妥善保管密钥和备份，核对模型生成内容及外部服务费用。法律规定不得免除的责任不受影响。
