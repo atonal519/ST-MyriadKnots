@@ -32,7 +32,7 @@ async function readProductionModules(entryPath) {
     const imports = [...new Set([...staticImports, ...dynamicImports])];
     modules.set(path, { source, imports, staticImports, dynamicImports, sha256: createHash('sha256').update(source).digest('hex') });
     for (const specifier of imports.filter(value => value.startsWith('.'))) {
-      const target = resolve(dirname(path), specifier);
+      const target = resolve(dirname(path), specifier.split(/[?#]/u, 1)[0]);
       assert.ok(target.startsWith(directory + sep), '产物相对导入必须位于同一dist目录');
       await visit(target);
     }

@@ -1541,3 +1541,72 @@ test('TT 存储统计小批读取，保持流顺序、让行和取消', async t 
   await assert.rejects(iterator.next(), error => error.name === 'AbortError');
   assert.equal(f.reads(), 5, '取消后既不产出已缓冲记录，也不开始下一批');
 });
+
+// Only the same chat's opening root may join an active people read. Use
+// independent gates so ordering assertions do not depend on wall time.
+for (const mode of ['paired','writer','foreign','normal','abort','failed','drain']) {
+  test('TT 开档人物与根读取 '+mode,async()=>{
+    const chat='chat-aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    const other='chat-bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+    const gates=Array.from({length:2},()=>Promise.withResolvers());
+    const started=Array.from({length:2},()=>Promise.withResolvers());
+    let count=0, held=0, locks=0;
+    const store={
+      async listTables(){return [];},async listKeys(){return [];},
+      async tryGetJson(){
+        assert.equal(held,1);
+        const i=count++;
+        if(i<2){
+          started[i].resolve();
+          await gates[i].promise;
+          assert.equal(held,1);
+        }
+        if(i===1 && mode==='failed')throw Error('read failed');
+        return {found:false};
+      },
+      async setJson(){},async deleteJson(){},
+    };
+    const host={__TAURITAVERN__:{api:{extension:{store}}},navigator:{locks:{request:async(name,fn)=>{
+      locks++;assert.equal(++held,1);
+      try{return await fn();}finally{held--;}
+    }}}};
+    const fetch=createTauriBackendFetch({globalRef:host});
+    const path=(collection,id)=>API_BASE+'/v1/records/qianqianjie/'+collection+'/'+id;
+    const phases=[];
+    const controller=new AbortController();
+    const request=fetch(path(chat,'v3-people-workspace'));
+    const settle=()=>new Promise(resolve=>setImmediate(resolve));
+    try{
+      await started[0].promise;
+      const write=()=>fetch(path(chat,'v3-root'),{method:'DELETE',body:JSON.stringify({expectedRevision:1})});
+      const before=mode==='writer'?write():null;
+      if(before)await settle();
+      const reading=fetch(path(mode==='foreign'?other:chat,'v3-root'),{ttOpeningRoot:mode!=='normal',
+        signal:controller.signal,ttRootMark:name=>phases.push(name)}).catch(e=>e);
+      await settle();
+      const paired=!['writer','foreign','normal'].includes(mode);
+      assert.equal(phases.includes('pairedPeople'),paired);
+      if(!paired){
+        assert.equal(count,1);
+        gates[0].resolve();
+      }
+      await started[1].promise;
+      if(mode==='abort')controller.abort();
+      const after=mode==='drain'?write():null;
+      if(after){
+        gates[0].resolve();await settle();
+        assert.equal(locks,1);assert.equal(count,2);
+      }
+      gates[1].resolve();
+      const result=await reading;
+      if(mode==='failed')assert.match(result.message,/read failed/);
+      else if(mode==='abort')assert.equal(result.name,'AbortError');
+      else assert.equal(result.status,404);
+      gates[0].resolve();
+      assert.equal((await request).status,404);
+      await Promise.all([before,after]);
+      assert.equal(held,0);
+      assert.equal(locks,(paired?1:2)+Number(!!before || !!after));
+    } finally {for(const gate of gates)gate.resolve();}
+  });
+}

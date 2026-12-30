@@ -123,8 +123,17 @@ test('长档分片与同步候选、排序、注入逐项一致，取消时不�
   const expected = select(sync);
   assert.ok(expected.injectionText.length);
   assert.deepEqual(select(asyncResult), expected);
+  // Fast machines may finish all steps before the first 6 ms checkpoint.
+  // Cancel a known pending continuation, never a completed selection.
+  let clock = 0, turns = 0;
+  const gate = Promise.withResolvers();
+  install(t, 'performance', { now: () => (clock += 7) });
+  install(t, 'scheduler', { yield() { turns++; return gate.promise; } });
   const controller = new AbortController();
   const promise = scheduledHistorySelection(source, queryContext, controller.signal);
+  assert.equal(turns, 1);
   controller.abort();
+  gate.resolve();
   await assert.rejects(promise, { name: 'AbortError' });
+  assert.equal(turns, 1);
 });

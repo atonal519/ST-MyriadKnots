@@ -152,6 +152,24 @@ test('向量查询文本在6000字符内逐字保留，长上下文保留完整�
   });
 });
 
+test('perf22 索引驻留取样按会话隔离，不触发构建、查询或存储写入', async () => {
+  const source=await sourceFixture(), h=harness(source);
+  const sample=()=>h.index.recallIndexSample(source.chatId);
+  assert.deepEqual(sample(),{index:'absent'});
+  assert.equal(h.calls.length,0);
+  await h.index.build();
+  const ready=sample();
+  assert.equal(ready.index,'resident');
+  assert.ok(Number.isSafeInteger(ready.load));
+  assert.deepEqual(h.index.recallIndexSample('other'),{index:'absent'});
+  const writes=h.calls.length, state=h.index.getState();
+  for (let i=0;i<100;i++) assert.deepEqual(sample(),ready);
+  assert.equal(h.calls.length,writes);
+  assert.deepEqual(h.index.getState(),state);
+  h.index.abortAll();
+  assert.deepEqual(sample(),{index:'absent'});
+});
+
 test('已读manifest只服务索引读取，查询回执仍独立保留', async () => {
   const source = await sourceFixture(), h = harness(source);
   await h.index.query({ source, queryContext: { text: '苹果' } });
@@ -202,6 +220,210 @@ async function rawFloor(source, seq, content = `第${seq}楼的原文苹果内�
   return { floorId: `floor-${seq}`, assistantSeq: seq, floorMemoryId: `memory-${seq}`, memoryFloorId: `floor-${seq}`,
     memoryAssistantSeq: seq, canonicalContent: content, fingerprint: await hash(content) };
 }
+
+test('TT 冷查拒绝原生解码会忽略的空白，也拒绝非法字母、截断和内部填充', async t => {
+  const saved = globalThis.__TAURITAVERN__, decode = Object.getOwnPropertyDescriptor(Uint8Array, 'fromBase64');
+  t.after(() => {
+    if (saved === undefined) delete globalThis.__TAURITAVERN__; else globalThis.__TAURITAVERN__ = saved;
+    if (decode) Object.defineProperty(Uint8Array, 'fromBase64', decode);
+  });
+  globalThis.__TAURITAVERN__ = { api:{ extension:{ store:{} } } };
+  const source = await sourceFixture(), h = harness(source);
+  assert.equal((await h.index.build()).status, 'ready');
+  const row = h.records.get(h.records.get(VECTOR_INDEX_ID).data.shardIds[0]).data.rows[0];
+  const good = row.vector;
+  const query = () => createVectorIndex({ client:h.client, api:{embed:async (_,texts)=>vectors(texts)},
+    configProvider:()=>config, identityProvider:()=>({chatId:source.chatId}), sourceProvider:async()=>source })
+    .query({ source, queryContext:{ text:'苹果' } });
+  for (const modern of decode ? [true, false] : [false]) {
+    if (!modern && decode) Object.defineProperty(Uint8Array, 'fromBase64', { ...decode, value:undefined });
+    row.vector = good;
+    const ok = await query();
+    assert.equal(ok.diagnostic.status, 'ready');
+    assert.ok(ok.candidates.length);
+    for (const invalid of [...[' ', '\n', '\t', '\f', '\r', '\v', '\u00a0', '%', '=', '-', '_'].map(c=>good.slice(0,3)+c+good.slice(3)),
+      good.slice(0, -5), good+'=', '', 'A'.repeat(44001)]) {
+      row.vector = invalid;
+      const result = await query();
+      assert.notEqual(result.diagnostic.status, 'ready');
+      assert.deepEqual(result.candidates, []);
+    }
+  }
+});
+
+test('TT 千条以上仍逐维评分，奇数维和同分边界与全排序的 12 条及相似度一致', async t => {
+  const saved = globalThis.__TAURITAVERN__;
+  t.after(() => { if (saved === undefined) delete globalThis.__TAURITAVERN__; else globalThis.__TAURITAVERN__ = saved; });
+  const source = await sourceFixture();
+  source.rawSources = await Promise.all(Array.from({length: 1041}, (_, i) => rawFloor(source, i+1)));
+  const api = { embed: async (_cfg, texts) => texts.map((text,i) => Array.from({length:67},
+    (_,j) => Math.cos((text.length%11+i%7+0.2)*(j+1)) * (j%2 ? 1e-4 : 1))) };
+  const h = harness(source, { api });
+  assert.equal((await h.index.build()).status, 'ready');
+  const query = async tt => {
+    if (tt) globalThis.__TAURITAVERN__ = { api:{ extension:{ store:{} } } };
+    else delete globalThis.__TAURITAVERN__;
+    const index = createVectorIndex({ client:h.client, api, configProvider:()=>config,
+      identityProvider:()=>({chatId:source.chatId}), sourceProvider:async()=>source });
+    return index.query({ source, queryContext:{ text:'奇数维混合同分候选' } });
+  };
+  const reference = await query(false), result = await query(true);
+  assert.equal(result.diagnostic.status, 'ready');
+  assert.equal(result.candidates.length, 12);
+  assert.deepEqual(result.candidates, reference.candidates);
+  // Use the same warm snapshot. Every eligibility decision must be rebuilt
+  // from this request, even when only one part of the source key changes.
+  const index = createVectorIndex({ client:h.client, api, configProvider:()=>config,
+    identityProvider:()=>({chatId:source.chatId}), sourceProvider:async()=>source });
+  const check = async (first, duplicate = null, covered = false) => {
+    const current = { ...source, rawSources:[first, ...source.rawSources.slice(1), ...(duplicate ? [duplicate] : [])],
+      bodyMatch:{recentBodyFloorIds:covered ? [first.floorId] : []} };
+    return (await index.query({ source:current, queryContext:{text:'检查本轮范围'}, eligibleFloorMemoryIds:['revised'] })).candidates;
+  };
+  const first = {...source.rawSources[0],floorMemoryId:'revised'};
+  const live = await check(first);
+  assert.equal(live.length,1);
+  assert.equal(live[0].witness.floorMemoryId,'revised');
+  assert.deepEqual(await check(first,null,true),[]);
+  for (const patch of [{floorId:'other'},{assistantSeq:2048},{memoryFloorId:'other'},{memoryAssistantSeq:2048},
+    {fingerprint:await hash('另一段原文')},{floorMemoryId:'earlier'}]) {
+    assert.deepEqual(await check({...first,...patch}),[],JSON.stringify(patch));
+  }
+  assert.deepEqual(await check({...first,assistantSeq:2048},first),live);
+  assert.deepEqual(await check(first,{...first,floorMemoryId:'earlier'}),[]);
+  assert.deepEqual(await check(first),live);
+});
+
+test('TT 超过 32 个分片时不同向量独立归一化，复用临时参数不污染下一行', async t => {
+  const saved = globalThis.__TAURITAVERN__;
+  t.after(() => { if (saved === undefined) delete globalThis.__TAURITAVERN__; else globalThis.__TAURITAVERN__ = saved; });
+  const source = await sourceFixture();
+  source.rawSources = await Promise.all(Array.from({length: 513}, (_, i) => rawFloor(source, i+1)));
+  const api = { embed: async (_cfg, texts) => texts.map((text,i) => Array.from({length:257},
+    (_,j) => Math.sin((text.length+i+0.5)*(1+j)) * (i%3===0 ? 1e-12 : i%3===1 ? 1e12 : 1))) };
+  const h = harness(source, { api });
+  assert.equal((await h.index.build()).status, 'ready');
+  const ids = h.records.get(VECTOR_INDEX_ID).data.shardIds;
+  assert.ok(ids.length > 32);
+  const query = async tt => {
+    if (tt) globalThis.__TAURITAVERN__ = { api:{ extension:{ store:{} } } };
+    else delete globalThis.__TAURITAVERN__;
+    const index = createVectorIndex({ client:h.client, api, configProvider:()=>config,
+      identityProvider:()=>({chatId:source.chatId}), sourceProvider:async()=>source });
+    return index.query({ source, queryContext:{ text:'重复装载向量校验' } });
+  };
+  const native = await query(false), tt = await query(true);
+  assert.equal(tt.diagnostic.status,'ready');
+  assert.equal(tt.candidates.length,12);
+  assert.deepEqual(tt.candidates,native.candidates);
+  const last = h.records.get(ids.at(-1)).data.rows.at(-1);
+  const invalid = new Float32Array(257); invalid[128] = NaN;
+  last.vector = Buffer.from(invalid.buffer).toString('base64');
+  assert.equal((await query(true)).diagnostic.status,'unavailable');
+});
+
+test('TT 冷读和原生 ST 的分数、顺序逐项一致，坏向量须拒绝', async t => {
+  const saved = globalThis.__TAURITAVERN__;
+  t.after(() => { if (saved === undefined) delete globalThis.__TAURITAVERN__; else globalThis.__TAURITAVERN__ = saved; });
+  const source = await sourceFixture();
+  source.rawSources = await Promise.all(Array.from({length: 17}, (_, i) => rawFloor(source, i+1)));
+  for (const dimensions of [2, 768, 1024, 8192]) {
+    const api = { embed: async (_config, texts) => texts.map((_, i) =>
+      Array.from({ length: dimensions }, (unused, j) => Math.cos(0.17 * (j + i + 1)) * (j % 2 ? -1 : 1))) };
+    const h = harness(source, { api });
+    assert.equal((await h.index.build()).status, 'ready');
+    const first = h.records.get(VECTOR_INDEX_ID).data.shardIds[0];
+    const record = h.records.get(first).data.rows[0];
+    const query = async native => {
+      if (native) delete globalThis.__TAURITAVERN__;
+      else globalThis.__TAURITAVERN__ = { api: { extension: { store: {} } } };
+      const fresh = createVectorIndex({ client: h.client, api, configProvider: () => config,
+        identityProvider: () => ({ chatId: source.chatId }), sourceProvider: async () => source });
+      return fresh.query({ source, queryContext: { text: '冷读归一化' } });
+    };
+    const expected = await query(true), actual = await query(false);
+    assert.equal(actual.diagnostic.status, 'ready');
+    assert.equal(actual.candidates.length, 12);
+    assert.deepEqual(actual.candidates, expected.candidates);
+    if (dimensions === 1024) {
+      for (const bad of [new Float32Array(1), ...[NaN, Infinity, -Infinity, 0].map(n => new Float32Array(dimensions).fill(n))]) {
+        record.vector = Buffer.from(bad.buffer).toString('base64');
+        for (const native of [false, true]) {
+          const result = await query(native);
+          assert.equal(result.diagnostic.status, 'unavailable');
+          assert.deepEqual(result.candidates, []);
+        }
+      }
+    }
+  }
+});
+
+test('TT 新目录核对原文片段并保留冷索引预热，旧目录、缺片、切档和 CAS 竞争保留保护', async t => {
+  const saved = globalThis.__TAURITAVERN__;
+  globalThis.__TAURITAVERN__ = { api: { extension: { store: {} } } };
+  t.after(() => { if (saved === undefined) delete globalThis.__TAURITAVERN__; else globalThis.__TAURITAVERN__ = saved; });
+  for (const mode of ['same', 'id', 'boundary', 'legacy', 'badProof', 'missing', 'repeated', 'edit', 'switch', 'cas', 'owner', 'generation']) {
+    await t.test(mode, async () => {
+      const source = await sourceFixture();
+      source.rawSources = await Promise.all(Array.from({ length: 17 }, (_, i) => rawFloor(source, i+1, '相同的合成正文。')));
+      if (mode === 'repeated') source.rawSources.push({ ...source.rawSources[0] });
+      const h = harness(source);
+      await h.index.build();
+      const old = h.records.get(VECTOR_INDEX_ID), reads = [], sent = [], oldIds = [...old.data.shardIds];
+      assert.match(old.data.ttSourceProof, /^v1:[0-9a-f]{64}$/);
+      const client = { get: async (c, id) => { reads.push(id); return h.client.get(c, id); },
+        put: async (...args) => {
+          if (mode === 'cas' && args[1] === VECTOR_INDEX_ID) throw Object.assign(new Error('race'), { status: 409 });
+          return h.client.put(...args);
+        } };
+      const api = { embed: async (_, texts) => { sent.push(...texts); return vectors(texts); } };
+      const cold = createVectorIndex({ client, api, configProvider: () => config,
+        identityProvider: () => ({ chatId: source.chatId }), sourceProvider: async () => {
+          if (mode === 'switch') queueMicrotask(() => cold.abortAll());
+          return source;
+        } });
+      if (mode !== 'same' && mode !== 'boundary') source.rawSources[15].floorMemoryId = 'new-id';
+      if (mode === 'boundary') [source.rawSources[15], source.rawSources[16]] = [source.rawSources[16], source.rawSources[15]];
+      if (mode === 'legacy') delete old.data.ttSourceProof;
+      if (mode === 'badProof') old.data.ttSourceProof = 'v1:' + '0'.repeat(64);
+      if (mode === 'missing') h.records.delete(oldIds[1]);
+      if (mode === 'repeated') source.rawSources[17] = { ...source.rawSources[1] };
+      if (mode === 'edit' || mode === 'cas') source.rawSources[16] = await rawFloor(source, 17, '修改过的正文。');
+      if (mode === 'owner') old.data.chatId = 'other';
+      if (mode === 'generation') source.narrativeGeneration = 'other';
+      const result = await cold.updateIncrementally();
+      if (mode === 'edit' || mode === 'repeated') {
+        assert.equal(result.status, 'ready');
+        assert.equal(sent.length, mode === 'edit' ? 1 : 0);
+        assert.notEqual(h.records.get(VECTOR_INDEX_ID).data.ttSourceProof, old.data.ttSourceProof);
+        return;
+      }
+      assert.equal(h.records.get(VECTOR_INDEX_ID), old);
+      if (['cas', 'owner', 'switch', 'generation'].includes(mode)) {
+        assert.equal(result.status, ({ cas:'error', owner:'error', switch:'cancelled', generation:'notIndexed' })[mode]);
+        return;
+      }
+      assert.equal(result.status, mode === 'missing' ? 'notIndexed' : 'unchanged');
+      assert.equal(sent.length, 0);
+      assert.deepEqual(old.data.shardIds, oldIds);
+      if (mode !== 'same') assert.ok(oldIds.every(id => reads.includes(id)));
+      else assert.deepEqual(reads, [VECTOR_INDEX_ID]);
+      if (mode === 'id' || mode === 'boundary') {
+        reads.length = 0;
+        const q = await cold.query({ source, queryContext: { text: '合成查询' } });
+        assert.equal(q.diagnostic.status, 'ready');
+        assert.ok(q.candidates.length > 0);
+        assert.deepEqual(reads, []);
+      }
+      if (mode === 'missing') {
+        const q = await cold.query({ source, queryContext: { text: '合成查询' } });
+        assert.equal(q.diagnostic.status, 'unavailable');
+        assert.deepEqual(q.candidates, []);
+        assert.ok(reads.includes(oldIds[1]));
+      }
+    });
+  }
+});
 
 test('TT 增量目录核对计时保留全部原文见证，原地编辑仍只补一条', async t => {
   const source = await sourceFixture();
@@ -833,6 +1055,71 @@ test('普通建库、全部重建与增量提交后，首轮召回复用本地�
   assert.deepEqual(gets, [VECTOR_INDEX_ID], '增量后的本地目录同时可用原分片和新上传分片');
 });
 
+test('TT 大索引分页核验、重新打开、增量仅改尾页，身份隔离及逐页损坏回源', async () => {
+  const browser = localForageHarness();
+  let account = 'fake';
+  const make = () => createIndexedDbVectorCache({ localForage: browser.localForage, accountHandleProvider:()=>account,
+    originProvider:()=> 'https://test.invalid', paged:true });
+  const ctx = { chatId:'fake-chat', account, configSignature:'private-settings' };
+  const ids = Array.from({length:201}, (_,i) => 'shard-' + i);
+  const manifest = { revision:1,generationId:'g',data:{ narrativeGeneration:'n',modelKey:'offline',dimensions:1024,shardIds:ids,chunkCount:3216 } };
+  const entries = ids.map(id=>[id,{data:id + 'v'.repeat(95000)}]);
+  const cache = make();
+  await cache.write(ctx,manifest,entries);
+  assert.equal((await make().read(ctx,manifest)).size,entries.length);
+  const pages = browser.writes.filter(key=>key.startsWith('tt-page-'));
+  assert.ok(pages.length>20 && pages.length<=256);
+  const next = { ...manifest, revision:2, data:{...manifest.data,shardIds:[...ids,'extra'],chunkCount:3217} };
+  browser.writes.length=0;
+  await make().write(ctx,next,[['extra',{data:'new'}]]);
+  assert.equal(browser.writes.filter(key=>key.startsWith('tt-page-')).length,1);
+  assert.deepEqual(await make().read(ctx,next),new Map([...entries,['extra',{data:'new'}]]));
+  const first = browser.data.get(pages[0]); first.body = first.body.replace('shard-0','shard-x');
+  const partial = await cache.read(ctx,next);
+  assert.equal(partial.has('shard-0'),false); assert.ok(partial.has('shard-100')); assert.ok(partial.size>=194);
+  assert.equal(await make().read(ctx,{...manifest,generationId:'other'}),null);
+  assert.equal(await make().read({...ctx,configSignature:'new-model'},next),null);
+  account='other'; assert.equal(await cache.read(ctx,next),null);
+  await cache.invalidateIdentity(ctx);
+  account='fake'; assert.ok((await cache.read(ctx,next)).has('extra'));
+  await cache.invalidateIdentity(ctx); assert.equal(await cache.read(ctx,next),null);
+  assert.equal([...browser.data.keys()].some(key=>key.startsWith('tt-page-')),false);
+});
+
+test('TT 分页失效及配额错误不发布半套目录，跨代或同槽跨档不得采用旧页', async () => {
+  const b=localForageHarness(), original=b.localForage.createInstance;
+  let cancel=false,fail=false;
+  b.localForage.createInstance=options=>{
+    const db=original(options), put=db.setItem;
+    db.setItem=async (key,value)=>{
+      if(key==='tt-page-1'&&fail) throw new DOMException('mock','QuotaExceededError');
+      return put(key,value);
+    };
+    return db;
+  };
+  const create=()=>createIndexedDbVectorCache({paged:true,localForage:b.localForage,originProvider:()=> 'https://test.invalid',accountHandleProvider:()=> 'qa'});
+  const cache=create(),ctx={chatId:'a',account:'qa',configSignature:'A'};
+  const rows=Array.from({length:200},(_,i)=>['id'+i,{data:i}]);
+  const m={revision:1,generationId:'same',data:{modelKey:'X',dimensions:1024,shardIds:rows.map(([id])=>id),chunkCount:3200,narrativeGeneration:'g'}};
+  let failure;
+  fail=true;await cache.write(ctx,m,rows,{report:x=>failure=x});
+  assert.equal(failure.failed,true);assert.equal(await create().read(ctx,m),null);
+  fail=false;await cache.write(ctx,m,rows);
+  const data=await create().read(ctx,m);
+  assert.deepEqual(data,new Map(rows));
+  let consumed=0;
+  const stopped=await create().read(ctx,m,{current:()=>!cancel,consume(){consumed++;cancel=true;}});
+  assert.equal(stopped,null);assert.equal(consumed,1);
+  for(const patch of [{narrativeGeneration:'h'},{rebuildId:'new'},{dimensions:2048},{modelKey:'Y'}]){
+    assert.equal(await create().read(ctx,{...m,data:{...m.data,...patch}}),null);
+  }
+  const other={...ctx,chatId:'b'};
+  await create().write(other,m,rows);
+  assert.equal(await create().read(ctx,m),null);
+  await cache.invalidateIdentity(ctx);
+  assert.deepEqual(await create().read(other,m),data);
+});
+
 test('向量 IndexedDB 独立限额，拒绝其它目录、浏览器驱动和账号跨用', async () => {
   const browser = localForageHarness();
   let account = 'account-a';
@@ -1359,6 +1646,47 @@ test('标准 embeddings 请求批量、乱序回应、维度与归一化；不�
   assert.equal(requests[0].url, 'https://vector.invalid/v1/embeddings');
   assert.deepEqual(JSON.parse(requests[0].options.body), { model: config.model, input: ['苹果', '其他'], encoding_format: 'float' });
   assert.equal(requests[0].options.headers.Authorization, 'Bearer test-key');
+});
+
+test('只给核验过已保存分片的手动续建 60 秒，取消、超时和切换实例不丢断点', async t => {
+  const source = await sourceFixture();
+  source.rawSources = await Promise.all(Array.from({ length: 17 }, (_, i) => rawFloor(source, i + 1)));
+  const h = harness(source), requests = [], budgets = [];
+  let mode = 'interrupt', current;
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const api = createVectorApiClient({ fetchImpl: async (_, options) => {
+    const input = JSON.parse(options.body).input;
+    requests.push(input);
+    if (requests.length === 2) return new Response('{}', { status: 400 });
+    if (mode === 'cancel') current.abortAll({ userInitiated: true });
+    if (mode === 'deadline' || mode === 'slow') t.mock.timers.tick(mode === 'deadline' ? 60001 : 57636);
+    if (options.signal.aborted) throw new DOMException('cancelled', 'AbortError');
+    return new Response(JSON.stringify({ data: input.map((_, index) => ({ index, embedding: [index+1,1] })) }), { status: 200 });
+  } });
+  const create = () => createVectorIndex({ client: h.client, configProvider: () => config, api: {
+    embed(cfg, inputs, opts) {
+      budgets.push(opts.timeoutMs ?? 30000);
+      return api.embed(cfg, inputs, opts);
+    }
+  }, identityProvider: () => ({ chatId: source.chatId }), sourceProvider: async () => source });
+  current = create();
+  await assert.rejects(current.build(), { code: 'VECTOR_HTTP_ERROR' });
+  for (const action of ['cancel','deadline']) {
+    mode = action; current = create();
+    await assert.rejects(current.build(), { code: action === 'cancel' ? 'VECTOR_ABORTED' : 'VECTOR_TIMEOUT' });
+    assert.equal(h.records.has(VECTOR_INDEX_ID), false);
+    assert.equal([...h.records.keys()].filter(id => id.startsWith(VECTOR_SHARD_PREFIX)).length, 1);
+  }
+  mode = 'slow'; current = create();
+  assert.equal((await current.build()).status, 'ready');
+  assert.deepEqual(requests.map(value => value.length), [16,1,1,1,1]);
+  assert.deepEqual(budgets, [30000,30000,60000,60000,60000]);
+  mode = 'ordinary';
+  source.rawSources.push(await rawFloor(source, 18));
+  assert.equal((await create().updateIncrementally()).status, 'ready');
+  assert.equal(budgets.at(-1), 30000);
+  assert.equal((await current.rebuild()).status, 'ready');
+  assert.deepEqual(budgets.slice(-2), [30000,30000]);
 });
 
 test('失败后按精确持久shard续建；同runtime和新runtime均不重嵌已保存批次', async () => {
@@ -2279,6 +2607,155 @@ test('索引读取有独立期限；超时诊断不冒充接口超时，迟到�
   assert.equal((await index.query({ source, queryContext: { text: '苹果' } })).diagnostic.status, 'ready'); assert.equal(calls, 1);
 });
 
+async function detachedFixture(t, { policy = true, local = false } = {}) {
+  const saved = globalThis.__TAURITAVERN__;
+  globalThis.__TAURITAVERN__ = { api: { extension: { store: {} } } };
+  t.after(() => { if (saved === undefined) delete globalThis.__TAURITAVERN__; else globalThis.__TAURITAVERN__ = saved; });
+  const source = await sourceFixture();
+  source.rawSources = await Promise.all(Array.from({ length: 81 }, (_, i) => rawFloor(source, i + 1)));
+  const h = harness(source);
+  await h.index.build();
+  const ttTiming = createTtTiming(), open = ttTiming.begin();
+  open.target = source.chatId; open.finish('idle');
+  const trace = () => ttTiming.snapshot(true).open.timeline;
+  const gate = Promise.withResolvers(), issued = Promise.withResolvers(), calls = [], packets = [], writes = [];
+  const live = { account: 'synthetic-account', chatId: source.chatId, narrativeGeneration: source.narrativeGeneration, config: { ...config }, enabled: true };
+  const manifest = h.records.get(VECTOR_INDEX_ID);
+  const first = async () => { issued.resolve(); await gate.promise; };
+  const client = { ...h.client, async getMany(collection, ids) {
+    packets.push(ids.length);
+    if (packets.length === 1) await first();
+    return Promise.all(ids.map(async recordId => ({ recordId, status: 200, envelope: await h.client.get(collection, recordId) })));
+  } };
+  const index = createVectorIndex({ client, ttTiming, identityProvider: () => ({ chatId: live.chatId }), currentRoot: () => live,
+    isEnabled: () => live.enabled, accountHandleProvider: () => live.account, configProvider: () => live.config,
+    sourceProvider: async () => source, loadExperiment: { pauseDetached: policy },
+    vectorCache: { async read() {
+      if (!local) return null;
+      await first();
+      return new Map(manifest.data.shardIds.map(id => [id, h.records.get(id).data]));
+    }, async write(_, __, rows) { writes.push(rows.length); } },
+    api: { async embed(_, texts) { calls.push(texts.length); return vectors(texts); } } });
+  const work = ttTiming.indexTimeline(source.chatId).work();
+  t.after(() => { gate.resolve(); work.finish(); index.abortAll(); ttTiming.cancel(); });
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const query = () => index.query({ source, queryContext: { text: '苹果' }, work });
+  const timeout = async () => {
+    const result = query();
+    await issued.promise;
+    // A prewarm may have issued the same packet before the query hashed its config.
+    for (let i = 0; i < 100 && !trace().events.some(e => e.action === 'deadline'); ++i) await flush();
+    assert.ok(trace().events.some(e => e.action === 'deadline'));
+    t.mock.timers.tick(15000);
+    const value = await result;
+    assert.equal(value.diagnostic.status, 'VECTOR_INDEX_LOAD_TIMEOUT');
+    assert.deepEqual(value.candidates, []);
+    assert.equal(index.getState().query.timeoutOrigin, 'index_load');
+    assert.equal(calls.length, 0);
+  };
+  return { index, live, manifest, gate, issued, calls, packets, writes, trace, query, timeout, source, work };
+}
+
+test('TT 索引首查离开后保留 loadId，已发批次核验后仅暂停空闲加载，后续查询命中', async t => {
+  for (const mode of ['continue', 'pause', 'local', 'join', 'prewarm', 'incremental']) await t.test(mode, async t => {
+    const h = await detachedFixture(t, { policy: mode !== 'continue', local: mode === 'local' });
+    const warm = mode === 'prewarm' && h.index.prewarm(h.source);
+    if (warm) await h.issued.promise;
+    await h.timeout();
+    assert.deepEqual(h.packets, mode === 'local' ? [] : [4]);
+    const atDeadline = h.trace().events.find(e => e.action === 'consumer_detached' && e.reason === 'timeout');
+    assert.equal(atDeadline.waiter, 1);
+    if (mode === 'local') assert.equal(atDeadline.backfill, null);
+    else {
+      assert.deepEqual(atDeadline.backfill, { unit: 'batch', planned: 2, started: 1, returned: 0, verified: 0, remaining: 2 });
+      assert.equal(h.trace().events.find(e => e.action === 'backfillStart').loadId, atDeadline.loadId);
+    }
+    h.gate.resolve(); await flush();
+    const pause = !['continue', 'prewarm'].includes(mode);
+    assert.equal(h.trace().events.some(e => e.action === 'pause'), pause);
+    if (pause) {
+      assert.equal(h.index.getActivityState().busy, true);
+      assert.deepEqual(h.writes, []);
+      assert.equal(h.trace().spans.filter(s => ['local', 'remote'].includes(s[1])).length, mode === 'local' ? 0 : 4);
+    }
+    if (mode === 'join') assert.equal(await h.index.prewarm(h.source), true);
+    if (mode === 'incremental') {
+      h.source.rawSources[0] = await rawFloor(h.source, 1, '正文已改');
+      assert.equal((await h.index.updateIncrementally()).status, 'ready');
+      assert.deepEqual(h.calls, [1]);
+    }
+    h.work.finish(); h.work.finish();
+    if (warm) assert.equal(await warm, true);
+    await flush();
+    assert.equal(h.index.getActivityState().busy, false);
+    assert.deepEqual(h.packets, mode === 'local' ? [] : [4, 2]);
+    const trace = h.trace();
+    const event = name => trace.events.find(e => e.action === name);
+    assert.equal(event('timeout').loadId, event('publish').loadId);
+    if (mode !== 'local') {
+      assert.equal(event('readProfile').batches, 2);
+      assert.equal(event('readProfile').verified, 2);
+      assert.equal(event('readProfile').unclassified, 2);
+      assert.equal(trace.events.find(e=>e.reason==='timeout'&&e.action==='consumer_detached').backfill.remaining, 2);
+    } else assert.equal(event('backfillStart'), undefined);
+    assert.ok(trace.events.some(e => e.action === 'consumer_detached' && e.reason === 'timeout' && e.count === Number(Boolean(warm))));
+    assert.equal(trace.events.filter(e => e.action === 'create').length, 1);
+    assert.equal(trace.events.filter(e => e.action === 'resume').length, Number(pause));
+    if (mode === 'incremental') assert.ok(trace.events.some(e => e.action === 'join' && e.purpose === 'incremental'));
+    assert.equal((await h.query()).diagnostic.status, 'ready');
+    assert.equal(h.trace().events.at(-1).action, 'hit');
+    assert.equal(h.trace().events.at(-1).loadId, trace.events.filter(e => e.action === 'publish').at(-1).loadId);
+    assert.doesNotMatch(JSON.stringify(h.trace()), /synthetic-account|苹果|test-key|vector.invalid|mock-embedding|floor-1|"chat"|generation/);
+  });
+});
+
+test('TT 无消费者加载失效后不发布、不写本机缓存、不抢原生读取', async t => {
+  for (const action of ['chat', 'narrative', 'account', 'config', 'disabled', 'epoch', 'revision', 'rebuild', 'order']) await t.test(action, async t => {
+    const h = await detachedFixture(t);
+    await h.timeout();
+    h.gate.resolve(); await flush();
+    assert.deepEqual(h.packets, [4]);
+    if (action === 'chat') h.live.chatId = 'another';
+    if (action === 'narrative') h.live.narrativeGeneration = 'another';
+    if (action === 'account') h.live.account = 'another';
+    if (action === 'config') h.live.config.model = 'another';
+    if (action === 'disabled') h.live.enabled = false;
+    if (action === 'epoch') h.index.abortAll();
+    if (action === 'revision') h.manifest.revision++;
+    if (action === 'rebuild') h.manifest.data.rebuildId = 'another';
+    if (action === 'order') h.manifest.data.shardIds.reverse();
+    h.work.finish(); await flush();
+    const events = h.trace().events;
+    assert.ok(!events.some(e => e.action === 'publish'));
+    assert.equal(events.find(e => e.action === 'discard')?.reason, ['revision', 'rebuild', 'order'].includes(action) ? 'directory' : action);
+    assert.equal(h.index.getActivityState().busy, false);
+    assert.deepEqual(h.calls, []); assert.deepEqual(h.writes, []);
+  });
+});
+
+test('TT 增量核对相同来源并不保证已预热，超时后发布、暖命中与重置后重读可区分', async t => {
+  const h = await detachedFixture(t, { policy: false });
+  h.index.abortAll(); // An empty reset did not evict any cache.
+  assert.equal((await h.index.updateIncrementally()).status, 'unchanged');
+  assert.deepEqual(h.packets, []);
+  assert.equal(h.trace().events.find(e => e.action === 'unchanged').warmed, false);
+  await h.timeout();
+  const first = h.index.getState().query.loadId;
+  h.gate.resolve(); await flush();
+  assert.equal(h.index.getState().query.timeoutOrigin, 'index_load', '迟到发布不能改写已结束的查询');
+  assert.equal((await h.query()).diagnostic.status, 'ready');
+  assert.equal(h.index.getState().query.loadId, first);
+  h.index.abortAll();
+  assert.equal((await h.query()).diagnostic.status, 'ready');
+  const next = h.index.getState().query.loadId;
+  assert.ok(next > first);
+  const events = h.trace().events;
+  assert.deepEqual(events.filter(e => e.action === 'create').map(e => e.reason), ['cold', 'epoch']);
+  assert.deepEqual(events.filter(e => e.action === 'publish').map(e => e.loadId), [first, next]);
+  assert.equal(new Set(events.filter(e => e.action === 'warmKey').map(e => e.tag)).size, 1);
+  assert.deepEqual(h.packets, [4, 2, 4, 2]);
+});
+
 test('冷读期间模型或生命周期变更，旧读取按配置或显式重置处理', async () => {
   for (const action of ['model', 'epoch']) {
     const source = await sourceFixture(), h = harness(source); await h.index.build();
@@ -3141,4 +3618,35 @@ test('管理状态沿正式sourceProvider薄读当前原文，目录与建立时
   assert.deepEqual(stages, ['source', 'verification', 'status']);
   assert.equal(rootReads, 3); assert.equal(reachableReads, 0); assert.equal(embeds, 1);
   assert.deepEqual(gets, [VECTOR_INDEX_ID], '只读管理无需读取已保存向量');
+});
+
+test('TT 大向量索引单页异常只补该页，多次异常停止，迟到结果不覆盖', async () => {
+  const browser = localForageHarness(), create = browser.localForage.createInstance;
+  let mode = '', resume;
+  browser.localForage.createInstance = options => {
+    const db = create(options), get = db.getItem;
+    db.getItem = async key => {
+      if (key === 'tt-page-62' && mode === 'timeout') await new Promise(resolve => { resume = resolve; });
+      if ((mode === 'error' && key === 'tt-page-62') || (mode === 'broken' && key.startsWith('tt-page-'))) throw Error('offline');
+      return get(key);
+    };
+    return db;
+  };
+  const cache = createIndexedDbVectorCache({localForage: browser.localForage, accountHandleProvider: () => 'qa',
+    originProvider: () => 'https://test.invalid', paged: true, ioTimeoutMs: 100});
+  const ctx = { chatId:'a', account:'qa', configSignature:'A' };
+  const records = Array.from({length:1016}, (_, i) => ['id'+i, {i}]);
+  const manifest = {revision:1,generationId:'g',data:{modelKey:'X',dimensions:1024,shardIds:records.map(r=>r[0]),chunkCount:16255,narrativeGeneration:'g'}};
+  await cache.write(ctx, manifest, records);
+  let stats;
+  for (mode of ['error','timeout','broken','normal']) {
+    const result = await cache.read(ctx, manifest, {report: x => stats=x});
+    if (mode === 'normal') { assert.deepEqual(result, new Map(records)); continue; }
+    if (mode === 'broken') { assert.equal(stats.stop,'faults'); assert.equal(stats.errors,2); assert.equal(result.size,0); continue; }
+    assert.equal(stats.firstFault,63); assert.equal(stats.pagesRead,203);
+    assert.equal(stats[mode==='error'?'errors':'timeouts'],1);
+    assert.equal(stats.stop,'complete');
+    if (mode === 'timeout') { resume(); await new Promise(resolve=>setTimeout(resolve,5)); }
+    assert.deepEqual(result, new Map(records.filter((_,i)=>i<310 || i>=315)));
+  }
 });

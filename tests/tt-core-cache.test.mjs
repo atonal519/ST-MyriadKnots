@@ -1,6 +1,8 @@
 import test from 'node:test';
+import { createMigrationDescriptor } from '../src/v3/migration-prefix.js';
 import { createTtTiming } from '../src/tt-timing.js';
 import { sha256 } from '../src/identity.js';
+import { validateEvidenceRef, validateMemoryGraph, validateOpeningFloorMemory } from '../src/v3/memory-schema.js';
 import { mockWindowsTt } from './helpers/windows-tt-solo.mjs';
 import { persistMessageFloorAnchors } from '../src/v3/message-floor-anchor.js';
 import { reviewedCsePacket } from './helpers/reviewed-cse-packet.mjs';
@@ -24,7 +26,7 @@ const nativeJson = value => Array.isArray(value) ? value.map(nativeJson) : value
   ? Object.fromEntries(Object.keys(value).sort().map(key => [key, nativeJson(value[key])])) : value;
 const tick = () => new Promise(resolve => setImmediate(resolve));
 
-async function fixture(writePages = true) {
+async function fixture(writePages = true, size = 24) {
   const slots = new Map(), nativeReads = [];
   const slotKey = ({ namespace, table = 'main', key }) => `${namespace}/${table}/${key}`;
   const native = {
@@ -48,7 +50,7 @@ async function fixture(writePages = true) {
     indexedDBProvider: () => source.indexedDB, keyRangeProvider: () => source.keyRange,
     accountHandleProvider: getCurrentUserHandle, originProvider: () => location.origin });
   const chat = [{ is_user: true, mes: '开始', send_date: NOW }];
-  for (let index = 0; index < 24; index++) chat.push(
+  for (let index = 0; index < size; index++) chat.push(
     { is_user: false, is_system: false, mes: `第${index + 1}楼，守门人把钥匙放进木盒。`, swipes: [`第${index + 1}楼，守门人把钥匙放进木盒。`], swipe_id: 0 },
     { is_user: true, mes: `继续${index}`, send_date: new Date(Date.parse(NOW) + (index + 1) * 1000).toISOString() });
   const context = { name1: '访客', name2: '守门人', characterId: 0, groupId: null, chatId: 'cache-chat',
@@ -93,6 +95,52 @@ async function fixture(writePages = true) {
   }) }));
   return { native, client, idb, nativeReads, context, identity, host, memory, makeCache, makeRuntime, cache, settleCache, reopen, slots };
 }
+
+for (const platform of ['Windows','Android']) test(platform+' TT .31 migrated opening metadata is ordered, checked and cancellable',async t=>{
+  const host=mockWindowsTt(t);
+  host.navigator.userAgentData={platform};
+  const f=await fixture(true,128), seed=f.makeRuntime(f.cache);
+  await seed.foundation.inspect('seed');
+  const graph=seed.foundation.getReachable();
+  const descriptor=createMigrationDescriptor({ id:'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee', chatId:CHAT,
+    source:{chatId:CHAT,hostChatId:'test',characterLocator:'character.png',personaLocator:'user.png'},
+    reachable:graph, createdAt:NOW });
+  const keys=['v3-migration-'+descriptor.id,'v3-checkpoint-'+graph.root.headCheckpointId];
+  for(const fault of ['ok','reverse','missing','abort','corrupt','fallback']){
+    let batches=0, singles=0;
+    const controller=new AbortController();
+    const client={...f.client,async get(coll,key,options){
+      if(keys.includes(key))singles++;
+      if(key===keys[0])return {revision:1,data:descriptor};
+      const row=await f.client.get(coll,key,options);
+      return key==='v3-root'?{...row,data:{...row.data,migrationDescriptorId:descriptor.id}}:row;
+    },async getMany(coll,ids,options){
+      if(options.ttBatchType!=='openingMetadata')return f.client.getMany(coll,ids,options);
+      assert.deepEqual(ids,keys);batches++;
+      const results=[{recordId:keys[0],status:200,envelope:{revision:1,data:structuredClone(descriptor)}},
+        {recordId:keys[1],status:200,envelope:await f.client.get(coll,keys[1])}];
+      if(fault==='reverse')results.reverse();
+      if(fault==='missing')results[0].status=404;
+      if(fault==='abort')controller.abort();
+      if(fault==='corrupt')results[0].envelope.data.chatId='00000000-0000-4000-8000-000000000000';
+      return results;
+    }};
+    if(fault==='fallback')delete client.getMany;
+    const store=createFoundationStore({client,contextProvider:f.identity});
+    const open=createTtTiming().begin();
+    const result=store.readReachable({ttOpen:open,mode:'projection',openingScan:Promise.resolve(performance.now()),signal:controller.signal});
+    if(['ok','fallback'].includes(fault)){
+      const read=await result;
+      assert.equal(read.status,'ready');
+      assert.deepEqual(read.migrationDescriptor,descriptor);
+      assert.deepEqual(read.checkpoint,graph.checkpoint);
+      assert.deepEqual(read.floors,graph.floors);
+    }else if(fault==='abort')assert.equal((await result).status,'stale');
+    else await assert.rejects(result,/MIGRATION_DESCRIPTOR|BATCH_RESPONSE/);
+    assert.equal(batches,fault==='fallback'?0:1);
+    assert.equal(singles,fault==='fallback'?2:0);
+  }
+});
 
 test('TT 旧散文件升级后编辑一条摘要，重新打开保留原楼层、其他记忆和人物状态', async () => {
   const f = await fixture(false);
@@ -305,8 +353,8 @@ test('TT 标识缺失仍保存并读回核对，已标记时无需重复写入',
 
 // Two independent IndexedDB stores, with only the native authoritative store
 // shared at round boundaries. Each open uses a fresh TT adapter and context.
-async function syncPair(t, platform) {
-  const f = await fixture(false);
+async function syncPair(t, platform, size = 24) {
+  const f = await fixture(false, size);
   const globals = mockWindowsTt(t);
   const devices = [f.idb, localForageHarness()];
   function open(n, cache = f.makeCache(devices[n])) {
@@ -448,4 +496,233 @@ for (const mode of ['cancel', 'invalidate', 'root']) test('TT 跨版本复用期
     assert.ok(result.reads.includes('floor'));
     assert.deepEqual(result.graph, (await f.read(0, null)).graph);
   }
+});
+
+
+test('TT 开档在独立楼层内逐条核对引文，摘要和独立接口保持副本，错楼和坏引文仍被拒绝', async t => {
+  const f = await syncPair(t, 'Android');
+  const { graph } = await f.read(0, null);
+  const raw = graph.floorMemories[0];
+  const content = raw.sourceCanonicalContent ?? graph.floors.find(row => row.id === raw.floorId).content.canonicalContent;
+  const quote = content.trim().slice(0, 8);
+  const ref = { floorId: raw.floorId, anchorId: null, quotedText: quote, occurrence: 1,
+    evidenceMode: 'explicit', supports: '合成证据', sourceEntityId: null };
+  const input = { ...raw, summaryEvidenceRefs: [ref], locations: [
+    { itemId: crypto.randomUUID(), entityId: null, name: '合成地点', participantEntityIds: [], change: 'present', evidenceRefs: [ref] },
+  ], ambiguities: [
+    { itemId: crypto.randomUUID(), question: '测试位置', possibleReadings: ['甲', '乙'], evidenceRefs: [ref] },
+  ] };
+  const validate = value => validateOpeningFloorMemory(value, { expectedChatId: CHAT });
+  const check = memory => validateMemoryGraph({ ...graph, floorMemories: [memory], indexKeys: graph.checkpoint.producedRefs.indexes });
+  const native = globalThis.structuredClone;
+  let copies = 0;
+  const spy = t.mock.method(globalThis, 'structuredClone', (value, ...rest) => {
+    if (value?.supports === ref.supports) copies++;
+    return native(value, ...rest);
+  });
+  const { data, openingCopy } = validate(input);
+  assert.equal(copies, 1); // Only the independently replaced summary reference.
+  const external = validateEvidenceRef(ref, { floorId: raw.floorId });
+  assert.equal(copies, 2);
+  spy.mock.restore();
+  assert.deepEqual(openingCopy.copy(), input);
+  assert.equal(data.locations[0].evidenceRefs[0], data.ambiguities[0].evidenceRefs[0]);
+  data.locations[0].evidenceRefs[0].quotedText = '编辑后';
+  assert.equal(data.summaryEvidenceRefs[0].quotedText, quote);
+  assert.equal(ref.quotedText, quote);
+  ref.quotedText = '源对象变化';
+  assert.equal(external.quotedText, quote);
+  assert.equal(openingCopy.copy().locations[0].evidenceRefs[0].quotedText, quote);
+  await check(openingCopy);
+  const altered = patch => ({ ...input, summaryEvidenceRefs: [], ambiguities: [],
+    locations: [{ ...input.locations[0], evidenceRefs: [{ ...ref, quotedText: quote, ...patch }] }] });
+  for (const [patch, suffix] of [[{ floorId: crypto.randomUUID() }, '.floorId'], [{ occurrence: 0 }, '.occurrence'],
+    [{ evidenceMode: 'bad' }, '.evidenceMode'], [{ sourceType: 'precedingUser' }, '.sourceSnapshotIndex'], [{ extra: true }, '']]) {
+    assert.throws(() => validate(altered(patch)), {
+      code: 'V3_EVIDENCE_INVALID', validationPath: 'locations[0].evidenceRefs[0]' + suffix,
+    });
+  }
+  await assert.rejects(check(validate(altered({ quotedText: '未在原文出现的引文' })).openingCopy),
+    { code: 'V3_MEMORY_GRAPH_EVIDENCE_INVALID' });
+});
+
+test('TT 开档独立副本保留共享引用和字段顺序，复杂变量与带附加属性的数组退回原生复制', async t => {
+  const f = await syncPair(t, 'Android');
+  const { graph } = await f.read(0, null);
+  const raw = graph.floorMemories[0];
+  const native = globalThis.structuredClone;
+  let calls = 0;
+  const spy = t.mock.method(globalThis, 'structuredClone', (value, ...rest) => {
+    if (value?.recordType === 'floorMemory') calls++;
+    return native(value, ...rest);
+  });
+  const check = (variables, expectedCopies, extra = false) => {
+    const source = native(raw);
+    source.sourceVariableReference = variables;
+    source.openLoops = source.ambiguities = [];
+    if (extra) source.openLoops.info = { label: '保留附加信息' };
+    calls = 0;
+    const { data, openingCopy } = validateOpeningFloorMemory(source, { expectedChatId: CHAT });
+    assert.equal(calls, expectedCopies);
+    const expected = native(data), read = openingCopy.copy();
+    assert.deepEqual(read, expected);
+    assert.equal(JSON.stringify(read), JSON.stringify(expected));
+    assert.equal(read.ambiguities, read.openLoops);
+    assert.notEqual(read.openLoops, data.openLoops);
+    assert.notEqual(data.openLoops, source.openLoops);
+    source.summary.aiText = '改输入';
+    data.sourceVariableReference.items[0].name = '改显示';
+    read.sourceVariableReference.items[0].name = '改副本';
+    if (extra) data.openLoops.info.label = '改附加属性';
+    assert.deepEqual(openingCopy.copy(), expected);
+  };
+  const values = () => ({ items: [{ name: '合成条目', flags: [true, 0, null, false, ''] }], constructor: { name: '同名字段' } });
+  check(values(), 1);
+  check({ ...values(), nested: Array.from({ length: 12 }).reduce(child => ({ child }), {}) }, 2);
+  check({ ...values(), wide: Array.from({ length: 129 }, (_, i) => i) }, 2);
+  check({ ...values(), many: Array.from({ length: 120 }, (_, i) => ({ i })) }, 2);
+  check(values(), 2, true);
+  spy.mock.restore();
+});
+
+test('TT 开档只消费一次不可变的记忆副本，编辑、异档和伪造对象照常校验', async t => {
+  const f = await syncPair(t, 'Win32');
+  const { graph } = await f.read(0, null);
+  const raw = graph.floorMemories[0];
+  assert.equal(graph.floorMemories.length, 1);
+  const { data, openingCopy } = validateOpeningFloorMemory(raw, { expectedChatId: CHAT });
+  const check = (memory, root = graph.root) => validateMemoryGraph({ ...graph,
+    root, floorMemories: [memory], indexKeys: graph.checkpoint.producedRefs.indexes });
+  assert.deepEqual(data, raw);
+  assert.deepEqual(openingCopy.copy(), data);
+  assert.equal(openingCopy.floorId, raw.floorId);
+  assert.equal(openingCopy.recordStatus, raw.recordStatus);
+  assert.throws(() => { openingCopy.floorId = crypto.randomUUID(); }, TypeError);
+  const changed = openingCopy.copy();
+  changed.summary.aiText = '污染';
+  changed.summaryEvidenceRefs.push({});
+  data.summary.aiText = '';
+  assert.deepEqual(openingCopy.copy(), raw);
+
+  let clones = 0;
+  const original = globalThis.structuredClone;
+  const spy = t.mock.method(globalThis, 'structuredClone', (value, ...rest) => {
+    if (value?.recordType === 'floorMemory') clones++;
+    return original(value, ...rest);
+  });
+  await check(openingCopy);
+  assert.equal(clones, 0);
+  await check(openingCopy);
+  assert.equal(clones, 1);
+  spy.mock.restore();
+  await assert.rejects(check({ floorId: openingCopy.floorId, recordStatus: openingCopy.recordStatus }),
+    { code: 'V3_FLOORMEMORY_INVALID' });
+  await assert.rejects(check(data), { code: 'V3_FLOORMEMORY_INVALID' });
+  await assert.rejects(check(Object.freeze({ ...raw, summary: data.summary })), { code: 'V3_FLOORMEMORY_INVALID' });
+  const other = validateOpeningFloorMemory(raw, { expectedChatId: CHAT }).openingCopy;
+  await assert.rejects(check(other, { ...graph.root, chatId: crypto.randomUUID() }),
+    { code: 'V3_FLOORMEMORY_INVALID', validationPath: 'chatId' });
+  const mismatch = validateOpeningFloorMemory({ ...raw, summaryEvidenceRefs: [{
+    floorId: raw.floorId, anchorId: null, quotedText: '原文里没有的证据', occurrence: 1,
+    evidenceMode: 'explicit', supports: '摘要', sourceEntityId: null,
+  }] }, { expectedChatId: CHAT });
+  await assert.rejects(check(mismatch.openingCopy), { code: 'V3_MEMORY_GRAPH_EVIDENCE_INVALID' });
+});
+
+test('TT 有序读取的记忆仍按正文、楼层引用和字段检查，错误时回源', async t => {
+  const f = await syncPair(t, 'Android');
+  const baseline = (await f.read(0, null)).graph;
+  const cache = f.makeCache(f.devices[0]);
+  // Use one real row to exercise the large-manifest branch in isolation.
+  const ordered = { ...cache, recordReadOrder(refs, type, ids, prefix) {
+    return type === 'floorMemory' ? ids.map((id, index) => ({ index, key: prefix + id })) : null;
+  } };
+  const hot = await f.read(0, ordered);
+  assert.equal(hot.data.cache.floorMemory.hit, 1);
+  assert.deepEqual(hot.graph, baseline);
+  hot.graph.floorMemories[0].summary.aiText = '改显示副本';
+  assert.deepEqual((await f.read(0, ordered)).graph, baseline);
+  const row = [...f.devices[0].data.values()].find(row => row?.recordType === 'floorMemory' && row.envelope);
+  assert.ok(row);
+  row.envelope.data.summary.aiText = '';
+  row.digest = await sha256(JSON.stringify(row.envelope));
+  const recovered = await f.read(0, ordered);
+  assert.equal(recovered.data.cache.floorMemory.miss, 1);
+  assert.ok(recovered.reads.includes('floorMemory'));
+  assert.deepEqual(recovered.graph, baseline);
+
+  const device = f.open(1, { ...f.makeCache(f.devices[1]), recordReadOrder: ordered.recordReadOrder });
+  const ttOpen = createTtTiming().begin();
+  const graph = await device.store.readReachable({ ttOpen, mode: 'projection' });
+  ttOpen.finish(graph.status);
+  assert.equal(ttOpen.data.cache.floorMemory.hit, 1);
+  graph.floorMemories[0].summary.aiText = '';
+  f.nativeReads.length = 0;
+  const committed = await device.store.commitRoot(graph.root, graph.rootRevision, { awaitCoreCachePublish: true });
+  assert.equal(committed.status, 'saved');
+  assert.deepEqual(committed.reachable.floorMemories, baseline.floorMemories);
+  assert.ok(!f.nativeReads.includes('floorMemory'));
+  committed.reachable.floorMemories[0].summary.aiText = '';
+  const again = await device.store.commitRoot(committed.data, committed.revision, { awaitCoreCachePublish: true });
+  assert.equal(again.status, 'saved');
+  assert.deepEqual(again.reachable.floorMemories, baseline.floorMemories);
+});
+
+test('TT 长档按实际键读满批次，跨设备还原检查点原序，漏项、错位和坏值回源', async t => {
+  const f = await syncPair(t, 'Android', 1024);
+  const baseline = (await f.read(0, null)).graph;
+  assert.equal(baseline.floors.length, 1024);
+  const content = baseline.floors[0].content.canonicalContent;
+  const original = crypto.subtle.digest.bind(crypto.subtle);
+  let hashes = 0;
+  const decoder = new TextDecoder();
+  const spy = t.mock.method(crypto.subtle, 'digest', (algorithm, bytes) => {
+    if (decoder.decode(bytes) === content) hashes++;
+    return original(algorithm, bytes);
+  });
+  const exact = await f.read(0);
+  spy.mock.restore();
+  assert.equal(hashes, 1);
+  assert.equal(exact.data.reuse.status, 'exact');
+  assert.equal(exact.data.idbRangeBatches, 16);
+  assert.ok(exact.data.stages.cacheOverlapMs >= 0);
+  assert.equal(exact.data.rootReads.length, 1);
+  assert.ok(exact.data.stages.graphBuildMs >= 0);
+  assert.ok(exact.data.stages.recordLoadMs >= 0);
+  assert.deepEqual(exact.graph, baseline);
+  const data = f.devices[0].data;
+  const keys = [...data.keys()].filter(k => k.startsWith('r:') && k.includes(':floor:')).sort();
+  assert.equal(keys.length, 1024);
+  // Add an unreferenced key inside a batch; no value may shift to the next ID.
+  const extra = keys[2] + 'x';
+  data.set(extra, structuredClone(data.get(keys[2])));
+  const gap = await f.read(0);
+  assert.ok(gap.data.idbRangeFallbacks > 0);
+  assert.deepEqual(gap.graph, baseline);
+  data.delete(extra);
+  data.delete(keys[1]);
+  data.get(keys[90]).digest = 'corrupt';
+  data.set(keys[140], structuredClone(data.get(keys[141])));
+  // A valid envelope digest must not hide altered canonical text.
+  const modified = data.get(keys[217]);
+  modified.envelope.data.content.canonicalContent += '错';
+  modified.digest = await sha256(JSON.stringify(modified.envelope));
+  const repaired = await f.read(0);
+  assert.equal(repaired.data.cache.floor.miss, 4);
+  assert.deepEqual(repaired.graph, baseline);
+  const other = await f.read(1);
+  assert.equal(other.data.idbRangeBatches, 16);
+  assert.deepEqual(other.graph, baseline);
+
+  const cache = f.makeCache(f.devices[1]);
+  const controller = new AbortController();
+  let reads = 0;
+  const switched = await f.read(1, { ...cache, async readRecords(...args) {
+    const batch = await cache.readRecords(...args);
+    if (args[6]) { reads++; controller.abort(); }
+    return batch;
+  } }, controller.signal);
+  assert.equal(reads, 1);
+  assert.equal(switched.graph.status, 'stale');
+  assert.deepEqual((await f.read(1)).graph, baseline);
 });
