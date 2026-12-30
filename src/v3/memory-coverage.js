@@ -95,12 +95,16 @@ export function coverageHostGuardCurrent(readiness, snapshot) {
 }
 
 function activeMemoriesByFloor(reachable) {
-  const groups = new Map();
+  const unique = new Map(), duplicates = new Set();
   for (const memory of reachable?.floorMemories ?? []) {
     if (memory?.recordStatus !== 'active') continue;
-    for (const floorId of memorySourceFloorIds(memory)) groups.set(floorId, [...(groups.get(floorId) ?? []), memory]);
+    for (const floorId of memorySourceFloorIds(memory)) {
+      if (unique.has(floorId)) duplicates.add(floorId);
+      else unique.set(floorId, memory);
+    }
   }
-  return new Map([...groups].filter(([, values]) => values.length === 1).map(([floorId, values]) => [floorId, values[0]]));
+  for (const floorId of duplicates) unique.delete(floorId);
+  return unique;
 }
 
 // An exclusion may register a structural tail before its next user message.
@@ -155,16 +159,13 @@ function coverageFromProof(reachable, snapshot, hostCandidates, realtimeOrigin, 
     canonicalFingerprint: candidate.canonicalFingerprint,
   })));
   const memoryByFloor = activeMemoriesByFloor(reachable);
-  const summaryCompleted = floors.filter(floor => memoryByFloor.has(floor.id)).length;
   const summaryPending = floors.filter(floor => !memoryByFloor.has(floor.id));
+  const summaryCompleted = floors.length - summaryPending.length;
   const summaryPendingFloorIds = Object.freeze([
     ...summaryPending.map(floor => floor.id),
     ...unregisteredSummaryRefs.map(ref => ref.floorId),
   ]);
-  const summaryMissingFloorIds = Object.freeze([
-    ...floors.filter(floor => !memoryByFloor.has(floor.id)).map(floor => floor.id),
-    ...unregisteredSummaryRefs.map(ref => ref.floorId),
-  ]);
+  const summaryMissingFloorIds = Object.freeze(summaryPendingFloorIds.slice());
   const visibleSummaryFloorIds = Object.freeze([
     ...floors.filter(floor => visibleAssistant(snapshot.chat[hostProof.candidateByFloorId.get(floor.id)?.hostLocator.messageIndex])).map(floor => floor.id),
     ...unregisteredSummaryRefs.filter(ref => visibleAssistant(snapshot.chat[ref.hostLocator.messageIndex])).map(ref => ref.floorId),
@@ -193,8 +194,8 @@ function coverageFromProof(reachable, snapshot, hostCandidates, realtimeOrigin, 
   } catch {
     return Object.freeze({ status: 'unknown', hostConfirmed: true, completed: 0, total: floors.length, nextAssistantSeq: floors[0]?.assistantSeq ?? null, pendingFloorIds: Object.freeze(floors.map(floor => floor.id)), realtimeProtected: false, hasPartialWork: false, summaryStatus, summaryCompleted, summaryNextAssistantSeq: summaryPending[0]?.assistantSeq ?? unregisteredSummaryRefs[0]?.assistantSeq ?? null, summaryPendingFloorIds, summaryMissingFloorIds, visibleSummaryFloorIds, summaryRealtimeProtected, summaryHasPartialWork, unregisteredSummaryRefs });
   }
-  const completed = floors.filter(floor => memoryByFloor.has(floor.id) && deltaByFloor.has(floor.id)).length;
   const pending = floors.filter(floor => !memoryByFloor.has(floor.id) || !deltaByFloor.has(floor.id));
+  const completed = floors.length - pending.length;
   if (!partial && !pending.length && !unregisteredSummaryRefs.length) return Object.freeze({ status: 'caughtUp', hostConfirmed: true, completed, total: floors.length, nextAssistantSeq: null, pendingFloorIds: Object.freeze([]), realtimeProtected: false, hasPartialWork: false, summaryStatus: 'caughtUp', summaryCompleted, summaryNextAssistantSeq: null, summaryPendingFloorIds: Object.freeze([]), summaryMissingFloorIds, visibleSummaryFloorIds, summaryRealtimeProtected: false, summaryHasPartialWork: false, unregisteredSummaryRefs });
   const realtimeProtected = realtimeOrigin === true
     || pending.every(floor => recent.has(floor.hostLocator.messageIndex) && visibleAssistant(snapshot.chat[floor.hostLocator.messageIndex]));
@@ -203,10 +204,10 @@ function coverageFromProof(reachable, snapshot, hostCandidates, realtimeOrigin, 
   return Object.freeze({ status, hostConfirmed: true, completed, total: floors.length, nextAssistantSeq: pending[0]?.assistantSeq ?? unregisteredSummaryRefs[0]?.assistantSeq ?? null, pendingFloorIds: Object.freeze([...pending.map(floor => floor.id), ...unregisteredSummaryRefs.map(ref => ref.floorId)]), realtimeProtected, hasPartialWork, summaryStatus, summaryCompleted, summaryNextAssistantSeq: summaryPending[0]?.assistantSeq ?? unregisteredSummaryRefs[0]?.assistantSeq ?? null, summaryPendingFloorIds, summaryMissingFloorIds, visibleSummaryFloorIds, summaryRealtimeProtected, summaryHasPartialWork, unregisteredSummaryRefs });
 }
 
-export async function assessMemoryCoverageFromHost({ reachable, snapshot, sanitizerOptions = {}, captureGuard = false, realtimeOrigin = false } = {}) {
+export async function assessMemoryCoverageFromHost({ reachable, snapshot, sanitizerOptions = {}, captureGuard = false, realtimeOrigin = false, yieldControl } = {}) {
   try {
     const chatId = reachable?.root?.chatId ?? '';
-    const scanned = await scanAssistantCandidates(snapshot?.chat, { sanitizerOptions, chatId, coverageRoot: reachable?.root, captureRawContent: captureGuard });
+    const scanned = await scanAssistantCandidates(snapshot?.chat, { sanitizerOptions, chatId, coverageRoot: reachable?.root, captureRawContent: captureGuard, yieldControl });
     const hostCandidates = preserveAggregateGaps(reachable, partitionScannedCandidates(reachable, snapshot?.chat, chatId, scanned).all);
     const bindings = hostCoverageProof(reachable, snapshot, hostCandidates);
     const coverage = coverageFromProof(reachable, snapshot, hostCandidates, realtimeOrigin, bindings);

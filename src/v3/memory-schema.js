@@ -30,8 +30,13 @@ function object(value, code, path) { if (!value || typeof value !== 'object' || 
 function array(value, code, path) { if (!Array.isArray(value)) fail(code, path); return value; }
 function exact(value, keys, code, path) {
   object(value, code, path);
-  const actual = Object.keys(value).sort(), expected = [...keys].sort();
-  if (actual.length !== expected.length || actual.some((key, index) => key !== expected[index])) fail(code, path);
+  const actual = Object.keys(value);
+  if (actual.length !== keys.length) fail(code, path);
+  // Most serialized records already use schema order. The fallback also
+  // accepts arbitrary key order, but never extras, inherited or missing keys.
+  for (let i = 0; i < actual.length; i++) {
+    if (actual[i] !== keys[i] && !keys.includes(actual[i])) fail(code, path);
+  }
 }
 function text(value, code, path, { nullable = false, max = 12000 } = {}) {
   if (nullable && value === null) return value;
@@ -63,7 +68,10 @@ function common(value, type, expectedChatId) {
 }
 
 export function validateEvidenceRef(input, { floorId = null, floorIds = null, path = 'evidence' } = {}) {
-  const value = clone(input);
+  return validateEvidenceFields(clone(input), { floorId, floorIds, path });
+}
+
+function validateEvidenceFields(value, { floorId, floorIds, path }) {
   const hasSourceType = Object.hasOwn(value, 'sourceType');
   const hasSourceSnapshotIndex = Object.hasOwn(value, 'sourceSnapshotIndex');
   exact(value, ['floorId', 'anchorId', 'quotedText', 'occurrence', 'evidenceMode', 'supports', 'sourceEntityId', ...(hasSourceType ? ['sourceType'] : []), ...(hasSourceSnapshotIndex ? ['sourceSnapshotIndex'] : [])], 'V3_EVIDENCE_INVALID', path);
@@ -95,8 +103,11 @@ function validateUserInputSnapshot(value) {
   return value;
 }
 
-function evidenceList(value, floorIds, path, { required = false } = {}) {
-  const list = boundedArray(value, 'V3_FLOORMEMORY_INVALID', path, 40).map((item, index) => validateEvidenceRef(item, { floorIds, path: `${path}[${index}]` }));
+function evidenceList(value, floorIds, path, { required = false, detach = false } = {}) {
+  // The floor was cloned before validation. Only the replacement summary list
+  // needs independent copies of its entries. Check every item's fields in both paths.
+  const check = detach ? validateEvidenceRef : validateEvidenceFields;
+  const list = boundedArray(value, 'V3_FLOORMEMORY_INVALID', path, 40).map((item, index) => check(item, { floorIds, path: `${path}[${index}]` }));
   if (required && !list.length) fail('V3_FLOORMEMORY_INVALID', path);
   return list;
 }
@@ -104,6 +115,50 @@ function uuidList(value, path, maximum = 40) { return boundedArray(value, 'V3_FL
 function itemCommon(item, keys, path) {
   exact(item, keys, 'V3_FLOORMEMORY_INVALID', path);
   uuid(item.itemId, 'V3_FLOORMEMORY_INVALID', `${path}.itemId`);
+}
+
+// Only for a freshly validated memory. Its detached plain data contains
+// no accessors. Preserve aliases and use native cloning for unusual shapes.
+function copyOpeningMemory(data) {
+  const copies = new Map();
+  function copy(source, depth) {
+    if (copies.has(source)) return copies.get(source);
+    if (depth > 8 || copies.size >= 128) return null;
+    const array = Array.isArray(source);
+    if (array ? source.length > 128 : Object.getPrototypeOf(source) !== Object.prototype) return null;
+    const keys = Object.keys(source);
+    if (keys.length > 128 || (array && keys.length !== source.length)) return null;
+    const result = array ? [] : { ...source };
+    copies.set(source, result);
+    for (const key of keys) {
+      if (array && key !== String(result.length)) return null;
+      let value = source[key];
+      if (value && typeof value === 'object') {
+        value = copy(value, depth + 1);
+        if (value === null) return null;
+        if (!array) result[key] = value;
+      }
+      if (array) result.push(value);
+    }
+    return result;
+  }
+  return copy(data, 0) ?? clone(data);
+}
+
+// Only this module can read the validated snapshot. CSE needs just these
+// two scalar fields after graph validation. The editor and subsequent reads
+// always receive independent data, never a reference to the graph snapshot.
+const openingSnapshots = new WeakMap();
+export function validateOpeningFloorMemory(input, options) {
+  const data = validateFloorMemory(input, options);
+  const snapshot = copyOpeningMemory(data);
+  const openingCopy = Object.freeze({
+    floorId: data.floorId,
+    recordStatus: data.recordStatus,
+    copy: () => clone(snapshot),
+  });
+  openingSnapshots.set(openingCopy, { snapshot, consumed: false });
+  return { data, openingCopy };
 }
 
 export function validateFloorMemory(input, { expectedChatId } = {}) {
@@ -248,7 +303,7 @@ export function validateFloorMemory(input, { expectedChatId } = {}) {
   enumValue(value.summary.effectiveSource, ['ai', 'user'], 'V3_FLOORMEMORY_INVALID', 'summary.effectiveSource');
   if (value.summary.effectiveSource === 'user' && !value.summary.userText?.trim()) fail('V3_FLOORMEMORY_INVALID', 'summary.effectiveSource');
   if (value.summary.revisionNote !== null) text(value.summary.revisionNote, 'V3_FLOORMEMORY_INVALID', 'summary.revisionNote', { max: 1000 });
-  value.summaryEvidenceRefs = evidenceList(value.summaryEvidenceRefs, sourceFloorIds, 'summaryEvidenceRefs', { required: false });
+  value.summaryEvidenceRefs = evidenceList(value.summaryEvidenceRefs, sourceFloorIds, 'summaryEvidenceRefs', { detach: true });
   for (const field of ARRAY_FIELDS) boundedArray(value[field], 'V3_FLOORMEMORY_INVALID', field, field === 'exactAnchors' ? EXACT_ANCHOR_LIMIT : FLOOR_MEMORY_ITEM_LIMIT);
   if (hasSuppressedExactAnchorIds) value.suppressedExactAnchorIds = uuidList(value.suppressedExactAnchorIds, 'suppressedExactAnchorIds', 10000);
 
@@ -484,7 +539,16 @@ export function projectEntityFloorBounds(entities = [], floors = [], floorMemori
 
 export async function validateMemoryGraph({ root = null, checkpoint, run = null, floors = [], floorMemories = [], entities = [], indexes = [], indexKeys = [], allowMissingIndexes = false, allowLegacySnapshot = false, pauseValidation = null } = {}) {
   const chatId = root?.chatId ?? checkpoint?.chatId;
-  const safeMemories = await validateGraphRows(floorMemories, memory => validateFloorMemory(memory, { expectedChatId: chatId }), pauseValidation);
+  const safeMemories = await validateGraphRows(floorMemories, memory => {
+    const saved = openingSnapshots.get(memory);
+    if (saved) {
+      const reusable = !saved.consumed && saved.snapshot.chatId === chatId;
+      saved.consumed = true;
+      if (reusable) return saved.snapshot;
+      return validateFloorMemory(saved.snapshot, { expectedChatId: chatId });
+    }
+    return validateFloorMemory(memory, { expectedChatId: chatId });
+  }, pauseValidation);
   const safeEntities = await validateGraphRows(entities, entity => validateEntityRecord(entity, { expectedChatId: chatId }), pauseValidation);
   const entityIds = safeEntities.map(entity => entity.id);
   await validateFoundationGraph({ root, checkpoint, run, floors, indexes, indexKeys, entityIds, allowMissingIndexes, allowLegacySnapshot, pauseValidation });

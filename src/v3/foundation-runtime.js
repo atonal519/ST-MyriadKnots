@@ -1,6 +1,7 @@
 import { isEstablishedPerson } from './entity-identity.js';
 import { errorFields } from './error-diagnostic.js';
 import { monotonic } from '../tt-timing.js';
+import { ttDaily, scanTurn, recallTurn, seedOpeningCoverage } from '../tt-daily.js';
 import { createActivitySignal } from '../plugin-activity.js';
 import { preparedFloorBatchSizes, persistFloorBatches } from './prepared-floor-batches.js';
 import { isUuid, newIdentityUuid, sha256 } from '../identity.js';
@@ -262,6 +263,21 @@ function runSummary(run, result = null) {
 }
 function statusError(status, message = '聊天记忆操作失败。请到“记忆管理”页点击“复制状态诊断”反馈。') {
   return Object.assign(new Error(message), { code: `V3_${String(status).toUpperCase()}`, operationStatus: status });
+}
+
+// Keep the 50-candidate boundary and share the foreground queue policy.
+function openingScanOptions(ttOpen, signal) {
+  if (!ttOpen || !ttDaily()) return { ttOpen };
+  const turn = globalThis.document?.hidden===false && typeof globalThis.scheduler?.postTask==='function'
+    ? recallTurn(undefined,true) : scanTurn();
+  const checkCurrent = () => {
+    if (signal.aborted) throw signal.reason ?? statusError('stale');
+  };
+  return { ttOpen, async yieldControl() {
+    checkCurrent();
+    await turn();
+    checkCurrent();
+  } };
 }
 
 export function createFoundationRuntime({
@@ -541,9 +557,9 @@ export function createFoundationRuntime({
     sanitizerFingerprint: candidate.sanitizerFingerprint,
     confirmationRequired,
   });
-  const confirmationScopeFor = (candidates, floors, stableCount) => {
+  const confirmationScopeFor = (candidates, floors, stableCount, preparedBindings = null) => {
     if (!projectedChatId || stableCount >= candidates.length) return null;
-    const bindings = matchFloorCandidates(floors ?? [], candidates);
+    const bindings = preparedBindings ?? matchFloorCandidates(floors ?? [], candidates);
     const tail = new Set(unregisteredTailCandidates(floors ?? [], candidates, bindings));
     const last = candidates.at(-1);
     const end = last?.stabilityProof?.kind === 'nextUser' ? candidates.length : candidates.length - 1;
@@ -562,7 +578,7 @@ export function createFoundationRuntime({
         hostLocator: { messageIndex: right.candidates[index]?.messageIndex, swipeId: right.candidates[index]?.swipeId, selectedSwipeIndex: right.candidates[index]?.selectedSwipeIndex },
         rawFingerprint: right.candidates[index]?.rawFingerprint, canonicalFingerprint: right.candidates[index]?.canonicalFingerprint,
         sanitizerFingerprint: right.candidates[index]?.sanitizerFingerprint }, item)));
-  function stableCountFor(candidates, floors, stableThrough = null, manualConfirmation = null) {
+  function stableCountFor(candidates, floors, stableThrough = null, manualConfirmation = null, preparedBindings = null) {
     if (stableThrough) {
       const boundaryIndex = candidates.findIndex(candidate => candidate.assistantSeq === stableThrough.assistantSeq
         && candidate.hostLocator.messageIndex === stableThrough.messageIndex
@@ -573,8 +589,8 @@ export function createFoundationRuntime({
       if (trustedPrefix) return boundaryIndex + 1;
       throw statusError('stale', '提前稳定边界已变化，本次操作不再提交。');
     }
-    const bindings = matchFloorCandidates(floors, candidates);
-    const savedFloorIds = new Set((cache?.floorMemories ?? []).filter(memory => memory.recordStatus === 'active').flatMap(memorySourceFloorIds));
+    const bindings = preparedBindings ?? matchFloorCandidates(floors, candidates);
+    let savedFloorIds;
     const rejected = new Set(bindings.issues.map(issue => issue.candidateIndex));
     const lastMatchedIndex = bindings.matches.at(-1)?.candidateIndex ?? -1;
     let count = 0;
@@ -588,7 +604,13 @@ export function createFoundationRuntime({
       const manuallySaved = matchedFloor?.stability?.stabilizedBy === 'manual'
         && !unconfirmedManualTail
         && match.rawFingerprintMatches && match.canonicalFingerprintMatches && match.sanitizerFingerprintMatches;
-      const permanentlySaved = Boolean(matchedFloor && (candidates[count].archiveCandidate === true || marker?.status === 'valid' || savedFloorIds.has(matchedFloor.id) || manuallySaved));
+      // A next-user proof already stabilizes this candidate. Only a live,
+      // unmarked reply without that proof can require the aggregate source set.
+      const needsSaved = matchedFloor && candidates[count].stabilityProof?.kind !== 'nextUser'
+        && candidates[count].archiveCandidate !== true && marker?.status !== 'valid' && !manuallySaved;
+      if (needsSaved) savedFloorIds ??= new Set((cache?.floorMemories ?? []).filter(memory => memory.recordStatus === 'active').flatMap(memorySourceFloorIds));
+      const permanentlySaved = Boolean(matchedFloor && (candidates[count].archiveCandidate === true || marker?.status === 'valid'
+        || manuallySaved || savedFloorIds?.has(matchedFloor.id)));
       const requestConfirmed = marker?.status === 'none' && matchedFloor
         && requestConfirmations.has(matchedFloor.id);
       const manuallyConfirmed = Array.isArray(manualConfirmation)
@@ -621,10 +643,10 @@ export function createFoundationRuntime({
     }
   }
 
-  function graphReviewReason(value, candidates) {
+  function graphReviewReason(value, candidates, preparedBindings = null) {
     const reason = (code, assistantSeq = null, messageIndex = null, expectedCount = null, actualCount = null, details = {}) => Object.freeze({ code, assistantSeq, messageIndex, expectedCount, actualCount, ...details });
     if (!value?.root) return reason('missingRoot');
-    const bindings = matchFloorCandidates(value.floors ?? [], candidates);
+    const bindings = preparedBindings ?? matchFloorCandidates(value.floors ?? [], candidates);
     if (bindings.issue) return reason('markerMismatch', bindings.issue.assistantSeq, bindings.issue.messageIndex, value.floors.length, candidates.length, { markerStatus: bindings.issue.markerStatus, bindingIssue: bindings.issue.code });
     const inputFingerprints = value.checkpoint?.inputFingerprints ?? [];
     for (let index = 0; index < candidates.length; index += 1) {
@@ -632,7 +654,7 @@ export function createFoundationRuntime({
         return reason('memoryExclusionChanged', candidates[index]?.assistantSeq ?? null, candidates[index]?.hostLocator?.messageIndex ?? null, value.floors.length, candidates.length);
       }
     }
-    const stableCount = stableCountFor(candidates, value.floors ?? []);
+    const stableCount = stableCountFor(candidates, value.floors ?? [], null, null, preparedBindings);
     if (stableCount !== (value.floors?.length ?? 0)) {
       const differenceIndex = Math.min(stableCount, value.floors?.length ?? 0);
       return reason('stableCountMismatch', candidates[differenceIndex]?.assistantSeq ?? value.floors?.[differenceIndex]?.assistantSeq ?? null,
@@ -666,7 +688,7 @@ export function createFoundationRuntime({
 
   const graphMatchesCandidates = (value, candidates) => graphReviewReason(value, candidates) === null;
 
-  function updateCandidateProjection(candidates, floors, pendingIndex) {
+  function updateCandidateProjection(candidates, floors, pendingIndex, preparedBindings = null) {
     // Scan diagnostics follow only the accepted projection, never an incidental pinned scan.
     const nextIssues = candidateContentIssues.get(candidates) ?? [];
     if (contentIssuesChatId !== projectedChatId || contentIssues.length !== nextIssues.length
@@ -675,7 +697,7 @@ export function createFoundationRuntime({
     }
     contentIssuesChatId = projectedChatId;
     pending = candidates[pendingIndex] ?? (pendingMemoryTailFloorId({ ...cache, floors }, candidates) ? candidates.at(-1) : null);
-    const bindings = matchFloorCandidates(floors ?? [], candidates);
+    const bindings = preparedBindings ?? matchFloorCandidates(floors ?? [], candidates);
     bindingIssues = bindings.issues;
     unregisteredCandidates = Object.freeze(bindings.unmatchedCandidateIndexes.map(index => {
       const candidate = candidates[index];
@@ -692,7 +714,8 @@ export function createFoundationRuntime({
         reason,
       });
     }).filter(Boolean));
-    consecutiveAssistantConfirmation = confirmationScopeFor(candidates, floors, pendingIndex);
+    consecutiveAssistantConfirmation = confirmationScopeFor(candidates, floors, pendingIndex, bindings);
+    return bindings;
   }
 
   function cacheMatchesCandidates(candidates) {
@@ -714,7 +737,33 @@ export function createFoundationRuntime({
       if (hadError || !allowCached) publish('running');
       projectedChatId = captured.identity.chatId;
       step = 'scan';
-      const scanned = await scanHostCandidates(captured.host.chat, captured.identity.chatId, { ttOpen });
+      const scanOptions = openingScanOptions(ttOpen, controller.signal);
+      if (ttOpen && ttDaily() && !cache?.root && captured.host.chat?.length >= 128) {
+        scanOptions.coverageRoot = { chatId: captured.identity.chatId };
+      }
+      const scanning = scanHostCandidates(captured.host.chat, captured.identity.chatId, scanOptions);
+      const readProjection = openingScan => store.readReachable({ mode: 'projection', signal: controller.signal,
+        ...(openingScan && { openingScan }), ...(ttOpen && { ttOpen }),
+        ...(deferProjectionCache ? { deferProjectionCache } : {}) });
+      // Only a foreground cold open with deferred cache publication always
+      // needs the root. Enqueue that one read while the host scan yields.
+      let opening;
+      if (scanOptions.coverageRoot && !allowCached && typeof deferProjectionCache === 'function'
+        && globalThis.document?.hidden === false) {
+        const scannedAt = scanning.then(() => {
+          if (inspectEpoch !== sessionEpoch || controller.signal.aborted) return null;
+          const live = capture();
+          if (live.identity.chatId !== captured.identity.chatId || live.identity.hostChatId !== captured.identity.hostChatId
+            || live.identity.characterLocator !== captured.identity.characterLocator
+            || live.identity.personaLocator !== captured.identity.personaLocator) throw statusError('stale');
+          return monotonic();
+        });
+        opening = Promise.all([scannedAt,readProjection(scannedAt)]);
+        // The scan can reject before the root or vice versa. Observe both
+        // immediately, but report the scan error at the original boundary.
+        opening.catch(() => {});
+      }
+      const scanned = await scanning;
       if (inspectEpoch !== sessionEpoch) return publicState;
       let candidates = projectGraphCandidates(captured.host.chat, captured.identity.chatId, scanned);
       if (allowCached && !hadError && cacheMatchesCandidates(candidates)) {
@@ -727,7 +776,7 @@ export function createFoundationRuntime({
         return publish('ready');
       }
       if (publicState.status !== 'running') publish('running');
-      if (cache?.root?.chatId === captured.identity.chatId && cache.status !== 'needsReseal' && !hadError
+      if (!opening && cache?.root?.chatId === captured.identity.chatId && cache.status !== 'needsReseal' && !hadError
         && typeof store.readRoot === 'function') {
         step = 'readRoot';
         const rootResult = await store.readRoot();
@@ -740,10 +789,10 @@ export function createFoundationRuntime({
         }
       }
       step = 'readReachable';
-      const loaded = await store.readReachable({ mode: 'projection', signal: controller.signal,
-        ...(ttOpen && { ttOpen }), ...(deferProjectionCache ? { deferProjectionCache } : {}) });
+      const loaded = opening ? (await opening)[1] : await readProjection();
       if (inspectEpoch !== sessionEpoch) return publicState;
       step = 'restoreProjection';
+      const restoreStart = ttOpen && monotonic();
       if (['ready', 'needsReseal'].includes(loaded.status)) {
         const orderedFloors = [...loaded.floors].sort((left, right) => left.assistantSeq - right.assistantSeq);
         cache = { ...loaded, floors: restoreActiveFloorViews(orderedFloors, loaded.indexes) };
@@ -755,17 +804,24 @@ export function createFoundationRuntime({
         cache = null;
       }
       candidates = projectGraphCandidates(captured.host.chat, captured.identity.chatId, scanned);
-      inspectedStableCount = stableCountFor(candidates, cache?.floors ?? []);
-      updateCandidateProjection(candidates, cache?.floors ?? [], inspectedStableCount);
+      // Keep the proof local to this synchronous restoration. No event, host
+      // callback, or await may separate these uses of the same two inputs.
+      const openingFloors = cache?.floors ?? [];
+      const prepared = ttOpen ? matchFloorCandidates(openingFloors, candidates) : null;
+      inspectedStableCount = stableCountFor(candidates, openingFloors, null, null, prepared);
+      const openingBindings = updateCandidateProjection(candidates, openingFloors, inspectedStableCount, prepared);
       clearError();
       reviewReason = null;
       if (cache?.root && loaded.status === 'needsReseal') { reviewReason = Object.freeze({ code: 'indexNeedsReseal', assistantSeq: null, messageIndex: null, expectedCount: null, actualCount: null }); return publish('needsReview'); }
       if (cache?.root) {
-        reviewReason = graphReviewReason(cache, candidates);
+        reviewReason = graphReviewReason(cache, candidates, ttOpen ? openingBindings : null);
+        ttOpen?.stage?.('restoreMs', restoreStart);
         if (reviewReason) return publish('needsReview');
+        if (scanOptions.coverageRoot) seedOpeningCoverage(scanOptions.coverageRoot, cache.root);
       }
       return publish(cache?.root ? 'ready' : 'uninitialized');
     } catch (error) {
+      controller.abort();
       if (inspectEpoch !== sessionEpoch) return publicState;
       if (captured) {
         lastErrorDiagnostic = errorFields(error, step);

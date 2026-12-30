@@ -365,7 +365,7 @@ export function createMemoryTransfer({ client, session, hostAdapter, isBusy = ()
       };
       const tracking = { ...client, async get(collection, id) { const result = await client.get(collection, id); collect(id, result); return result; } };
       if (client.getMany) tracking.getMany = async (collection, ids) => {
-        const results = await client.getMany(collection, ids);
+        const results = await client.getMany(collection, ids, { ttBatchSource: 'transfer' });
         for (const item of results) if (item.status === 200) collect(item.recordId, item.envelope);
         return results;
       };
@@ -501,7 +501,7 @@ export function createMemoryTransfer({ client, session, hostAdapter, isBusy = ()
       if (typeof client.getMany !== 'function') { for (const id of ids) yield await readRecord(id); return; }
       let batch = [], batchBytes = 0;
       const readBatch = async function* () {
-        const result = await client.getMany(collection, batch, { signal });
+        const result = await client.getMany(collection, batch, { signal, ttBatchSource: 'transfer' });
         check(Array.isArray(result) && result.length === batch.length, '存储批量读取结果无效。');
         for (let index = 0; index < batch.length; index++) {
           const item = result[index], id = batch[index];
@@ -607,7 +607,7 @@ export function createMemoryTransfer({ client, session, hostAdapter, isBusy = ()
   async function optionalGet(collection, id, options = {}) {
     try {
       if (id === 'v3-root' && typeof client.getMany === 'function') {
-        const [item] = await client.getMany(collection, [id], options);
+        const [item] = await client.getMany(collection, [id], { ...options, ttBatchSource: 'transfer' });
         check(item?.recordId === id && [200, 404].includes(item.status), '当前记忆根读取失败，请稍后重试。');
         return item.status === 404 ? null : item.envelope;
       }

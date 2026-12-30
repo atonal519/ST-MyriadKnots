@@ -49,6 +49,7 @@ import { runHistoricalRebuildTask } from './src/v3/historical-rebuild-task.js';
 import { captureHistoricalRebuildSources as captureRebuildSources } from './src/v3/historical-rebuild-sources.js';
 import { persistMessageFloorAnchors, persistTargetChatIdentity, readTargetChatFile } from './src/v3/message-floor-anchor.js';
 import { createV3RecallRuntime } from './src/v3/recall-runtime.js';
+import { createRecallHistory } from './src/v3/recall-history.js';
 import { createAutoHideController } from './src/v3/auto-hide.js';
 import { createPeopleWorkspaceStore, createPeopleWorkspaceRuntime, projectAnnualPeople } from './src/v3/people-workspace.js';
 import { createAvatarGenerator } from './src/avatar-generation.js';
@@ -59,6 +60,7 @@ import { connectSoloPreference, inheritChat, isSoloChat, selectedChat } from './
 import { copyLatestPeople } from './src/v3/chat-branch-inheritance.js';
 import { createChatMemoryMigration } from './src/chat-memory-migration.js';
 import { installPublicMemoryBridge } from './src/v3/public-memory-bridge.js';
+import { createRewriteSaveWindow } from './src/v3/rewrite-save-window.js';
 import { createTuiqiaoActivity, readStudioRewriteBlocker } from './src/v3/studio-rewrite-blocker.js';
 import { timeStudioKnotsStep } from './src/v3/studio-message.js';
 import { scanWorldInfo, createWorldInfoSourceCandidates } from './src/world-info-scanner.js';
@@ -323,6 +325,7 @@ const identityProjectionProvider = async (identityValue, { includePlaces = true,
 const vectorApi = createVectorApiClient({ headers: () => hostContext()?.getRequestHeaders?.() ?? {} });
 const vectorIndex = createVectorIndex({
   ttTiming,
+  currentRoot: () => foundationRuntime.getReachable()?.root,
   client: backendClient, api: vectorApi, configProvider: () => resolveVectorConfig(settings),
   identityProvider: () => session.identity(),
   accountHandleProvider: getCurrentUserHandle, vectorCache,
@@ -337,6 +340,7 @@ const vectorIndex = createVectorIndex({
 });
 let v3RecallRuntime;
 const timeRuntime = createTimeRuntime({
+  waitForRecall: (chatId, signal) => v3RecallRuntime?.waitForNormalRecall(chatId, signal),
   storyCalendarProvider,
   newUuid,
   store: timeStore, foundationStore, hostAdapter, session,
@@ -358,15 +362,18 @@ const timeRuntime = createTimeRuntime({
   isEnabled: () => settings.isEnabled() && settings.get().timeEvolutionEnabled === true,
   onInvalidate: reason => { if (['manualTimeEdited', 'manualTimeDeleted'].includes(reason)) v3RecallRuntime?.invalidate('timeManuallyEdited'); },
 });
+const tuiqiaoActivity = createTuiqiaoActivity(() => hostAdapter.snapshot());
+const rewriteSave = createRewriteSaveWindow(() => hostAdapter.snapshot(), () => v3MemoryRuntime.getStudioRewriteWaits(), compactClient);
 const v3MemoryRuntime = createV3MemoryRuntime({
+  rewriteActivity: tuiqiaoActivity,
   getRecallRuntime: () => v3RecallRuntime,
   ttTiming,
   storyCalendarProvider,
   foundationRuntime,
   store: foundationStore,
   hostAdapter,
-  generateAnalysisTask: taskRouter.generateAnalysisTask,
-  generateUtilityTask: taskRouter.generateUtilityTask,
+  generateAnalysisTask: rewriteSave.wrap(taskRouter.generateAnalysisTask),
+  generateUtilityTask: rewriteSave.wrap(taskRouter.generateUtilityTask),
   isEnabled: settings.isEnabled,
   automationSettings: () => ({
     enabled: settings.isEnabled(),
@@ -421,7 +428,6 @@ for (const name of ['GENERATION_STOPPED', 'GENERATION_ENDED', 'GROUP_WRAPPER_FIN
   if (!eventName || !eventSource?.on) continue;
   // Some host paths unblock generation after awaiting STOPPED handlers; defer one tick and coalesce both terminal events.
   const handler = () => {
-    ttTiming?.endGeneration(name === 'GENERATION_STOPPED');
     if (vectorWakeDisposed || vectorWakeTimer !== null) return;
     vectorWakeTimer = globalThis.setTimeout(() => {
       vectorWakeTimer = null;
@@ -445,11 +451,19 @@ globalThis.addEventListener?.('beforeunload', () => {
   vectorAutoUpdater.dispose();
 }, { once: true });
 v3RecallRuntime = createV3RecallRuntime({
+  ttTiming,
+  recallHistory: createRecallHistory({ account: getCurrentUserHandle }),
   store: foundationStore,
   hostAdapter,
   generateUtilityTask: taskRouter.generateRecallTask,
   processingPrompt,
   semanticProvider: options => vectorIndex.query(options),
+  recallSample: chatId => {
+    const live=foundationRuntime.getReachable();
+    if (!chatId || live?.root?.chatId!==chatId) return null;
+    return {root:live.rootRevision, head:live.root.headCheckpointId, generation:live.root.narrativeGeneration,
+      epoch:timeStore.readVersion(chatId), ...vectorIndex.recallIndexSample(chatId)};
+  },
   isEnabled: settings.isEnabled,
   memoryStatus: () => v3MemoryRuntime.getState(),
   manualMemorySnapshot: () => foundationRuntime.getReachable(),
@@ -597,7 +611,7 @@ const chatMemoryManagement = createChatMemoryManagement({
   isMainGenerationActive: isMemoryWorkBlocked,
 });
 const trashGcProgressStore = createTauriTrashGcProgressStore();
-const tuiqiaoActivity = createTuiqiaoActivity(() => hostAdapter.snapshot());
+
 const studioRewriteActivity = {
   subscribeActivity(listener) {
     const event = 'auto-rewrite-studio:rewrite-activity';
@@ -607,7 +621,7 @@ const studioRewriteActivity = {
 };
 const checkpoints = backendClient.maintenance ? createCheckpointWorker({
   context: contextProvider, session, coordinator: identityCoordinator, enabled: settings.isEnabled,
-  blocked: () => storageManagement.getActivityState().busy || session.getActivityState().busy
+  blocked: () => ttTiming?.opening() || storageManagement.getActivityState().busy || session.getActivityState().busy
     || isGenerating() || v3MemoryRuntime.hasForegroundStorageActivity() || foundationRuntime.hasStudioBlockingActivity()
     || globalThis[Symbol.for('st.auto-rewrite-studio.runtime')]?.hasRewriteWork?.(contextProvider().chat) || tuiqiaoActivity.probe(),
 }) : null;
@@ -615,8 +629,8 @@ const storageManagement = createStorageManagement({
   isMaintenanceBusy: () => isGenerating() || v3RecallRuntime.getActivityState().busy
     || v3MemoryRuntime.getActivityState().busy || peopleWorkspaceRuntime.getActivityState().busy,
   trashGcProgressStore,
-  isTrashGcForegroundBusy: () => Boolean(trashGcProgressStore && (session.getActivityState().busy
-    || foundationRuntime.hasStudioBlockingActivity() || v3MemoryRuntime.hasForegroundStorageActivity())),
+  isTrashGcForegroundBusy: () => Boolean(ttTiming?.opening() || (trashGcProgressStore && (session.getActivityState().busy
+    || foundationRuntime.hasStudioBlockingActivity() || v3MemoryRuntime.hasForegroundStorageActivity()))),
   isStudioRewriteBusy: () => Boolean(globalThis.__TAURITAVERN__ &&
     (globalThis[Symbol.for('st.auto-rewrite-studio.runtime')]?.hasRewriteWork?.(contextProvider().chat) || tuiqiaoActivity.probe())),
   client: backendClient,
@@ -679,13 +693,19 @@ const publicMemoryBridgeMount = installPublicMemoryBridge({
   memoryRuntime: v3MemoryRuntime,
   peopleRuntime: peopleWorkspaceRuntime,
   recallRuntime: v3RecallRuntime,
-  studioRewriteBlocker: target => readStudioRewriteBlocker(target, {
-    currentHost: hostAdapter.snapshot(),
-    memoryRuntime: v3MemoryRuntime,
-    compactClient,
-    otherActivity: (waits = []) => {
-      tuiqiaoActivity.probe(target);
-      return studioActivitySources.find(([, source]) => {
+  beginRewriteSave: rewriteSave.begin,
+  studioRewriteBlocker: target => {
+    const rewriting = tuiqiaoActivity.probe(target);
+    let reason;
+    const result = readStudioRewriteBlocker(target, {
+      currentHost: hostAdapter.snapshot(),
+      memoryRuntime: v3MemoryRuntime,
+      parkedReply: (budget, host) => rewriteSave.parked(budget, target, host),
+      timeRuntime: rewriting ? timeRuntime : undefined, tuiqiao: rewriting,
+      compactClient,
+      onBlocked: source => { reason = source; },
+      otherActivity: (waits = []) => studioActivitySources.find(([, source]) => {
+        if (source === timeRuntime && rewriting) return false;
         if (source === vectorIndex && vectorIndex.isIncrementalOnly?.() === true) return false;
         if (source.getStudioRewriteWaits) {
           const pending = source.getStudioRewriteWaits();
@@ -694,9 +714,11 @@ const publicMemoryBridgeMount = installPublicMemoryBridge({
           return false;
         }
         return source.hasStudioBlockingActivity?.() ?? source.getActivityState?.().busy === true;
-      })?.[0];
-    },
-  }),
+      })?.[0],
+    });
+    ttTiming?.rewriteProbe?.(result ? reason ?? 'unknown' : null, tuiqiaoActivity.sequence(), rewriting);
+    return result;
+  },
   isEnabled: settings.isEnabled,
   sanitizerOptions,
   identityProjectionProvider,
@@ -725,12 +747,7 @@ globalThis.addEventListener?.('beforeunload', autoHideController.dispose, { once
 globalThis.addEventListener?.('beforeunload', inlineRenderer.destroy, { once: true });
 globalThis.addEventListener?.('beforeunload', storageManagement.dispose, { once: true });
 globalThis.qqj_v3_recall_interceptor = (coreChat, contextSize, abort, type) => timeStudioKnotsStep(contextProvider().chat,
-  'recall', () => {
-    const end = ttTiming?.intercept(type);
-    const result = v3RecallRuntime.intercept(coreChat, contextSize, abort, type);
-    if (end) void result.then(end, end);
-    return result;
-  }, { generationType: type });
+  'recall', () => v3RecallRuntime.intercept(coreChat, contextSize, abort, type), { generationType: type });
 const setAllEnabled = async enabled => {
   ttTiming?.bind(enabled);
   const diagnosticRevisionAtStart = pluginLifecycleFailureRevision;
@@ -841,7 +858,10 @@ ui = bootstrap({
   sessionStateProvider: () => session.getState(),
   pluginDiagnosticProvider: () => pluginLifecycleFailure,
   prepareSession: () => session.prepare({ entryPoint: 'memoryManagement' }),
-  backendDiagnosticProvider: () => ({ ...backendClient.getDiagnosticSnapshot(), ...(ttTiming && { timing: ttTiming.snapshot() }), coreCache: {
+  rewriteActivity: tuiqiaoActivity,
+  backendDiagnosticProvider: detail => ({ ...backendClient.getDiagnosticSnapshot(), ...(ttTiming && {
+    timing: { ...ttTiming.snapshot(detail), automaticScan: storageManagement.getAutomaticScanDiagnostic?.() },
+  }), coreCache: {
     ...(coreRecordCache?.getStats?.() ?? { available: false }), enabled: Boolean(coreRecordCache),
   } }),
   pluginVersion,

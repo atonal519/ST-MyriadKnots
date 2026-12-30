@@ -1,4 +1,5 @@
 import { ttDaily } from '../tt-daily.js';
+import { windowsTtHost } from '../solo-target.js';
 import { monotonic } from '../tt-timing.js';
 import { loadTurns } from './tt-core-proof.js';
 import { sha256 } from '../identity.js';
@@ -504,41 +505,173 @@ export function createIndexedDbCoreRecordCache({
     catch (error) { stats.misses += 1; recordIoFailure('record-read', error, 0, 0, 'rejected'); disableIo(); return null; }
   }
 
-  async function readRecords(scope, witness, recordType, recordIds, recordRefs = null, ttOpen) {
+  // Only a verified, exact TT manifest can plan a dense range. The order is
+  // local to this read and is undone before any graph is constructed.
+  function recordReadOrder(recordRefs, recordType, ids, prefix) {
+    // Each record type has a separate key prefix. Keep the original size
+    // threshold for narrative records and bound smaller auxiliary ranges.
+    const auxiliary = recordType === 'entity' || recordType === 'stateDelta';
+    if (!ttDaily() || !nativeDatabase || ioUnavailable || ids.length < (auxiliary ? 512 : 1024) || ids.length > 16384
+      || (!auxiliary && recordType !== 'floor' && recordType !== 'floorMemory')) return null;
+    const allowed = validatedRefs.get(recordRefs?.recordRefs?.[recordType]);
+    if (!allowed || allowed.size !== ids.length) return null;
+    const plan = [];
+    for (let i = 0; i < ids.length; i++) {
+      const id = ids[i];
+      if (typeof id !== 'string' || id.length > 128 || !/^[a-zA-Z0-9_-]+$/.test(id)) return null;
+      const key = id.startsWith('v3-') ? id : prefix + id;
+      if (!allowed.has(key)) return null;
+      plan.push({ index: i, key });
+    }
+    plan.sort((a, b) => a.key < b.key ? -1 : a.key > b.key ? 1 : a.index - b.index);
+    if (plan.some((row, i) => i && row.key === plan[i - 1].key)) return null;
+    return plan;
+  }
+
+  // Bound both ends and the row count. Never pair values with IDs by position
+  // alone. A hole or an extra key falls back inside this same transaction.
+  function readRange(store, selected, ttOpen, setResult, points) {
+    const n = selected.length;
+    const miss = () => { ttOpen?.count?.('idbRangeFallbacks'); points(); };
+    const accept = (rows, start, kind) => {
+      ttOpen?.stage?.('idbResultMs', start);
+      if (rows.length !== n) return miss();
+      ttOpen?.count?.(kind);
+      setResult(rows, start);
+    };
+    try {
+      const range = keyRangeProvider()?.bound?.(selected[0].key, selected[n - 1].key);
+      if (!range) return points();
+      if (typeof store.getAllRecords === 'function') {
+        const request = store.getAllRecords({ query: range, count: n });
+        request.onsuccess = () => {
+          const start = monotonic(), records = request.result;
+          if (records.length !== n || !selected.every(({ key }, i) => records[i].primaryKey === key)) return miss();
+          // A verified range has no more requests. Let the browser finish the
+          // read-only transaction while values are unpacked. Still await oncomplete.
+          // Mobile WebView simulation paid more to collect the same records.
+          if (ttOpen && windowsTtHost()) {
+            try {
+              const tx = store.transaction;
+              if (tx?.mode === 'readonly' && typeof tx.commit === 'function') tx.commit();
+            } catch { /* Automatic commit remains available on older WebViews. */ }
+          }
+          accept(records.map(row => row.value), start, 'idbRecordBatches');
+        };
+        return;
+      }
+      if (typeof store.getAllKeys !== 'function' || typeof store.getAll !== 'function') return points();
+      const keys = store.getAllKeys(range, n);
+      keys.onsuccess = () => {
+        const actual = keys.result;
+        if (actual.length !== n || !selected.every(({ key }, i) => actual[i] === key)) return miss();
+        let request;
+        try { request = store.getAll(range, n); } catch { return miss(); }
+        request.onsuccess = () => {
+          const start = monotonic();
+          accept(request.result, start, 'idbRangeBatches');
+        };
+      };
+    } catch { miss(); }
+  }
+
+  async function readRecords(scope, witness, recordType, recordIds, recordRefs = null, ttOpen, useRange = false, pipeline = null) {
+    const pending = pipeline?.pending;
+    if (pending) {
+      pipeline.pending = null;
+      if (scope === pending.scope && recordRefs === pending.refs && witness === pending.witness
+        && recordType === pending.type && pending.ids.length === recordIds.length
+        && pending.ids.every((key, i) => key === recordIds[i])) {
+        pending.consumeAt = monotonic();
+        const next = await pending.task;
+        if (pipeline.signal?.aborted || !next) return new Array(recordIds.length).fill(null);
+        if (ioUnavailable || captureScopeVersion(scope) !== pending.version || !identityVersionIsCurrent(pipeline.version)) return new Array(recordIds.length).fill(null);
+        if (typeof next !== 'function') return next;
+        return next(pipeline);
+      }
+    }
+    return readBatch(scope, witness, recordType, recordIds, recordRefs, ttOpen, useRange, pipeline);
+  }
+
+  // Only overlap a single read-only IDB transaction with verification of the
+  // previous batch. No verification, repair or publication until consumed.
+  async function readBatch(scope, witness, recordType, recordIds, recordRefs, ttOpen, useRange, pipeline, ticket = null) {
     if (!Array.isArray(recordIds) || recordIds.length > 64) throw new TypeError('缓存批次最多读取64条记录。');
     const results = new Array(recordIds.length).fill(null), db = await ensureReady();
     if (!db || ioUnavailable || !scope || !CORE_TYPES.has(recordType) || !witness?.generationId || !recordIds.length) return results;
     const allowed = allowedRecordIds(recordRefs, recordType);
     const selected = [];
+    let batchPrefix;
     for (const [index, id] of recordIds.entries()) {
       if (typeof id !== 'string') continue;
       if (!allowed?.has(id)) { stats.misses += 1; continue; }
-      selected.push({ index, id, key: `r:${scope}:${encoded(witness.generationId)}:${recordType}:${encoded(id)}` });
+      batchPrefix ??= `r:${scope}:${encoded(witness.generationId)}:${recordType}:`;
+      selected.push({ index, id, key: batchPrefix + encoded(id) });
     }
     if (!selected.length) return results;
     let values;
     try {
       const batchStart = ttOpen && monotonic();
+      if (ticket && ticket.signal?.aborted) return results;
       ttOpen?.count?.('idbBatches');
       ttOpen?.count?.('idbRows', selected.length);
+      // Read-only marks. Do not inspect a value before its existing success
+      // handler, or release a batch before the transaction has completed.
+      const observe = typeof ttOpen?.idbRead === 'function';
+      let firstAt, collectedAt;
       values = await nativeTransaction('record-read', (store, transaction, setResult) => {
-        const rows = new Array(selected.length); let remaining = rows.length;
-        // Queue every get before yielding; validation runs after the transaction.
-        selected.forEach(({ key }, index) => {
-          const request = store.get(key);
-          request.onsuccess = () => {
-            const start = ttOpen && monotonic();
-            rows[index] = request.result;
-            ttOpen?.stage?.('idbResultMs', start);
-            if (--remaining === 0) setResult(rows);
-          };
-        });
+        const collected = (rows, start) => {
+          if (observe) {
+            firstAt ??= start;
+            collectedAt = monotonic();
+          }
+          setResult(rows);
+        };
+        const points = () => {
+          const rows = new Array(selected.length);
+          let remaining = rows.length;
+          selected.forEach(({ key }, index) => {
+            const request = store.get(key);
+            request.onsuccess = () => {
+              const start = ttOpen && monotonic();
+              if (observe) firstAt ??= start;
+              rows[index] = request.result;
+              ttOpen?.stage?.('idbResultMs', start);
+              if (--remaining === 0) collected(rows, start);
+            };
+          });
+        };
+        if (!useRange || selected.length !== recordIds.length || selected.length < 8) return points();
+        readRange(store, selected, ttOpen, collected, points);
       }, 'readonly');
-      ttOpen?.stage?.('idbBatchMs', batchStart);
+      if (ttOpen) {
+        const end = monotonic();
+        const neededAt = ticket ? Math.max(batchStart, ticket.consumeAt ?? end) : batchStart;
+        if (ticket) ttOpen.addStage?.('cacheOverlapMs', neededAt - batchStart);
+        ttOpen.stage?.('idbBatchMs', batchStart, end);
+        if (collectedAt !== undefined) {
+          try { ttOpen.idbRead(recordType, selected.length, batchStart, firstAt, collectedAt, end, neededAt); }
+          catch { /* An optional timing sink must never invalidate a completed read. */ }
+        }
+      }
       if (values?.unavailable) { stats.misses += selected.length; return results; }
     } catch (error) {
       stats.misses += selected.length; recordIoFailure('record-read', error, 0, 0, 'rejected'); disableIo(); return results;
     }
+    const finish = async plan => {
+      const ids = plan?.next;
+      if (ids?.length && !plan.signal?.aborted && !ioUnavailable && !globalThis.document?.hidden
+        && selected.length === recordIds.length && values.every(Boolean)) {
+        const ticket = { version: captureScopeVersion(scope), scope, witness, refs: recordRefs, type: recordType, ids, signal: plan.signal };
+        plan.pending = ticket;
+        ticket.task = readBatch(scope, witness, recordType, ids, recordRefs, ttOpen, true, null, ticket).catch(() => null);
+      }
+      return checkRows(values, results, selected, scope, witness, recordType, ttOpen);
+    };
+    return ticket ? finish : finish(pipeline);
+  }
+
+  async function checkRows(values, results, selected, scope, witness, recordType, ttOpen) {
     // Measure one wall interval per batch, not the sum of concurrent digest waits.
     const digestStart = ttOpen && monotonic();
     let cursor = 0;
@@ -1070,7 +1203,7 @@ export function createIndexedDbCoreRecordCache({
     return !ioUnavailable;
   }
 
-  return Object.freeze({ scopeFor, captureScopeVersion, captureIdentityVersion, readManifest, priorCandidates, readRecord, readRecords, removeRecord, publish, invalidateScope, invalidateIdentity,
+  return Object.freeze({ scopeFor, captureScopeVersion, captureIdentityVersion, readManifest, priorCandidates, recordReadOrder, readRecord, readRecords, removeRecord, publish, invalidateScope, invalidateIdentity,
     maintain,
     getStats: () => Object.freeze({ ...stats, firstFailure: publicFailure(stats.firstFailure), lastFailure: publicFailure(stats.lastFailure) }) });
 }

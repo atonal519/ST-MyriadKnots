@@ -9,12 +9,21 @@ export function displayWitness(snapshot, graph, tags, calendar, bindingScanInput
   const { root, rootRevision, floors, floorMemories, migrationDescriptor } = graph;
   const { headCheckpointId, narrativeGeneration, chatId: owner, migrationDescriptorId } = root;
   const configuration = JSON.stringify([tags, calendar, sanitizerOptions()]);
-  const capture = (messages, index) => {
-    const message = messages[index];
-    return [...bindingScanInput(messages, owner, index), message?.mes, message?.is_user, message?.is_system,
-      message?.extra?.type, message?.send_date, message?.swipe_id];
+  const rows = Array.from(chat, (message, index) => ({
+    binding: bindingScanInput(chat, owner, index), text: message?.mes, user: message?.is_user,
+    system: message?.is_system, type: message?.extra?.type, date: message?.send_date, swipe: message?.swipe_id,
+  }));
+  // Compare the original scalar fields directly on every notification.
+  // Neither the current selection nor the authorization is cached.
+  const stillMatches = (row, index) => {
+    const message = chat[index];
+    const current = bindingScanInput(chat, owner, index);
+    if (current.length !== row.binding.length || message?.mes !== row.text || message?.is_user !== row.user
+      || message?.is_system !== row.system || message?.extra?.type !== row.type
+      || message?.send_date !== row.date || message?.swipe_id !== row.swipe) return false;
+    for (let i = 0; i < current.length; i++) if (current[i] !== row.binding[i]) return false;
+    return true;
   };
-  const rows = Array.from(chat, (_, index) => capture(chat, index));
   return (next, nextTags, nextCalendar) => next.chat === chat && next.chatId === chatId
     && next.context?.chatMetadata?.qianqianjie?.chatId === owner
     && next.context?.characterId === characterId && next.context?.groupId === groupId
@@ -25,15 +34,17 @@ export function displayWitness(snapshot, graph, tags, calendar, bindingScanInput
     && graph.floors === floors && graph.floorMemories === floorMemories
     && configuration === JSON.stringify([nextTags, nextCalendar, sanitizerOptions()])
     && (rows.length === next.chat.length || next.chat.length === rows.length + 1 && selectUserStabilityAnchor(next.chat, rows.length))
-    && rows.every((row, index) => capture(next.chat, index).every((field, i) => field === row[i]));
+    && rows.every(stillMatches);
 }
 
 // Yield between complete floors only. Never publish an intermediate map.
-export async function runDisplaySlices(floors, project, current, display) {
+export async function runDisplaySlices(floors, project, current, display, ttOpen) {
   for (let offset = 0; offset < floors.length; offset += 128) {
+    const start = ttOpen && (globalThis.performance?.now?.() ?? Date.now());
     // A chain of boosted continuations can still starve animation frames in a WebView.
     if (globalThis.scheduler?.yield && (offset / 128) % 4 !== 3) await globalThis.scheduler.yield();
     else await new Promise(resolve => setTimeout(resolve, 0));
+    ttOpen?.stage?.('displayYieldMs', start);
     if (!current()) return false;
     const end = Math.min(floors.length, offset + 128);
     for (let i = offset; i < end; i++) project(floors[i]);

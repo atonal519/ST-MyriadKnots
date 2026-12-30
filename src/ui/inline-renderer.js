@@ -171,8 +171,10 @@ function patchView(view, projection, documentRef, sourceProvider, groupExpanded)
     view.status.title = projection.statusDetail ?? '';
     view.status.setAttribute?.('aria-label', projection.statusDetail ? `${projection.statusText}：${projection.statusDetail}` : projection.statusText);
     view.extract.hidden = true; view.extract.disabled = true; view.exclude.hidden = true; view.exclude.disabled = true;
-    view.recallSourceProvider = sourceProvider;
-    if (view.expanded) patchRecallTabs(view, projection, documentRef, sourceProvider(), groupExpanded);
+    // A rejected selection has no material to jump to. Expanding its notice
+    // must not build a chat-wide floor index or read the memory snapshot.
+    view.recallSourceProvider = projection.stateCheckFailed ? () => null : sourceProvider;
+    if (view.expanded) patchRecallTabs(view, projection, documentRef, view.recallSourceProvider(), groupExpanded);
     patchExpanded(view); return;
   }
   const signature = JSON.stringify(projection);

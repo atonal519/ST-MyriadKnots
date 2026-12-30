@@ -4,7 +4,7 @@ import { compileQianshiFollowup, createQianshiBatchPlanner, prepareQianshiHistor
 import { applyQianshiEventEdit, planQianshiEventEdit, prepareQianshiEventEdit, qianshiManualOverrideKey, qianshiText } from './qianshi-event-edit.js';
 import { currentMemoryMap, effectiveSummary, floorMessageIndex } from './memory-snapshot.js';
 import { monotonic } from '../tt-timing.js';
-import { ttDaily, clockPass } from '../tt-daily.js';
+import { ttDaily, clockPass, scanTurn } from '../tt-daily.js';
 import { displayWitness, runDisplaySlices } from './tt-display-pass.js';
 import { readCombinedPacket } from './combined-task.js';
 import { selectMemoryParticipants, buildMemoryParticipantDirectory } from './memory-participants.js';
@@ -43,7 +43,7 @@ import { createCseRuntime } from './cse-runtime.js';
 import { studioInputBoundary } from './studio-rewrite-blocker.js';
 import { filterReachableDeltas, replayCurrentState, reusableCurrentState } from './cse-engine.js';
 import { validateCseGraph } from './cse-schema.js';
-import { assessMemoryCoverageFromHost, diagnosticsWithRealtimeOrigin, realtimeOriginFromReachable } from './memory-coverage.js';
+import { assessMemoryCoverageFromHost, memoryCoverageHostBindings, diagnosticsWithRealtimeOrigin, realtimeOriginFromReachable } from './memory-coverage.js';
 import { vectorScheduleSourceKey } from './vector-source-reader.js';
 import { isConfirmedGenerationPlaceholder, isHostNarratorMessage, selectAssistantMessage, selectUserStabilityAnchor, sentUserAnchorsAssistant } from './foundation-domain.js';
 import { normalizeStoryClockReferenceTags, resolveStoryClock } from '../story-clock.js';
@@ -152,7 +152,23 @@ const monotonicNow = () => Number(globalThis.performance?.now?.() ?? Date.now())
 const elapsedMs = started => Math.max(0, Math.round((monotonicNow() - started) * 1000) / 1000);
 const hash = async value => `sha256:${await sha256(JSON.stringify(value))}`;
 const clone = value => structuredClone(value);
-const counts = memory => Object.fromEntries(['chronology', 'locations', 'participants', 'actions', 'observations', 'informationTransfers', 'privateCognition', 'commitments', 'eventFragments', 'exactAnchors', 'openLoops', 'ambiguities', 'cseSignals'].map(field => [field, memory?.[field]?.length ?? 0]));
+// This runs for each visible or archived row before the first snapshot.
+// Keep field order and zero counts without allocating a pair per category.
+const counts = memory => ({
+  chronology: memory?.chronology?.length ?? 0,
+  locations: memory?.locations?.length ?? 0,
+  participants: memory?.participants?.length ?? 0,
+  actions: memory?.actions?.length ?? 0,
+  observations: memory?.observations?.length ?? 0,
+  informationTransfers: memory?.informationTransfers?.length ?? 0,
+  privateCognition: memory?.privateCognition?.length ?? 0,
+  commitments: memory?.commitments?.length ?? 0,
+  eventFragments: memory?.eventFragments?.length ?? 0,
+  exactAnchors: memory?.exactAnchors?.length ?? 0,
+  openLoops: memory?.openLoops?.length ?? 0,
+  ambiguities: memory?.ambiguities?.length ?? 0,
+  cseSignals: memory?.cseSignals?.length ?? 0,
+});
 function previousPlaceIdentityContext(source, beforeIndex, prefixFloorIds, memoryMap, entities, identityProjection, libraryThroughAssistantSeq, currentPlaceTree) {
   const latestLibrary = libraryThroughAssistantSeq === Infinity;
   if (!prefixFloorIds.size && !latestLibrary) return Object.freeze({ placeNames: Object.freeze([]), placeBindings: Object.freeze([]), priorityPlaceEntityIds: Object.freeze([]), parentEntityIdsByPlaceId: new Map() });
@@ -477,7 +493,7 @@ export function createQianshiEventLookup(readSnapshot = createQianshiSnapshotMem
   };
 }
 
-export function createV3MemoryRuntime({ foundationRuntime, getRecallRuntime = null, ttTiming = null, store, hostAdapter, generateAnalysisTask, generateUtilityTask, isEnabled = true, automationSettings = () => ({ enabled: false, batchSize: 1 }), notifyUser = null, isMainGenerationActive = () => false, readMainGenerationState = null, onQianshiEventDeleted = () => {}, historyTimeRuntime = null, onHistoryReplaced = () => {}, extractorPromptGuidance = () => '', csePromptGuidance = () => '', processingPrompt = () => '', storyClockReferenceTags = () => '', storyCalendarProvider = () => null, filterWorldInfoSources = sources => sources, sanitizerOptions = () => ({}), persistAnchors = null, stopOnAnchorFailure = false, identityProjectionProvider = null, placeWorkspaceStore = null, placeWorldInfoProvider = null, onPlaceChanged = () => {}, qianshiExternalReferenceProvider = () => [], captureBusinessIdentity = null, recoverObservedChatIdentity = () => false, storeForIdentity = null, qianshiCandidatePreparer = prepareQianshiCandidates, qianshiCandidateIndexFactory = createQianshiCandidateIndex, qianshiGraphProjector = projectQianshiGraph, failureStorage = undefined, now = () => new Date(), newUuid = newIdentityUuid, logger = console } = {}) {
+export function createV3MemoryRuntime({ foundationRuntime, getRecallRuntime = null, rewriteActivity = null, ttTiming = null, store, hostAdapter, generateAnalysisTask, generateUtilityTask, isEnabled = true, automationSettings = () => ({ enabled: false, batchSize: 1 }), notifyUser = null, isMainGenerationActive = () => false, readMainGenerationState = null, onQianshiEventDeleted = () => {}, historyTimeRuntime = null, onHistoryReplaced = () => {}, extractorPromptGuidance = () => '', csePromptGuidance = () => '', processingPrompt = () => '', storyClockReferenceTags = () => '', storyCalendarProvider = () => null, filterWorldInfoSources = sources => sources, sanitizerOptions = () => ({}), persistAnchors = null, stopOnAnchorFailure = false, identityProjectionProvider = null, placeWorkspaceStore = null, placeWorldInfoProvider = null, onPlaceChanged = () => {}, qianshiExternalReferenceProvider = () => [], captureBusinessIdentity = null, recoverObservedChatIdentity = () => false, storeForIdentity = null, qianshiCandidatePreparer = prepareQianshiCandidates, qianshiCandidateIndexFactory = createQianshiCandidateIndex, qianshiGraphProjector = projectQianshiGraph, failureStorage = undefined, now = () => new Date(), newUuid = newIdentityUuid, logger = console } = {}) {
   if (!foundationRuntime || ['start', 'refreshStatus', 'confirmLatest', 'setEnabled', 'bind', 'getState'].some(name => typeof foundationRuntime[name] !== 'function')) throw new TypeError('V3 memory foundation runtime 无效');
   if (!store || ['readReachable', 'readRecord', 'putRecord', 'commitRoot', 'recordKey', 'invalidate'].some(name => typeof store[name] !== 'function')) throw new TypeError('V3 memory store 无效');
   if (typeof generateAnalysisTask !== 'function') throw new TypeError('V3 memory analysis route 无效');
@@ -585,7 +601,7 @@ export function createV3MemoryRuntime({ foundationRuntime, getRecallRuntime = nu
   let syncRevision = 0;
   const refreshIsCurrent = () => refreshInFlight?.epoch === epoch && refreshInFlight?.chatId === currentHostChatId();
   let memorySnapshotStatus = 'unavailable';
-  let memorySyncStatus = 'idle';
+  let memorySyncStatus = 'idle', syncReviewOrigin = null;
   let memorySyncError = null;
   let backgroundSync = null;
   let backgroundSyncKey = null;
@@ -1714,12 +1730,13 @@ export function createV3MemoryRuntime({ foundationRuntime, getRecallRuntime = nu
     historicalAggregate = false;
     if (workRun?.kind === 'auto') {
       if (workRun.mode === 'cseRebuild' && cseRebuildPlan?.status === 'running') cseRebuildPlan = { ...cseRebuildPlan, status: 'paused' };
+      workRun.preflight?.abort(reason);
       active?.controller.abort(reason);
       cseRuntime.cancelActive?.();
     }
   };
   const cancelEarlyStabilization = reason => { try { foundationRuntime.cancelEarlyStabilization?.(reason); } catch { /* foundation cancellation is best-effort */ } };
-  const invalidate = ({ deletedChatId = null } = {}) => { cancelOpening('invalidated'); ttTiming?.cancel(); cancelContentIssueSettlement(); lastContentIssueNoticeKey = null; lastExtractorRequest = null; if (deletedChatId) clearChatFailures(deletedChatId); placeWorkspaceStore?.invalidate?.(deletedChatId); releaseUnstartedQianshiPlans(); cancelEarlyStabilization('memoryInvalidated'); cancelAutomation('memoryInvalidated'); qianshiHistoryRun?.controller.abort('memoryInvalidated'); qianshiHistoryRun = null; qianshiHistoryPlan = null; qianshiRejudgePlan = null; qianshiHistoryState = Object.freeze({ status: 'idle', jobId: null, processedFloors: 0, totalFloors: 0, calls: 0, message: '', request: null }); qianshiCandidateIndex?.invalidate(); epoch += 1; lastCseCommit = null; active?.controller.abort('memoryInvalidated'); active = null; workRun?.controller?.abort('memoryInvalidated'); workRun = null; cseRebuildPlan = null; reachable = null; memorySnapshotStatus = 'unavailable'; memorySyncStatus = 'idle'; memorySyncError = null; backgroundSync = null; backgroundSyncKey = null; timeFallbackByFloor = new Map(); displayClocks = null; failureScope = null; coverage = unknownCoverage(0); emptyRealtimeOrigin = null; pendingExplicitInitializations.clear(); formalGenerationActive = false; generationArm = null; generationLifecycle = null; stoppedGenerationFinal = null; observedHostChatLength = 0; establishedMemoryChatId = null; grantedEventKeys.clear(); suffixGenerationContext = null; lastFailure = null; lastAutoRun = null; lastAutomaticInputKey = null; lastNoticeKey = null; awaitingFoundation = false; historicalAggregate = false; sessionCandidates.clear(); pendingResults.clear(); cseRuntime.invalidate(); notify(); };
+  const invalidate = ({ deletedChatId = null } = {}) => { dropReview(); reviewTrace = null; cancelOpening('invalidated'); ttTiming?.cancel(); cancelContentIssueSettlement(); lastContentIssueNoticeKey = null; lastExtractorRequest = null; if (deletedChatId) clearChatFailures(deletedChatId); placeWorkspaceStore?.invalidate?.(deletedChatId); releaseUnstartedQianshiPlans(); cancelEarlyStabilization('memoryInvalidated'); cancelAutomation('memoryInvalidated'); qianshiHistoryRun?.controller.abort('memoryInvalidated'); qianshiHistoryRun = null; qianshiHistoryPlan = null; qianshiRejudgePlan = null; qianshiHistoryState = Object.freeze({ status: 'idle', jobId: null, processedFloors: 0, totalFloors: 0, calls: 0, message: '', request: null }); qianshiCandidateIndex?.invalidate(); epoch += 1; lastCseCommit = null; active?.controller.abort('memoryInvalidated'); active = null; workRun?.controller?.abort('memoryInvalidated'); workRun = null; cseRebuildPlan = null; reachable = null; memorySnapshotStatus = 'unavailable'; memorySyncStatus = 'idle'; memorySyncError = null; backgroundSync = null; backgroundSyncKey = null; timeFallbackByFloor = new Map(); displayClocks = null; failureScope = null; coverage = unknownCoverage(0); emptyRealtimeOrigin = null; pendingExplicitInitializations.clear(); formalGenerationActive = false; generationArm = null; generationLifecycle = null; stoppedGenerationFinal = null; observedHostChatLength = 0; establishedMemoryChatId = null; grantedEventKeys.clear(); suffixGenerationContext = null; lastFailure = null; lastAutoRun = null; lastAutomaticInputKey = null; lastNoticeKey = null; awaitingFoundation = false; historicalAggregate = false; sessionCandidates.clear(); pendingResults.clear(); cseRuntime.invalidate(); notify(); };
   // One synchronous TT display commit only. Signals during construction can
   // make a snapshot stale even if the same graph object is still reachable.
   let displayBatch = null, displayNotice = null;
@@ -1770,11 +1787,11 @@ export function createV3MemoryRuntime({ foundationRuntime, getRecallRuntime = nu
     const frozen = partition.isFrozenFloor(floor.id), origin = frozen ? partition.originForFloor(floor.id) : null;
     const inheritedSource = inheritedSourcesByFloorId.get(floor.id);
     if (isMemoryExcludedFloor(floor, null, reachable?.checkpoint, { frozen })) {
-      return Object.freeze({ floorId: floor.id, assistantSeq: floor.assistantSeq, messageIndex: floor.hostLocator.messageIndex,
+      return { floorId: floor.id, assistantSeq: floor.assistantSeq, messageIndex: floor.hostLocator.messageIndex,
         ...(frozen ? { frozen: true, sourceOrigin: origin } : {}), ...(inheritedSource ? { inherited: true } : {}),
         memoryExcluded: true, sourceFloorIds: Object.freeze([floor.id]), sourceAssistantSeqs: Object.freeze([floor.assistantSeq]),
         sourceMessageIndexes: Object.freeze([floor.hostLocator.messageIndex]), status: 'excluded', statusText: '该楼无需计入千千结',
-        summary: '', error: null, canExtract: false, memory: null });
+        summary: '', error: null, canExtract: false, memory: null };
     }
     const memory = memoryMap.get(floor.id) ?? null;
     const meta = provenance[floor.id] ?? null;
@@ -1789,14 +1806,20 @@ export function createV3MemoryRuntime({ foundationRuntime, getRecallRuntime = nu
     const savedError = savedFailureMessage(savedFailure);
     const failureError = transientFailure && transientFailure.phase !== 'retryableError' ? transientFailure.message : savedError ?? transientFailure?.message;
     const sourceFloorIds = memory ? memorySourceFloorIds(memory) : [floor.id];
-    const sourceFloors = sourceFloorIds.map(id => floorById.get(id)).filter(Boolean);
-    return Object.freeze({ floorId: floor.id, assistantSeq: floor.assistantSeq, messageIndex: floor.hostLocator.messageIndex,
+    const sourceAssistantSeqs = [], sourceMessageIndexes = [];
+    for (const id of sourceFloorIds) {
+      const source = floorById.get(id);
+      if (!source) continue;
+      sourceAssistantSeqs.push(source.assistantSeq);
+      sourceMessageIndexes.push(source.hostLocator.messageIndex);
+    }
+    return { floorId: floor.id, assistantSeq: floor.assistantSeq, messageIndex: floor.hostLocator.messageIndex,
       ...(frozen ? { frozen: true, sourceOrigin: origin } : {}),
       ...(inheritedSource ? { inherited: true } : {}),
-      sourceFloorIds: Object.freeze([...sourceFloorIds]), sourceAssistantSeqs: Object.freeze(sourceFloors.map(item => item.assistantSeq)),
-      sourceMessageIndexes: Object.freeze(sourceFloors.map(item => item.hostLocator.messageIndex)),
+      sourceFloorIds: Object.freeze(sourceFloorIds), sourceAssistantSeqs: Object.freeze(sourceAssistantSeqs),
+      sourceMessageIndexes: Object.freeze(sourceMessageIndexes),
       ...(unconfirmedFloorIds.has(floor.id) && !frozen ? { sourceUnavailable: true } : {}),
-      canonicalFingerprint: floor.content.canonicalFingerprint, rawFingerprint: floor.content.rawFingerprint, status, memoryId: memory?.id ?? null, summary: effectiveSummary(memory) ?? '', summarySource: memory?.summary?.effectiveSource ?? null, aiSummary: memory?.summary?.aiText ?? '', revisionNote: memory?.summary?.revisionNote ?? null, extractorVersion: memory?.extractorVersion ?? EXTRACTOR_VERSION, counts: Object.freeze(counts(memory)), api: meta?.api ?? null, attempts: meta?.attempts ?? 0, runId: meta?.runId ?? null, checkpointId: reachable?.checkpoint?.id ?? null, manualTime, timeFallback: timeFallbackByFloor.get(floor.id) ?? '', error: failureError ?? (memory?.recordStatus === 'invalidated' ? '该楼记忆已标记错误，可重新提取。' : null), memory });
+      canonicalFingerprint: floor.content.canonicalFingerprint, rawFingerprint: floor.content.rawFingerprint, status, memoryId: memory?.id ?? null, summary: effectiveSummary(memory) ?? '', summarySource: memory?.summary?.effectiveSource ?? null, aiSummary: memory?.summary?.aiText ?? '', revisionNote: memory?.summary?.revisionNote ?? null, extractorVersion: memory?.extractorVersion ?? EXTRACTOR_VERSION, counts: Object.freeze(counts(memory)), api: meta?.api ?? null, attempts: meta?.attempts ?? 0, runId: meta?.runId ?? null, checkpointId: reachable?.checkpoint?.id ?? null, manualTime, timeFallback: timeFallbackByFloor.get(floor.id) ?? '', error: failureError ?? (memory?.recordStatus === 'invalidated' ? '该楼记忆已标记错误，可重新提取。' : null), memory };
   }
   function persistedCseRebuildPlan(value) {
     const saved = value?.run?.diagnostics?.cseRebuild;
@@ -1842,12 +1865,12 @@ export function createV3MemoryRuntime({ foundationRuntime, getRecallRuntime = nu
     completedFloorIds: [...new Set([...(plan.completedFloorIds ?? []), floorId])],
     status: (plan.completedFloorIds?.length ?? 0) + 1 >= plan.targets.length ? 'completed' : 'active',
   });
-  function projectStateFloors(rawCse, view) {
+  function projectStateFloors(rawCse, view, previousRows = null) {
     const { reachable, identityProjection, failureScope } = view;
-    const memoryMap = currentMemoryMap(reachable);
+    const memoryMap = previousRows ? null : currentMemoryMap(reachable);
     const coverageMap = coveredMemoryMap(reachable);
-    const provenance = freezeStateProvenance(floorProvenance(reachable));
-    const floorById = new Map((reachable?.floors ?? []).map(floor => [floor.id, floor]));
+    const provenance = previousRows ? null : freezeStateProvenance(floorProvenance(reachable));
+    const floorById = previousRows ? null : new Map((reachable?.floors ?? []).map(floor => [floor.id, floor]));
     const unconfirmedFloorIds = new Set(coverage.unmatchedFloorIds ?? []);
     const partition = migrationPartition(reachable), liveFloors = liveFloorsFor(reachable, partition);
     const liveFloorIds = new Set(liveFloors.map(floor => floor.id));
@@ -1856,7 +1879,8 @@ export function createV3MemoryRuntime({ foundationRuntime, getRecallRuntime = nu
     const migrationAliases = reachable?.migrationDescriptor
       ? Object.freeze(reachable.migrationDescriptor.carriedAliases.map(alias => Object.freeze({ aliasId: alias.aliasId, floorId: alias.floorId, targetMessageIndex: alias.targetMessageIndex })))
       : null;
-    const floors = (reachable?.floors ?? [])
+    // Previous rows are frozen. Their CSE field is always replaced below.
+    const floors = previousRows ?? (reachable?.floors ?? [])
       .filter(floor => partition.isFrozenFloor(floor.id) || liveFloorIds.has(floor.id) || isMemoryExcludedFloor(floor, null, reachable?.checkpoint))
       .filter(floor => !coverageMap.has(floor.id) || coverageMap.get(floor.id)?.floorId === floor.id)
       .map(floor => floorState(floor, memoryMap, provenance, floorById, inheritedSourcesByFloorId, partition, unconfirmedFloorIds, view));
@@ -1877,7 +1901,13 @@ export function createV3MemoryRuntime({ foundationRuntime, getRecallRuntime = nu
     const cseError = rawCse.lastCseError && rawCseHint ? Object.freeze({ ...rawCse.lastCseError, count: rawCseHint.count, lastFailedAt: rawCseHint.lastFailedAt }) : rawCse.lastCseError ?? savedCseError;
     const cse = Object.freeze({ cseFloors: Object.freeze(cseFloors), csePendingCount: cseFloors.filter(item => item.status === 'pending').length, cseFailedCount: cseFloors.filter(item => item.status === 'failed').length, lastCseError: cseError });
     const cseByFloor = new Map(cseFloors.map(item => [item.floorId, item]));
-    const combinedFloors = floors.map(item => Object.freeze({ ...item, cse: cseByFloor.get(item.floorId) ?? null }));
+    // The initial rows are private until this projection is complete. Attach
+    // CSE before the first freeze. Previously published rows stay immutable.
+    const combinedFloors = floors.map(item => {
+      const row = previousRows ? { ...item } : item;
+      row.cse = cseByFloor.get(item.floorId) ?? null;
+      return Object.freeze(row);
+    });
     const hasSpatialFacts = (reachable?.floorMemories ?? []).some(memory => memory.recordStatus === 'active' && memory.spatialFacts);
     let memoryEntities = Object.freeze([]), memoryPlaceEntities = Object.freeze([]), memoryGroupEntities = Object.freeze([]);
     if (Array.isArray(reachable?.entities)) {
@@ -1888,15 +1918,12 @@ export function createV3MemoryRuntime({ foundationRuntime, getRecallRuntime = nu
       memoryEntities = spatialEntities.people; memoryGroupEntities = spatialEntities.groups;
       if (hasSpatialFacts) memoryPlaceEntities = spatialEntities.places;
     }
-    const cseByMemoryFloor = new Map(cseFloors.map(item => [item.floorId, item]));
-    const rebuildCompletedCount = liveFloors.filter(floor => {
+    let rebuildCompletedCount = 0, rebuildNextAssistantSeq = null;
+    for (const floor of liveFloors) {
       const memory = coverageMap.get(floor.id);
-      return memory?.recordStatus === 'active' && cseByMemoryFloor.get(memory.floorId)?.deltaId;
-    }).length;
-    const rebuildNextAssistantSeq = liveFloors.find(floor => {
-      const memory = coverageMap.get(floor.id);
-      return memory?.recordStatus !== 'active' || !cseByMemoryFloor.get(memory.floorId)?.deltaId;
-    })?.assistantSeq ?? null;
+      if (memory?.recordStatus === 'active' && cseByFloor.get(memory.floorId)?.deltaId) rebuildCompletedCount++;
+      else if (rebuildNextAssistantSeq === null) rebuildNextAssistantSeq = floor.assistantSeq ?? null;
+    }
     return { failedCount: floors.filter(item => ['error', 'failed'].includes(item.status)).length, combinedFloors: Object.freeze(combinedFloors), cse, migrationAliases,
       stableCount, rememberedCount, memoryEntities, memoryPlaceEntities, memoryGroupEntities, rebuildCompletedCount, rebuildNextAssistantSeq };
   }
@@ -1910,11 +1937,19 @@ export function createV3MemoryRuntime({ foundationRuntime, getRecallRuntime = nu
     const foundation = foundationRuntime.getState();
     const rawCse = cseSnapshot ?? cseRuntime.getState();
     // 只复用图与楼层状态的派生。工作信息、请求耗时和设置在下面逐次读取。
-    const inputs = [reachable, identityProjection, timeFallbackByFloor, failureScope, lastFailure, coverage,
-      active?.floorId, active?.phase, rawCse.cseFloors, rawCse.lastCseError, foundation.pending?.messageIndex];
+    // Coverage counters are read live below. Only the unmatched list affects
+    // row contents. Reuse rows solely within the same large TT display pass.
+    const large = reachable?.floors?.length >= 512 && ttDaily();
+    const rowInputs = [reachable, identityProjection, timeFallbackByFloor, failureScope, lastFailure,
+      large && !coverage.unmatchedFloorIds?.length ? null : coverage,
+      active?.floorId, active?.phase, foundation.pending?.messageIndex];
     let projection = stateProjectionCache;
-    if (!projection || inputs.some((value, index) => value !== projection.inputs[index])) {
-      projection = { inputs, value: projectStateFloors(rawCse, view) };
+    const sameRows = projection && rowInputs.every((value, index) => value === projection.rowInputs[index]);
+    if (!sameRows || rawCse.cseFloors !== projection.cseFloors || rawCse.lastCseError !== projection.error) {
+      const previousRows = large && sameRows && !view.pending && memorySyncStatus === 'syncing'
+        ? projection.value.combinedFloors : null;
+      projection = { rowInputs, cseFloors: rawCse.cseFloors, error: rawCse.lastCseError,
+        value: projectStateFloors(rawCse, view, previousRows) };
     }
     if (view.pending) view.projection = projection;
     else stateProjectionCache = projection;
@@ -1954,6 +1989,8 @@ export function createV3MemoryRuntime({ foundationRuntime, getRecallRuntime = nu
       lastErrorDiagnostic: refreshing ? null : foundation.lastErrorDiagnostic,
       memorySnapshotStatus: snapshotStatus,
       memorySyncStatus: refreshing ? 'syncing' : memorySyncStatus,
+      ...(!refreshing && memorySyncStatus === 'needsReview' && syncReviewOrigin ? { syncReviewOrigin } : {}),
+      ...(reviewTrace && { memoryReview: Object.freeze({ ...reviewTrace }) }),
       memorySyncError: refreshing ? null : memorySyncError,
       stableCount,
       busy: Boolean(refreshing || workRun || active || cse.activeCse || qianshiHistoryRun || preparingQianshi || memorySyncStatus === 'syncing'),
@@ -2030,17 +2067,118 @@ export function createV3MemoryRuntime({ foundationRuntime, getRecallRuntime = nu
       lastExtractorError: failure(lastFailure ? { ...(extraction[lastFailure.floorId] ?? {}), ...lastFailure } : savedExtraction ? { ...savedExtraction[1], floorId: savedExtraction[0], phase: 'retryableError' } : null), lastAutomationError: failure(failureScopeMatches(reachable?.root) ? failureScope.automationFailure : null) };
   }
 
-  let coverageReads = 0;
-  async function refreshCoverage(expectedEpoch = epoch) {
+  // This ticket belongs only to a successfully adopted, read-only view.
+  // Never refresh, repair a tail, save anchors, or create new work here.
+  let pendingReview = null, reviewTrace = null;
+  function dropReview() {
+    if (pendingReview?.timer != null) clearTimeout(pendingReview.timer);
+    pendingReview?.off?.();
+    pendingReview = null;
+  }
+  function armReview(source, revision, expectedEpoch, state) {
+    dropReview();
+    if (!bound || !source?.root || !Number.isSafeInteger(source.rootRevision) || !Number.isSafeInteger(state?.sessionEpoch)
+      || typeof foundationRuntime.inspect !== 'function') return;
+    const { chatId, narrativeGeneration, headCheckpointId } = source.root;
+    const trace = { adoptedAt: Date.now(), rootRevision: source.rootRevision, awaitingAtAdoption: awaitingFoundation };
+    pendingReview = { chatId, narrativeGeneration, headCheckpointId, revision, expectedEpoch,
+      session: state?.sessionEpoch, target: targetOf(), trace };
+    reviewTrace = trace;
+    if (state?.status === 'ready') readyForReview(state);
+  }
+  function readyForReview(state) {
+    const t = pendingReview;
+    if (!t || state?.status !== 'ready' || state.chatId !== t.chatId || state.reviewReason || state.lastError) return;
+    const graph = foundationRuntime.getReachable?.();
+    if (!t.trace.readyAt) Object.assign(t.trace, { readyAt: Date.now(), readyRevision: graph?.rootRevision, awaitingAtReady: awaitingFoundation });
+    wakeReview();
+  }
+  function wakeReview() {
+    const t = pendingReview;
+    if (!t?.trace.readyAt || t.timer != null) return;
+    t.timer = setTimeout(() => {
+      t.timer = null;
+      if (t === pendingReview) void inspectReview(t).catch(() => {
+        if (pendingReview === t) dropReview();
+        t.trace.result = 'unverified';
+      });
+    }, 0);
+  }
+  function sameReview(t, state) {
     const source = reachable;
-    const realtimeOrigin = Boolean(realtimeOriginFromReachable(source) || (source?.root && emptyRealtimeOrigin
+    const graph = foundationRuntime.getReachable?.();
+    return enabled() && t.expectedEpoch === epoch && t.revision === syncRevision
+      && Boolean(t.target) && t.target === targetOf() && t.chatId === currentHostChatId()
+      && memorySnapshotStatus === 'ready' && memorySyncStatus === 'needsReview'
+      && syncReviewOrigin === 'readOnlyView' && !memorySyncError && lastFailure?.phase !== 'anchor'
+      && state?.status === 'ready' && state.chatId === t.chatId && state.sessionEpoch === t.session
+      && !state.lastError && !state.reviewReason && !state.excludedFloorRecovery
+      && source?.status === 'ready' && source.root?.chatId === t.chatId && source.rootRevision === t.trace.rootRevision
+      && source.root.narrativeGeneration === t.narrativeGeneration && source.root.headCheckpointId === t.headCheckpointId
+      && graph?.status === 'ready' && matchesFoundationVersion(source, graph.root, graph.rootRevision);
+  }
+  function reviewBusy(t) {
+    return awaitingFoundation || chatOpen || refreshInFlight || foundationReload || backgroundSync || autoScheduled
+      || coverageReads || pendingCommits || manualPlaceWrites || getActivityState().busy || mainGenerationActive()
+      || foundationRuntime.getActivityState?.().busy || getRecallRuntime?.()?.getActivityState?.().busy
+      || rewriteActivity?.probeMemory?.(t.chatId) || shouldDeferAutomaticCse();
+  }
+  async function inspectReview(t) {
+    if (reviewBusy(t)) {
+      const recall = getRecallRuntime?.();
+      if (!t.off && recall?.getActivityState?.().busy) t.off = recall.subscribe?.(wakeReview);
+      return;
+    }
+    dropReview(); // consume BEFORE inspect publishes its own running/ready events
+    t.trace.result = 'unverified';
+    if (!sameReview(t, foundationRuntime.getState())) return;
+    const source = reachable, snapshot = hostAdapter.snapshot(), settings = JSON.stringify(sanitizerOptions());
+    const inputs = bindingScanInputs(snapshot.chat, t.chatId);
+    const owner = captureTargetIdentity();
+    const current = () => !reviewBusy(t) && sameReview(t, foundationRuntime.getState())
+      && source === reachable && hostAdapter.snapshot().chat === snapshot.chat
+      && (!owner || sameTargetIdentity(owner, captureTargetIdentity())) && settings === JSON.stringify(sanitizerOptions());
+    t.trace.checkedAt = Date.now();
+    const checked = await foundationRuntime.inspect('memoryReview', { allowCached: false });
+    if (!sameReview(t, checked) || !current()) return;
+    const next = await assessMemoryCoverageFromHost({ reachable: source, snapshot, sanitizerOptions: sanitizerOptions(),
+      realtimeOrigin: coverageOrigin(source),
+      yieldControl: ttDaily() && source.floors.length >= 512 ? scanTurn() : undefined });
+    const proof = memoryCoverageHostBindings(next);
+    if (!proof || next.status === 'unknown' || !next.hostConfirmed || proof.unmatchedFloorIds.length || !current()
+      || snapshot.chat.length !== inputs.length || !inputs.every((row, index) =>
+        bindingScanInput(snapshot.chat, t.chatId, index).every((value, field) => value === row[field]))) return;
+    const required = new Set(source.floorMemories.filter(row => row.recordStatus === 'active').flatMap(memorySourceFloorIds));
+    for (const floor of migrationPartition(source).liveFloors) {
+      const candidate = proof.candidateByFloorId.get(floor.id);
+      const marker = candidate?.messageAnchor;
+      if (!candidate || !sameHostLocator(floor.hostLocator, candidate.hostLocator)
+        || floor.content.rawFingerprint !== candidate.rawFingerprint
+        || floor.content.canonicalFingerprint !== candidate.canonicalFingerprint
+        || floor.content.sanitizerFingerprint !== candidate.sanitizerFingerprint
+        || marker?.status === 'none' && required.has(floor.id)
+        || marker?.status !== 'none' && (marker?.status !== 'valid' || marker.anchor.floorId !== floor.id)) return;
+    }
+    coverage = next;
+    memorySyncStatus = 'idle';
+    syncReviewOrigin = null;
+    t.trace.result = 'confirmed';
+    notify();
+  }
+
+  let coverageReads = 0;
+  const coverageOrigin = source => Boolean(realtimeOriginFromReachable(source) || (source?.root && emptyRealtimeOrigin
       && !emptyRealtimeOrigin.preparationObserved && emptyRealtimeOrigin.chatId === source.root.chatId
       && (emptyRealtimeOrigin.narrativeGeneration === null || emptyRealtimeOrigin.narrativeGeneration === source.root.narrativeGeneration)));
+  async function refreshCoverage(expectedEpoch = epoch, ttOpen = null) {
+    const source = reachable;
+    const realtimeOrigin = coverageOrigin(source);
     coverageReads += 1;
     let next;
     try {
       next = source
-        ? await assessMemoryCoverageFromHost({ reachable: source, snapshot: hostAdapter.snapshot(), sanitizerOptions: sanitizerOptions(), realtimeOrigin })
+        ? await assessMemoryCoverageFromHost({ reachable: source, snapshot: hostAdapter.snapshot(), sanitizerOptions: sanitizerOptions(), realtimeOrigin,
+          yieldControl: ttOpen && ttDaily() && source.floors?.length >= 512 ? scanTurn() : undefined })
         : unknownCoverage(0);
     } finally { coverageReads -= 1; }
     if (expectedEpoch === epoch && reachable === source) {
@@ -2056,7 +2194,7 @@ export function createV3MemoryRuntime({ foundationRuntime, getRecallRuntime = nu
     let failedStep;
     const steps = [['cseMs', () => cseRuntime.load(source, { reuseVerifiedState })],
       ...(!readOnlyReview && !skipSavedAnchors ? [['anchorsMs', () => ensureSavedAnchors(source, expectedEpoch)]] : []),
-      ...(!skipCoverage ? [['coverageMs', () => refreshCoverage(expectedEpoch)]] : [])];
+      ...(!skipCoverage ? [['coverageMs', () => refreshCoverage(expectedEpoch, ttOpen)]] : [])];
     for (const [label, step] of steps) {
       if (expectedEpoch !== epoch || reachable !== source || revision !== syncRevision) return false;
       const begin = ttOpen && monotonic();
@@ -2082,7 +2220,10 @@ export function createV3MemoryRuntime({ foundationRuntime, getRecallRuntime = nu
     if (lastFailure?.floorId === null && ['load', 'foundation'].includes(lastFailure.phase)
       && [foundationState?.status, foundationState?.foundationStatus].includes('ready')) lastFailure = null;
     memorySyncStatus = readOnlyReview ? 'needsReview' : lastFailure?.phase === 'anchor' ? 'error' : 'idle';
+    syncReviewOrigin = memorySyncStatus === 'needsReview' ? 'readOnlyView' : null;
     memorySyncError = readOnlyReview ? null : lastFailure?.phase === 'anchor' ? lastFailure : null;
+    if (readOnlyReview) armReview(source, revision, expectedEpoch, foundationState);
+    else dropReview();
     notify();
     return true;
   }
@@ -2194,6 +2335,7 @@ export function createV3MemoryRuntime({ foundationRuntime, getRecallRuntime = nu
       if (ownsView() && memorySnapshotStatus === 'ready') {
         memorySnapshotStatus = 'unavailable';
         memorySyncStatus = 'needsReview';
+        syncReviewOrigin = memorySyncStatus === 'needsReview' ? 'displayNotice' : null;
         // The first notice still has a refresh-complete event ahead of it.
         // At release, supersede the queued sync and report invalidation now.
         if (releasing) {
@@ -2349,6 +2491,7 @@ export function createV3MemoryRuntime({ foundationRuntime, getRecallRuntime = nu
       if (!ownsLoad()) return;
       memorySnapshotStatus = 'unavailable';
       memorySyncStatus = 'needsReview';
+      syncReviewOrigin = memorySyncStatus === 'needsReview' ? 'displayDiscarded' : null;
       // Only keep an old view paired with the version it was built from.
       let keepPrevious = false;
       if (previous && previousCurrent()) {
@@ -2416,10 +2559,20 @@ export function createV3MemoryRuntime({ foundationRuntime, getRecallRuntime = nu
       if (opening) {
         openingHostId = snapshot.chatId;
         const valid = displayWitness(snapshot, nextReachable, tags, calendar, bindingScanInput, sanitizerOptions);
-        const identityStart = ttOpen && monotonic();
-        if (placeWorkspaceStore) preparedIdentity = await readIdentityProjection({ chatId: root.chatId }, nextReachable);
-        ttOpen?.stage('identityMs', identityStart);
-        const done = current() && await runDisplaySlices(nextReachable.floors, project, current, display);
+        // Display clocks depend only on this snapshot and its calendar.
+        // Keep the identity result local until both tasks and the host witness agree.
+        const identityStart = monotonic();
+        const identityRead = placeWorkspaceStore
+          ? readIdentityProjection({ chatId: root.chatId }, nextReachable) : Promise.resolve(preparedIdentity);
+        const floorStart = monotonic();
+        let identityEnd, floorEnd;
+        const [identity, done] = await Promise.all([
+          identityRead.then(value => { identityEnd=monotonic(); ttOpen.stage('identityMs', identityStart); return value; }),
+          runDisplaySlices(nextReachable.floors, project, current, display, ttOpen)
+            .then(value => { floorEnd=monotonic(); ttOpen.stage('displayFloorsMs', floorStart); return value; }),
+        ]);
+        if (placeWorkspaceStore) ttOpen.addStage?.('identityOverlapMs', Math.max(0,Math.min(identityEnd,floorEnd)-floorStart));
+        preparedIdentity = identity;
         verifyDisplay = () => valid(hostAdapter.snapshot(), currentReferenceTags(), storyCalendarProvider(root.chatId));
         if (!done || !current()) { discardDisplay(); return getState(); }
       } else {
@@ -2637,6 +2790,7 @@ export function createV3MemoryRuntime({ foundationRuntime, getRecallRuntime = nu
     if (reviewReadable) return load(expectedEpoch, foundationReachable, { ttOpen, task, readOnlyReview: true, forceClocks });
     if (!['ready', 'uninitialized'].includes(foundation.status)) {
       memorySyncStatus = foundation.status === 'error' ? 'error' : 'needsReview';
+      syncReviewOrigin = memorySyncStatus === 'needsReview' ? 'foundationRead' : null;
       memorySyncError = foundationSyncFailure(foundation);
       if (!reachable) memorySnapshotStatus = foundation.status === 'error' ? 'error' : 'unavailable';
       return notify();
@@ -2921,7 +3075,7 @@ export function createV3MemoryRuntime({ foundationRuntime, getRecallRuntime = nu
     return Object.assign(errorWith('V3_MEMORY_PERSIST_FAILED', conflict
       ? `${label}与已存记录冲突。` : `记忆记录写入失败：${status}`), { ...detail, ...(conflict ? { httpStatus: 409 } : {}) });
   }
-  async function persistRecords(records, signal, { targetStore = store, capturedLibraryPlaceIds = null } = {}) {
+  async function persistRecords(records, signal, { targetStore = store, capturedLibraryPlaceIds = null, ttSummaryWrite = false } = {}) {
     let cursor = 0;
     let firstError = null;
     async function worker() {
@@ -2933,14 +3087,25 @@ export function createV3MemoryRuntime({ foundationRuntime, getRecallRuntime = nu
           if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
           const record = records[index];
           const result = await targetStore.putRecord(record, { signal,
+            ...(ttSummaryWrite && { ttSummaryWrite: true }),
             ...(record.recordType === 'entity' && capturedLibraryPlaceIds?.has(record.id) ? { reuseLibraryPlace: true } : {}) });
           if (!['saved', 'reused'].includes(result.status)) throw persistenceError(record, result.status);
         } catch (error) {
+          if (ttSummaryWrite && error?.code === 'BACKEND_TIMEOUT') {
+            // The subsequent best-effort audit is a separate run. Preserve the
+            // actual failed record class even when writing the audit also fails.
+            const { recordType, entityType } = records[index];
+            firstError ??= Object.assign(errorWith(error.code, '摘要保存超时，本楼尚未确认写入。'),
+              recordPersistenceDiagnostic({ failureSource: 'backend', recordType, entityType }));
+          }
           firstError ??= error;
         }
       }
     }
-    await Promise.all(Array.from({ length: Math.min(PREPARED_WRITE_CONCURRENCY, records.length) }, () => worker()));
+    // TT runs native writes under one FIFO lock. Start the next insert's
+    // original deadline only after its predecessor has been acknowledged.
+    const workers = ttSummaryWrite ? 1 : PREPARED_WRITE_CONCURRENCY;
+    await Promise.all(Array.from({ length: Math.min(workers, records.length) }, () => worker()));
     if (firstError) throw firstError;
   }
 
@@ -3247,6 +3412,7 @@ export function createV3MemoryRuntime({ foundationRuntime, getRecallRuntime = nu
     }
     replacement = requestedReplacements[0];
     let current = await latestCompatibleReachable(operation, oldReachable, ttCommit);
+    ttCommit?.mark?.('prepare');
     if (operation.bulkText) assertReplacementTarget(operation.bulkText, current);
     if (!operation.manualRevision && !operation.qianshiCreate && !operation.qianshiHistory && !operation.qianshiTextEdit && current.rootRevision !== oldReachable.rootRevision
       && current.root.headCheckpointId === oldReachable.root.headCheckpointId
@@ -3618,7 +3784,8 @@ export function createV3MemoryRuntime({ foundationRuntime, getRecallRuntime = nu
     const memoryEntityIds = new Set(floorMemories.flatMap(memory => [...collectFloorMemoryEntityIds(memory)]));
     const stateEntityIds = new Set(provisionalDeltas.flatMap(delta => [...collectStateDeltaEntityIds(delta)]));
     const baselineEntityIds = new Set(current.baseline ? [current.baseline.userPersona.entityId, current.baseline.characterCard.entityId] : []);
-    const entities = [...entitiesById.values()].filter(entity => isEstablishedPerson(entity) || current.floors.some(item => item.id === entity.firstSeenFloorId) || memoryEntityIds.has(entity.id) || stateEntityIds.has(entity.id) || baselineEntityIds.has(entity.id));
+    const seenFloorIds = new Set(current.floors.map(item => item.id));
+    const entities = [...entitiesById.values()].filter(entity => isEstablishedPerson(entity) || seenFloorIds.has(entity.firstSeenFloorId) || memoryEntityIds.has(entity.id) || stateEntityIds.has(entity.id) || baselineEntityIds.has(entity.id));
     // No new entities means the retained list is an ordered subset of the old list.
     const qianshiOnlyGraph = qianshiOnly && newEntities.length === 0 && entities.length === current.entities.length;
     const nowValue = operation.commitTimestamp ??= nowIso(now);
@@ -3659,15 +3826,22 @@ export function createV3MemoryRuntime({ foundationRuntime, getRecallRuntime = nu
     const run = validateFoundationRun({ schemaVersion: 3, recordType: 'run', id: runId, chatId: current.root.chatId, narrativeGeneration: current.root.narrativeGeneration, parentCheckpointId: current.root.headCheckpointId, inputSnapshotFingerprint: current.root.sourceSnapshotFingerprint, mode: 'localReextract', sessionEpoch: operation.epoch, inputFloorIds: runFloorIds, phase: 'completed', completedFloorIds: runFloorIds, failedItems: [], preparedRecordRefs: [...revisionReplacements.map(value => operationStore.recordKey(value)), ...newEntities.map(entity => operationStore.recordKey(entity)), ...preparedStateRefs, ...newIndexKeys, `v3-checkpoint-${checkpointId}`], diagnostics: { ...diagnosticsWithRealtimeOrigin(null, realtimeOriginFromReachable(current)), kind: 'extractor', promptVersion: EXTRACTOR_PROMPT_VERSION, extractorVersion: EXTRACTOR_VERSION, floorProvenance: provenance, validationErrors: validationErrors.slice(-20) }, startedAt: operation.startedAt, createdAt: nowValue, updatedAt: nowValue, recordStatus: 'active', supersedes: null }, { expectedChatId: current.root.chatId });
     const memoryReady = floorMemories.some(memory => memory.recordStatus === 'active');
     const stateFingerprint = await hash([current.root.narrativeGeneration, current.floors.map(item => item.id), current.floors.map(item => item.content.canonicalFingerprint)]);
-    const cseReady = memoryReady && floorMemories.filter(memory => memory.recordStatus === 'active').every(memory => provisionalDeltas.some(delta => delta.floorId === memory.floorId));
+    const deltaFloors = new Set(provisionalDeltas.map(delta => delta.floorId));
+    const cseReady = memoryReady && floorMemories.every(memory => memory.recordStatus !== 'active' || deltaFloors.has(memory.floorId));
     const capabilities = { foundationReady: true, memoryReady, cseReady, recallReady: false };
     const checkpoint = validateFoundationCheckpoint({ schemaVersion: 3, recordType: 'checkpoint', id: checkpointId, chatId: current.root.chatId, narrativeGeneration: current.root.narrativeGeneration, parentCheckpointId: current.root.headCheckpointId, runId, sourceSnapshotFingerprint: current.root.sourceSnapshotFingerprint, indexLayout: V3_INDEX_LAYOUT_FLOOR_ORDER, capabilities, floorRange: { fromAssistantSeq: current.floors.length ? 1 : 0, toAssistantSeq: current.floors.length, floorIds: current.floors.map(item => item.id) }, inputFingerprints: createCheckpointInputFingerprints(current.floors, { previous: current.checkpoint?.inputFingerprints }), producedRefs: { floors: current.floors.map(item => item.id), floorMemories: floorMemories.map(item => item.id), entities: entities.map(item => item.id), events: [], claims: [], knowledge: [], stateDeltas: provisionalDeltas.map(item => item.id), currentStates: currentState ? [currentState.id] : [], stateProjections: [], episodes: [], threads: [], indexes: indexKeys }, validation: { schemaValid: true, referencesValid: true, orderedReplayValid: true, stateFingerprint }, sealedAt: nowValue, createdAt: nowValue, updatedAt: nowValue, recordStatus: 'active', supersedes: null }, { expectedChatId: current.root.chatId });
     // Root metadata can advance without changing its head; keep the mutable root timestamp monotonic independently of sealed candidate time.
     const rootUpdatedAt = new Date(Math.max(Date.parse(nowIso(now)), Date.parse(current.root.createdAt), Date.parse(current.root.updatedAt))).toISOString();
     const root = validateFoundationRoot({ ...current.root, capabilities, headCheckpointId: checkpointId, activeStateRefs: currentState ? [currentState.id] : [], indexManifest: { ...emptyManifest(), floor: indexKeys.filter(key => key.includes('-floorOrder-') || key.includes('-fingerprint-')), entity: indexKeys.filter(key => key.includes('-entity-')), reverseRef: indexKeys.filter(key => key.includes('-reverseRef-')) }, updatedAt: rootUpdatedAt }, { expectedChatId: current.root.chatId });
+    ttCommit?.mark?.('validate');
     await validateCseGraph({ root, checkpoint, run, floors: current.floors, floorMemories, entities, indexes, indexKeys, baseline: current.baseline, stateDeltas: provisionalDeltas, currentStates: currentState ? [currentState] : [] });
+    ttCommit?.mark?.('records');
     if (operation.qianshiRejudge) operation.qianshiRejudgeCommittedReplacements = revisionReplacements;
-    await persistRecords([...newEntities, ...revisionReplacements, ...(currentState && !reusedState ? [currentState] : []), ...newIndexes], operation.controller.signal, { targetStore: operationStore, capturedLibraryPlaceIds: operation.capturedLibraryPlaceIds });
+    await persistRecords([...newEntities, ...revisionReplacements, ...(currentState && !reusedState ? [currentState] : []), ...newIndexes], operation.controller.signal, {
+      targetStore: operationStore, capturedLibraryPlaceIds: operation.capturedLibraryPlaceIds,
+      ttSummaryWrite: ttDaily() && (action === 'extract' || action === 'reextract'),
+    });
+    ttCommit?.mark?.('checkpoint');
     const failure = await persistRunCheckpoint(operationStore, run, checkpoint, operation.controller.signal);
     if (failure) throw persistenceError(failure, failure.status);
     if ((!operation.pinnedTarget && operation.epoch !== epoch) || operation.controller.signal.aborted) throw errorWith('V3_MEMORY_CANCELLED', '操作已取消。');
@@ -3678,7 +3852,8 @@ export function createV3MemoryRuntime({ foundationRuntime, getRecallRuntime = nu
     if (operation.extractionTarget) assertExtractionTarget(operation.extractionTarget);
     let committed;
     operation.rootCommitAttempted = true;
-    try { committed = await operationStore.commitRoot(root, current.rootRevision, { signal: operation.controller.signal }); }
+    ttCommit?.mark?.('readback');
+    try { committed = await operationStore.commitRoot(root, current.rootRevision, { signal: operation.controller.signal, ...(ttCommit && { ttCommit }) }); }
     catch (error) {
       if (action !== 'qianshiHistory' && action !== 'qianshiTextEdit' && action !== 'qianshiRejudge' && !operation.extractionTarget && !operation.bulkText) throw error;
       try {
@@ -3707,7 +3882,9 @@ export function createV3MemoryRuntime({ foundationRuntime, getRecallRuntime = nu
     operation.rootCommitConflict = committed.status === 'conflict';
     if (committed.status === 'conflict' && operation.bulkText) throw replacementStale();
     if (committed.status === 'conflict' && attempt + 1 < MEMORY_REBASE_ATTEMPTS) {
+      ttCommit?.mark?.('dependencies');
       current = await latestCompatibleReachable(operation);
+      ttCommit?.mark?.('prepare');
       continue;
     }
     if (committed.status !== 'saved') throw errorWith(committed.status === 'conflict' ? 'V3_MEMORY_CAS_CONFLICT' : 'V3_MEMORY_COMMIT_FAILED', committed.status === 'conflict' ? '记忆提交连续遇到并发更新，未覆盖新数据。' : `记忆提交失败：${committed.status}`);
@@ -3786,7 +3963,7 @@ export function createV3MemoryRuntime({ foundationRuntime, getRecallRuntime = nu
     notify();
   }
 
-  const extractionIntentCurrent = intent => intent.epoch === epoch && intent.chatId && currentHostChatId() === intent.chatId;
+  const extractionIntentCurrent = intent => !intent.summarySignal?.aborted && intent.epoch === epoch && intent.chatId && currentHostChatId() === intent.chatId;
   async function canReuseSynchronizedReachable(expectedEpoch, value) {
     const settlement = backgroundSync;
     if (settlement) await settlement;
@@ -3996,7 +4173,7 @@ export function createV3MemoryRuntime({ foundationRuntime, getRecallRuntime = nu
         preparedBindings: extractionTarget ? confirmed : null });
       if (typeof store.readRoot === 'function') {
         prepareStep = 'rootCheck';
-        const rootResult = await store.readRoot();
+        const rootResult = intent.summarySignal ? await store.readRoot(null, null, intent.summarySignal) : await store.readRoot();
         rootChecks += 1;
         if (!extractionIntentCurrent(intent)) throw errorWith('V3_MEMORY_STALE', '聊天在版本核对期间已经变化，本次请求未发送。');
         if (!sameReachableRoot(source, rootResult)) {
@@ -4030,14 +4207,14 @@ export function createV3MemoryRuntime({ foundationRuntime, getRecallRuntime = nu
     catch (error) { throw markPreparationFailure(error, prepareStep); }
   }
 
-  async function extractFloorInternal(floorId, { analyzeState = true, preparedInput = null, manualWork, aggregate = false, floorIds = null, extractionTarget = null } = {}) {
+  async function extractFloorInternal(floorId, { analyzeState = true, preparedInput = null, manualWork, aggregate = false, floorIds = null, extractionTarget = null, summarySignal } = {}) {
     if (!enabled()) return notify();
     if (isFrozenFloor(floorId)) throw errorWith('V3_MIGRATION_FLOOR_READ_ONLY', '来源聊天的已迁移楼只读，不能重新提取。');
     if (active) return getState();
     let handedToExtractor = false;
     try {
     const timingWork = manualWork ?? { startedAt: nowIso(now), startedMonotonic: monotonicNow() };
-    const intent = preparedInput?.intent ?? { epoch, chatId: currentHostChatId() };
+    const intent = preparedInput?.intent ?? { epoch, chatId: currentHostChatId(), summarySignal };
     const prepared = preparedInput ?? await prepareExtractorInput({ floorId, floorIds, intent, manualWork: timingWork, extractionTarget });
     if (!prepared) return getState();
     const { source, floor, oldMemory, sourceRawFingerprint, sourceClock, userIdentity, promptGuidanceSnapshot, processingPromptSnapshot, dependencySnapshot, expectedScope, scopedEntities, envelope, semanticInputFingerprint: preparedSemanticInputFingerprint, qianshiDependency } = prepared;
@@ -4513,7 +4690,7 @@ export function createV3MemoryRuntime({ foundationRuntime, getRecallRuntime = nu
       || (eventAuthorization && (!(hasEstablishedChat() || allowsRealtimeTailFromEmpty())
         || reachable?.root?.chatId !== eventAuthorization.chatId))
       || workRun || active || cseRuntime.getState().activeCse) return getState();
-    const operation = { kind: 'auto', token: ++autoEpoch, reason, phase: 'reconciling', mode: manualHistorical ? 'historical' : 'realtime', aggregateHistorical, floorIds: [], promise: null };
+    const operation = { kind: 'auto', token: ++autoEpoch, reason, phase: 'reconciling', mode: manualHistorical ? 'historical' : 'realtime', aggregateHistorical, floorIds: [], promise: null, preflight: new AbortController() };
     workRun = operation;
     notify();
     operation.promise = (async () => {
@@ -4738,7 +4915,7 @@ export function createV3MemoryRuntime({ foundationRuntime, getRecallRuntime = nu
             if (aggregateHistorical) {
               const anchorFloor = targets.at(-1);
               if (!allowed()) return getState();
-              await extractFloorInternal(anchorFloor.id, { analyzeState: false, aggregate: true, floorIds: targets.map(item => item.id) });
+              await extractFloorInternal(anchorFloor.id, { analyzeState: false, aggregate: true, floorIds: targets.map(item => item.id), summarySignal: operation.preflight.signal });
               if (!allowed()) return getState();
               const currentFloor = getState().floors.find(item => item.floorId === anchorFloor.id);
               if (!currentFloor?.memoryId || currentFloor.status !== 'ready') {
@@ -4767,7 +4944,7 @@ export function createV3MemoryRuntime({ foundationRuntime, getRecallRuntime = nu
               let preparationError = null;
               if (memory?.recordStatus !== 'active' && deferForRecall(reason, eventAuthorization)) return getState();
               try {
-                if (memory?.recordStatus !== 'active') await awaitStudioWork(operation, 'studioWait', 'summary', () => extractFloorInternal(floor.id, { analyzeState: false }));
+                if (memory?.recordStatus !== 'active') await awaitStudioWork(operation, 'studioWait', 'summary', () => extractFloorInternal(floor.id, { analyzeState: false, summarySignal: operation.preflight.signal }));
               } catch (error) {
                 if (!allowed() || error?.name === 'AbortError' || STALE_MEMORY_CODES.has(error?.code)
                   || !['sourceSelection', 'sourceSanitization', 'timeSources', 'qianshiCandidates', 'extractorEnvelope'].includes(preparationStepFor(error))) throw error;
@@ -5039,6 +5216,8 @@ export function createV3MemoryRuntime({ foundationRuntime, getRecallRuntime = nu
   }
 
   function scheduleAutomation(reason = 'stableAssistant', authorization = null) {
+    if (reviewTrace && !reviewTrace.incrementAt && reason !== MANUAL_HISTORY_REASON && reason !== 'manualRetry')
+      Object.assign(reviewTrace, { incrementAt: Date.now(), incrementRevision: reachable?.rootRevision, awaitingAtIncrement: awaitingFoundation });
     if (!scheduleAllowed(reason)) return Promise.resolve(getState());
     if (deferredStudioCse && reason !== MANUAL_HISTORY_REASON && reason !== 'manualRetry'
       && deferredStudioCse.chatId === currentHostChatId() && shouldDeferAutomaticCse()) {
@@ -5072,8 +5251,12 @@ export function createV3MemoryRuntime({ foundationRuntime, getRecallRuntime = nu
       deferredStudioCse = null;
       clearDeferredRecallWork();
       if (autoTriggerReason !== MANUAL_HISTORY_REASON) autoTriggerReason = null;
-      if (workRun?.kind === 'auto' && workRun.mode === 'realtime') {
+      // A MESSAGE_SENT catch-up can be processing a historical gap without
+      // being a manual rebuild. It is still owned by automatic maintenance.
+      if (workRun?.kind === 'auto' && (workRun.mode === 'realtime'
+        || (workRun.mode === 'historical' && workRun.reason !== MANUAL_HISTORY_REASON && workRun.phase === 'extracting' && !active))) {
         autoEpoch += 1;
+        workRun.preflight?.abort();
         active?.controller.abort();
         cseRuntime.cancelActive?.();
       }
@@ -5103,6 +5286,7 @@ export function createV3MemoryRuntime({ foundationRuntime, getRecallRuntime = nu
   const isValidSentUser = (snapshot, messageIndex) => Boolean(Number.isSafeInteger(messageIndex)
     && selectUserStabilityAnchor(snapshot?.chat, messageIndex));
   function resumeSealedRealtimeTail(reason) {
+    wakeReview();
     if (autoTriggerReason || !hasEstablishedChat() || reachable?.root?.chatId !== currentHostChatId()
       || foundationRuntime.getState().status !== 'ready' || coverage.summaryStatus !== 'realtimeTail'
       || !hasAutomaticCatchupWork()) return;
@@ -5306,6 +5490,7 @@ export function createV3MemoryRuntime({ foundationRuntime, getRecallRuntime = nu
               && foundationReachable?.root?.chatId === currentHostChatId();
             if (foundationStatus === 'needsReview' && !readOnlyReview) {
               memorySyncStatus = 'needsReview';
+              syncReviewOrigin = memorySyncStatus === 'needsReview' ? 'reviewUnbound' : null;
               memorySyncError = null;
               if (!reachable) memorySnapshotStatus = 'unavailable';
               notify();
@@ -5338,11 +5523,14 @@ export function createV3MemoryRuntime({ foundationRuntime, getRecallRuntime = nu
       return foundationReload;
     };
     let observedContentProjection = null;
-    foundationRuntime.subscribeActivity?.(state => { if (!state.busy) notifyContentIssues(foundationRuntime.getState()); });
+    rewriteActivity?.subscribeActivity?.(wakeReview);
+    activity.subscribeActivity(wakeReview);
+    foundationRuntime.subscribeActivity?.(state => { if (!state.busy) { notifyContentIssues(foundationRuntime.getState()); wakeReview(); } });
     if (typeof foundationRuntime.subscribe === 'function') foundationRuntime.subscribe(state => {
       const contentChanged = observedContentProjection?.issues !== state?.contentIssues || observedContentProjection?.chatId !== state?.contentIssuesChatId;
       observedContentProjection = { issues: state?.contentIssues, chatId: state?.contentIssuesChatId };
       notifyContentIssues(state);
+      if (pendingReview) readyForReview(state);
       if (chatOpen && acceptOpeningSignal(state)) return;
       if (chatOpen && ['disabled', 'error'].includes(state?.status) && (!state.chatId || state.chatId === currentHostChatId())) {
         // Let the ordinary failure path below settle the visible state as well.
@@ -5354,6 +5542,7 @@ export function createV3MemoryRuntime({ foundationRuntime, getRecallRuntime = nu
       if (!['running', 'idle'].includes(state?.status)) {
         awaitingFoundation = false;
         memorySyncStatus = state?.status === 'error' ? 'error' : 'needsReview';
+        syncReviewOrigin = memorySyncStatus === 'needsReview' ? 'foundationEvent' : null;
         memorySyncError = foundationSyncFailure(state);
         if (!reachable) memorySnapshotStatus = state?.status === 'error' ? 'error' : 'unavailable';
         notify();
@@ -5421,7 +5610,10 @@ export function createV3MemoryRuntime({ foundationRuntime, getRecallRuntime = nu
       });
     }
     const streamTokenEvent = eventTypes.STREAM_TOKEN_RECEIVED;
-    if (streamTokenEvent) eventSource.on(streamTokenEvent, text => { consumeEarlyProof({ text }); });
+    if (streamTokenEvent) eventSource.on(streamTokenEvent, text => {
+      if (ttTiming && typeof text === 'string' && text.length) ttTiming.streamStarted?.();
+      consumeEarlyProof({ text });
+    });
     const messageUpdatedEvent = eventTypes.MESSAGE_UPDATED;
     if (messageUpdatedEvent) eventSource.on(messageUpdatedEvent, messageIndex => { consumeEarlyProof({ messageIndex, requireContent: true }); });
     for (const name of EVENTS) {
@@ -5774,6 +5966,7 @@ export function createV3MemoryRuntime({ foundationRuntime, getRecallRuntime = nu
     if (autoTriggerReason === MANUAL_HISTORY_REASON) autoTriggerReason = null;
     if (workRun?.kind === 'auto' && workRun.mode === 'historical') {
       autoEpoch += 1;
+      workRun.preflight?.abort();
       active?.controller.abort();
       cseRuntime.cancelActive?.();
     }

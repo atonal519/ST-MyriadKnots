@@ -23,7 +23,11 @@ function uuid(value, code, { nullable = false } = {}) {
   if (!isUuid(value)) fail(code);
   return value;
 }
-function timestamp(value, code) { if (typeof value !== 'string' || !Number.isFinite(Date.parse(value))) fail(code); }
+function timestamp(value, code) {
+  const millis = typeof value === 'string' ? Date.parse(value) : NaN;
+  if (!Number.isFinite(millis)) fail(code);
+  return millis;
+}
 function fingerprint(value, code, { nullable = false } = {}) {
   if (nullable && value === null) return value;
   if (typeof value !== 'string' || !HASH.test(value)) fail(code);
@@ -32,22 +36,28 @@ function fingerprint(value, code, { nullable = false } = {}) {
 function integer(value, code, minimum = 0) { if (!Number.isSafeInteger(value) || value < minimum) fail(code); return value; }
 function exact(value, keys, code) {
   object(value, code);
-  const actual = Object.keys(value).sort(), expected = [...keys].sort();
-  if (actual.length !== expected.length || actual.some((key, index) => key !== expected[index])) fail(code);
+  const actual = Object.keys(value);
+  if (actual.length !== keys.length) fail(code);
+  // Most serialized records already use schema order. The fallback also
+  // accepts arbitrary key order, but never extras, inherited or missing keys.
+  for (let i = 0; i < actual.length; i++) {
+    if (actual[i] !== keys[i] && !keys.includes(actual[i])) fail(code);
+  }
 }
 function jsonClone(value, active = new WeakSet()) {
   if (value === null || typeof value === 'string' || typeof value === 'boolean') return value;
   if (typeof value === 'number') { if (!Number.isFinite(value)) fail('V3_JSON_INVALID'); return value; }
   if (typeof value !== 'object' || active.has(value)) fail('V3_JSON_INVALID');
-  const descriptors = Object.getOwnPropertyDescriptors(value);
-  const keys = Reflect.ownKeys(descriptors);
+  // Inspect each own field without building a second object containing
+  // all descriptors. Never read a field through a getter.
+  const keys = Reflect.ownKeys(value);
   if (keys.some(key => typeof key !== 'string')) fail('V3_JSON_INVALID');
   active.add(value);
   try {
     if (Array.isArray(value)) {
       const clone = [];
       for (let index = 0; index < value.length; index += 1) {
-        const descriptor = descriptors[String(index)];
+        const descriptor = Object.getOwnPropertyDescriptor(value, String(index));
         if (!descriptor?.enumerable || !Object.hasOwn(descriptor, 'value')) fail('V3_JSON_INVALID');
         clone.push(jsonClone(descriptor.value, active));
       }
@@ -57,7 +67,7 @@ function jsonClone(value, active = new WeakSet()) {
     if (prototype !== Object.prototype && prototype !== null) fail('V3_JSON_INVALID');
     const clone = {};
     for (const key of keys) {
-      const descriptor = descriptors[key];
+      const descriptor = Object.getOwnPropertyDescriptor(value, key);
       if (!descriptor?.enumerable || !Object.hasOwn(descriptor, 'value')) fail('V3_JSON_INVALID');
       clone[key] = jsonClone(descriptor.value, active);
     }
@@ -91,9 +101,9 @@ function validateCommon(value, type) {
   text(value.id, `V3_${type.toUpperCase()}_INVALID`);
   uuid(value.chatId, `V3_${type.toUpperCase()}_INVALID`);
   uuid(value.narrativeGeneration, `V3_${type.toUpperCase()}_INVALID`);
-  timestamp(value.createdAt, `V3_${type.toUpperCase()}_INVALID`);
-  timestamp(value.updatedAt, `V3_${type.toUpperCase()}_INVALID`);
-  if (Date.parse(value.updatedAt) < Date.parse(value.createdAt)) fail(`V3_${type.toUpperCase()}_INVALID`);
+  const code = `V3_${type.toUpperCase()}_INVALID`;
+  const created = timestamp(value.createdAt, code);
+  if (timestamp(value.updatedAt, code) < created) fail(code);
   if (!['active', 'superseded', 'invalidated', 'staged'].includes(value.recordStatus)) fail(`V3_${type.toUpperCase()}_INVALID`);
   if (value.supersedes !== null) text(value.supersedes, `V3_${type.toUpperCase()}_INVALID`);
 }

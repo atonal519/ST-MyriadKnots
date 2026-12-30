@@ -8,7 +8,9 @@ export async function sha256Bytes(value) {
   const bytes = value instanceof Uint8Array ? value : new Uint8Array(value);
   if (globalThis.crypto?.subtle) {
     const digest = await globalThis.crypto.subtle.digest('SHA-256', bytes);
-    return [...new Uint8Array(digest)].map(x => x.toString(16).padStart(2, '0')).join('');
+    const result = new Uint8Array(digest);
+    if (typeof result.toHex === 'function') return result.toHex();
+    return [...result].map(x => x.toString(16).padStart(2, '0')).join('');
   }
   return globalThis.SillyTavern.libs.sha256(bytes);
 }

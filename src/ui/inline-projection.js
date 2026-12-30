@@ -1,4 +1,5 @@
 import { memoryParticipantsForDisplay, memoryParticipantDisplayIndex } from '../v3/memory-participants.js';
+import { stateFailureDetail } from './recall-state-failure.js';
 import { requestedSourceLabel, readManualArtifactBlocks, manualCseChangePrefix, RECALL_KNOWLEDGE_GUIDANCE, RECALL_COMPACT_KNOWLEDGE_GUIDANCE, RECALL_FACT_SCOPE_HEADING } from '../v3/recall-text.js';
 import { CSE_QUANTIFICATION_GUIDANCE } from '../v3/cse-quantification.js';
 import { isAssistantMessage } from '../v3/foundation-domain.js';
@@ -743,12 +744,14 @@ export function projectInlineRecallReceipt(receipt) {
   const terminated = receipt.status === 'stale' && (receipt.terminationEvent === 'GENERATION_STOPPED' || receipt.terminationEvent === 'GENERATION_ENDED'
     || (!receipt.terminationEvent && Array.isArray(receipt.skipReasons) && receipt.skipReasons.includes('stopped')));
   const terminationText = receipt.terminationEvent === 'GENERATION_ENDED' ? '生成已结束，召回未完成' : terminated ? '召回已停止' : null;
+  const stateDetail = terminated ? null : stateFailureDetail(receipt);
+  const failedCheck = stateDetail ? '人物状态未通过复核' : '召回已失效';
   const countText = [historyCount?`旧事 ${historyCount} 段`:'',personCount?`人物 ${personCount} 位`:'',personHistoryCount && !personCount ? `人物史料 ${personHistoryCount} 条` : '',objectCount ? `物 ${objectCount} 项` : ''].filter(Boolean).join(' · ');
   const statusText = receipt.legacyReadOnly && !protocolRecognized ? '旧版只读记录'
     : status === 'skipped' && receipt.skipReasons?.includes('recentBodyOnly') ? '近期正文已覆盖，无需召回'
     : status === 'ready' || status === 'empty' ? countText || (protocolRecognized?'无召回内容':'召回记录')
-         : status === 'stale' ? terminationText ?? (receipt.hostStop === 'requested' ? '召回已失效，已请求停止正文'
-           : ['unavailable', 'failed'].includes(receipt.hostStop) ? '召回已失效，请手动停止正文' : '本轮结果已失效')
+         : status === 'stale' ? terminationText ?? (receipt.hostStop === 'requested' ? failedCheck + '，已请求停止正文'
+           : ['unavailable', 'failed'].includes(receipt.hostStop) ? failedCheck + '，请手动停止正文' : stateDetail ? failedCheck : '本轮结果已失效')
           : status === 'error' ? '本轮召回失败' : '本轮已跳过';
   const phaseCopy = { input: '输入准备', source: '来源读取', selecting: '选材', commit: '提交前核验', receipt: '回执保存' };
   const stepCopy = { input: '输入准备', source: '来源读取', identity: '身份读取', root: '根版本读取', prepare: '准备缓存', read: '独立来源读取', projection: '来源投影', timeProjection: '时间投影', bodyWitness: '正文关联核验', qianshiProgress: '千事进度准备', queryContext: '查询上下文', prequelSelection: '前情选择', receiptValidation: '已有回执校验', receiptSourceVerification: '回执来源核验', semanticQuery: '语义查询', candidateBuild: '候选构建', utilityTask: '模型选材', responseParse: '结果解析', localSelection: '本地选材', qianshiSeal: '千事结果校验', commitVerification: '提交前核验', deletionWitness: '删除状态核验', receiptSeal: '回执封签', receiptSaveCall: '回执保存请求', receiptSaveWait: '等待回执保存', receiptSaveReturned: '回执保存返回', receiptSaveFailed: '回执保存失败', complete: '完成' };
@@ -768,7 +771,8 @@ export function projectInlineRecallReceipt(receipt) {
   const visibleSummary = receipt.skipReasons?.includes('manualArtifactBudget')
     ? `${summary} 已选原文超出本轮预算，全文未注入。` : summary;
   return Object.freeze({
-    kind: 'user', status, hideCard, statusText, summary: visibleSummary, ...(terminationSummary ? { statusDetail: terminationSummary } : receipt.legacyReadOnly?{statusDetail:'旧版只读记录'}:{}),
+    kind: 'user', status, hideCard, statusText, summary: stateDetail || visibleSummary,
+    ...(stateDetail ? { stateCheckFailed: true, statusDetail: stateDetail } : terminationSummary ? { statusDetail: terminationSummary } : receipt.legacyReadOnly?{statusDetail:'旧版只读记录'}:{}),
     receiptKey:JSON.stringify([receipt.createdAt??null,injectionText,selectedFloors,stateItems,cseChangeItems,personHistoryItems,objectItems]),
     injectionText, rawReceiptAvailable, qianshiProgressText, objectItems, objectCount, personHistoryItems, personHistoryCount, floorCount, historyCount, personCount, stateCount, cseChangeCount, recentSummaryCount, distantHistoryItemCount, selectedFloors, historyItems, historyGroups, storylines, storylineGroups, stateItems, cseChangeItems, timeReferenceItems, timeReferenceDisplayItems, timeReferenceCount, locationReferenceItems, locationReferenceCount, protocolRecognized,
   });

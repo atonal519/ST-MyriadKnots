@@ -808,7 +808,8 @@ export function createCseRuntime({ store, hostAdapter, generateAnalysisTask, isE
     });
   }
 
-  async function commitDeltaGraph({ operation, current, floor, memory, delta, deltas, entities, diagnostics }) {
+  async function commitDeltaGraph({ operation, current, floor, memory, delta, deltas, entities, diagnostics, trace }) {
+    trace?.mark?.('prepare');
     const targetStore = operation.store ?? store;
     const partition = migrationPartition(current);
     const deltaByFloor = new Map(deltas.map(item => [item.floorId, item]));
@@ -830,7 +831,8 @@ export function createCseRuntime({ store, hostAdapter, generateAnalysisTask, isE
     const previousState = current.currentStates.at(-1) ?? null;
     const currentState = await replayCurrentState({ chatId: current.root.chatId, narrativeGeneration: current.root.narrativeGeneration, baselineId: current.baseline.id, floors: current.floors, floorMemories: current.floorMemories, stateDeltas: deltas, now: nowValue, previousId: previousState?.id ?? null });
     const activeMemories = current.floorMemories.filter(item => item.recordStatus === 'active');
-    const cseReady = activeMemories.length > 0 && activeMemories.every(item => deltas.some(itemDelta => itemDelta.floorId === item.floorId));
+    const deltaFloors = new Set(deltas.map(item => item.floorId));
+    const cseReady = activeMemories.length > 0 && activeMemories.every(item => deltaFloors.has(item.floorId));
     const capabilities = { foundationReady: true, memoryReady: activeMemories.length > 0, cseReady, recallReady: false };
     const stateGraphFingerprint = await hash([current.root.narrativeGeneration, current.floors.map(item => item.id), current.floors.map(item => item.content.canonicalFingerprint)]);
     const inheritedDiagnostics = diagnosticsWithRealtimeOrigin(current.run?.diagnostics, realtimeOriginFromReachable(current));
@@ -843,17 +845,22 @@ export function createCseRuntime({ store, hostAdapter, generateAnalysisTask, isE
     const run = validateFoundationRun({ schemaVersion: 3, recordType: 'run', id: runId, chatId: current.root.chatId, narrativeGeneration: current.root.narrativeGeneration, parentCheckpointId: current.root.headCheckpointId, inputSnapshotFingerprint: current.root.sourceSnapshotFingerprint, mode: 'cse', sessionEpoch: operation.epoch, inputFloorIds: [floor.id], phase: 'completed', completedFloorIds: [floor.id], failedItems: [], preparedRecordRefs: [targetStore.recordKey(delta), targetStore.recordKey(currentState), ...indexKeys, `v3-checkpoint-${checkpointId}`], diagnostics: { ...inheritedDiagnostics, ...diagnostics, floorId: floor.id, floorMemoryId: memory.id }, startedAt: operation.startedAt, createdAt: nowValue, updatedAt: nowValue, recordStatus: 'active', supersedes: null }, { expectedChatId: current.root.chatId });
     const checkpoint = validateFoundationCheckpoint({ schemaVersion: 3, recordType: 'checkpoint', id: checkpointId, chatId: current.root.chatId, narrativeGeneration: current.root.narrativeGeneration, parentCheckpointId: current.root.headCheckpointId, runId, sourceSnapshotFingerprint: current.root.sourceSnapshotFingerprint, indexLayout: V3_INDEX_LAYOUT_FLOOR_ORDER, capabilities, floorRange: { fromAssistantSeq: current.floors.length ? 1 : 0, toAssistantSeq: current.floors.length, floorIds: current.floors.map(item => item.id) }, inputFingerprints: createCheckpointInputFingerprints(current.floors, { previous: current.checkpoint?.inputFingerprints }), producedRefs: { floors: current.floors.map(item => item.id), floorMemories: current.floorMemories.map(item => item.id), entities: entities.map(item => item.id), events: [], claims: [], knowledge: [], stateDeltas: deltas.map(item => item.id), currentStates: [currentState.id], stateProjections: [], episodes: [], threads: [], indexes: indexKeys }, validation: { schemaValid: true, referencesValid: true, orderedReplayValid: true, stateFingerprint: stateGraphFingerprint }, sealedAt: nowValue, createdAt: nowValue, updatedAt: nowValue, recordStatus: 'active', supersedes: null }, { expectedChatId: current.root.chatId });
     const root = validateFoundationRoot({ ...current.root, capabilities, headCheckpointId: checkpointId, indexManifest: { ...emptyManifest(), floor: indexKeys.filter(key => key.includes('-floorOrder-') || key.includes('-fingerprint-')), entity: indexKeys.filter(key => key.includes('-entity-')), reverseRef: indexKeys.filter(key => key.includes('-reverseRef-')) }, activeStateRefs: [currentState.id], updatedAt: nowValue }, { expectedChatId: current.root.chatId });
+    trace?.mark?.('validate');
     await validateCseGraph({ root, checkpoint, run, floors: current.floors, floorMemories: current.floorMemories, entities, indexes, indexKeys, baseline: current.baseline, stateDeltas: deltas, currentStates: [currentState] });
-    const newEntities = entities.filter(entity => !current.entities.some(old => old.id === entity.id));
+    trace?.mark?.('records');
+    const previousEntityIds = new Set(current.entities.map(item => item.id));
+    const newEntities = entities.filter(entity => !previousEntityIds.has(entity.id));
     const existingIndexKeys = new Set((current.indexes ?? []).map(index => targetStore.recordKey(index)));
     const newIndexes = indexes.filter(index => !existingIndexKeys.has(targetStore.recordKey(index)));
     await persistPhaseA([...newEntities, delta, currentState, ...newIndexes], operation.controller.signal, targetStore);
+    trace?.mark?.('checkpoint');
     if (await persistRunCheckpoint(targetStore, run, checkpoint, operation.controller.signal)) {
       throw errorWith('V3_CSE_PERSIST_FAILED', '无法确认人物状态记录已保存。');
     }
     if ((!operation.pinnedTarget && operation.epoch !== epoch) || operation.controller.signal.aborted) throw errorWith('V3_CSE_STALE', '人物状态分析已停止。');
     if (operation.userCoreExtraction && (operation.hostAdapter.snapshot()?.userIdentity?.personaIdentifier ?? '') !== operation.userCoreExtraction.personaLocator) throw errorWith('V3_CSE_STALE', '任务捕获的用户身份与提取材料不一致，人物状态结果未采用。');
-    const committed = await targetStore.commitRoot(root, current.rootRevision, { signal: operation.controller.signal });
+    trace?.mark?.('readback');
+    const committed = await targetStore.commitRoot(root, current.rootRevision, { signal: operation.controller.signal, ...(trace && { ttCommit: trace }) });
     if (committed.status === 'conflict') throw errorWith('V3_CSE_CAS_CONFLICT', '人物资料已更新，请刷新后重新分析。');
     if (committed.status !== 'saved') throw errorWith('V3_CSE_COMMIT_FAILED', '无法确认人物状态结果已保存，请刷新状态后查看。');
     if ((!operation.pinnedTarget && operation.epoch !== epoch) || operation.controller.signal.aborted) throw errorWith('V3_CSE_STALE', '人物状态分析已停止。');
@@ -930,7 +937,7 @@ export function createCseRuntime({ store, hostAdapter, generateAnalysisTask, isE
       if (!entitiesById.has(revision.id)) entitiesById.set(revision.id, revision);
     }
     const entities = [...entitiesById.values()];
-    return commitDeltaGraph({ operation, current, floor, memory, delta: result.delta, deltas, entities, diagnostics: { kind: 'cse', promptVersion: CSE_PROMPT_VERSION, compilerVersion: CSE_COMPILER_VERSION, promptGuidanceFingerprint: operation.promptGuidanceFingerprint ?? null, systemPromptFingerprint: operation.systemPromptFingerprint ?? null, api: result.metadata, attempts: result.attempts, transportAttempts: result.transportAttempts, responseFingerprint: result.responseFingerprint, isolated: result.isolated.slice(-40), sourceSelection: operation.sourceDiagnostics ?? null, ...(operation.cseRebuild ? { cseRebuild: operation.cseRebuild } : {}) } });
+    return commitDeltaGraph({ trace, operation, current, floor, memory, delta: result.delta, deltas, entities, diagnostics: { kind: 'cse', promptVersion: CSE_PROMPT_VERSION, compilerVersion: CSE_COMPILER_VERSION, promptGuidanceFingerprint: operation.promptGuidanceFingerprint ?? null, systemPromptFingerprint: operation.systemPromptFingerprint ?? null, api: result.metadata, attempts: result.attempts, transportAttempts: result.transportAttempts, responseFingerprint: result.responseFingerprint, isolated: result.isolated.slice(-40), sourceSelection: operation.sourceDiagnostics ?? null, ...(operation.cseRebuild ? { cseRebuild: operation.cseRebuild } : {}) } });
   }
 
   async function analyzeFloor(floorId, options = {}) {
@@ -1233,7 +1240,7 @@ export function createCseRuntime({ store, hostAdapter, generateAnalysisTask, isE
           Object.assign(operation, { floorId: floor.id, floorMemoryId: memory.id,
             runId: await deterministicUuid(['v3-cse-manual-run', current.root.headCheckpointId, replacement.id]) });
           try {
-            const state = await commitDeltaGraph({ operation, current, floor, memory, delta: replacement,
+            const state = await commitDeltaGraph({ trace, operation, current, floor, memory, delta: replacement,
               deltas: deltas.map(item => item.floorId === floor.id ? replacement : item), entities: current.entities,
               diagnostics: { kind: 'cseManualCorrection', promptVersion: CSE_PROMPT_VERSION, compilerVersion: CSE_COMPILER_VERSION,
                 manualSubjectEntityIds: replacement.source.manualSubjectEntityIds } });

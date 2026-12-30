@@ -1,0 +1,100 @@
+// A swipe asks about the selected turn, never the state after its reply.
+// Persist only positions and a digest inside the existing signed receipt.
+import { sha256 } from '../identity.js';
+import { stableJson } from '../memory-transfer-json.js';
+import { isMemoryExcludedMessage } from './memory-exclusion.js';
+
+function inputAt(chat, index) {
+  const m=chat[index];
+  return m && [index,!!m.is_user,!!m.is_system,!!m.is_hidden,!!m.hidden,
+    isMemoryExcludedMessage(m),m.mes,m.swipe_id,m.swipes?.[m.swipe_id ?? 0]];
+}
+
+function material(rows, chat, positions, settings, annual, context, limit) {
+  return sha256(stableJson([rows,positions.map(i=>inputAt(chat,i)),settings,annual,context,limit]));
+}
+
+export function turnRecorder(stored, acceptedSlots, projection, reachable, settings, annual) {
+  // Retain only potential time references, not the body or a cloned archive.
+  const refs=new Map(), floors=new Map();
+  const wanted=new Set([...projection.reminders,...Object.values(projection.corrections)].map(row=>row.itemId));
+  if(!wanted.size) return;
+  // Follow the actual replay decision, including partially accepted groups.
+  for(const id of wanted){
+    const index=acceptedSlots.get(id);
+    if(index===undefined)continue;
+    const batch=stored.batches[index];
+    refs.set(id,{index,batch});
+    floors.set(batch.cutoffFloorId,null);
+    for(const d of batch.dependencies??[])floors.set(d.floorId,null);
+  }
+  if(!refs.size)return;
+  for(const body of reachable.bodyFloors)if(floors.has(body.floorId))floors.set(body.floorId,body.hostLocator.messageIndex);
+  const count=stored.head.batchIds.length;
+  return async (receipt,host,context,limit)=>{
+    const {reminders,corrections}=receipt.timeDependencies, index=receipt.userMessageIndex;
+    const selected=new Map(), positions=new Set();
+    for(const row of [...reminders,...corrections]){
+      if(row.itemId.startsWith('annual:'))continue;
+      const ref=refs.get(row.itemId);
+      if(!ref)return;
+      selected.set(ref.index,ref.batch);
+      for(const id of [ref.batch.cutoffFloorId,...(ref.batch.dependencies??[]).map(d=>d.floorId)]){
+        const pos=floors.get(id);
+        if(Number.isSafeInteger(pos)&&pos>=0&&pos<index)positions.add(pos);
+      }
+    }
+    if(!selected.size||selected.size>128)return;
+    if(index>0)positions.add(index-1);
+    for(const i of [...positions])if(host.chat[i-1]?.is_user)positions.add(i-1);
+    if(positions.size>512)return;
+    const messages=[...positions], slots=[...selected.keys()];
+    const digest=await material([...selected.values()],host.chat,messages,settings,annual,context,limit);
+    return {count,slots,messages,digest};
+  };
+}
+
+
+function automatic(batch,run,head){
+  if(batch.manualEdit || batch.currentReview || batch.status || batch.itemErrors
+    || batch.changes?.some(c=>c.manualFields?.length))return 'material';
+  if(run){
+    if(run.manual||run.currentReview)return 'review';
+    if(!['empty','completed'].includes(run.status))return 'partial';
+    if(batch.signature!==head.lastAttemptSignature || batch.cutoffFloorId!==run.cutoffFloorId
+      || batch.cutoffAssistantSeq!==run.cutoffAssistantSeq)return 'signature';
+    if((run.status==='completed')!==!!batch.changes?.length)return 'completed';
+  }
+  if(!batch.signature || !Array.isArray(batch.changes) || batch.resolvedItemIds?.length!==batch.changes.length)return 'completed';
+  const changed=new Set(batch.resolvedItemIds);
+  if(batch.changes.some(c=>!c?.id || !changed.delete(c.id)))return 'completed';
+  const key=d=>JSON.stringify([d.floorId,d.canonicalFingerprint,d.timeSourceFingerprint,d.userInputFingerprint]);
+  const dependencies=new Set(batch.dependencies?.map(key));
+  if(!batch.bodyReads?.length || batch.bodyReads.some(b=>!dependencies.has(key(b))))return 'body';
+  return null;
+}
+
+export async function checkTurn(store, chatId, turn, host, settings, annual, check){
+  const {saved,context,limit,index,revision}=turn;
+  const head=await store.readFailureHead(chatId,turn.signal);
+  if(!head || check.cancelled() || head.revision<revision)return null;
+  const {batchIds:ids,lastRun}=head.head;
+  const finish=(matched,why)=>({matched,why,revision:head.revision,ids});
+  if(!saved || !/^[a-f0-9]{64}$/.test(saved.digest) || !Number.isSafeInteger(saved.count) || saved.count<1
+    || !Array.isArray(saved.slots)||!saved.slots.length||saved.slots.length>128
+    || !Array.isArray(saved.messages)||saved.messages.length>512
+    || !saved.messages.every(i=>Number.isSafeInteger(i)&&i>=0&&i<index)
+    || !saved.slots.every(i=>Number.isSafeInteger(i)&&i>=0&&i<saved.count)
+    || ids.length<saved.count || head.head.pendingDeletionRecords?.length)return finish(false,'directory');
+  const added=ids.length-saved.count;
+  if(added && (!lastRun||head.revision===revision))return finish(false,'noRun');
+  const keys=saved.slots.map(slot=>({slot,id:ids[slot]})).concat(ids.slice(saved.count).map((id,i)=>({slot:saved.count+i,id})));
+  const rows=await store.readReferences(chatId,head,keys,check);
+  if(!rows||check.cancelled())return null;
+  for(let i=saved.slots.length;i<rows.length;i++){
+    const issue=automatic(rows[i],i===rows.length-1?lastRun:null,head.head);
+    if(issue)return finish(false,issue);
+  }
+  const digest=await material(rows.slice(0,saved.slots.length),host.chat,saved.messages,settings,annual,context,limit);
+  return finish(digest===saved.digest,digest!==saved.digest?'material':!added?'exact':lastRun.status==='completed'?'automatic':'append');
+}

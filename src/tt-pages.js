@@ -94,12 +94,16 @@ export function pagedStore(native) {
 
   // Bounded derived membership only. Native values are reread under the
   // namespace lock. Never cache missing entries after a failed write.
-  function rememberPage(o, value) {
+  function rememberPage(o, value, measuredBytes) {
     const names = tables.get(tableId(o));
     if (!names) return;
     const members = names.members ??= new Map();
     if (members.size >= 512) members.delete(members.keys().next().value);
-    members.set(o.key, new Set(value.rows.map(([key]) => key)));
+    const keys = new Set(value.rows.map(([key]) => key));
+    // Only a size already measured by insert is a hint. Reads, edits, resets
+    // and eviction discard it. Never serialize a page to populate this hint.
+    if (measuredBytes != null) keys.freeBytes = MAX_BYTES - measuredBytes;
+    members.set(o.key, keys);
   }
   async function route(o, readWindow, meter) {
     if (!eligible(o.namespace, o.key)) return;
@@ -169,15 +173,23 @@ export function pagedStore(native) {
   // Called only after revision/absence checks, while the caller holds the QQJ
   // namespace lock. One PUT batch publishes each touched page once. No loose
   // files or manual packs are migrated, and no second index must commit.
-  async function insert(entries, check) {
+  async function insert(entries, check, single = null) {
     const failures = new Map();
     if (!entries.length) return failures;
     const names = await directory(entries[0]);
+    const cost = single && entries.length === 1 ? sizeOf([entries[0].key, entries[0].value]) + 1 : null;
+    const publish = async item => {
+      single?.mark('beforeNativePut');
+      check();
+      single?.mark('nativePutStart');
+      await native.setJson(item);
+      single?.mark('nativePutEnd');
+    };
     async function append(items, depth) {
       if (depth > 12) {
         for (const item of items) {
           check();
-          try { await native.setJson(item); } catch (err) { failures.set(item.key, err); }
+          try { await publish(item); } catch (err) { failures.set(item.key, err); }
         }
         return;
       }
@@ -186,26 +198,32 @@ export function pagedStore(native) {
       try {
         check();
         const cached = names.members?.get(target.key);
-        if (cached?.size === MAX_ROWS) return descend(items, depth + 1);
-        const prior = await native.tryGetJson(target);
+        if (cached?.size === MAX_ROWS || (cost !== null && cached?.freeBytes < cost)) {
+          single?.mark('fullPageSkip');
+          return descend(items, depth + 1);
+        }
+        // A single request can reuse the page it just validated under this
+        // same exclusive lock. No page payload survives unlocking.
+        const checked = single?.readWindow.get(target.key);
+        single?.mark(checked ? 'pageReuse' : 'pageProbe');
+        const prior = checked ? { found: true, value: await checked } : await native.tryGetJson(target);
         if (prior?.found !== names.has(target.key)) invalid();
         const rows = prior.found ? entriesOf(target, prior.value).slice() : [];
         const value = { format: FORMAT, ...target, rows };
         let bytes = sizeOf(value);
         for (const item of items) {
           if (rows.some(([key]) => key === item.key)) invalid();
-          const pair = [item.key, item.value], cost = sizeOf(pair) + 1;
-          if (rows.length === MAX_ROWS || bytes + cost > MAX_BYTES) { rest.push(item); continue; }
+          const pair = [item.key, item.value], itemBytes = cost ?? sizeOf(pair) + 1;
+          if (rows.length === MAX_ROWS || bytes + itemBytes > MAX_BYTES) { rest.push(item); continue; }
           rows.push(pair);
-          bytes += cost;
+          bytes += itemBytes;
           accepted.push(item);
         }
         if (accepted.length) {
-          check();
-          await native.setJson({ ...target, value });
+          await publish({ ...target, value });
           names.add(target.key);
-          rememberPage(target, value);
-        } else if (prior.found) rememberPage(target, prior.value);
+          rememberPage(target, value, bytes);
+        } else if (prior.found) rememberPage(target, prior.value, bytes);
       } catch (cause) {
         tables.delete(tableId(target));
         for (const item of items) failures.set(item.key, cause);

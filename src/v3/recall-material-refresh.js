@@ -102,6 +102,7 @@ export function withoutStaleTime(receipt, source, projection, changeReason = 'op
     : renderRecallKnowledge({ floors, limits, injectionText: ordinaryText }, knowledgeLimits.gaps, knowledgeLimits.scopes);
   const text = appendQianshiProgress(rendered.injectionText, receipt.qianshiProgress, dependencies);
   dependencies.renderPlan = { ...plan, floors, limits, ...(rendered.knowledgeLimits ? { knowledgeLimits: rendered.knowledgeLimits } : {}) };
+  if (saved.selectionCertificate) dependencies.selectionCertificate = saved.selectionCertificate;
   const history = floors.flatMap(floor => floor.items);
   const originalHistory = saved.renderPlan.floors.flatMap(floor => floor.items);
   const recentDropped = originalHistory.filter(item => item.recallSection === 'recent').length - history.filter(item => item.recallSection === 'recent').length;
@@ -143,7 +144,7 @@ export function selectedManualTimeScope(dependencies, projection) {
   return [...selected.values()];
 }
 
-export function refreshFrozenManualTime(receipt, source, projection, deferReminders = new Set()) {
+export function refreshFrozenManualTime(receipt, source, projection, deferReminders = new Set(), presence = null) {
   const saved = receipt.timeDependencies;
   if (saved?.mode !== 'selected' || !saved.renderPlan) return receipt;
   const scope = selectedManualTimeScope(saved, projection);
@@ -154,7 +155,8 @@ export function refreshFrozenManualTime(receipt, source, projection, deferRemind
   const reminders = new Map(saved.reminders.map(item => [item.itemId, item]));
   for (const item of scope) {
     const manual = projection.manualTimeItems?.[item.itemId];
-    const removed = Array.isArray(projection.presentItemIds) && !projection.presentItemIds.includes(item.itemId);
+    const removed = presence?.has(item.itemId) ? !presence.get(item.itemId)
+      : Array.isArray(projection.presentItemIds) && !projection.presentItemIds.includes(item.itemId);
     const schedule = Object.values(projection.qianshiSchedules ?? {}).find(row => row.itemId === item.itemId);
     const changedDate = schedule && JSON.stringify(schedule) !== JSON.stringify(item.schedule);
     if (!removed && !changedDate && (!manual || manual.revision === item.revision)) continue;
@@ -177,7 +179,7 @@ export function refreshFrozenManualTime(receipt, source, projection, deferRemind
   }
   if (!changed) return receipt;
   const dependencies = { ...saved, corrections: [...corrections.values()], reminders: [...reminders.values()],
-    renderPlan: { ...saved.renderPlan, manualTimeItems: scope } };
+    renderPlan: { ...saved.renderPlan, manualTimeItems: presence ? scope.filter(item => presence.get(item.itemId) !== false) : scope } };
   return withoutStaleTime({ ...receipt, timeDependencies: dependencies }, source,
     { corrections: Object.fromEntries(corrections), reminders: [...reminders.values()] }, null) ?? receipt;
 }
@@ -187,17 +189,21 @@ export function refreshFrozenManualCse(receipt, snapshot) {
   const selected = [...receipt.selectedStates, ...receipt.selectedCseChanges];
   const bindings = new Map(selected.map(value => [value.subjectEntityId, value]));
   if (!bindings.size) return receipt;
+  const deltas = (snapshot.stateDeltas ?? []).filter(delta => delta.recordStatus === 'active' && delta.source?.manualSubjectEntityIds?.length);
+  // Only a manual delta can update a frozen state. Avoid projecting every
+  // character and floor for the common all-automatic history.
+  if (!deltas.length) return receipt;
   const floorSeq = new Map((snapshot.floors ?? []).map(floor => [floor.id, floor.assistantSeq]));
   const entities = (snapshot.entities ?? []).filter(entity => entity.recordStatus === 'active')
     .map(entity => ({ entityId: entity.id, displayName: entity.displayName }));
   const names = new Map(entities.map(entity => [entity.entityId, entity.displayName]));
-  const deltas = (snapshot.stateDeltas ?? []).filter(delta => delta.recordStatus === 'active' && delta.source?.manualSubjectEntityIds?.length);
   const manualSubjects = new Map(deltas.map(delta => [delta.id, new Set(delta.source.manualSubjectEntityIds)]));
   const timeline = deltas.map(delta => ({ deltaId: delta.id, floorId: delta.floorId,
     changes: (delta.fixedChanges ?? []).filter(subject => manualSubjects.get(delta.id).has(subject.subjectEntityId)) }));
   const operations = cseChangesDto(timeline, entities, floorSeq, null, new Set(), manualSubjects)
     .filter(change => change.origin === 'manual' && bindings.has(change.subjectEntityId))
     .sort((left, right) => left.assistantSeq - right.assistantSeq);
+  if (!operations.length) return receipt;
   const current = stateDto(snapshot.currentStates?.at(-1), entities, floorSeq, new Set());
   let states = clone(receipt.selectedStates), changes = clone(receipt.selectedCseChanges);
   const groups = new Map();
@@ -296,13 +302,20 @@ export function refreshFrozenManualSummaries(receipt, snapshot) {
   if (snapshot?.root?.chatId !== receipt.chatId || snapshot.root.narrativeGeneration !== receipt.narrativeGeneration) return receipt;
   const byFloor = new Map(), selected = new Map();
   const ids = new Set(plan?.floors.map(floor => floor.floorId));
+  function register(id, memory, manual, anchors) {
+    if (anchors && ids.has(id)) selected.set(id, selected.has(id) ? null : memory);
+    if (manual) byFloor.set(id, byFloor.has(id) ? null : memory);
+  }
   for (const memory of snapshot.floorMemories ?? []) {
     if (memory.recordStatus !== 'active') continue;
-    const manual = hasManualSummary(memory);
-    for (const id of new Set([memory.floorId, ...(memory.sourceFloorIds ?? [])])) {
-      if (ids.has(id) && Array.isArray(memory.exactAnchors)) selected.set(id, selected.has(id) ? null : memory);
-      if (manual) byFloor.set(id, byFloor.has(id) ? null : memory);
-    }
+    const manual = hasManualSummary(memory), anchors = Array.isArray(memory.exactAnchors);
+    if (!manual && !anchors) continue;
+    // Most entries cover one floor. Preserve deduplication within grouped
+    // records and ambiguity between different records for the same floor.
+    register(memory.floorId, memory, manual, anchors);
+    const sources = memory.sourceFloorIds;
+    if (!sources?.length || (sources.length === 1 && sources[0] === memory.floorId)) continue;
+    for (const id of new Set(sources)) if (id !== memory.floorId) register(id, memory, manual, anchors);
   }
   if (!byFloor.size && !selected.size) return receipt;
   const manualView = createEffectiveMemoryView([...new Set([...byFloor.values()].filter(Boolean))], null);
@@ -339,13 +352,15 @@ export function refreshFrozenManualSummaries(receipt, snapshot) {
   let changed = false;
   const ordinaryManual = new Set(plan.floors.filter(floor => floor.items.some(item => item.kind === 'summary') && byFloor.get(floor.floorId))
     .map(floor => byFloor.get(floor.floorId).id));
-  const replacementFloors = [], memorySeq = new Map((snapshot.floors ?? []).map(floor => [floor.id, floor.assistantSeq]));
+  const replacementFloors = [];
+  let memorySeq;
+  const sequence = () => memorySeq ??= new Map((snapshot.floors ?? []).map(floor => [floor.id, floor.assistantSeq]));
   const floors = plan.floors.flatMap(floor => {
     const memory = byFloor.get(floor.floorId);
     const current = selected.get(floor.floorId);
     let revisedId = floor.floorMemoryId, chronology = floor.chronology;
     if (current && current.id !== revisedId && (chronology?.length || snapshot.run?.diagnostics?.floorProvenance?.[current.floorId]?.timeEdited)) {
-      chronology = chronologyDto(current, memorySeq);
+      chronology = chronologyDto(current, sequence());
       revisedId = current.id;
       changed = true;
     }
@@ -377,7 +392,7 @@ export function refreshFrozenManualSummaries(receipt, snapshot) {
           ordinaryManual.add(manual.id);
           const { rawWitness, ...origin } = item;
           replacementFloors.push({ ...floor, floorId: manual.floorId, floorMemoryId: manual.id,
-            assistantSeq: memorySeq.get(manual.floorId) ?? rawWitness.memoryAssistantSeq,
+            assistantSeq: sequence().get(manual.floorId) ?? rawWitness.memoryAssistantSeq,
             items: [{ ...origin, kind: 'summary', text }], chronology: [] });
         }
         return [];

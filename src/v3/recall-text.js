@@ -27,15 +27,35 @@ export function manualCseChangePrefix(value) {
   return typeof action === 'string' ? `- [变化] 主体：${value.subject} / ${value.layer}：人工${action}。` : null;
 }
 
+// Only skip locale conversion if the entire normalized string is invariant.
+// Mixed text must be converted as a whole (e.g. contextual Greek sigma).
+export function recallLower(text) {
+  return /[^\x00-\x40\x5b-\x7f\u2000-\u206f\u3000-\u303f\u4e00-\u9fa5]/u.test(text)
+    ? text.toLocaleLowerCase('zh-CN') : text;
+}
+
 // The host does not expose a local tokenizer here. This intentionally errs on
 // the high side for CJK text and is stored as an estimate in the receipt/UI.
 export function estimateRecallTokens(value) {
   const text = String(value ?? '');
   let total = 0, latinRun = 0;
   const flushLatin = () => { if (latinRun) { total += Math.ceil(latinRun / 4); latinRun = 0; } };
-  for (const character of text) {
-    if (/^[A-Za-z0-9_]$/u.test(character)) { latinRun += 1; continue; }
+  for (let i = 0; i < text.length; i++) {
+    const n = text.charCodeAt(i);
+    if (n < 128) {
+      if ((n >= 48 && n <= 57) || (n >= 65 && n <= 90) || (n >= 97 && n <= 122) || n === 95) {
+        latinRun += 1;
+        continue;
+      }
+      flushLatin();
+      if (n !== 32 && (n < 9 || n > 13)) total += 0.5;
+      continue;
+    }
     flushLatin();
+    if (n >= 0x4e00 && n <= 0x9fa5) { total += 1; continue; }
+    const point = text.codePointAt(i);
+    const character = point > 0xffff ? text.slice(i, i + 2) : text[i];
+    if (point > 0xffff) i++;
     if (/\s/u.test(character)) continue;
     if (/^[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]$/u.test(character)) total += 1;
     else total += 0.5;

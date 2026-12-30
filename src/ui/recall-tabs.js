@@ -21,6 +21,12 @@ export function patchRecallTabs(card, projection, doc, sourceIndex, uiStates) {
   const signature = JSON.stringify([projection, [...sources]]);
   if (card.recallSignature === signature) return;
   card.recallSignature = signature;
+  if (projection.stateCheckFailed) {
+    card.recallUi = null;
+    card.summary.textContent = projection.statusDetail;
+    card.body.replaceChildren(card.summary);
+    return;
+  }
   const previous = uiStates.get(card.stateKey), receiptKey = projection.receiptKey ?? null;
   const state = previous?.receiptKey === receiptKey ? previous : {
     tab: previous?.tab ?? "events",

@@ -94,7 +94,7 @@ function emptyBreakdown() {
   return { story: { count: 0, bytes: 0 }, people: { count: 0, bytes: 0 }, runtime: { count: 0, bytes: 0 } };
 }
 
-function createStorageClassifier(reachable, chatId) {
+function createStorageClassifier(reachable, chatId, externalTurns = false) {
   const activeIds = reachableRecordIds(reachable);
   const breakdown = { active: emptyBreakdown(), cleanup: emptyBreakdown() };
   const candidates = [];
@@ -134,7 +134,7 @@ function createStorageClassifier(reachable, chatId) {
         // Unreachable is not proof of QQJ ownership; malformed or foreign records stay out of cleanup candidates.
         retained.count += 1; retained.bytes += bytes;
       }
-      if (processed % CLASSIFICATION_BATCH_SIZE === 0) await new Promise(resolve => setTimeout(resolve, 0));
+      if (!externalTurns && processed % CLASSIFICATION_BATCH_SIZE === 0) await new Promise(resolve => setTimeout(resolve, 0));
     },
     finish() {
       candidates.sort((left, right) => left.sourceIndex - right.sourceIndex);
@@ -241,7 +241,7 @@ export function createStorageManagement({
   const subscribers = new Set();
   const isTT = typeof client.maintenance === 'function';
   const activitySubscribers = new Set();
-  let idleTimer, lastWake;
+  let idleTimer, lastWake, scanTrace;
 
   const autoEnabled = () => settings.get().storageAutoCleanupEnabled === true;
   const currentIdentity = () => session.identity();
@@ -276,6 +276,25 @@ export function createStorageManagement({
     catch { return true; }
   };
   const automaticCleanupBusy = () => workBusy() || foregroundStorageBusy() || studioRewriteBusy();
+  // A full automatic inventory is optional. A display snapshot can be ready
+  // while sync still requires review, or while a foreground request starts.
+  const scanPauseReason = memory => {
+    if (!isTT) return null;
+    try {
+      if (disposed || documentRef?.hidden || !isEnabled() || !autoEnabled()) return 'inactive';
+      memory ??= memoryRuntime.getActivityState();
+      if (memory.memorySyncStatus === 'needsReview') return 'needsReview';
+      if (memory.memorySnapshotStatus !== 'ready' || memory.memorySyncStatus !== 'idle'
+        || memory.busy || foregroundStorageBusy() || isMaintenanceBusy()) return 'foreground';
+      if (studioRewriteBusy()) return 'rewrite';
+      return null;
+    } catch { return 'unavailable'; }
+  };
+  function pauseAutomaticRead(current, reason) {
+    if (!reason || !current?.automatic || current.kind !== 'scanning' || current.controller.signal.aborted) return;
+    if (current.trace) current.trace.reason = reason;
+    current.controller.abort(errorWith('QQJ_STORAGE_BUSY', '已暂停后台存储检查。'));
+  }
   const operationPhase = () => operation?.refreshing ? 'scanning' : operation?.kind ?? null;
   // Only TT's table-wide tools work on the home screen. Never create a
   // placeholder identity or authorize selective deletion without a live chat.
@@ -379,8 +398,26 @@ export function createStorageManagement({
     return matches ? { snapshot: cached.snapshot, stale: false } : { snapshot: null, stale: true };
   }
 
-  async function scanSnapshot(identity, { signal } = {}) {
+  async function scanSnapshot(identity, { signal, automaticRead } = {}) {
     const checkCancelled = () => { if (signal?.aborted) throw signal.reason; };
+    const trace = automaticRead?.trace;
+    let workMs = 0, steps = 0, sinceProbe = 0;
+    // Count classification work only. Native waits and the normal 50-row
+    // pause must not trigger a second delay. Probe even without a host event.
+    const checkpoint = (started, count = true) => {
+      if (count) trace.rows += 1;
+      workMs += performance.now() - started;
+      const due = ++steps >= CLASSIFICATION_BATCH_SIZE || workMs >= 8;
+      if (++sinceProbe >= 32 || due) {
+        sinceProbe = 0;
+        pauseAutomaticRead(automaticRead, scanPauseReason());
+        checkCancelled();
+      }
+      if (!due) return;
+      trace.yields += 1;
+      workMs = steps = 0;
+      return new Promise(resolve => setTimeout(resolve, 0)).then(checkCancelled);
+    };
     return withIdentityStore(identity, async targetStore => {
       checkCancelled();
       let reachable = warmReachable(identity);
@@ -394,6 +431,7 @@ export function createStorageManagement({
           || root.data?.sourceSnapshotFingerprint !== reachable.root.sourceSnapshotFingerprint) reachable = null;
       } else reachable = null;
       if (!reachable) reachable = await targetStore.readReachable({ mode: 'full', signal });
+      if (trace) pauseAutomaticRead(automaticRead, scanPauseReason());
       checkCancelled();
       if (reachable?.status === 'ready' && reachable.root?.chatId !== identity.chatId) {
         throw errorWith('QQJ_STORAGE_ROOT_IDENTITY_MISMATCH', '当前基础数据身份无法安全核对，本次没有生成清理候选。');
@@ -401,7 +439,12 @@ export function createStorageManagement({
       if (reachable?.status !== 'ready' || !reachable.root || !reachable.root.headCheckpointId) {
         const totals = { count: 0, bytes: 0 };
         if (typeof client.iterRecords === 'function') {
-          for await (const item of client.iterRecords(`chat-${identity.chatId}`, { signal, batchNativeReads: true })) { checkCancelled(); totals.count += 1; totals.bytes += textBytes(item); }
+          for await (const item of client.iterRecords(`chat-${identity.chatId}`, { signal, batchNativeReads: true })) {
+            checkCancelled();
+            const started = trace && performance.now();
+            totals.count += 1; totals.bytes += textBytes(item);
+            if (trace) { const turn = checkpoint(started); if (turn) await turn; }
+          }
         } else {
           const records = await client.list(`chat-${identity.chatId}`, { signal });
           checkCancelled();
@@ -413,24 +456,32 @@ export function createStorageManagement({
       }
       let classified;
       if (typeof client.iterRecords === 'function') {
-        const classifier = createStorageClassifier(reachable, identity.chatId);
+        const classifier = createStorageClassifier(reachable, identity.chatId, Boolean(trace));
         const vectorRecords = [];
         let sourceIndex = 0;
         for await (const record of client.iterRecords(`chat-${identity.chatId}`, { signal, batchNativeReads: true })) {
           checkCancelled();
+          const started = trace && performance.now();
           if (record?.recordId === VECTOR_INDEX_ID || String(record?.recordId ?? '').startsWith('qqj-vector-shard-')) vectorRecords.push({ record, sourceIndex });
           else await classifier.add(record, sourceIndex);
           sourceIndex += 1;
+          if (trace) { const turn = checkpoint(started); if (turn) await turn; }
           if (isTT && operation?.kind === 'scanning' && sourceIndex % 256 === 0 && !signal?.aborted) {
             operation.scanned = sourceIndex;
             if (subscribers.size) notify(false);
           }
         }
+        if (trace) { pauseAutomaticRead(automaticRead, scanPauseReason()); checkCancelled(); }
         const vectorEnvelopes = vectorRecords.map(item => item.record);
         const resumableVectorShardIds = await vectorRuntime?.getResumableShardIds?.(reachable, vectorEnvelopes) ?? [];
         checkCancelled();
         classifier.protectVectorRecords(vectorEnvelopes, resumableVectorShardIds);
-        for (const item of vectorRecords) { checkCancelled(); await classifier.add(item.record, item.sourceIndex); }
+        for (const item of vectorRecords) {
+          checkCancelled();
+          const started = trace && performance.now();
+          await classifier.add(item.record, item.sourceIndex);
+          if (trace) { const turn = checkpoint(started, false); if (turn) await turn; }
+        }
         classified = classifier.finish();
       } else {
         const records = await client.list(`chat-${identity.chatId}`, { signal });
@@ -796,14 +847,21 @@ export function createStorageManagement({
       return;
     }
     if (memory.stableCount - previous < AUTO_FLOOR_INTERVAL) return;
-    if (automaticCleanupBusy() || operation) { setResult(identity, { autoPending: true }); return; }
+    const reason = scanPauseReason(memory);
+    if (reason || automaticCleanupBusy() || operation) {
+      if (reason && !operation) scanTrace = { state: 'pending', reason, rows: 0, yields: 0 };
+      setResult(identity, { autoPending: true });
+      return;
+    }
     const targetStableCount = memory.stableCount;
     setResult(identity, { autoPending: false });
     const controller = new AbortController();
     const { signal } = controller;
     let yielded = false;
     automaticCheck = (async () => {
-      const current = { kind: 'scanning', identity, promise: null, automatic: true, controller };
+      const trace = isTT ? { state: 'scanning', rows: 0, yields: 0, startedAt: Date.now() } : null;
+      if (trace) scanTrace = trace;
+      const current = { kind: 'scanning', identity, promise: null, automatic: true, controller, trace };
       operation = current; notify();
       current.promise = (async () => {
         const reusable = await takeReusableAutomaticSnapshot(identity, targetStableCount);
@@ -817,7 +875,9 @@ export function createStorageManagement({
         }
         let snapshot = reusable.snapshot;
         if (!snapshot) {
-          try { snapshot = await scanSnapshot(identity, { signal }); }
+          pauseAutomaticRead(current, scanPauseReason());
+          signal.throwIfAborted();
+          try { snapshot = await scanSnapshot(identity, { signal, automaticRead: current }); }
           catch (error) {
             if (!signal.aborted && inCurrentHost(identity) && !['QQJ_STORAGE_ROOT_CHANGED', 'QQJ_STORAGE_ROOT_IDENTITY_MISMATCH', 'QQJ_STORAGE_CHAT_CHANGED'].includes(error?.code)) {
               try {
@@ -828,7 +888,12 @@ export function createStorageManagement({
             throw error;
           }
         }
+        pauseAutomaticRead(current, scanPauseReason());
         signal.throwIfAborted();
+        if (trace) {
+          trace.state = 'checked';
+          trace.elapsedMs = Math.max(0, Date.now() - trace.startedAt);
+        }
         if (snapshot.status !== 'ready') return false;
         if (snapshot.stats.cleanup.count >= STORAGE_AUTO_RECORD_THRESHOLD || snapshot.stats.cleanup.bytes >= STORAGE_AUTO_BYTE_THRESHOLD) {
           current.kind = 'cleaning'; notify();
@@ -838,18 +903,23 @@ export function createStorageManagement({
       })();
       try {
         const completed = await current.promise;
+        if (trace && trace.state === 'scanning') trace.state = 'skipped';
         if (completed && inCurrentHost(identity)) {
           updateProgress(identity.chatId, targetStableCount);
           automaticAttempts.delete(identity.chatId);
         }
       } finally {
+        if (trace) {
+          trace.elapsedMs ??= Math.max(0, Date.now() - trace.startedAt);
+          if (trace.state === 'scanning') trace.state = signal.aborted ? 'paused' : 'failed';
+        }
         if (operation === current) operation = null;
         notify();
       }
     })().catch(error => {
       if (signal.aborted || error?.code === 'QQJ_STORAGE_BUSY') {
         yielded = true;
-        if (inCurrentHost(identity)) setResult(identity, { autoPending: true });
+        if (!disposed && inCurrentHost(identity)) setResult(identity, { autoPending: !isTT || autoEnabled() });
         return;
       }
       if (inCurrentHost(identity)) setResult(identity, { autoPending: error?.code === 'QQJ_STORAGE_ROOT_CHANGED', error });
@@ -876,8 +946,8 @@ export function createStorageManagement({
     if (operation?.kind === 'scanning' && operation.controller) {
       if (!hostMatches(operation.identity)) {
         operation.controller.abort(errorWith('QQJ_STORAGE_CHAT_CHANGED', '当前聊天已经变化，已停止旧聊天的存储统计。'));
-      } else if (operation.automatic && studioRewriteBusy()) {
-        operation.controller.abort(errorWith('QQJ_STORAGE_BUSY', '等待 Studio 重写完成后再清理。'));
+      } else if (operation.automatic) {
+        pauseAutomaticRead(operation, isTT ? scanPauseReason() : studioRewriteBusy() ? 'rewrite' : null);
       }
     }
     // Forwarded activity does not change our own operation. With the panel
@@ -893,6 +963,7 @@ export function createStorageManagement({
       throw errorWith('QQJ_STORAGE_AUTO_SCAN_REQUIRED', '请先刷新并查看当前聊天的存储统计，再开启自动清理。');
     }
     settings.update({ storageAutoCleanupEnabled: enabled === true });
+    if (isTT && enabled !== true) pauseAutomaticRead(operation, 'disabled');
     if (enabled === true) updateProgress(identity.chatId, memoryRuntime.getActivityState()?.stableCount ?? 0);
     setResult(identity, { autoPending: false });
     return scopedState();
@@ -918,8 +989,7 @@ export function createStorageManagement({
       stopCheck();
       clearTimeout(idleTimer); idleTimer = undefined;
       stopPanelScan();
-      if (operation?.automatic && operation.kind === 'scanning')
-        operation.controller?.abort(errorWith('QQJ_STORAGE_BUSY', '已暂停后台存储检查。'));
+      pauseAutomaticRead(operation, 'hidden');
     } else {
       scheduleAutomatic();
       requestDuplicateCheck();
@@ -1022,7 +1092,10 @@ export function createStorageManagement({
 
   scheduleAutomatic();
   return Object.freeze({
-    ...(isTT ? { maintenance, stopPanelScan } : {}),
+    ...(isTT ? { maintenance, stopPanelScan,
+      getAutomaticScanDiagnostic: () => scanTrace && ({ ...scanTrace,
+        ...(scanTrace.state === 'scanning' ? { elapsedMs: Math.max(0, Date.now() - scanTrace.startedAt) } : {}) }),
+    } : {}),
     ...(canCheckCopies ? { requestDuplicateCheck } : {}),
     ...(isTT ? { subscribeActivity(listener) {
       activitySubscribers.add(listener);
@@ -1043,6 +1116,7 @@ export function createStorageManagement({
     subscribe(listener) { if (typeof listener !== 'function') throw new TypeError('存储管理 listener 无效'); subscribers.add(listener); return () => subscribers.delete(listener); },
     dispose() {
       disposed = true;
+      if (isTT) pauseAutomaticRead(operation, 'inactive');
       stopPanelScan();
       clearTimeout(idleTimer);
       activitySubscribers.clear();

@@ -1,6 +1,8 @@
+import { recallLower } from './recall-text.js';
+
 // Match references against the effective identity directory; learned aliases overridden
 // by an editor are absent from aliases. Names remain separate from lexical ranking.
-const normalize = value => String(value ?? '').normalize('NFKC').toLocaleLowerCase('zh-CN').replace(/\s+/gu, ' ').trim();
+const normalize = value => recallLower(String(value ?? '').normalize('NFKC')).replace(/\s+/gu, ' ').trim();
 const generic = /^(?:\{\{user\}\}|\{\{char\}\}|user|char|player|我|你|您|他|她|用户|主角|他们|她们|我们|大家|众人|人物|所有人)$/iu;
 const latin = /[\p{Script=Latin}\p{N}_]/u;
 const segmenter = typeof Intl.Segmenter === 'function' ? new Intl.Segmenter('zh-CN', { granularity: 'word' }) : null;
