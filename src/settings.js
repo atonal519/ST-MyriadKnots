@@ -203,8 +203,18 @@ export function createSettingsStore({ extensionSettings, save = () => {}, now, r
     return extensionSettings[key];
   };
   settingsObject(SETTINGS_ID);
-  settingsObject('schedule-planner');
-  getSharedBodyWrappers(extensionSettings);
+  const wrappers = () => {
+    const shared = settingsObject('schedule-planner');
+    // 宿主也可能将内层空映射还原成数组。共享区已存在时，缺项只用正文解析的默认值。
+    const value = getSharedBodyWrappers(extensionSettings);
+    if (Array.isArray(value)) shared.bodyWrappers = { ...value };
+    else if (!value || typeof value !== 'object') shared.bodyWrappers = {};
+    const rules = shared.bodyWrappers;
+    rules.keepTags ??= 'content';
+    rules.extraTags ??= '';
+    return rules;
+  };
+  wrappers();
   initializeSharedProcessingPrompt(extensionSettings, () => notify());
   const get = () => {
     const settings = settingsObject(SETTINGS_ID);
@@ -591,9 +601,9 @@ export function createSettingsStore({ extensionSettings, save = () => {}, now, r
     update,
     processingPrompt: () => getSharedProcessingPrompt(extensionSettings),
     qianyuPersona: () => text(sevenDaysSettings()?.spacePersona),
-    wrappers: () => getSharedBodyWrappers(extensionSettings),
+    wrappers,
     updateWrappers: (patch, options = {}) => {
-      const current=getSharedBodyWrappers(extensionSettings),before={...current};
+      const current = wrappers(), before = { ...current };
       if(options.expected&&['keepTags','extraTags'].some(key=>current[key]!==options.expected[key]))throw Error('共享正文清洗规则已变化，请重新核对');
       updateSharedBodyWrappers(extensionSettings,patch);
       const applied={...current};

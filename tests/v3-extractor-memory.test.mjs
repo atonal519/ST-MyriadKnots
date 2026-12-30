@@ -4617,6 +4617,24 @@ test('人物裁剪引用覆盖千事候选与 CSE 的全部有效关系位置', 
   assert.deepEqual([...collectStateDeltaEntityIds(delta)].sort(), ids.slice(2).sort());
 });
 
+test('千事首次登场即绑定本楼唯一人物，群体、同名别名和未识别称呼保留原文', async () => {
+  const content = '药研藤四郎与同伴会合。';
+  const people = [{ name: '药研藤四郎', aliases: ['药研', '队长'] }, { name: '同伴', aliases: ['队长'] },
+    { name: '护卫队', entityKind: 'group' }];
+  const names = ['药研藤四郎', '药研', '队长', '护卫队', '陌生人'];
+  const packet = { summary: content, people, qianshi: { events: [
+    { key: 'event-1', title: '会合', description: content, status: 'occurred', matter: false, people: names },
+  ] } };
+  const first = await direct(packet, { content });
+  const person = first.newEntities.find(entity => entity.displayName === names[0]);
+  assert.ok(person);
+  const participants = first.memory.qianshiDelta.events[0].people;
+  assert.deepEqual(participants.map(row => row.name), names);
+  assert.deepEqual(participants.map(row => row.entityId), [person.id, person.id, null, null, null]);
+  const next = await direct(packet, { content, entities: first.newEntities });
+  assert.deepEqual(next.memory.qianshiDelta.events[0].people, participants);
+});
+
 test('千事引用经 runtime 保存和冷读保留，分支投影保留待审/CSE audit 人物并裁掉无引用人物', async () => {
   const h = harness({
     initialChat: [assistant('沈砚首次出场。'), user('确认一'), assistant('沈砚将旧书交给顾舟。'), user('确认二')],
@@ -7519,6 +7537,75 @@ test('人工二次修订同步同一承诺但不改同文的其他说话人事�
   memory = h.runtime.getState().floors[0].memory;
   assert.equal(memory.commitments.find(item => peopleById.get(item.speakerEntityId) === '裴晚生').content, '周末见', '同一人工条目再次修订继续覆盖关联事实');
   assert.equal(memory.commitments.find(item => peopleById.get(item.speakerEntityId) === '林岚').content, originalQuote);
+});
+
+test('千语查阅普通编辑后的同一候选，确认前再核对候选并保留提取快照', async t => {
+  const h = harness({ modernAnchors: true, initialChat: [assistant('裴晚生提醒你带伞。'), user('确认这一楼'), assistant('待确认尾楼。')] });
+  t.after(() => h.runtime.invalidate());
+  await h.runtime.start();
+  await h.runtime.extractNext();
+  const before = h.runtime.getState().floors[0];
+  h.context.chat[before.messageIndex].extra = { qianqianjie_floor: { schemaVersion: 1, chatId: CHAT, floorId: before.floorId } };
+  const editedRaw = '裴晚生改为提醒你带外套。';
+  h.context.chat[before.messageIndex] = { ...h.context.chat[before.messageIndex], mes: editedRaw, swipes: [editedRaw], swipe_id: 0 };
+  h.emit('MESSAGE_EDITED', before.messageIndex);
+  await waitFor(() => h.foundationRuntime.getState().status === 'ready' && h.runtime.getState().floors.some(floor => floor.floorId === before.floorId), '正文普通编辑后地基未恢复可修订状态');
+
+  const { createMemoryAdapter } = await import('../src/v3/qianyu/memory-adapter.js');
+  const { createQianyuAgent } = await import('../src/v3/qianyu/agent.js');
+  await h.runtime.editMemory(before.floorId, { summary: '人工修订：提醒带伞。' });
+  const adapter = createMemoryAdapter({ store: h.store, memoryRuntime: h.runtime, identity: () => ({ chatId: CHAT }),
+    hostSnapshot: () => ({ chat: h.context.chat }) });
+  const snapshot = await adapter.read(), args = { messageIndexes: [before.messageIndex] };
+  const [row] = await adapter.queryEvidence(snapshot, 'read_floor', args);
+  assert.equal(row.status, 'ready');
+  assert.equal(row.summary.text, '人工修订：提醒带伞。');
+  assert.equal(row.raw.at(-1).text, editedRaw);
+  assert.equal(row.editable, true);
+  assert.ok(!JSON.stringify(row).includes('hostLocator'));
+  assert.equal(snapshot.rows.find(item => item.ref === row.ref).raw.at(-1).text, '裴晚生提醒你带伞。');
+  const ai = h.context.chat[before.messageIndex];
+  const byRef = { refs: [row.ref] };
+  assert.deepEqual(await adapter.queryEvidence(snapshot, 'read_floor', byRef), [row]);
+  for (const lookup of [byRef, args, { recent: true }, {}]) {
+    const list = await adapter.queryEvidence(snapshot, 'list_floors', lookup);
+    assert.ok(list.entries.some(item => item.ref === row.ref && item.editable && item.summary.text === row.summary.text));
+  }
+  const matches = await adapter.queryEvidence(snapshot, 'search', { terms: ['带外套'] });
+  assert.equal(matches.entries[0].ref, row.ref);
+  assert.ok(matches.entries[0].matches.some(hit => hit.field === 'AI'));
+  const old = await adapter.queryEvidence(snapshot, 'search', { terms: ['带伞'] });
+  assert.ok(!old.entries.some(entry => entry.matches.some(hit => hit.field === 'AI')));
+  const calls = h.calls.length;
+  await waitFor(() => !h.runtime.getActivityState().busy);
+  const call = (name, args) => ({ id: name, type: 'function', function: { name, arguments: JSON.stringify(args) } });
+  const replies = [
+    { tool_calls: [call('read_floor', args)] },
+    { tool_calls: [call('search', { terms: ['带外套'] })] },
+    { tool_calls: [call('propose_edit', { kind: 'summary', ref: row.ref, from: '带伞', to: '带外套', reason: '核对正文', locationEffect: 'preserve' })] },
+    { content: '请核对。' },
+  ];
+  const agent = createQianyuAgent({ adapter, complete: async () => replies.shift() });
+  await agent.send('按正文修订');
+  const plan = agent.state().plan;
+  assert.equal(plan.entries[0].after, '人工修订：提醒带外套。');
+  assert.equal(h.runtime.getState().floors[0].summary, '人工修订：提醒带伞。');
+  ai.swipes.push('另一候选');
+  ai.swipe_id = 1;
+  await agent.confirm(plan.token, plan.ready);
+  assert.match(agent.state().result.changed.P1, /不可编辑/);
+  assert.equal(h.runtime.getState().floors[0].summary, '人工修订：提醒带伞。');
+  ai.swipe_id = 0;
+  const { createProposalBook, executeConfirmed } = await import('../src/v3/qianyu/plans.js');
+  const book = createProposalBook();
+  book.add(snapshot, { kind: 'summary', ref: row.ref, from: '带伞', to: '带外套', reason: '核对正文', locationEffect: 'preserve' });
+  const preview = book.makePreview(snapshot);
+  await waitFor(() => !h.runtime.getActivityState().busy);
+  const result = await executeConfirmed(adapter, book, preview.token, preview.selected);
+  assert.equal(result.status, 'saved', JSON.stringify(result));
+  assert.equal(h.runtime.getState().floors[0].summary, '人工修订：提醒带外套。');
+  assert.equal(h.runtime.getState().floors[0].memory.sourceCanonicalContent, '裴晚生提醒你带伞。');
+  assert.equal(h.calls.length, calls);
 });
 
 test('摘要保存后正文普通编辑仍可人工修订摘要、时间、地点与人物', async () => {

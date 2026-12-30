@@ -463,6 +463,25 @@ test('用户权威：公开上下文以baseline统一旧user查询、状态和�
   assert.match(context.actors[0].memoryText, /旧用户本人的合成想法/u);
 });
 
+test('公开人物目录沿用当前有效称谓类别，正式晋升和旧版缺省按本次快照读取', async () => {
+  const person = { entityId: PERSON, displayName: '代称', nameKind: 'temporary', mainCharacter: true };
+  const bridge = createPublicMemoryBridge({
+    session: { getState: () => ({ status: 'ready', identity: identity() }), identity },
+    store: { readReachable: async () => reachable() },
+    hostAdapter: { snapshot: () => ({ chatId: 'host-chat', chat: [] }) },
+    peopleRuntime: { getState: () => ({ chatId: QQJ_CHAT, status: 'ready', people: [person] }) },
+  });
+  const read = () => bridge.getPeopleSnapshot().people.items[0];
+  assert.equal(read().nameKind, 'temporary');
+  assert.equal(read().mainCharacter, true);
+  person.nameKind = 'named';
+  assert.equal(read().nameKind, 'named');
+  delete person.nameKind;
+  delete person.mainCharacter;
+  assert.equal(Object.hasOwn(read(), 'nameKind'), false);
+  assert.equal(Object.hasOwn(read(), 'mainCharacter'), false);
+});
+
 test('有效别名：公开人物DTO及人物上下文读取同一有效目录，不改原资料', async () => {
   const value = reachable(), profile = { aliases: '旧档案三项', manualFields: [], notes: '已存资料' };
   const peopleState = { chatId: QQJ_CHAT, status: 'ready', profilesByEntityId: { [PERSON]: profile }, people: [{ entityId: PERSON, displayName: '裴晚生', entityDisplayName: '裴晚生', aliases: ['阿裴', '新称'], profile, profiled: true }] };

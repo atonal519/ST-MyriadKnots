@@ -120,6 +120,8 @@ if (result.status === 'ready' && result.people.status === 'ready') {
 
 顶层返回 `status`、`identity` 和 `people`。`people` 沿用 `getSnapshot().people` 的结构和人物合并结果。人物工作区尚未加载时，其分区为 `not-ready`；读取失败时顶层为 `error`。
 
+人物条目在身份目录已标注时带有 `nameKind`，取值为 `temporary`（临时称呼）、`stable`（稳定称呼）或 `named`（正式姓名）。当前主角卡对应人物可带 `mainCharacter: true`。旧档或未判定条目可以缺省。
+
 人物可带独立的 `identityBrief` 和 `identityBriefSource`，不改变 `profiled`。出处包含胜出实体修订 `entityRecordId`、已知 `sourceFloorId`、`origin` 及逐条稳定身份 `facts`；新保存条目的 `evidence` 保留本次已定位原句和必要来源，世界书定位仅在当时记录过时提供，不附整份材料。旧简介标记 `legacy: true`、`facts: []`，表示未记录引文，不从当前世界书补造。简介是作者侧 AI 记忆，不证明人物在场或知情；完整 `profile` 的人工字段（含明确清空）优先，不可用简介补回。`people.revision` 仍只是人物工作区版本，不是全部简介的版本。
 
 ### `getPeopleAvatars(entityIds)`

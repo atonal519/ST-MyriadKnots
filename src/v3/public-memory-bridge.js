@@ -244,6 +244,8 @@ function publicPeopleSnapshot(value, chatId) {
       entityId: person.entityId,
       displayName: person.displayName,
       entityDisplayName: person.entityDisplayName,
+      ...(['temporary', 'stable', 'named'].includes(person.nameKind) ? { nameKind: person.nameKind } : {}),
+      ...(person.mainCharacter === true ? { mainCharacter: true } : {}),
       aliases: person.aliases ?? [],
       ...identityBriefFields(person),
       specialRole: person.specialRole ?? null,

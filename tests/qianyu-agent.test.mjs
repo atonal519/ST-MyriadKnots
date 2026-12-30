@@ -293,6 +293,47 @@ test('旧版30项勾选迁移排除27项，持久化刷新不复活且无需模�
   await restored.send('继续核对');assert.deepEqual(restored.getState().plan.ready,selected);assert.equal(modelCalls,1);
 });
 
+test('千语摘要草案分别说明错误引用、排除、归档、来源不可用、无摘要和只读', () => {
+  const snapshot = fixture().data, row = snapshot.rows[0], book = createProposalBook();
+  const edit = { kind: 'summary', ref: 'M1', from: '甲要求', to: '乙要求', reason: '核对', locationEffect: 'preserve' };
+  assert.throws(() => book.add(snapshot, { ...edit, ref: 'M358' }), /read_floor.*messageIndexes.*M 编号/);
+  for (const [fields, reason] of [
+    [{ excluded: true, summary: null }, /已排除/],
+    [{ frozen: true }, /已归档/],
+    [{ sourceUnavailable: true, summary: null }, /来源无法核验/],
+    [{ summary: null }, /没有摘要/],
+    [{}, /只读/],
+  ]) {
+    assert.throws(() => book.add({ ...snapshot, rows: [{ ...row, editable: false, ...fields }] }, edit), reason);
+  }
+  assert.deepEqual(book.active(), []);
+});
+
+test('千语按酒馆楼号核查原文变化，保留已存摘要并阻止错源草案', async () => {
+  const { floorEvidence } = await import('../src/v3/qianyu/evidence.js');
+  const h = fixture(), host = { chat: [{ is_user: false, mes: '变更后的原文' }] };
+  h.adapter.queryEvidence = (snapshot, name, args) => floorEvidence(snapshot, host, name, args);
+  const unavailable = { ...h.data, rows: [{ ...h.data.rows[0], sourceUnavailable: true }] };
+  const [unverified] = floorEvidence(unavailable, host, 'read_floor', { messageIndexes: [0] });
+  assert.equal(unverified.status, 'sourceUnavailable');
+  assert.equal(unverified.ref, null);
+  const calls = [], replies = [
+    { tool_calls: [toolCall('1', 'read_floor', { messageIndexes: [0] })] },
+    { tool_calls: [toolCall('2', 'propose_edit', { kind: 'summary', ref: 'M1', from: '甲要求', to: '乙要求', reason: '核对', locationEffect: 'preserve' })] },
+    { content: '来源无法核对。' },
+  ];
+  const agent = createQianyuAgent({ adapter: h.adapter, complete: async request => {
+    calls.push(request.messages);
+    return replies.shift();
+  } });
+  await agent.send('核查第0楼');
+  const results = calls.at(-1).filter(message => message.role === 'tool');
+  assert.match(results[0].content, /sourceUnavailable/);
+  assert.match(results[1].content, /摘要已保存.*无法核对/);
+  assert.equal(h.writes(), 0);
+  assert.equal(h.data.rows[0].summary.text, '甲要求向左移动，并担心挡路。');
+});
+
 test('千语楼号0、最近未登记AI、排除楼和历史召回定位保持实际聊天证据',async()=>{
   const {floorEvidence,readHistoricalRecall}=await import('../src/v3/qianyu/evidence.js');
   const {RECALL_RECEIPT_KEY}=await import('../src/v3/recall-receipt.js');
@@ -724,4 +765,45 @@ test('双丝网更换主体为单个提案，保留旁人条目且可写入空�
   data.currentState[0].situational=[kept];
   data.currentState.push({subjectEntityId:'1',situational:[{...moved,id:'new'}]});
   for (const group of groups) assert.ok(verifyStateGroup(data,group.entityId,group.expected));
+});
+
+test('千语以本档唯一标记和当前候选核对旧摘要，兼容直接消息和宿主单条包装', async () => {
+  const { floorEvidence } = await import('../src/v3/qianyu/evidence.js');
+  const { MESSAGE_FLOOR_ANCHOR_KEY } = await import('../src/v3/message-floor-anchor.js');
+  const { MESSAGE_MEMORY_EXCLUSION_KEY } = await import('../src/v3/memory-exclusion.js');
+  const snapshot = fixture().data, row = snapshot.rows[0];
+  const floorId = row.floorId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const chatId = snapshot.identity.chatId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+  const anchor = { schemaVersion: 1, chatId, floorId };
+  const message = { is_user: false, mes: '改后的正文。', extra: { [MESSAGE_FLOOR_ANCHOR_KEY]: anchor } };
+  const read = (chat, data = snapshot) => floorEvidence(data, { chat }, 'read_floor', { messageIndexes: [0], refs: [row.ref] });
+  snapshot.hostLocators = new Map([[floorId, { swipeId: null, selectedSwipeIndex: null }]]);
+  const wrapped = { ...message, swipes: [message.mes], swipe_id: 0 };
+  for (const item of [message, wrapped, { ...wrapped, swipes: [row.raw[0].text] }]) {
+    const [stored, current] = read([item]);
+    assert.deepEqual(stored, current);
+    assert.equal(current.ref, row.ref);
+    assert.equal(current.editable, true);
+    assert.equal(current.raw.at(-1).text, item.swipes?.[0] ?? item.mes);
+  }
+  const foreign = { ...message, extra: { [MESSAGE_FLOOR_ANCHOR_KEY]: { ...anchor, chatId: floorId } } };
+  const other = { ...message, extra: { [MESSAGE_FLOOR_ANCHOR_KEY]: { ...anchor, floorId: chatId } } };
+  for (const chat of [[{ ...message, extra: {} }], [foreign], [other], [message, message],
+    [{ ...wrapped, swipe_info: [other] }], [{ ...wrapped, swipes: ['候选一', '候选二'], swipe_id: 1 }]]) {
+    const [stored, current] = read(chat);
+    assert.equal(stored.status, 'sourceUnavailable');
+    assert.equal(stored.editable, false);
+    assert.equal(current.ref, null);
+    assert.equal(current.summary, null);
+  }
+  for (const flags of [{ sourceUnavailable: true }, { frozen: true }]) {
+    const [stored, current] = read([message], { ...snapshot, rows: [{ ...row, ...flags, editable: false }] });
+    assert.equal(stored.editable, false);
+    assert.equal(current.ref, null);
+  }
+  for (const result of read([{ ...message, extra: { ...message.extra, [MESSAGE_MEMORY_EXCLUSION_KEY]: true } }])) {
+    assert.equal(result.status, 'excluded');
+    assert.deepEqual(result.raw, []);
+    assert.equal(result.summary, null);
+  }
 });

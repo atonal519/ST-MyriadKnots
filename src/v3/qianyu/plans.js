@@ -112,7 +112,12 @@ export function createProposalBook(restored = [], tokenFactory = newUuid) {
     let p;
     if (kind === 'summary') {
       const row = snapshot.rows.find(r => r.ref === input.ref);
-      if (!row?.summary || !row.editable) throw Error('该楼没有可编辑的有效摘要');
+      if (!row) throw Error('楼层引用无效。请用 read_floor 的 messageIndexes 查询酒馆楼号，照用返回的 M 编号，不能自行拼接。');
+      if (row.excluded) throw Error('该楼已排除，无法编辑摘要');
+      if (row.frozen) throw Error('该楼已归档，摘要只读');
+      if (row.sourceUnavailable) throw Error('该楼来源无法核验，暂不可编辑，摘要是否缺失请按酒馆楼号核查');
+      if (!row.summary) throw Error('该楼没有摘要');
+      if (!row.editable) throw Error('该楼摘要只读');
       if (!['preserve', 'rederive'].includes(input.locationEffect)) throw Error('请说明修订是否改变该楼地点事实：preserve 或 rederive');
       p = { ...base, field: 'summary', floorId: row.floorId, memoryId: row.memoryId, ref: row.ref, base: row.summary.text,
         from: input.from, to: input.to, locationEffect: input.locationEffect };

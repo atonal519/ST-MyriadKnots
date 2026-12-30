@@ -36,6 +36,17 @@ test('首次共享归并在默认补齐前读own字段，后续空值和删项�
   assert.deepEqual(empty.wrappers(), { keepTags: 'content', extraTags: '' });
 });
 
+test('共享包裹符的异常容器可写入并序列化，缺项按默认值读取且不回灌旧规则', () => {
+  for (const invalid of [[], null, { extraTags: 'think' }, { keepTags: '', extraTags: '' }]) {
+    const ext = { qianqianjie: { sourceKeepTags: 'old' }, 'schedule-planner': { bodyWrappers: invalid } };
+    const settings = createSettingsStore({ extensionSettings: ext });
+    assert.equal(settings.wrappers().keepTags, invalid?.keepTags ?? 'content');
+    settings.updateWrappers({ keepTags: 'content,orange' });
+    const reloaded = createSettingsStore({ extensionSettings: JSON.parse(JSON.stringify(ext)) });
+    assert.deepEqual(reloaded.wrappers(), { keepTags: 'content,orange', extraTags: invalid?.extraTags ?? '' });
+  }
+});
+
 test('共享默认HTML输入输出逐字沿旧合同，仅QQJ包装启用排版模式', async () => {
  const { sanitizeStoryBody } = await import('../src/shared-body-wrappers.js');
  const html = '<!doctype html><html><body><p>她递出钥匙。</p></body></html>';

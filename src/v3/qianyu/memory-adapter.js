@@ -15,7 +15,7 @@ import { FACT_TYPES, manualFactLookup } from '../fact-provenance.js';
 import { deliveryRecipients, deliveryWitness } from '../delivery-evidence.js';
 import { searchableFacts } from './fact-plans.js';
 import { applyPrequel, displayTime } from './manual-plans.js';
-import { floorEvidence, readHistoricalRecall } from './evidence.js';
+import { floorEvidence, readHistoricalRecall, verifiedRows } from './evidence.js';
 import { readCurrentHost } from '../../host-context.js';
 
 const floorRef = seq => `M${seq}`;
@@ -196,6 +196,7 @@ export function createMemoryAdapter({ store, memoryRuntime, peopleRuntime = null
       const effectiveToEntityIds=deliveryRecipients(memory,item,{floorById,manualFacts,witness,resolve:id=>factById.get(id)?.canonicalEntityId??id});
       return {...(!equal(item.toEntityIds,effectiveToEntityIds)?{effectiveToEntityIds}:{}),...(witness===false?{deliverySourceInvalid:true}:{})};
     };
+    const summaryTargets = new Set(edits?.filter(edit => edit.kind === 'summary').map(edit => edit.floorId));
     const rows = (needRows?source.floors:[]).filter(floor => floor.narrativeGeneration === source.root.narrativeGeneration)
       .sort((a, b) => a.assistantSeq - b.assistantSeq).map(floor => {
         const memory = floorIds.get(floor.id), frozen = partition.isFrozenFloor(floor.id);
@@ -209,7 +210,7 @@ export function createMemoryAdapter({ store, memoryRuntime, peopleRuntime = null
           excluded, frozen, sourceUnavailable, ...(origin ? { archivedSourceMessageIndex: origin.sourceMessageIndex } : {}),
           editable: !frozen && !excluded && !sourceUnavailable,
           metadata:excluded||edits&&!metadataFloors.has(memory?.floorId)?null:metadataFor(memory,floor),
-          raw: edits||excluded?[]:rawFor(floor,memory,sanitizerOptions()),evidence:excluded||edits&&!evidenceFloors.has(floor.id)?null:pickMemory(memory,delivery),
+          raw: excluded || (edits && !summaryTargets.has(floor.id)) ? [] : rawFor(floor,memory,sanitizerOptions()),evidence:excluded||edits&&!evidenceFloors.has(floor.id)?null:pickMemory(memory,delivery),
           positionCount: memory?.spatialFacts?.positions?.length ?? 0, sourceLocationReference: memory?.sourceLocationReference ?? (memory?.sourceFloorSnapshots?.some(s=>s.locationReference) ? memory.sourceFloorSnapshots.map(s=>({floorId:s.floorId,locationReference:s.locationReference??null})) : null),
           events: excluded ? [] : eventsByFloor.get(floor.id)??[],
         };
@@ -230,10 +231,19 @@ export function createMemoryAdapter({ store, memoryRuntime, peopleRuntime = null
       identity: { chatId: source.root.chatId, narrativeGeneration: source.root.narrativeGeneration, rootRevision: source.rootRevision,
         peopleRevision:peopleProjection.peopleRevision,placeRevision:placeRead.status==='fulfilled'?(placeWorkspace?.revision??ps.placeWorkspaceRevision??null):null },
       ...peopleProjection,
+      hostLocators: new Map(rows.map(row => [row.floorId, floorById.get(row.floorId).hostLocator])),
       rows, factEntities, participantDirectory:participantDirectory.map(({entityId,displayName,aliases})=>({entityId,displayName,aliases})), events, matters: (qs.matters ?? []).map(matter=>({...matter,ref:`T:${matter.matterId}`})), places, containments: ps.containments ?? [], userPosition: ps.userPosition ?? null,
       currentState: subjects, cseAnchorFloorId: anchor, stateHistory: edits?[]:source.stateDeltas??[], placeReadable:needPlaces&&placeRead.status==='fulfilled'&&ps.status!=='error', placeWritable: needPlaces&&typeof memoryRuntime.movePlace === 'function'&&placeRead.status==='fulfilled'&&ps.status!=='error',
     });
     for(const module of modules)await loadOptional(snapshot,module,wrapperIndexes);
+    if (summaryTargets.size && hostSnapshot) {
+      const targets = snapshot.rows.filter(row => summaryTargets.has(row.floorId));
+      const host = readCurrentHost(hostSnapshot, targetIdentity());
+      if (host) {
+        const current = verifiedRows({ ...snapshot, rows: targets }, host, sanitizerOptions());
+        for (const [index, row] of targets.entries()) row.editable = current[index].editable;
+      }
+    }
     return snapshot;
   }
   async function loadOptional(snapshot,module,wrapperIndexes=[]) {
@@ -297,6 +307,10 @@ export function createMemoryAdapter({ store, memoryRuntime, peopleRuntime = null
     check();
     const host = readCurrentHost(hostSnapshot, targetIdentity());
     const options = sanitizerOptions();
+    if (name === 'search') {
+      const rows = verifiedRows(snapshot, host, options).filter(row => !row.excluded && !row.sourceUnavailable);
+      return search({ ...snapshot, rows }, args);
+    }
     const result = name === 'recall_receipt' ? await readHistoricalRecall(snapshot, host, args, options)
       : floorEvidence(snapshot, host, name, args, options);
     if(name==='recall_receipt'&&host)readCurrentHost(hostSnapshot,targetIdentity());

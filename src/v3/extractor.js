@@ -2165,7 +2165,9 @@ export async function normalizeExtractorResponse(options) {
       sourceFloorBindings: options.envelope?.scope?.sourceFloorBindings,
       candidateBindings: [...(options.envelope?.scope?.qianshiCandidateBindings ?? []), ...(options.qianshiCandidateBindings ?? [])],
       candidateStats: options.envelope?.scope?.qianshiCandidateStats,
-      entities: options.existingEntities ?? [], identityProjection: options.envelope?.scope?.identityProjection,
+      // 首次登场的人物和本楼确认的别名也参与千事目录的唯一匹配。
+      entities: [...(options.existingEntities ?? []), ...normalized.newEntities],
+      identityProjection: options.envelope?.scope?.identityProjection,
       compiledBindings: options.qianshiCompiledBindings, now: options.now });
   } catch {
     // 千事异常只让本次千事增量无效，不重试摘要；旧档读取仍兼容缺少该字段。

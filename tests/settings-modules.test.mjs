@@ -90,6 +90,7 @@ test('包裹面板只保存编辑字段，宿主保存回显保留正在输入�
   const keep = fieldControl(view.node, '保留包裹符'), extra = fieldControl(view.node, '清洗包裹符');
   assert.equal(keep.value, 'content'); assert.equal(extra.value, 'think');
   assert.equal(view.node.find(n => n.id === 'qqj-settings-wrappers').children[1].children[0].textContent, '白鳥系列插件全部共享');
+  assert.match(view.node.textContent, /逗号.*content,orange.*自动保存/);
   ext['schedule-planner'].bodyWrappers.extraTags = '[[...]]';
   keep.value = 'CONTENT，正文'; await keep.fire('change');
   assert.deepEqual(settings.wrappers(), { keepTags: 'content,正文', extraTags: '[[...]]' }, '不以面板旧的另一个字段覆盖外部编辑');
@@ -101,6 +102,107 @@ test('包裹面板只保存编辑字段，宿主保存回显保留正在输入�
   extra.value = ''; await extra.fire('change');
   assert.equal(settings.wrappers().extraTags, ''); assert.equal(saves, 2);
   view.dispose(); assert.equal(listeners.size, 0);
+});
+
+test('包裹符输入后可直接关面板，宿主回显和重开保持两个插件的最新值', async () => {
+  const ext = { 'schedule-planner': { processingPrompt: '' } };
+  let saved, saves = 0, refresh;
+  const settings = createSettingsStore({ extensionSettings: ext, save() { saved = JSON.stringify(ext); saves++; } });
+  const view = createPromptsSettings({ settings, documentRef, subscribeSettingsChange: handler => { refresh = handler; } });
+  const keep = fieldControl(view.node, '保留包裹符'), extra = fieldControl(view.node, '清洗包裹符');
+  const shared = ext['schedule-planner'].bodyWrappers;
+  keep.focus();
+  keep.value = 'content，<orange></orange>，<正文>…</正文>';
+  await keep.fire('input');
+  assert.equal(shared.keepTags, 'content,orange,正文');
+  shared.extraTags = 'think';
+  refresh();
+  assert.equal(extra.value, 'think');
+  assert.equal(keep.value, 'content，<orange></orange>，<正文>…</正文>');
+  await keep.fire('change');
+  assert.equal(saves, 1);
+  documentRef.activeElement = null;
+  await keep.fire('blur');
+  assert.equal(keep.value, 'content,orange,正文');
+  extra.value = 'think,[[...]]';
+  await extra.fire('input');
+  view.dispose();
+  const reopened = createSettingsStore({ extensionSettings: JSON.parse(saved) });
+  assert.deepEqual(reopened.wrappers(), { keepTags: 'content,orange,正文', extraTags: 'think,[[...]]' });
+});
+
+test('包裹符半截标签和无效项可原地更正，清空后重开显示空值', async () => {
+  const ext = {};
+  const settings = createSettingsStore({ extensionSettings: ext });
+  let refresh;
+  const open = store => createPromptsSettings({ settings: store, documentRef, subscribeSettingsChange: handler => { refresh = handler; } });
+  const view = open(settings), keep = fieldControl(view.node, '保留包裹符');
+  for (const value of ['<cont', 'content,<orange></other>', 'content,</bad>']) {
+    keep.value = value;
+    await keep.fire('input');
+    await keep.fire('change');
+    await keep.fire('blur');
+    refresh();
+    assert.equal(settings.wrappers().keepTags, 'content');
+    assert.equal(keep.value, value);
+    assert.equal(keep.attributes['aria-invalid'], 'true');
+  }
+  keep.value = 'content、正文';
+  await keep.fire('input', { isComposing: true });
+  assert.equal(settings.wrappers().keepTags, 'content');
+  await keep.fire('compositionend');
+  assert.equal(settings.wrappers().keepTags, 'content,正文');
+  keep.value = '';
+  await keep.fire('input');
+  view.dispose();
+  const reopened = open(createSettingsStore({ extensionSettings: JSON.parse(JSON.stringify(ext)) }));
+  const blank = fieldControl(reopened.node, '保留包裹符');
+  assert.equal(blank.value, '');
+  assert.match(blank.placeholder, /未设置/);
+  reopened.dispose();
+});
+
+test('逐字改写包裹符时共享区保留完整值，关闭面板提交最后一版', async () => {
+  const ext = { 'schedule-planner': { processingPrompt: '', bodyWrappers: { keepTags: 'content,orange', extraTags: '' } } };
+  let saves = 0;
+  const settings = createSettingsStore({ extensionSettings: ext, save() { saves++; } });
+  const view = createPromptsSettings({ settings, documentRef });
+  const keep = fieldControl(view.node, '保留包裹符');
+  for (const value of ['content,o', '', '<cont']) {
+    keep.value = value;
+    await keep.fire('input', { inputType: value ? 'insertText' : 'deleteContentBackward' });
+    assert.equal(settings.wrappers().keepTags, 'content,orange');
+    assert.equal(keep.attributes['aria-invalid'], 'false');
+  }
+  keep.value = '<正文>';
+  await keep.fire('input', { inputType: 'insertText' });
+  view.dispose();
+  assert.equal(settings.wrappers().keepTags, '正文');
+  assert.equal(saves, 1);
+});
+
+test('包裹符保存调度失败后保留草稿，回车重试和再次编辑可保存', async () => {
+  const ext = { 'schedule-planner': { processingPrompt: '' } };
+  let fail = true;
+  const settings = createSettingsStore({ extensionSettings: ext, save() { if (fail) throw Error('failed'); } });
+  const view = createPromptsSettings({ settings, documentRef });
+  const keep = fieldControl(view.node, '保留包裹符');
+  keep.value = 'content,orange';
+  await keep.fire('input');
+  await keep.fire('blur');
+  assert.equal(keep.value, 'content,orange');
+  assert.equal(settings.wrappers().keepTags, 'content');
+  assert.match(view.node.textContent, /保存失败/);
+  fail = false;
+  await keep.fire('keydown', { key: 'Enter' });
+  assert.equal(settings.wrappers().keepTags, 'content,orange');
+  assert.doesNotMatch(view.node.textContent, /保存失败/);
+  fail = true;
+  keep.value = 'story'; await keep.fire('change');
+  fail = false;
+  keep.value = 'story,正文'; await keep.fire('change');
+  assert.equal(settings.wrappers().keepTags, 'story,正文');
+  view.dispose();
 });
 
 function resetPromptDraft(dialog) {

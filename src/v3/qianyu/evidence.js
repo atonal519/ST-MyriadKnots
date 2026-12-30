@@ -25,6 +25,7 @@ function currentAssistant(chat, index) {
 // overlap with live floors in a migrated chat.
 function sourceIndex(snapshot, host) {
   const markers = new Map(), duplicates = new Set(), live = new Map(), byId = new Map(), excludedIndexes = new Set();
+  const unavailableIndexes = new Set();
   const chat = host?.chat;
   if (chat) for (const [index, message] of chat.entries()) {
     if (!currentAssistant(chat, index)) continue;
@@ -43,7 +44,9 @@ function sourceIndex(snapshot, host) {
         const marker = inspectMessageFloorAnchor(chat[index], snapshot.identity.chatId);
         const sameIdentity = marker.status==='valid' && marker.anchor.floorId===row.floorId;
         if (row.excluded && (sameIdentity || marker.status==='none')) excludedIndexes.add(index);
-        if (!row.sourceUnavailable && (sameIdentity || marker.status==='none')) messageIndex = index;
+        // 仅记录无法核验的坐标，不把旧摘要挂到当前正文。
+        if (row.sourceUnavailable) unavailableIndexes.add(index);
+        else if (sameIdentity || marker.status==='none') messageIndex = index;
       }
     }
     const excluded = row.excluded || (messageIndex !== null && isMemoryExcludedMessage(chat?.[messageIndex]));
@@ -52,7 +55,7 @@ function sourceIndex(snapshot, host) {
     byId.set(row.floorId, location);
     if (messageIndex !== null) live.set(messageIndex, row);
   }
-  return { live, byId, excludedIndexes };
+  return { live, byId, excludedIndexes, unavailableIndexes };
 }
 
 function inputRows(chat, index, options) {
@@ -81,19 +84,43 @@ function storedRow(row, location, host) {
       : row.metadata && row.evidence ? { evidence } : {}) };
 }
 
+// 摘要和结构证据保留保存时的依据。普通编辑只在本次查阅中更新同一候选的正文。
+function liveRow(snapshot, row, chat, index, options) {
+  const selected = currentAssistant(chat, index);
+  if (!selected) return null;
+  const locator = snapshot.hostLocators?.get(row.floorId);
+  const candidate = chat[index].swipe_info?.[selected.selectedSwipeIndex];
+  if (candidate) {
+    const marker = inspectMessageFloorAnchor(candidate, snapshot.identity.chatId);
+    if (marker.status !== 'none' && (marker.status !== 'valid' || marker.anchor.floorId !== row.floorId)) return null;
+  }
+  // 宿主会把无候选的普通消息包装成仅含第 0 条的数组。
+  const wrapped = locator?.selectedSwipeIndex === null && (locator.swipeId === null || locator.swipeId === 0)
+    && chat[index].swipes?.length === 1 && selected.selectedSwipeIndex === 0 && selected.swipeId === 0;
+  if (locator && !wrapped && (locator.swipeId !== selected.swipeId || locator.selectedSwipeIndex !== selected.selectedSwipeIndex)) return null;
+  const saved = row.raw.find(item => item.role === 'AI')?.text;
+  const text = sanitizeMemoryContent(selected.rawContent, options);
+  if (saved === undefined || saved === text) return row;
+  const marker = inspectMessageFloorAnchor(chat[index], snapshot.identity.chatId);
+  if (!text || !locator || marker.status !== 'valid' || marker.anchor.floorId !== row.floorId) return null;
+  const raw = row.raw.map(item => item.role === 'AI' ? { ...item, messageIndex: index, text } : item);
+  return { ...row, raw, rawSource: 'currentChat' };
+}
+
 function currentRow(snapshot, chat, index, sources, options, details) {
   const message = chat[index];
   const selected = currentAssistant(chat, index);
   if (!selected) return { messageIndex: index, ref: null, summary: null, editable: false, status: 'sourceUnavailable', raw: [] };
   const row = sources.live.get(index);
-  if (row){
-    const saved=row.raw.find(item=>item.role==='AI')?.text;
-    if(saved===undefined||saved===sanitizeMemoryContent(selected.rawContent,options))return storedRow(row,sources.byId.get(row.floorId),true);
+  if (row) {
+    const location = sources.byId.get(row.floorId);
+    const current = location.excluded ? row : liveRow(snapshot, row, chat, index, options);
+    if (current) return storedRow(current, location, true);
   }
   const excluded = isMemoryExcludedMessage(message) || sources.excludedIndexes.has(index);
   const text = excluded || !details ? '' : sanitizeMemoryContent(selected.rawContent, options);
   const marker = inspectMessageFloorAnchor(message, snapshot.identity.chatId);
-  const status = excluded ? 'excluded' : snapshot.memoryAvailable === false || row || marker.status !== 'none' ? 'sourceUnavailable' : 'noSummary';
+  const status = excluded ? 'excluded' : snapshot.memoryAvailable === false || row || sources.unavailableIndexes.has(index) || marker.status !== 'none' ? 'sourceUnavailable' : 'noSummary';
   return { messageIndex: index, ref: null, summary: null, editable: false, status,
     ...(details ? { raw: excluded ? [] : [...inputRows(chat, index, options), { role: 'AI', messageIndex: index, text }], rawSource: 'currentChat' } : {}) };
 }
@@ -103,17 +130,24 @@ function compactFloor(row) {
   return { ref, messageIndex, ...(archivedSourceMessageIndex !== undefined ? { archivedSourceMessageIndex } : {}), status, summary, editable, positionCount };
 }
 
+function projectRow(snapshot, row, host, sources, options) {
+  const source = sources.byId.get(row.floorId), index = source.sourceMessageIndex;
+  if (!host?.chat || index === null || source.excluded) return storedRow(row, source, host);
+  const current = liveRow(snapshot, row, host.chat, index, options);
+  return current ? storedRow(current, source, host) : storedRow(row, { ...source, sourceMessageIndex: null }, host);
+}
+
+export function verifiedRows(snapshot, host, options = {}) {
+  const sources = sourceIndex(snapshot, host);
+  return snapshot.rows.map(row => projectRow(snapshot, row, host, sources, options));
+}
+
 export function floorEvidence(snapshot, host, name, args = {}, options = {}) {
   const details = name === 'read_floor', sources = sourceIndex(snapshot, host), chat = host?.chat;
+  const byRow = row => projectRow(snapshot, row, host, sources, options);
   const byRef = ref => {
     const row = snapshot.rows.find(item => item.ref === ref);
-    if (!row) return { ref, status: 'sourceUnavailable', summary: null, editable: false, raw: [] };
-    const source=sources.byId.get(row.floorId), index=source?.sourceMessageIndex;
-    if(chat&&index!==null){
-      const saved=row.raw.find(item=>item.role==='AI')?.text;
-      if(saved!==undefined&&saved!==sanitizeMemoryContent(currentAssistant(chat,index).rawContent,options))return storedRow(row,{...source,sourceMessageIndex:null},host);
-    }
-    return storedRow(row,source,host);
+    return row ? byRow(row) : { ref, status: 'sourceUnavailable', summary: null, editable: false, raw: [] };
   };
   const byIndex = index => {
     if (chat) return currentRow(snapshot, chat, index, sources, options, details);
