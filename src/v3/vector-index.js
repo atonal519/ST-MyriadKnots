@@ -1,5 +1,7 @@
 import { diagnosticCode } from './error-diagnostic.js';
 import { newIdentityUuid, sha256 } from '../identity.js';
+import { ttDaily, scanTurn } from '../tt-daily.js';
+import { measureShardReads } from './tt-shard-reads.js';
 import { recordWriteBatches } from '../backend-client.js';
 import { normalizeVector, vectorRequestBatchSize } from '../vector-api.js';
 import { rawWitnessShape, rawWitnessValid, vectorWitnessShape } from './vector-source.js';
@@ -11,6 +13,7 @@ import { assessMemoryCoverageFromHost, memoryCoverageHostBindings } from './memo
 export const VECTOR_INDEX_ID = 'qqj-vector-index';
 export const VECTOR_SHARD_PREFIX = 'qqj-vector-shard-';
 const SCHEMA = 1, BATCH = 16, COPY_BATCH = 4, INDEX_LOAD_TIMEOUT_MS = 15000, VECTOR_QUERY_TIMEOUT_MS = 15000;
+const MANUAL_RESUME_TIMEOUT_MS = 60000;
 const MAX_QUERY_CHARACTERS = 6000;
 const hash = async value => `sha256:${await sha256(value)}`;
 const configKey = config => JSON.stringify([config.url, config.model, config.dimensions]);
@@ -24,6 +27,43 @@ const sameDirectory = (left, right) => Boolean(left && right && left.revision ==
 // 此版本标识同时约束原文切片规则。本地校对只存指纹，不存正文。
 const vectorSourceFingerprint = source => hash(JSON.stringify(['raw-chunks-v1',
   source.rawSources.map(raw => [rawSourceKey(raw), raw.canonicalContent])]));
+
+// Only the background updater can skip a load. Queries still verify the actual
+// shards. Bind the proof to this exact directory, including its ordered IDs.
+async function chunkSetProof(data, chunks, keys, check, published = chunks) {
+  const indices = keys.map((_, i) => i);
+  indices.sort((a, b) => keys[a] < keys[b] ? -1 : keys[a] > keys[b] ? 1
+    : chunks[a].text < chunks[b].text ? -1 : chunks[a].text > chunks[b].text ? 1 : 0);
+  // Keep repeated keys, and bind the actual UTF-16 slices as well as the
+  // source fingerprint. Only one small group is serialized at a time.
+  const parts = [];
+  for (let offset = 0; offset < indices.length; offset += 128) {
+    check();
+    const group = indices.slice(offset, offset + 128).map(i => [keys[i], chunks[i].text]);
+    parts.push(await sha256(JSON.stringify(group)));
+  }
+  check();
+  const ttSourceProof = 'v1:' + await sha256(JSON.stringify(['tt-raw-chunks', data.chatId, data.narrativeGeneration,
+    data.modelKey, data.rebuildId ?? null, data.dimensions, data.chunkCount, data.shardIds, parts]));
+  // A cold index used to be warmed when the ordered witnesses differed.
+  // Bind the permutation and *saved* IDs: a reused row can retain its old ID.
+  check();
+  const ttOrderProof = 'v1:' + await sha256(JSON.stringify([ttSourceProof,
+    indices.map(i => [i, published[i].witness.floorMemoryId])]));
+  return { ttSourceProof, ttOrderProof };
+}
+
+function sameChunkCounts(keys, rows) {
+  if (keys.length !== rows.length) return false;
+  const counts = new Map();
+  for (const key of keys) counts.set(key, (counts.get(key) ?? 0) + 1);
+  for (const row of rows) {
+    const key = rawChunkKey(row.witness);
+    if (!counts.get(key)) return false;
+    counts.set(key, counts.get(key) - 1);
+  }
+  return true;
+}
 
 async function verifiedDirectoryRows(chunks, rows) {
   if (rows.length !== chunks.length) return false;
@@ -66,6 +106,19 @@ function vectorQueryText(context) {
 
 // vectorWitnessShape 保持 schema 1 的旧摘要行可读；查询阶段只接受原文见证。
 export function vectorRecordOwned(record) {
+  return vectorRecordShape(record, false);
+}
+
+// Native fromBase64 checks alphabet and padding when the whole string is
+// decoded. It ignores five ASCII whitespace characters, which our stored
+// format rejects. Only use this split check immediately before decoding
+// every row. Standalone ownership checks and legacy engines use the full rule.
+function encodedRow(value, nativeDecode) {
+  if (typeof value !== 'string' || !value.length || value.length > 44000) return false;
+  if (!nativeDecode) return /^[A-Za-z0-9+/]+={0,2}$/u.test(value);
+  return !value.includes(' ') && !value.includes('\t') && !value.includes('\n') && !value.includes('\r') && !value.includes('\f');
+}
+function vectorRecordShape(record, nativeDecode) {
   const data = record?.data;
   if (!data || data.schemaVersion !== SCHEMA || data.recordType !== 'vectorCache' || typeof data.chatId !== 'string'
     || typeof data.narrativeGeneration !== 'string' || !/^sha256:[a-f0-9]{64}$/u.test(data.modelKey ?? '')) return false;
@@ -74,7 +127,7 @@ export function vectorRecordOwned(record) {
     && (data.rebuildId === undefined || typeof data.rebuildId === 'string' && /^[a-zA-Z0-9_-]{1,100}$/u.test(data.rebuildId))
     && Number.isSafeInteger(data.chunkCount) && data.chunkCount >= 0 && Array.isArray(data.shardIds) && data.shardIds.every(shardId) && new Set(data.shardIds).size === data.shardIds.length;
   return shardId(record.recordId) && Array.isArray(data.rows) && data.rows.length > 0 && data.rows.length <= BATCH
-    && data.rows.every(row => vectorWitnessShape(row?.witness) && typeof row.vector === 'string' && row.vector.length > 0 && row.vector.length <= 44000 && /^[A-Za-z0-9+/]+={0,2}$/u.test(row.vector));
+    && data.rows.every(row => vectorWitnessShape(row?.witness) && encodedRow(row.vector, nativeDecode));
 }
 
 // 新索引统一取当前可验证的原文；旧摘要向量只保留在读取兼容合同中。
@@ -84,9 +137,62 @@ function encodeVector(vector) {
   const bytes = new Uint8Array(new Float32Array(vector).buffer);
   return btoa(Array.from(bytes, value => String.fromCharCode(value)).join(''));
 }
-function decodeVector(value, dimensions) {
+// The five fields of rawSourceKey are immutable snapshots for one query.
+// A unique floor ID locates the row, but never proves the other four fields.
+// Duplicates and legacy input retain the exact serialized-key fallback.
+function queryRawSource(sources, direct) {
+  if (direct) {
+    const floors = new Map();
+    for (const raw of sources) {
+      const { floorId, assistantSeq, memoryFloorId, memoryAssistantSeq, fingerprint } = raw;
+      if (typeof floorId !== 'string' || typeof memoryFloorId !== 'string' || typeof fingerprint !== 'string'
+        || !Number.isSafeInteger(assistantSeq) || !Number.isSafeInteger(memoryAssistantSeq) || floors.has(floorId)) {
+        return queryRawSource(sources, false);
+      }
+      floors.set(floorId, { assistantSeq, memoryFloorId, memoryAssistantSeq, fingerprint, raw });
+    }
+    return witness => {
+      const item = floors.get(witness.floorId);
+      if (!item || item.assistantSeq !== witness.assistantSeq || item.memoryFloorId !== witness.memoryFloorId
+        || item.memoryAssistantSeq !== witness.memoryAssistantSeq || item.fingerprint !== witness.fingerprint) return undefined;
+      return item.raw;
+    };
+  }
+  const rows = new Map(sources.map(raw => [rawSourceKey(raw), raw]));
+  return witness => rows.get(rawSourceKey(witness));
+}
+
+function decodeVector(value, dimensions, meter, normInput = null) {
+  const begin = meter?.now();
   if (typeof value !== 'string' || value.length > 44000) throw errorWith('VECTOR_CACHE_INVALID', '向量索引无效，请重新建立。');
-  const binary = atob(value), bytes = Uint8Array.from(binary, char => char.charCodeAt(0));
+  if (ttDaily()) {
+    let data;
+    if (typeof Uint8Array.fromBase64 === 'function') data = Uint8Array.fromBase64(value);
+    else {
+      const binary = atob(value);
+      data = new Uint8Array(binary.length);
+      for (let i = 0; i < data.length; i++) data[i] = binary.charCodeAt(i);
+    }
+    if (data.byteLength !== dimensions * 4) throw errorWith('VECTOR_CACHE_INVALID', '向量索引无效，请重新建立。');
+    const values = new Float32Array(data.buffer);
+    // Same Math.hypot, division order and Float32 rounding as normalizeVector.
+    // Non-finite coordinates give NaN/Infinity. Preserve all API error details.
+    if (!values.length || values.length > 8192) return normalizeVector([...values]);
+    const normalizedAt = meter?.now();
+    // A load owns one bounded argument array. Replace every coordinate before
+    // hypot. Preserve order, Float32 values, and an independent output buffer.
+    if (normInput) for (let i = 0; i < values.length; i++) normInput[i] = values[i];
+    const norm = Math.hypot.apply(null, normInput ?? values);
+    if (!Number.isFinite(norm) || norm === 0) return normalizeVector([...values]);
+    for (let i = 0; i < values.length; i++) values[i] /= norm;
+    if (meter) {
+      meter.decode += normalizedAt - begin;
+      meter.normalize += meter.now() - normalizedAt;
+    }
+    return values;
+  }
+  const binary = atob(value);
+  const bytes = Uint8Array.from(binary, char => char.charCodeAt(0));
   if (bytes.byteLength !== dimensions * 4) throw errorWith('VECTOR_CACHE_INVALID', '向量索引无效，请重新建立。');
   return normalizeVector([...new Float32Array(bytes.buffer)]);
 }
@@ -137,10 +243,21 @@ function safeBuildDiagnostic(value) {
 }
 
 // 分片只保存向量与片段见证，不保存正文。
-export function createVectorIndex({ client, api, ttTiming, configProvider, sourceProvider, identityProvider, isEnabled = () => true, newUuid = newIdentityUuid, sanitizerOptions = () => ({}), vectorCache = null, accountHandleProvider = () => '' } = {}) {
+export function createVectorIndex({ client, api, ttTiming, configProvider, sourceProvider, identityProvider, currentRoot,
+  isEnabled = () => true, newUuid = newIdentityUuid, sanitizerOptions = () => ({}), vectorCache = null, accountHandleProvider = () => '' } = {}) {
   const accountHandle = () => String(accountHandleProvider() ?? '').trim();
   let cached = null, lastQuery = null, loading = null, active = null, updating = null, queryOperation = null, querySnapshot = null, querySerial = 0, epoch = 0;
   let lastIncrementalFailureKey = null, lastIncrementalCancelledKey = null;
+  let loadSerial = 0, lastInvalidation = 'cold';
+  const timelineFor = source => ttTiming?.indexTimeline?.(source.chatId);
+  function invalidate(reason) {
+    // A lifecycle reset with no warm slot must not look like a cache eviction.
+    if (cached) {
+      lastInvalidation = reason;
+      timelineFor(cached)?.event(cached.loadId, 'invalidate', { reason, epoch });
+    }
+    cached = null; lastQuery = null;
+  }
   const requestScopes = new WeakMap();
   const newRequestScope = () => ({ requestCount: 0, requestAttempts: [], requestSent: [], retryOutcome: 'not_retried', terminalCode: null });
   const requestScopeFor = signal => {
@@ -168,18 +285,21 @@ export function createVectorIndex({ client, api, ttTiming, configProvider, sourc
     if (!identity || typeof identity.chatId !== 'string' || !identity.chatId) throw errorWith('VECTOR_SOURCE_TARGET_INVALID', '索引来源无效。');
     return Object.freeze({ chatId: identity.chatId });
   };
-  const readRecord = async (collection, recordId, trace) => {
+  const readRecord = async (collection, recordId, trace, meter) => {
     trace?.add('clientReads');
     trace?.add(recordId === VECTOR_INDEX_ID ? 'manifestReads' : 'shardReads');
     // 新派生记录尚不存在是正常状态；白鳥 GET 的信封不带编号，由请求路径提供。
-    try { return { ...await client.get(collection, recordId, trace && { ttVector: trace }), recordId }; }
+    const single = meter?.single();
+    const options = single ? { ttShardMark: single.mark, ...(trace && { ttVector: trace }) } : trace && { ttVector: trace };
+    try { return { ...await client.get(collection, recordId, options), recordId }; }
     catch (error) { if (error?.status === 404) return null; throw error; }
+    finally { single?.finish(); }
   };
-  const readRecords = async (collection, recordIds, { negotiate = false, trace } = {}) => {
+  const readRecords = async (collection, recordIds, { negotiate = false, trace, ttBatch, ttBatchSource = 'vectorCopy' } = {}) => {
     if ((recordIds.length > 1 || negotiate) && typeof client.getMany === 'function') {
       trace?.add('clientReads');
       trace?.add('shardReads', recordIds.length);
-      const result = await client.getMany(collection, recordIds, { negotiate, ...(trace && { ttVector: trace }) });
+      const result = await client.getMany(collection, recordIds, { negotiate, ttBatchSource, ...(ttBatch && { ttBatch }), ...(trace && { ttVector: trace }) });
       if (!Array.isArray(result) || result.length !== recordIds.length) throw new Error('后端批量读取结果无效');
       return result.map((item, index) => {
         const recordId = recordIds[index];
@@ -192,7 +312,7 @@ export function createVectorIndex({ client, api, ttTiming, configProvider, sourc
       });
     }
     const records = [];
-    for (const recordId of recordIds) records.push(await readRecord(collection, recordId, trace));
+    for (const recordId of recordIds) records.push(await readRecord(collection, recordId, trace, ttBatch));
     return records;
   };
   async function batchWitnesses(source, modelKey, batch, reusable = null, trace) {
@@ -232,109 +352,301 @@ export function createVectorIndex({ client, api, ttTiming, configProvider, sourc
     }
     return { rows, dimensions };
   }
-  function persistLocalIndex(context, manifest, records, current) {
+  function persistLocalIndex(context, manifest, records, current, report) {
     if (!vectorCache || !manifest.data.shardIds.length) return;
     void Promise.resolve().then(() => {
-      if (current()) return vectorCache.write(context, manifest, records());
+      if (current()) return vectorCache.write(context, manifest, records(), { current, report });
     }).catch(() => {});
   }
 
-  function load(source, config, modelKey, diagnostic = null, { allowActive = false, trace, account = accountHandle() } = {}) {
+  // The diagnostic tag is session-local. The actual warm key includes account
+  // and configuration material and must never be copied into timing output.
+  let salt;
+  function recordKey(line, id, key) {
+    if (!line || !globalThis.crypto?.randomUUID) return;
+    salt ??= globalThis.crypto.randomUUID();
+    void sha256(salt + key).then(value => line.event(id, 'warmKey', { tag: value.slice(0, 16) })).catch(() => {});
+  }
+  function cacheMiss(key) {
+    if (!cached) return lastInvalidation;
+    const [prevOwner, prevConfig, prevAccount] = JSON.parse(cached.key);
+    const [owner, config, account] = JSON.parse(key);
+    if (prevAccount !== account) return 'account';
+    if (prevConfig !== config) return 'config';
+    return JSON.parse(prevOwner)[0] === JSON.parse(owner)[0] ? 'narrative' : 'chat';
+  }
+  function acquire(job, purpose, diagnostic) {
+    const token = { diagnostic };
+    if (purpose === 'query') job.foreground = true;
+    const waiter = purpose === 'query' && job.line ? ++job.waiters : 0;
+    job.users.add(token);
+    job.event('join', { purpose, count: job.users.size });
+    if (diagnostic) {
+      diagnostic.loadId = job.id;
+      if (waiter) diagnostic.loadWaiter = waiter;
+      if (job.progress) diagnostic.load = job.progress;
+    }
+    return {
+      promise: job.promise, id: job.id, line: job.line,
+      leave(reason) {
+        if (!job.users.delete(token)) return;
+        job.event('consumer_detached', { purpose, reason, count: job.users.size,
+          ...(waiter && { waiter, backfill: job.profile?.progress() ?? null, ...(job.fullLocal && { fullLocal: true }) }) });
+        if (reason === 'timeout' && job.line) { job.detached = true; job.probe?.timeout(); }
+      },
+    };
+  }
+
+  function load(source, config, modelKey, purpose, { trace, diagnostic, account = accountHandle(), expected } = {}) {
     const owner = ownerKey(source, modelKey), configSignature = JSON.stringify(config), captured = epoch;
     const key = warmKey(owner, configSignature, account);
     const cacheContext = { chatId: source.chatId, configSignature, account };
-    const current = () => isEnabled() && captured === epoch && (!active || allowActive)
-      && account === accountHandle() && configSignature === JSON.stringify(configProvider());
-    const reportLoad = value => { if (diagnostic) { diagnostic.load = value; diagnostic.onLoadProgress?.(); } };
-    if (loading?.key === key && loading.epoch === captured) return loading.promise;
-    const job = { key, epoch: captured, promise: null }; loading = job;
+    if (loading?.key === key && loading.epoch === captured && !loading.invalid) {
+      if (expected) loading.expected = expected;
+      return acquire(loading, purpose, diagnostic);
+    }
+    const line = timelineFor(source), id = ++loadSerial;
+    const event = (name, info) => line?.event(id, name, info);
+    const job = { id, key, chatId:source.chatId, line, event, expected, epoch: captured, users: new Set(), waiters: 0 };
+    // Keep an already-targeted background update valid across ordinary chat
+    // navigation. A foreground load, including a detached one, follows its chat.
+    job.foreground = purpose === 'query';
+    const live = () => {
+      if (job.invalid) return job.invalid;
+      if (captured !== epoch) return 'epoch';
+      if (!isEnabled()) return 'disabled';
+      if (active) return 'manual';
+      if (account !== accountHandle()) return 'account';
+      if (configSignature !== JSON.stringify(configProvider())) return 'config';
+      if (job.foreground && currentRoot && ttDaily()) {
+        if (identityProvider?.()?.chatId !== source.chatId) return 'chat';
+        const root = currentRoot();
+        if (!root || root.chatId !== source.chatId) return 'chat';
+        if (root.narrativeGeneration !== source.narrativeGeneration) return 'narrative';
+      }
+      return null;
+    };
+    const current = () => {
+      job.invalid ??= live();
+      return !job.invalid;
+    };
+    const reportLoad = value => {
+      job.progress = { ...job.progress, ...value };
+      for (const { diagnostic } of job.users) if (diagnostic) {
+        diagnostic.load = job.progress; diagnostic.onLoadProgress?.();
+      }
+    };
+    const stop = line?.watch(), finishJob = ttTiming?.trackJob?.();
+    if (purpose === 'query' && ttDaily()) job.probe = line?.beginIndexTrace?.(id);
+    event('create', { epoch: captured, reason: cacheMiss(key), sourceRevision: Number.isSafeInteger(source.rootRevision) ? source.rootRevision : null });
+    recordKey(line, id, key);
+    loading = job;
     job.promise = Promise.resolve().then(async () => {
+      let published = false;
+      const publish = index => {
+        if (!current()) return;
+        if (cached && cached.key !== key) invalidate('replaced');
+        cached = { ...index, key, loadId: id, chatId: source.chatId };
+        published = true;
+        const revision = index.manifest?.revision;
+        event('publish', { rows: index.rows.length, epoch, revision: Number.isSafeInteger(revision) ? revision : null,
+          result: index.manifest ? 'ready' : job.progress.exitReason });
+      };
       try {
         notify({});
-        if (!isEnabled()) { reportLoad({ pending: null, shardsRead: 0, shardCount: null, exitReason: 'disabled', backendCode: null, httpStatus: null }); return; }
+        if (!current()) return;
         reportLoad({ pending: 'manifest', shardsRead: 0, shardCount: null, exitReason: null, backendCode: null, httpStatus: null });
         const collection = `chat-${source.chatId}`;
+        const start = line?.now();
         const manifest = await readRecord(collection, VECTOR_INDEX_ID, trace);
+        line?.span(id, 'manifestRead', start);
+        if (!current()) return;
         const exitReason = !manifest ? 'missing' : !vectorRecordOwned(manifest) ? 'invalid'
           : ownerKey(manifest.data, manifest.data.modelKey) !== owner ? 'ownerMismatch' : null;
         if (exitReason) {
-          reportLoad({ ...diagnostic?.load, pending: null, exitReason });
-          if (current()) cached = { key, rows: [], dimensions: 1024 };
+          reportLoad({ pending: null, exitReason });
+          if (!job.expected && !job.detached) publish({ rows: [], dimensions: 1024 });
           return;
         }
         const { dimensions, shardIds } = manifest.data;
-        reportLoad({ ...diagnostic?.load, pending: 'shard', shardCount: shardIds.length });
+        const normInput = ttDaily() && shardIds.length >= 32 && Number.isSafeInteger(dimensions)
+          && dimensions > 0 && dimensions <= 8192 ? new Array(dimensions) : null;
+        event('directory', { revision: Number.isSafeInteger(manifest.revision) ? manifest.revision : null,
+          shards: shardIds.length, rows: manifest.data.chunkCount, rebuild: Boolean(manifest.data.rebuildId) });
+        if (job.expected && !sameDirectory(manifest, job.expected)) { job.invalid = 'directory'; return; }
+        reportLoad({ pending: 'shard', shardCount: shardIds.length });
         const shards = new Array(shardIds.length), persisted = vectorCache ? new Array(shardIds.length) : null;
         let nextShard = 0, shardsRead = 0, failed = null, readError = null, fetched = false;
-        const acceptShard = (shard, index, id) => {
+        let turns = 0;
+        async function yieldIndex(kind) {
+          const start = line.now();
+          if (typeof globalThis.scheduler?.yield === 'function' && (++turns % 2 || globalThis.document?.hidden)) await globalThis.scheduler.yield();
+          else await new Promise(resolve => setTimeout(resolve, 0));
+          line.span(id, 'decodeYield', start);
+        }
+        let local = null, consumingPage = false, legacyLarge = false;
+        const acceptShard = (shard, index, shardId, kind) => {
           if (!shard) return 'missing';
-          if (!vectorRecordOwned(shard)) return 'invalid';
+          const t = line?.now();
+          const nativeDecode = ttDaily() && typeof Uint8Array.fromBase64 === 'function';
+          if (shard.recordId !== shardId || !vectorRecordShape(shard, nativeDecode)) return 'invalid';
           if (ownerKey(shard.data, shard.data.modelKey) !== owner) return 'ownerMismatch';
-          shards[index] = shard.data.rows.map(row => ({ witness: row.witness, vector: decodeVector(row.vector, dimensions), shardId: id }));
-          if (persisted) persisted[index] = [id, shard.data];
-          shardsRead += 1;
-          reportLoad({ ...diagnostic?.load, shardsRead });
+          const rows = shard.data.rows;
+          const decoded = new Array(rows.length);
+          const meter = line && { now: line.now, decode: 0, normalize: 0, assemble: 0 };
+          const begin = line?.now();
+          let cursor = 0;
+          while (cursor < rows.length) {
+            const row = rows[cursor];
+            try {
+              decoded[cursor++] = { witness: row.witness, vector: decodeVector(row.vector, dimensions, meter, normInput), shardId };
+            } catch (error) {
+              // Preserve the former shape-error path for malformed alphabet
+              // or padding.
+              if (nativeDecode && !encodedRow(row.vector, false)) return 'invalid';
+              throw error;
+            }
+          }
+          if (meter) meter.assemble = Math.max(0, line.now() - begin - meter.decode - meter.normalize);
+          shards[index] = decoded;
+          if (persisted && !(kind === 'local' && consumingPage)) persisted[index] = [shardId, shard.data];
+          reportLoad({ shardsRead: ++shardsRead });
+          line?.span(id, kind, t, index, rows.length, meter);
           return null;
         };
-        let local = null;
+        const acceptLocal = (index, shardId, data) => {
+          if (!data) return;
+          try {
+            acceptShard({ recordId: shardId, data }, index, shardId, 'local');
+          } catch { /* Invalid derived cache entries fall back individually. */ }
+        };
         if (vectorCache && current() && shardIds.length) {
-          try { local = await vectorCache.read(cacheContext, manifest); } catch { /* 正式分片仍可读取。 */ }
+          const start = line?.now();
+          try {
+            local = await vectorCache.read(cacheContext, manifest, { current, recoverTail: purpose === 'query' && !!currentRoot,
+              indexProbe: job.probe,
+              foreground: () => job.users.size > 0 && !job.detached,
+              report: stats => { legacyLarge = stats.legacy === true; event('pageRead', stats); },
+              async consume(offset, ids, data, yieldSlice) {
+                consumingPage = true;
+                for (let i = 0; i < ids.length && current(); i++) {
+                  if (i && yieldSlice) {
+                    const turn = yieldSlice();
+                    if (turn) { await turn; if (!current()) return false; }
+                  }
+                  acceptLocal(offset + i, ids[i], data.get(ids[i]));
+                }
+                return ids.every((_, i) => !!shards[offset + i]);
+              } });
+          } catch { /* Missing shards use the regular backend. */ }
+          if (consumingPage && !local) { shards.fill(undefined); shardsRead = 0; }
+          line?.span(id, 'localRead', start, 0, consumingPage ? shardsRead : local?.size ?? 0);
+          job.probe?.cache(start,line.now());
+          consumingPage = false;
         }
         if (!current()) return;
-        const missing = shardIds.flatMap((id, index) => {
-          try {
-            const data = local?.get(id);
-            if (data && !acceptShard({ recordId: id, data }, index, id)) return [];
-          } catch { /* 本地该分片无效，按原路径回源。 */ }
-          return [{ id, index }];
-        });
+        const missing = [];
+        if (!current()) return;
+        // The .7 slot is one large string. During its one-time migration avoid
+        // decoding its entire prefix in a single task. New pages already yield on I/O.
+        let sliceStart = legacyLarge && line?.now();
+        for (let index = 0; index < shardIds.length; index++) {
+          const shardId = shardIds[index];
+          if (local?.has(shardId)) {
+            if (legacyLarge && line && line.now() - sliceStart >= 16) {
+              await yieldIndex('local');
+              if (!current()) return;
+              sliceStart = line.now();
+            }
+            acceptLocal(index, shardId, local.get(shardId));
+          }
+          if (!shards[index]) missing.push({ id: shardId, index });
+        }
+        if (!current()) return;
+        event('localChecked', { hits: shardsRead, missing: missing.length });
+        job.fullLocal = missing.length === 0;
+        const batch = typeof client.getMany === 'function';
+        // A query may join an already running load. Track the same load until
+        // publication, with no sampling on a complete local hit.
+        if (line && ttDaily() && missing.length) job.profile = measureShardReads(line.now, missing.length, batch ? COPY_BATCH : 1, job.probe);
         const readShard = async () => {
-          while (!failed && !readError) {
-            if (!current()) { failed = 'cancelled'; return; }
-            const target = missing[nextShard++];
-            if (!target) return;
+          while (!failed && !readError && nextShard < missing.length) {
+            if (!current() || failed || readError || nextShard >= missing.length) return;
+            const offset = nextShard;
+            nextShard += batch ? COPY_BATCH : 1;
+            const targets = missing.slice(offset, nextShard);
             try {
               fetched = true;
-              const reason = acceptShard(await readRecord(collection, target.id, trace), target.index, target.id);
-              failed ??= reason;
+              const start = line?.now();
+              const meter = job.profile?.begin(start, offset, targets.length);
+              if (meter && offset === 0) event('backfillStart', { missing: missing.length, ...job.profile.progress() });
+              let records, verified = false;
+              try {
+                try {
+                  records = await readRecords(collection, targets.map(target => target.id), { negotiate: batch, trace, ttBatch: meter,
+                    ttBatchSource: purpose === 'query' ? 'vectorQuery' : 'vectorUpdate' });
+                } finally { meter?.readDone(!!records); line?.span(id, 'batchRead', start, offset, targets.length); }
+                if (!current()) return;
+                // Finish validating the issued batch. Never interrupt native I/O.
+                for (let i = 0; i < targets.length; ++i) {
+                  const target = targets[i];
+                  const reason = acceptShard(records[i], target.index, target.id, 'remote');
+                  if (reason) { failed ??= reason; return; }
+                }
+                verified = true;
+              } finally { meter?.finish(verified); }
             } catch (error) { readError = error; }
           }
         };
-        if (typeof client.getMany === 'function') {
-          for (let start = 0; start < missing.length && !failed && !readError; start += COPY_BATCH) {
-            if (!current()) { failed = 'cancelled'; break; }
-            const targets = missing.slice(start, start + COPY_BATCH);
-            try {
-              fetched = true;
-              const records = await readRecords(collection, targets.map(target => target.id), { negotiate: true, trace });
-              for (const [position, { id, index }] of targets.entries()) {
-                failed = acceptShard(records[position], index, id);
-                if (failed) break;
-              }
-            } catch (error) { readError = error; }
-          }
-        } else await Promise.all(Array.from({ length: Math.min(4, missing.length) }, () => readShard()));
+        if (batch) await readShard();
+        else await Promise.all(Array.from({ length: Math.min(COPY_BATCH, missing.length) }, readShard));
         if (readError) throw readError;
-        if (failed) {
-          if (failed !== 'cancelled') reportLoad({ ...diagnostic?.load, pending: null, exitReason: failed });
-          return;
-        }
+        if (failed) { reportLoad({ pending: null, exitReason: failed }); return; }
+        if (!current()) return;
+        const flat = line?.now();
         const rows = shards.flat();
-        if (current()) {
-          cached = { key, rows, dimensions, rebuildId: manifest.data.rebuildId, manifest };
-          if (fetched && rows.length === manifest.data.chunkCount) persistLocalIndex(cacheContext, manifest, () => persisted, current);
-          if (!active && !updating) notify({ status: 'ready', completed: rows.length, total: rows.length, error: null });
+        line?.span(id, 'flat', flat, 0, rows.length);
+        // Old mixed directories count only the raw rows, but may also contain
+        // legacy summary witnesses. They remain readable, never persisted anew.
+        if (shardsRead !== shardIds.length || (rows.length !== manifest.data.chunkCount
+          && rows.filter(row => rawWitnessShape(row.witness)).length !== manifest.data.chunkCount)) {
+          reportLoad({ pending: null, exitReason: 'invalid' }); return;
         }
-        if (diagnostic && !diagnostic.load?.exitReason) reportLoad({ ...diagnostic.load, pending: null, exitReason: 'ready' });
+        // TT can have a late native response after a foreground timeout. Compare
+        // against the authoritative directory, including ordered IDs and rebuild.
+        if ((currentRoot && ttDaily()) || job.detached) {
+          const read = line?.now();
+          const fresh = await readRecord(collection, VECTOR_INDEX_ID, trace);
+          line?.span(id, 'directoryRead', read);
+          const verify = line?.now();
+          const valid = current() && vectorRecordOwned(fresh) && ownerKey(fresh.data, fresh.data.modelKey) === owner
+            && sameDirectory(fresh, manifest) && (!job.expected || sameDirectory(fresh, job.expected));
+          event('recheck', { valid, epoch, revision: Number.isSafeInteger(fresh?.revision) ? fresh.revision : null,
+            sameRebuild: fresh?.data?.rebuildId === manifest.data.rebuildId, foreground: job.foreground });
+          line?.span(id, 'verify', verify);
+          if (!valid) { job.invalid ??= 'directory'; return; }
+        }
+        if (!current()) return;
+        publish({ rows, dimensions, rebuildId: manifest.data.rebuildId, manifest });
+        if (fetched && published && rows.length === manifest.data.chunkCount) persistLocalIndex(cacheContext, manifest,
+          () => persisted.filter(Boolean), current, stats => event('pageWrite', stats));
+        if (published && !active && !updating) notify({ status: 'ready', completed: rows.length, total: rows.length, error: null });
+        reportLoad({ pending: null, exitReason: 'ready' });
       } catch (error) {
-        if (diagnostic) reportLoad({ ...diagnostic?.load, pending: null, exitReason: 'readFailed',
+        reportLoad({ pending: null, exitReason: 'readFailed',
           backendCode: /^(?:BACKEND_|ROOT_|QQJ_)[A-Z0-9_]{1,80}$/u.test(error?.code ?? '') ? error.code : null,
           httpStatus: Number.isSafeInteger(error?.status) && error.status >= 100 && error.status <= 599 ? error.status : null });
-        /* 索引读取失败沿用无向量召回。 */
+      } finally {
+        if (job.profile?.totals.batches) event('readProfile', job.profile.totals);
+        if (!published) event('discard', { reason: job.invalid ?? job.progress?.exitReason ?? 'cancelled' });
+        job.probe?.finish();
+        stop?.();
+        finishJob?.();
+        if (loading === job) loading = null;
+        notify({});
       }
-      finally { if (loading === job) loading = null; notify({}); }
     });
-    return job.promise;
+    return acquire(job, purpose, diagnostic);
   }
 
   async function executeBuild(operation, incremental) {
@@ -382,7 +694,8 @@ export function createVectorIndex({ client, api, ttTiming, configProvider, sourc
         updateBuildDiagnostic(operation, { status: 'skipped', phase: 'cache' }); return { status: 'notIndexed' };
       }
       if (!operation.rebuild && cached?.key === key && (cached.rebuildId !== rebuildId
-        || incremental && !sameDirectory(cached.manifest, previous))) { cached = null; lastQuery = null; }
+        || incremental && !sameDirectory(cached.manifest, previous))) invalidate(cached.rebuildId !== rebuildId ? 'rebuild' : 'directory');
+      if (incremental && cached?.key === key) timelineFor(source)?.event(cached.loadId, 'hit', { purpose: 'incremental' });
       const cacheContext = { chatId: source.chatId, account: operation.account, configSignature: operation.config };
       const current = () => epoch === operation.epoch && !operation.controller.signal.aborted && isEnabled()
         && accountHandle() === operation.account && JSON.stringify(configProvider()) === operation.config;
@@ -396,6 +709,8 @@ export function createVectorIndex({ client, api, ttTiming, configProvider, sourc
         }
       };
       const unchanged = chunkCount => {
+        if (incremental) timelineFor(source)?.event(cached?.key === key ? cached.loadId : null, 'unchanged', {
+          warmed: cached?.key === key, proof: trace?.data.unchangedBy ?? 'source' });
         updateBuildDiagnostic(operation, { status: 'ready', phase: 'complete', completedChunks: chunkCount, totalChunks: chunkCount });
         return { status: 'unchanged', chunkCount };
       };
@@ -414,13 +729,36 @@ export function createVectorIndex({ client, api, ttTiming, configProvider, sourc
       notify({ buildTarget: { chatId: source.chatId, narrativeGeneration: source.narrativeGeneration } });
       updateBuildDiagnostic(operation, { phase: 'cache', totalChunks: chunks.length });
       const signatureStart = trace?.now();
-      operation.signature = JSON.stringify([key, chunks.map(value => rawChunkKey(value.witness))]);
+      const chunkKeys = chunks.map(value => rawChunkKey(value.witness));
+      operation.signature = JSON.stringify([key, chunkKeys]);
       trace?.stage('signatureMs', signatureStart);
       guard(source);
       if (incremental && (lastIncrementalFailureKey === operation.signature || lastIncrementalCancelledKey === operation.signature)) {
         updateBuildDiagnostic(operation, { status: 'skipped', phase: 'cache' }); return { status: 'suppressed' };
       }
-      if (incremental && cached?.key !== key && previous.data.chunkCount === chunks.length
+      let warmBeforeQuery = false;
+      if (incremental && ttDaily() && Number.isSafeInteger(previous.revision) && previous.revision > 0
+        && previous.data.chunkCount === chunks.length
+        && previous.data.shardIds.length === Math.ceil(chunks.length / BATCH)
+        && /^v1:[0-9a-f]{64}$/.test(previous.data.ttSourceProof ?? '')
+        && /^v1:[0-9a-f]{64}$/.test(previous.data.ttOrderProof ?? '')) {
+        const started = trace?.now();
+        const proof = await chunkSetProof(previous.data, chunks, chunkKeys, () => guard(source));
+        trace?.stage('sourceProofMs', started);
+        guard(source);
+        if (proof.ttSourceProof === previous.data.ttSourceProof) {
+          if (cached?.key === key || proof.ttOrderProof === previous.data.ttOrderProof) {
+            if (trace) trace.data.unchangedBy = 'sourceProof';
+            rememberSource(previous);
+            return unchanged(chunks.length);
+          }
+          // The original path would have warmed the query index. Skip the
+          // serial shard-ID reconstruction, but retain that background load.
+          warmBeforeQuery = true;
+          if (trace) trace.data.warmBeforeQuery = true;
+        }
+      }
+      if (incremental && !warmBeforeQuery && cached?.key !== key && previous.data.chunkCount === chunks.length
         && previous.data.shardIds.length === Math.ceil(chunks.length / BATCH)) {
         // 目录ID由完整原文见证生成；一致只说明无需增量更新，真正查询仍加载并校验向量。
         let matches = true;
@@ -439,7 +777,10 @@ export function createVectorIndex({ client, api, ttTiming, configProvider, sourc
       // 后台先恢复完整旧缓存；手动建立在下方逐片读回，坏派生片可独立重建。
       if (incremental && cached?.key !== key) {
         const loadStart = trace?.now();
-        await load(source, operation.configValue, modelKey, null, { trace, account: operation.account });
+        const lease = load(source, operation.configValue, modelKey, warmBeforeQuery ? 'incrementalWarm' : 'incremental',
+          { trace, account: operation.account, expected: previous });
+        try { await lease.promise; }
+        finally { lease.leave(operation.controller.signal.aborted ? 'cancelled' : 'complete'); }
         trace?.stage('oldIndexMs', loadStart);
       }
       guard(source);
@@ -454,8 +795,7 @@ export function createVectorIndex({ client, api, ttTiming, configProvider, sourc
         return { status: 'legacySummaryOnly' };
       }
       const reusable = new Map(cachedRawRows.map(row => [rawChunkKey(row.witness), row]));
-      const currentKeys = new Set(chunks.map(value => rawChunkKey(value.witness)));
-      const same = incremental && currentKeys.size === reusable.size && [...currentKeys].every(value => reusable.has(value));
+      const same = incremental && sameChunkCounts(chunkKeys, cachedRawRows);
       trace?.stage('compareMs', compareStart);
       if (same) {
         if (trace) trace.data.unchangedBy = 'chunkKeys';
@@ -472,6 +812,7 @@ export function createVectorIndex({ client, api, ttTiming, configProvider, sourc
       const localRecords = vectorCache ? [] : null;
       const previousShardIds = new Set(previous?.data?.shardIds ?? []);
       const requestBatchSize = vectorRequestBatchSize(operation.configValue);
+      let resuming = false;
       let dimensions = null;
       for (let start = 0; start < chunks.length; start += BATCH) {
         guard(source);
@@ -498,6 +839,9 @@ export function createVectorIndex({ client, api, ttTiming, configProvider, sourc
         }
         let batchRows, reusedCount = batch.length;
         if (savedBatch) {
+          // Only a verified prior batch enables this trial. The first run,
+          // explicit rebuild, automatic updater and recall keep their own limits.
+          if (!incremental && !operation.rebuild && (persistedBatch || previousShardIds.has(expectedId))) resuming = true;
           batchRows = savedBatch.rows;
           dimensions ??= savedBatch.dimensions;
         } else {
@@ -515,6 +859,7 @@ export function createVectorIndex({ client, api, ttTiming, configProvider, sourc
             const embedStart = trace?.now();
             const vectors = await api.embed(operation.configValue, request.map(value => value.text), {
               signal: operation.controller.signal,
+              ...(resuming && { timeoutMs: MANUAL_RESUME_TIMEOUT_MS }),
               onProgress: value => updateBuildDiagnostic(operation, { request: value }),
               onDiagnostic: value => updateBuildDiagnostic(operation, { request: value, httpStatus: value.httpStatus ?? operation.buildDiagnostic?.httpStatus }),
             });
@@ -556,6 +901,15 @@ export function createVectorIndex({ client, api, ttTiming, configProvider, sourc
       // 先完整写入新 shard，再核验原文并 CAS 切换 manifest；失败时旧索引仍可查询。
       phase = 'verification';
       updateBuildDiagnostic(operation, { phase, completedChunks: rows.length, totalChunks: chunks.length });
+      const data = { schemaVersion: SCHEMA, recordType: 'vectorCache', chatId: source.chatId,
+        narrativeGeneration: source.narrativeGeneration, modelKey, ...(rebuildId ? { rebuildId } : {}),
+        dimensions: dimensions ?? cached?.dimensions ?? operation.configValue.dimensions ?? 1024, shardIds, chunkCount: rows.length };
+      if (ttDaily() && chunks.length && rows.length === chunks.length) {
+        const started = trace?.now();
+        Object.assign(data, await chunkSetProof(data, chunks, chunkKeys, () => guard(source), rows));
+        trace?.stage('publishProofMs', started);
+        guard(source);
+      }
       const verificationStart = trace?.now();
       const fresh = await readSource('verification'); guard(source);
       trace?.stage('verificationMs', verificationStart);
@@ -566,14 +920,19 @@ export function createVectorIndex({ client, api, ttTiming, configProvider, sourc
       phase = 'save';
       updateBuildDiagnostic(operation, { phase, completedChunks: rows.length, totalChunks: chunks.length });
       trace?.add('clientWrites');
-      const data = { schemaVersion: SCHEMA, recordType: 'vectorCache', chatId: source.chatId,
-        narrativeGeneration: source.narrativeGeneration, modelKey, ...(rebuildId ? { rebuildId } : {}),
-        dimensions: dimensions ?? cached?.dimensions ?? operation.configValue.dimensions ?? 1024, shardIds, chunkCount: rows.length };
       const published = await client.put(collection, VECTOR_INDEX_ID, data, previous?.revision ?? 0, { signal: operation.controller.signal });
       guard(source);
       const manifest = { data, revision: published?.revision ?? (previous?.revision ?? 0) + 1, generationId: published?.generationId };
-      cached = { key, rows, rebuildId, dimensions: data.dimensions, manifest };
-      if (localRecords?.length) persistLocalIndex(cacheContext, manifest, () => localRecords, current);
+      if (loading?.key === key) { loading.invalid = 'directory'; }
+      if (cached && cached.key !== key) invalidate('replaced');
+      cached = { key, rows, rebuildId, dimensions: data.dimensions, manifest, chatId: source.chatId, loadId: ++loadSerial };
+      const line = timelineFor(source);
+      recordKey(line, cached.loadId, key);
+      line?.event(cached.loadId, 'publish', { purpose: incremental ? 'incremental' : 'build', rows: rows.length, epoch });
+      if (localRecords?.length) {
+        const loadId = cached.loadId;
+        persistLocalIndex(cacheContext, manifest, () => localRecords, current, stats => line?.event(loadId, 'pageWrite', stats));
+      }
       rememberSource(manifest);
       lastIncrementalFailureKey = null; lastIncrementalCancelledKey = null;
       updateBuildDiagnostic(operation, { status: 'ready', phase: 'complete', completedChunks: rows.length, totalChunks: chunks.length, errorCode: null, httpStatus: null });
@@ -645,16 +1004,18 @@ export function createVectorIndex({ client, api, ttTiming, configProvider, sourc
     const operation = { controller: new AbortController(), sourceKey: null, rebuild };
     // 先占用手动任务位置，设置生效的通知才不会让自动补齐抢先。后台准备阶段只有读取。
     active = operation;
+    const finishManual = ttTiming?.trackJob?.();
     try {
       const changed = saveConfiguration?.() === true;
       queryOperation?.controller.abort();
       // 迟到的索引读取不能覆盖重建完成的缓存。
       if (rebuild || changed || updating) epoch += 1;
+      if (loading) { loading.invalid = rebuild ? 'rebuild' : changed ? 'config' : 'manual'; }
       if (updating) {
         updating.controller.abort('manualBuild');
         updating = null;
       }
-      if (changed) { cached = null; lastQuery = null; }
+      if (changed) invalidate('config');
       const config = configProvider();
       if (!config || !isEnabled()) throw errorWith('VECTOR_DISABLED', '请先启用向量 API。');
       Object.assign(operation, { epoch, targetIdentity: targetIdentity(), configValue: config, config: JSON.stringify(config), account: accountHandle() });
@@ -663,6 +1024,7 @@ export function createVectorIndex({ client, api, ttTiming, configProvider, sourc
       return await executeBuild(operation, false);
     } finally {
       active = null;
+      finishManual?.();
       notify(state.status === 'building' ? { status: cached?.rows?.length ? 'ready' : 'idle', background: false } : {});
     }
   }
@@ -676,7 +1038,9 @@ export function createVectorIndex({ client, api, ttTiming, configProvider, sourc
       configValue: config, config: JSON.stringify(config), account: accountHandle(), sourceKey: task.sourceKey ?? null, signature: null };
     updating = operation;
     const trace = operation.trace = ttTiming?.vector?.(operation.targetIdentity.chatId);
+    const finishOther = !trace && ttTiming?.trackJob?.();
     operation.promise = executeBuild(operation, true);
+    if (finishOther) void operation.promise.then(finishOther, finishOther);
     if (trace) void operation.promise.then(result => trace.finish(result.status, operation.buildDiagnostic),
       () => trace.finish('error', operation.buildDiagnostic));
     return operation.promise;
@@ -870,6 +1234,7 @@ export function createVectorIndex({ client, api, ttTiming, configProvider, sourc
       requestCount: requestScope.requestCount, retryOutcome: requestScope.retryOutcome,
       totalIndexRows: null, eligibleRows: null, candidateCount: 0, cached: false, status: 'running', timeoutOrigin: null, errorCode: null };
     queryOperation = operation;
+    const reportTiming = ttTiming?.query?.();
     const publish = (terminal = false) => {
       if (queryOperation !== operation || !terminal && operation.epoch !== epoch) return;
       querySnapshot = Object.freeze({ queryId: operation.id, chatId: source?.chatId ?? null, status: operation.status,
@@ -880,7 +1245,11 @@ export function createVectorIndex({ client, api, ttTiming, configProvider, sourc
         requestCount: requestScope.requestCount, retryOutcome: requestScope.retryOutcome, cached: operation.cached,
         totalIndexRows: operation.totalIndexRows, eligibleRows: operation.eligibleRows, candidateCount: operation.candidateCount,
         timeoutOrigin: operation.timeoutOrigin, errorCode: operation.errorCode, load: operation.load ? Object.freeze({ ...operation.load }) : null,
+        ...(operation.indexMemoryHit && { indexMemoryHit: true }),
+        ...(operation.loadId && { loadId: operation.loadId }),
+        ...(operation.loadWaiter && { loadWaiter: operation.loadWaiter }),
         abortOrigin: operation.abortOrigin ?? null, abortReason: operation.abortReason ?? null, elapsedMs: Math.max(0, Date.now() - operation.started) });
+      reportTiming?.(querySnapshot);
       try { notify({}); } catch { /* 私有诊断订阅失败不能中断向量召回。 */ }
     };
     operation.onLoadProgress = () => publish();
@@ -1004,35 +1373,68 @@ export function createVectorIndex({ client, api, ttTiming, configProvider, sourc
       if (cached?.key !== key) {
         step('indexLoad');
         // 索引读取单独受十五秒 deadline 约束；这不是向量 API timeout。
-        let timer, onAbort;
+        let timer, onAbort, reason = 'complete';
+        const lease = load(source, config, modelKey, 'query', { diagnostic: operation, account });
+        const due = lease.line && lease.line.now() + INDEX_LOAD_TIMEOUT_MS;
+        lease.line?.event(lease.id, 'deadline', { due, waiter: operation.loadWaiter });
         try {
-        await Promise.race([load(source, config, modelKey, operation, { account }), new Promise((_, reject) => {
-            onAbort = () => reject(errorWith('VECTOR_ABORTED', '向量请求已取消。'));
+          await Promise.race([lease.promise, new Promise((_, reject) => {
+            onAbort = () => { reason = 'cancelled'; reject(errorWith('VECTOR_ABORTED', '向量请求已取消。')); };
             if (operation.controller.signal.aborted) onAbort(); else operation.controller.signal.addEventListener('abort', onAbort, { once: true });
-            timer = setTimeout(() => reject(errorWith('VECTOR_INDEX_LOAD_TIMEOUT', '向量索引读取超时。')), INDEX_LOAD_TIMEOUT_MS);
+            timer = setTimeout(() => {
+              reason = 'timeout';
+              lease.line?.event(lease.id, 'timeout', { due, lateMs: Math.round((lease.line.now() - due) * 1000) / 1000 });
+              reject(errorWith('VECTOR_INDEX_LOAD_TIMEOUT', '向量索引读取超时。'));
+            }, INDEX_LOAD_TIMEOUT_MS);
           })]);
-        } finally { clearTimeout(timer); operation.controller.signal.removeEventListener('abort', onAbort); }
+        } finally {
+          clearTimeout(timer); operation.controller.signal.removeEventListener('abort', onAbort);
+          lease.leave(reason);
+        }
         if (changed(signature)) return complete('changed');
         if (cached?.key !== key) {
           if (operation.load?.exitReason !== 'readFailed') finishStep();
           else operation.errorCode = operation.load.backendCode;
           return complete('unavailable');
         }
+      } else {
+        operation.indexMemoryHit = true;
+        operation.loadId = cached.loadId;
+        timelineFor(source)?.event(cached.loadId, 'hit', { purpose: 'query' });
       }
       // A request continues against the index it loaded, even if another target replaces the single warm slot.
       const indexSnapshot = cached;
       const indexDimensions = indexSnapshot.dimensions;
       operation.totalIndexRows = indexSnapshot.rows.length;
       step('eligibility');
-      const raws = new Map((source.rawSources ?? []).map(raw => [rawSourceKey(raw), raw]));
+      const rawFor = queryRawSource(source.rawSources ?? [], ttDaily() && indexSnapshot.rows.length >= 1024);
       const covered = new Set(source.bodyMatch?.recentBodyFloorIds ?? source.bodyMatch?.coveredFloorIds ?? []);
       const eligible = eligibleFloorMemoryIds ? new Set(eligibleFloorMemoryIds) : null;
       // 已发布的摘要向量可解码，但不能成为新一轮查询候选。
-      const rows = indexSnapshot.rows.filter(row => {
+      const inScope = row => {
         if (!rawWitnessShape(row.witness)) return false;
-        const raw = raws.get(rawSourceKey(row.witness));
+        const raw = rawFor(row.witness);
         return Boolean(raw && !covered.has(row.witness.floorId) && (!eligible || eligible.has(raw.floorMemoryId)));
-      });
+      };
+      let rows;
+      if (ttDaily() && indexSnapshot.rows.length >= 1024 && globalThis.document?.hidden === false) {
+        // Snapshot exactly the same source/eligibility sets. Preserve order,
+        // recheck ownership at every new async boundary and before sending.
+        const resume = scanTurn();
+        let begin = Date.now();
+        rows = [];
+        for (let i = 0; i < indexSnapshot.rows.length; i++) {
+          const row = indexSnapshot.rows[i];
+          if (inScope(row)) rows.push(row);
+          if (i % 256 === 255 && Date.now() - begin >= 6) {
+            const start = Date.now();
+            await resume();
+            begin = Date.now();
+            if (reportTiming) operation.timings.eligibilityYieldMs = (operation.timings.eligibilityYieldMs ?? 0) + Math.max(0, begin - start);
+            if (changed(signature)) return complete('changed');
+          }
+        }
+      } else rows = indexSnapshot.rows.filter(inScope);
       operation.eligibleRows = rows.length;
       if (changed(signature)) return complete('changed');
       if (!rows.length) return complete('unindexed');
@@ -1091,13 +1493,18 @@ export function createVectorIndex({ client, api, ttTiming, configProvider, sourc
       if (!reused) lastQuery = { key, text, vector };
       step('scoring');
       const scored = [];
+      // Keep every 256-row checkpoint and a regular timer turn between scheduler continuations.
+      const turn = ttDaily() && rows.length >= 1024 ? scanTurn() : null;
       for (let index = 0; index < rows.length; index += 1) {
         const row = rows[index];
         let score = 0;
         for (let dimension = 0; dimension < vector.length; dimension += 1) score += vector[dimension] * row.vector[dimension];
         scored.push({ ...row, score });
         if (index % 256 === 255) {
-          await new Promise(resolve => setTimeout(resolve, 0));
+          const pauseStart = reportTiming && Date.now();
+          if (turn) await turn();
+          else await new Promise(resolve => setTimeout(resolve, 0));
+          if (reportTiming) operation.timings.scoringYieldMs = (operation.timings.scoringYieldMs ?? 0) + Math.max(0, Date.now() - pauseStart);
           if (changed(signature)) return complete('changed');
         }
       }
@@ -1105,7 +1512,7 @@ export function createVectorIndex({ client, api, ttTiming, configProvider, sourc
       step('witnessVerification');
       const candidates = [];
       for (const row of scored.slice(0, 12)) {
-        const raw = raws.get(rawSourceKey(row.witness));
+        const raw = rawFor(row.witness);
         const text = raw.canonicalContent.slice(row.witness.offset, row.witness.offset + row.witness.length);
         if (await hash(text) !== row.witness.textFingerprint) continue;
         candidates.push({ text, witness: bindRawWitness(raw, row.witness), similarity: row.score });
@@ -1129,6 +1536,9 @@ export function createVectorIndex({ client, api, ttTiming, configProvider, sourc
   }
   return Object.freeze({
     getCurrentChatId: () => identityProvider?.()?.chatId ?? null,
+    // Residency is not query readiness. Never return a key, owner or config.
+    recallIndexSample: chatId => loading?.chatId===chatId && !loading.invalid ? {index:'loading',load:loading.id}
+      : cached?.chatId===chatId ? {index:'resident',load:cached.loadId} : {index:'absent'},
     // Incremental builds use committed memory, never the current host body.
     // A concurrent query or a manual build still owns its normal protection.
     isIncrementalOnly: () => Boolean(updating && !active && !queryOperation),
@@ -1150,7 +1560,9 @@ export function createVectorIndex({ client, api, ttTiming, configProvider, sourc
       }
       if (active) active.userCancelled = userInitiated === true;
       const keepProgress = userInitiated && Boolean(active || updating);
-      epoch += 1; active?.controller.abort('indexReset'); cached = null; lastQuery = null;
+      epoch += 1; active?.controller.abort('indexReset');
+      if (loading) { loading.invalid = 'epoch'; }
+      invalidate('epoch');
       notify({ status: 'idle', ...(keepProgress ? {} : { completed: 0, total: 0, buildDiagnostic: null, buildTarget: null }), error: null, background: false, cancelled: true, userCancelled: userInitiated === true });
     },
   });

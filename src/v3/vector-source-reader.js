@@ -17,12 +17,26 @@ function sameRootVersion(rootResult, reachable, targetChatId) {
 export function vectorScheduleSourceKey(reachable, coverage) {
   if (!reachable?.root || !['ready', 'needsReseal'].includes(reachable.status)) return null;
   const { activeMemories, floorById } = selectRecallMemories(reachable);
-  const keys = candidates => collectRawVectorSources(activeMemories, floorById, candidates)
-    .map(raw => [rawSourceKey(raw), raw.fingerprint ? null : raw.canonicalContent]);
+  const keys = rows => rows.map(raw => [rawSourceKey(raw), raw.fingerprint ? null : raw.canonicalContent]);
   const candidates = memoryCoverageHostBindings(coverage)?.candidateByFloorId;
-  const hostKeys = candidates && activeMemories.every(memory => memorySourceFloorIds(memory).every(id => candidates.has(id)))
-    ? keys(candidates) : null;
-  return JSON.stringify([reachable.root.narrativeGeneration, keys(null), hostKeys]);
+  const host = candidates && activeMemories.every(memory => memorySourceFloorIds(memory).every(id => candidates.has(id)))
+    ? collectRawVectorSources(activeMemories, floorById, candidates) : null;
+  const stored = collectRawVectorSources(activeMemories, floorById);
+  const generation = reachable.root.narrativeGeneration;
+  // Common long-chat case: both independent selections produced the same
+  // ordered source keys. Match every rawSourceKey field, including the
+  // anchor. A legacy record without a fingerprint also needs its exact text.
+  if (host && stored.length >= 512 && host.length === stored.length && typeof generation === 'string'
+    && stored.every((row, i) => {
+      const current = host[i];
+      return row.floorId === current.floorId && row.assistantSeq === current.assistantSeq
+        && row.memoryFloorId === current.memoryFloorId && row.memoryAssistantSeq === current.memoryAssistantSeq
+        && row.fingerprint === current.fingerprint && (row.fingerprint || row.canonicalContent === current.canonicalContent);
+    })) {
+    const list = JSON.stringify(keys(stored));
+    return `[${JSON.stringify(generation)},${list},${list}]`;
+  }
+  return JSON.stringify([generation, keys(stored), host ? keys(host) : null]);
 }
 
 // A fresh root read is cheap; only borrow a graph already validated for that exact root.

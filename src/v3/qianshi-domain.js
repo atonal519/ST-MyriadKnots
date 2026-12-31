@@ -4,7 +4,8 @@ import { MultiDirectedGraph, DirectedGraph } from 'graphology';
 import { topologicalSort } from 'graphology-dag';
 import { deterministicUuid } from './foundation-domain.js';
 import { isStoryClockOnly } from '../story-time-clock.js';
-import { storyTimeBounds, formatStoryTime, isRelativeStoryTime, projectTime, storyTimes, timeDistance } from './time-engine.js';
+import { storyTimeBounds, formatStoryTime, isRelativeStoryTime, projectTime, storyTimes, storyTimeSteps, timeDistance } from './time-engine.js';
+import { recallTurn } from '../tt-daily.js';
 import { calendarForYear, calendarKey, calendarMonthName } from './calendar-rules.js';
 import { buildEntityIdentityDirectory, normalizeIdentityProjection, storyIdentityKey } from './entity-identity.js';
 import { rankRecallDocuments, tokenizeRecallText } from './recall-ranking.js';
@@ -63,12 +64,18 @@ function qianshiError(code, path = '') {
 
 const activeMemories = reachable => {
   const floors = new Set((reachable?.floors ?? []).map(floor => floor.id));
-  const groups = new Map();
-  for (const memory of reachable?.floorMemories ?? []) if (floors.has(memory.floorId) && memory.recordStatus === 'active') groups.set(memory.floorId, [...(groups.get(memory.floorId) ?? []), memory]);
-  return (reachable?.floors ?? []).flatMap(floor => {
-    const values = groups.get(floor.id) ?? [];
-    return values.length === 1 ? [{ floor, memory: values[0] }] : [];
-  });
+  const unique = new Map();
+  for (const memory of reachable?.floorMemories ?? []) {
+    if (!floors.has(memory.floorId) || memory.recordStatus !== 'active') continue;
+    // Duplicates, including three or more active records, remain ambiguous.
+    unique.set(memory.floorId, unique.has(memory.floorId) ? null : memory);
+  }
+  const rows = [];
+  for (const floor of reachable?.floors ?? []) {
+    const memory = unique.get(floor.id);
+    if (memory) rows.push({ floor, memory });
+  }
+  return rows;
 };
 
 const eventSignature = event => {
@@ -115,6 +122,7 @@ export function hasQianshiAssociationReview(memory) {
 
 export function hasUnfinishedQianshiHistory(memory) {
   const delta = memory?.qianshiDelta;
+  if (!delta) return true;
   // 只把明确未解决的关联送回现有整理入口；其他保旧质量差异结束本轮。
   if (hasQianshiAssociationReview(memory)) return true;
   if (['ready', 'empty'].includes(delta?.status)) return false;
@@ -517,14 +525,43 @@ function narrativeQianshiEvent(event, events) {
   return event;
 }
 
-export function projectQianshiGraph(reachable, { identityProjection = null, progressCharacters = QIANSHI_PROGRESS_CHARACTER_BUDGET,
-  calendar = reachable?.calendar ?? null, partition = null } = {}) {
+export function projectQianshiGraph(reachable, options) {
+  return qianshiGraphSteps(reachable, options, false).next().value;
+}
+
+// Same ordering, calendar, event identities and conflict rules. Only the
+// foreground time projection consumes checkpoints between completed groups.
+export async function projectTimedQianshiGraph(reachable, options, check) {
+  const turn = recallTurn(check.pause), steps = qianshiGraphSteps(reachable, options, true);
+  const now = () => globalThis.performance?.now?.() ?? Date.now();
+  let start = now();
+  while (!check.cancelled()) {
+    const step = steps.next();
+    if (step.done) return step.value;
+    if (now() - start >= 6 && !globalThis.document?.hidden) {
+      await turn();
+      start = now();
+    }
+  }
+  return null;
+}
+
+function* qianshiGraphSteps(reachable, { identityProjection = null, progressCharacters = QIANSHI_PROGRESS_CHARACTER_BUDGET,
+  calendar = reachable?.calendar ?? null, partition = null } = {}, sliced) {
   const graph = new MultiDirectedGraph({ allowSelfLoops: false });
   const orderGraph = new DirectedGraph({ allowSelfLoops: false });
   const progressGraph = new DirectedGraph({ allowSelfLoops: false });
   const floors = reachable?.floors ?? [];
   const floorById = new Map(floors.map(floor => [floor.id, floor]));
-  const floorTimes = storyTimes((reachable?.floorMemories ?? []), floors, (raw, anchor) => projectQianshiTime(raw, anchor, calendar));
+  // Only a fully parsed ISO day in the default calendar is independent of
+  // its anchor. Still walk every floor, including relative dates and edits.
+  let lastDay;
+  const floorTimes = yield* storyTimeSteps(reachable?.floorMemories ?? [], floors, (raw, anchor) => {
+    if (lastDay && raw === lastDay.date) return { ...lastDay };
+    const time = projectQianshiTime(raw, anchor, calendar);
+    if (calendar == null && typeof raw === 'string' && time.date === raw && /^[1-9]\d{3}-\d{2}-\d{2}$/u.test(raw)) lastDay = time;
+    return time;
+  }, sliced);
   const directory = buildEntityIdentityDirectory({ entities: reachable?.entities ?? [], identityProjection: normalizeIdentityProjection(identityProjection ?? {}) });
   const entityById = new Map(directory.map(entry => [entry.entityId, entry]));
   const events = [], relations = [], discardedOrderRelations = [], danglingRelationIds = [], danglingContinuationIds = [], degradedFloorIds = new Set();
@@ -536,7 +573,15 @@ export function projectQianshiGraph(reachable, { identityProjection = null, prog
   const relationById = new Map();
   const matterEvents = new Map();
   const sourceIndex = new Map();
-  const memoryRows = activeMemories(reachable).map(({ floor, memory }) => ({ floor, memory, effective: effectiveQianshiDelta(memory) }));
+  const allRows = [], memoryRows = [], emptyDelta = effectiveQianshiDelta(null);
+  for (const { floor, memory } of activeMemories(reachable)) {
+    // A missing delta counts towards coverage but cannot contribute events,
+    // manual markers or review entries. Keep all explicit deltas, even empty ones.
+    const row = { floor, memory, effective: memory.qianshiDelta ? effectiveQianshiDelta(memory) : emptyDelta };
+    allRows.push(row);
+    if (memory.qianshiDelta) memoryRows.push(row);
+    if (sliced && allRows.length % 64 === 0) yield;
+  }
   // Manual markers travel with their owning FloorMemory, so branch-prefix replay naturally restores the earlier state.
   const deletedEventIds = new Set(memoryRows.flatMap(({ memory }) => memory.qianshiDelta?.deletedEventIds ?? []));
   for (const { effective } of memoryRows) for (const event of effective.events) if (deletedEventIds.has(event.narrativeEventId)) deletedEventIds.add(event.id);
@@ -556,7 +601,9 @@ export function projectQianshiGraph(reachable, { identityProjection = null, prog
     ...memoryRows.flatMap(row => row.effective.reviewEvents.filter(event => !deletedEventIds.has(event.id) && !deletedEventIds.has(event.narrativeEventId)).map(event => ({ ...row, event, review: true }))),
   ];
   const acceptedReviewEventById = new Map();
+  let processed = 0;
   for (const { floor, memory, event: raw, review } of eventEntries) {
+    if (sliced && ++processed % 64 === 0) yield;
     if (review) {
       const formal = formalEventsById.get(raw.id), accepted = acceptedReviewEventById.get(raw.id);
       if (formal) {
@@ -778,7 +825,7 @@ export function projectQianshiGraph(reachable, { identityProjection = null, prog
   const migration = partition ?? migrationPartition(reachable);
   const coverageFloors = floors.filter(floor => !isMemoryExcludedFloor(floor, null, reachable?.checkpoint, { frozen: migration.isFrozenFloor(floor.id) }));
   const coverageFloorIds = new Set(coverageFloors.map(floor => floor.id));
-  const coverageRows = memoryRows.filter(row => coverageFloorIds.has(row.floor.id));
+  const coverageRows = allRows.filter(row => coverageFloorIds.has(row.floor.id));
   const statusRows = rows => rows.map(({ floor, memory, effective }) => {
     return { floorId: floor.id, status: memory.qianshiDelta?.status ?? 'unprocessed', hasEvents: effective.events.length > 0,
       unfinished: hasUnfinishedQianshiHistory(memory), associationReview: hasQianshiAssociationReview(memory),
@@ -806,7 +853,7 @@ export function projectQianshiGraph(reachable, { identityProjection = null, prog
   } else processableCoverage = { ...globalCoverage, frozenFloors: 0 };
   const coverage = frozen({ ...globalCoverage, processable: frozen(processableCoverage) });
   return frozen({ graph, orderGraph, events: frozen(events), matters: frozen(matterDtos), relations: frozen(relations), currentProgress, coverage,
-    deletedEvents: frozen(qianshiDeletedEvents(reachable).map(frozen)),
+    deletedEvents: frozen(deletedQianshiEvents(memoryRows).map(frozen)),
     sourceOrderByEventId: frozen(Object.fromEntries(sourceIndex)),
     diagnostics: frozen({ discardedOrderRelations: frozen(discardedOrderRelations), danglingRelationIds: frozen(danglingRelationIds),
       danglingContinuationIds: frozen(danglingContinuationIds), danglingContinuations: frozen(danglingContinuations),

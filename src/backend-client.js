@@ -4,6 +4,9 @@ import { createTauriBackendFetch, isTauriTavern } from './tauri-backend.js';
 import { selectedCollection } from './solo-target.js';
 
 const DEFAULT_TIMEOUT_MS = 15000;
+// Limit the TT FIFO wait separately for summary checks and time maintenance.
+// Web Locks, hashing and native work still share the original request budget.
+const MAINTENANCE_QUEUE_LIMIT_MS = 45000;
 const BATCH_WRITE_LIMIT = 64, BATCH_WRITE_BYTES = 1048576;
 // Only the current package is serialized while walking the caller's existing records.
 export function* recordWriteBatches(records) {
@@ -87,29 +90,43 @@ export function createBackendClient({ fetchImpl, headers = () => ({}), baseUrl =
   const diagnostic = { sinceClientCreatedRequestCounts: { get: 0, put: 0, delete: 0 }, latestRead: null, latestWrite: null, lastFailure: null };
   // Only the most recent operation in each known class, with no record IDs or payloads.
   const recallIO = {};
-  // Only the latest TT root read and the last timeout are retained. A late
-  // native completion updates its own trace, never a newer request's state.
-  let rootSequence = 0, latestRootRead, timedOutRootRead;
-  function traceRoot(startedAt, budgetMs, commit) {
+  // Keep only the latest TT root, timeout and batch-delayed summary check.
+  // A late native completion updates its own trace, never a newer request.
+  let rootSequence = 0, latestRootRead, timedOutRootRead, queuedSummaryRootRead;
+  function traceStorage(startedAt, budgetMs, commit, timeOperation, summaryOperation, recallRoot) {
     const visibility = () => globalThis.document?.visibilityState ?? 'unknown';
     const clock = () => globalThis.performance?.now?.() ?? Date.now();
     const start = clock();
-    const data = { requestId: ++rootSequence, startedAt, budgetMs, deadlineAt: startedAt + budgetMs,
+    const operation = timeOperation || summaryOperation;
+    const data = { ...(operation ? { operation } : { requestId: ++rootSequence }),
+      startedAt, budgetMs, deadlineAt: startedAt + budgetMs,
       visibilityStart: visibility() };
     const stop = observeStalls(data);
-    if (commit) data.commit = commit.root();
-    latestRootRead = data;
+    if (commit && !operation) data.commit = commit.root();
+    if (!operation) {
+      latestRootRead = data;
+      recallRoot?.('start', 0, data.requestId);
+    }
     let queue;
     const mark = (name, ahead) => {
+      if (name === 'fullPageSkip' || name === 'pageReuse' || name === 'pageProbe') {
+        data[name] = (data[name] ?? 0) + 1;
+        return;
+      }
       if (name === 'queued') { queue = ahead; data.queueAtStart = ahead(); }
       if (name === 'timer' && queue) data.queueAtTimeout = queue();
       if (name === 'settled') { stop(); queue = null; }
       data[name + 'Ms'] = Math.max(0, Math.round(clock() - start));
+      recallRoot?.(name, data[name + 'Ms'], name === 'queued' ? data.queueAtStart : undefined);
       data[name + 'Visibility'] = visibility();
       if (name === 'timer') {
         data.firedAt = Date.now();
         data.lateMs = Math.max(0, data.timerMs - (data.effectiveBudgetMs ?? budgetMs));
-        timedOutRootRead = data;
+        if (summaryOperation) recallIO.timedOutSummaryWrite = data;
+        else if (timeOperation) {
+          recallIO.timedOutTime = data;
+          if (recallIO.queuedTime === data) delete recallIO.queuedTime;
+        } else timedOutRootRead = data;
       }
     };
     return { data, mark, elapsed: () => Math.max(0, clock() - start) };
@@ -161,9 +178,12 @@ export function createBackendClient({ fetchImpl, headers = () => ({}), baseUrl =
     const abortFromOuter = () => controller.abort(outerSignal?.reason);
     if (outerSignal?.aborted) abortFromOuter(); else outerSignal?.addEventListener?.('abort', abortFromOuter, { once: true });
     const budget = Math.max(1, Number(requestTimeoutMs) || DEFAULT_TIMEOUT_MS);
-    const trace = useTauri && requestDiagnostic?.method === 'GET' && requestDiagnostic.recordType === 'root'
-      ? traceRoot(startedAt, budget, requestDiagnostic.ttCommit) : null;
-    if (trace) requestDiagnostic.requestId = trace.data.requestId;
+    const timeOperation = useTauri && requestDiagnostic?.timeOperation;
+    const summaryOperation = useTauri && requestDiagnostic?.summaryOperation;
+    const rootRead = useTauri && requestDiagnostic?.method === 'GET' && requestDiagnostic.recordType === 'root';
+    const trace = rootRead || timeOperation || summaryOperation ? traceStorage(startedAt, budget, requestDiagnostic.ttCommit,
+      timeOperation, summaryOperation, rootRead ? requestDiagnostic.ttRecallRoot : undefined) : null;
+    if (rootRead) requestDiagnostic.requestId = trace.data.requestId;
     const expire = () => {
       if (controller.signal.aborted) return;
       timedOut = true;
@@ -171,35 +191,59 @@ export function createBackendClient({ fetchImpl, headers = () => ({}), baseUrl =
       controller.abort();
     };
     let timer = setTimeout(expire, budget);
+    const setStorageDeadline = (limitMs, elapsed) => {
+      trace.data.effectiveBudgetMs = limitMs;
+      trace.data.deadlineAt = startedAt + limitMs;
+      clearTimeout(timer);
+      timer = setTimeout(expire, Math.ceil(limitMs - elapsed));
+    };
+    let batchQueuedAt;
     let transport = null;
     try {
       const requestOptions = { ...options };
       if (useTauri && requestDiagnostic?.method === 'GET') {
         requestOptions.ttReadType = requestDiagnostic.timeRead ? 'time' : requestDiagnostic.recordType;
       }
-      if (trace) requestOptions.ttRootMark = (phase, ahead) => {
+      if (trace) requestOptions[rootRead ? 'ttRootMark' : summaryOperation ? 'ttSummaryWriteMark' : 'ttTimeMark'] = (phase, ahead) => {
+        if (timeOperation) requestDiagnostic.timeRead?.mark?.(phase, ahead);
         trace.mark(phase, ahead);
         const data = trace.data;
         if (controller.signal.aborted || data.settledMs != null) return;
-        // Admission must still finish within the original deadline. Once admitted,
-        // credit only observed time behind another client of the same TT FIFO.
-        // Web Lock, hashing and native execution still share the original budget.
+        // Queue credit applies only when every earlier entry is a batch read.
+        // In particular, a queued write stays in the original slot with its CAS.
+        if (phase === 'queued' && (requestDiagnostic.summaryCheck || timeOperation) && budget === DEFAULT_TIMEOUT_MS) {
+          const { counts } = data.queueAtStart;
+          if (requestDiagnostic.summaryCheck) data.summaryCheck = true;
+          if (counts.batchRead && Object.keys(counts).length === 1) {
+            batchQueuedAt = trace.elapsed();
+            if (batchQueuedAt >= budget) return expire();
+            if (timeOperation) recallIO.queuedTime = data;
+            else queuedSummaryRootRead = data;
+            data.queueLimitMs = MAINTENANCE_QUEUE_LIMIT_MS;
+            setStorageDeadline(MAINTENANCE_QUEUE_LIMIT_MS, batchQueuedAt);
+          }
+        }
+        if (phase === 'dequeued' && batchQueuedAt != null) {
+          const elapsed = trace.elapsed();
+          if (elapsed >= MAINTENANCE_QUEUE_LIMIT_MS) return expire();
+          data.queueCreditMs = Math.max(0, Math.floor(elapsed - batchQueuedAt));
+          setStorageDeadline(budget + data.queueCreditMs, elapsed);
+        }
         if (phase === 'entered') {
           const elapsed = trace.elapsed();
-          if (elapsed >= budget) return expire();
+          if (elapsed >= (data.effectiveBudgetMs ?? budget)) return expire();
+          if (batchQueuedAt != null || timeOperation || summaryOperation) return;
           if (!data.queueAtStart?.first || budget !== DEFAULT_TIMEOUT_MS) return;
           const credit = Math.min(budget, Math.max(0, data.dequeuedMs - data.queuedMs));
           if (!credit) return;
           data.queueCreditMs = credit;
-          data.effectiveBudgetMs = budget + credit;
-          data.deadlineAt += credit;
-          clearTimeout(timer);
-          timer = setTimeout(expire, Math.ceil(data.effectiveBudgetMs - elapsed));
+          setStorageDeadline(budget + credit, elapsed);
         }
         // A stalled WebView can deliver a completion before an overdue timer.
-        if ((phase === 'nativeStart' || phase === 'nativeEnd') && trace.elapsed() >= (data.effectiveBudgetMs ?? budget)) expire();
+        if ((phase === 'nativeStart' || phase === 'nativeEnd' || phase === 'beforeWrite' || phase === 'beforeNativePut')
+          && trace.elapsed() >= (data.effectiveBudgetMs ?? budget)) expire();
       };
-      if (useTauri && requestDiagnostic?.method === 'GET' && requestDiagnostic.timeRead) requestOptions.ttTimeMark = requestDiagnostic.timeRead.mark;
+      if (!trace && useTauri && requestDiagnostic?.method === 'GET' && requestDiagnostic.timeRead) requestOptions.ttTimeMark = requestDiagnostic.timeRead.mark;
       const requestHeaders = { Accept: 'application/json', ...(useTauri ? {} : headers()), ...(options.body ? { 'Content-Type': 'application/json' } : {}) };
       if (requestDiagnostic?.method === 'PUT' && typeof options.body === 'string') {
         const bytes = new TextEncoder().encode(options.body);
@@ -250,6 +294,18 @@ export function createBackendClient({ fetchImpl, headers = () => ({}), baseUrl =
     } catch (error) {
       if (timedOut) {
         const timeout = timeoutError(action);
+        if (summaryOperation) {
+          requestDiagnostic.timedOutSummaryWrite = trace.data;
+          Object.assign(timeout, { failureSource: 'backend', recordType: requestDiagnostic.recordType });
+        }
+        if (timeOperation && requestDiagnostic.timeWrite) {
+          timeout.ttWriteSubmitted = trace.data.packedInsertMs != null
+            ? trace.data.nativePutStartMs != null : trace.data.writeStartMs != null;
+          if (!timeout.ttWriteSubmitted) trace.data.verification = 'notSubmitted';
+          else Object.defineProperty(timeout, 'ttVerification', { value: status => {
+            if (['pending','confirmed','cancelled','missing','mismatch','readFailed'].includes(status)) trace.data.verification = status;
+          } });
+        }
         finishDiagnostic(requestDiagnostic, startedAt, 'timeout', { code: timeout.code, transport });
         throw timeout;
       }
@@ -313,25 +369,39 @@ export function createBackendClient({ fetchImpl, headers = () => ({}), baseUrl =
       if (!Array.isArray(ids) || ids.some(id => typeof id !== 'string')) throw new Error('后端没有返回有效的记录 ID 清单');
       return ids;
     },
-    async get(collection, recordId, { signal, ttCommit, timeRead, ttVector } = {}) { return request(key(collection, recordId), { signal }, { method: 'GET', ttCommit, timeRead, ttVector, recordType: recordTypeFromId(recordId) }); },
-    async getMany(collection, recordIds, { signal, negotiate = true, ttBatch, timeRead, ttCommit, ttVector } = {}) {
+    async get(collection, recordId, { signal, ttCommit, timeRead, ttVector, summaryCheck, ttRecallRoot, ttShardMark, ttOpeningRoot } = {}) {
+      // Do not extend either recall projection deadline, even on a shared read.
+      const timeOperation = recordId === 'v3-time-head' && timeRead?.owner === 'time' ? 'headRead' : null;
+      return request(key(collection, recordId), { signal, ...(useTauri && ttShardMark && { ttShardMark }),
+        ...(useTauri && ttOpeningRoot && recordId === 'v3-root' && { ttOpeningRoot: true }) }, { method: 'GET', ttCommit, timeRead, timeOperation, ttVector,
+        summaryCheck, ttRecallRoot, recordType: recordTypeFromId(recordId) });
+    },
+    async getMany(collection, recordIds, { signal, negotiate = true, ttBatch, ttBatchSource, ttBatchType, timeRead, ttCommit, ttVector } = {}) {
       if (!Array.isArray(recordIds) || recordIds.length < 1 || recordIds.length > 64 || recordIds.some(id => typeof id !== 'string')) throw new TypeError('recordIds must contain 1..64 strings');
       if (negotiate) await negotiateCapabilities();
       if (signal?.aborted) throw signal.reason ?? new DOMException('Aborted', 'AbortError');
       if (capabilities?.recordBatchRead) {
-        const body = await request(recordBatchKey(collection), { method: 'POST', body: JSON.stringify({ recordIds }), signal, ...(useTauri && ttBatch ? { ttBatch } : {}) }, { method: 'POST', recordType: 'collection', timeRead, ttCommit, ttVector }, listTimeoutMs);
+        ttBatch?.vectorPath?.('batch');
+        const body = await request(recordBatchKey(collection), { method: 'POST', body: JSON.stringify({ recordIds }), signal,
+          ...(useTauri && { ttBatch, ttBatchType, ttBatchSource: timeRead ? 'time' : ttBatchSource }) },
+          { method: 'POST', recordType: 'collection', timeRead, ttCommit, ttVector }, listTimeoutMs);
         return batchResponse(body, recordIds);
       }
+      ttBatch?.vectorPath?.('parallel');
       const results = new Array(recordIds.length); let cursor = 0, firstError = null;
       await Promise.all(Array.from({ length: Math.min(16, recordIds.length) }, async () => {
         while (!firstError && !signal?.aborted) {
           const index = cursor++; if (index >= recordIds.length) return;
           const recordId = recordIds[index];
-          try { results[index] = { recordId, status: 200, envelope: await this.get(collection, recordId, { signal, ttVector }) }; }
+          const single = ttBatch?.vectorPath && ttBatch.single?.();
+          try { results[index] = { recordId, status: 200, envelope: await this.get(collection, recordId, {
+            signal, ttVector, ...(single && { ttShardMark: single.mark }),
+          }) }; }
           catch (error) {
             if (error?.status === 404 || error?.status === 500) results[index] = { recordId, status: error.status, error: error.status === 404 ? 'not_found' : 'storage_error', message: error.status === 404 ? 'Record not found' : 'Unable to read record' };
             else { firstError ??= error; return; }
           }
+          finally { single?.finish(); }
         }
       }));
       if (firstError) throw firstError;
@@ -365,14 +435,45 @@ export function createBackendClient({ fetchImpl, headers = () => ({}), baseUrl =
       const ids = await request(recordIdsKey(collection), { signal }, { method: 'GET', recordType: 'collection' }, listTimeoutMs);
       if (!Array.isArray(ids) || ids.some(id => typeof id !== 'string')) throw new Error('后端没有返回有效的记录 ID 清单');
       for (let offset = 0; offset < ids.length; offset += 64) {
-        const batch = await this.getMany(collection, ids.slice(offset, offset + 64), { signal });
+        const batch = await this.getMany(collection, ids.slice(offset, offset + 64), { signal, ttBatchSource: 'listing' });
         for (const item of batch) yield recordEnvelope(item);
       }
     },
-    async put(collection, recordId, data, expectedRevision, { signal, ttCoreProof, ttVector } = {}) {
-      return request(key(collection, recordId), { method: 'PUT', body: JSON.stringify({ data, expectedRevision }), signal,
-        ...(useTauri && recordId === 'v3-root' && ttCoreProof ? { ttCoreProof } : {}) },
-      { method: 'PUT', ttVector, timeWrite: recordId.startsWith('v3-time-'), recordType: recordTypeFromId(recordId) });
+    async put(collection, recordId, data, expectedRevision, { signal, ttCoreProof, ttVector, ttTimeStore, ttSummaryWrite } = {}) {
+      const timeOperation = !ttTimeStore ? null : recordId === 'v3-time-head' ? 'headWrite'
+        : recordId.startsWith('v3-time-batch-') ? 'batchWrite' : null;
+      const recordType = recordTypeFromId(recordId);
+      const summaryOperation = useTauri && ttSummaryWrite === true && expectedRevision === 0
+        && ['floorMemory','entity','currentState','index','run','checkpoint'].includes(recordType)
+        && recordType === data?.recordType && data.schemaVersion === 3 && collection === 'chat-' + data.chatId
+        && data.id && recordId.endsWith('-' + data.id) ? recordType + 'Write' : null;
+      const diagnostic = { method: 'PUT', ttVector, timeOperation, timeWrite: recordId.startsWith('v3-time-'), recordType, summaryOperation };
+      const body = JSON.stringify({ data, expectedRevision });
+      try {
+        return await request(key(collection, recordId), { method: 'PUT', body, signal,
+          ...(useTauri && recordId === 'v3-root' && ttCoreProof ? { ttCoreProof } : {}) }, diagnostic);
+      } catch (error) {
+        const trace = diagnostic.timedOutSummaryWrite;
+        if (!trace || error.code !== 'BACKEND_TIMEOUT') throw error;
+        if (trace.nativePutStartMs == null || signal?.aborted) {
+          trace.verification = signal?.aborted ? 'cancelled' : 'notSubmitted';
+          throw error;
+        }
+        // Queue exactly one read behind the original immutable write. Reuse
+        // only the identical first revision, still subject to store validation.
+        trace.verification = 'pending';
+        try {
+          const saved = await client.get(collection, recordId, { signal });
+          if (!signal?.aborted && saved.revision === 1 && JSON.stringify({ data: saved.data, expectedRevision }) === body) {
+            trace.verification = 'confirmed';
+            return saved;
+          }
+          trace.verification = signal?.aborted ? 'cancelled' : 'mismatch';
+        } catch (verification) {
+          trace.verification = signal?.aborted ? 'cancelled' : verification?.status === 404 ? 'missing' : 'readFailed';
+        }
+        throw error;
+      }
     },
     async putMany(collection, records, { signal, negotiate = false, serialBudget = false } = {}) {
       if (!Array.isArray(records) || records.length < 1 || records.length > BATCH_WRITE_LIMIT
@@ -420,6 +521,8 @@ export function createBackendClient({ fetchImpl, headers = () => ({}), baseUrl =
         ...(Object.keys(recallIO).length && { recallIO: structuredClone(recallIO) }),
         ...(latestRootRead ? { latestRootRead: copy(latestRootRead) } : {}),
         ...(timedOutRootRead ? { timedOutRootRead: copy(timedOutRootRead) } : {}),
+        ...(queuedSummaryRootRead && queuedSummaryRootRead !== latestRootRead && queuedSummaryRootRead !== timedOutRootRead
+          ? { queuedSummaryRootRead: copy(queuedSummaryRootRead) } : {}),
       };
     },
   };

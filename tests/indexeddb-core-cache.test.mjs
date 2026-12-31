@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { createIndexedDbCoreRecordCache } from '../src/v3/indexeddb-core-cache.js';
 import { sha256 } from '../src/identity.js';
 import { localForageHarness } from './helpers/indexeddb-harness.mjs';
+import { mockWindowsTt } from './helpers/windows-tt-solo.mjs';
 
 const cacheOptions = h => ({ indexedDBProvider: () => h.indexedDB, keyRangeProvider: () => h.keyRange });
 
@@ -135,6 +136,114 @@ test('大记录按约1MiB拆开事务，超限单条独立写入且不截断内�
   assert.equal(cache.getStats().writes, 6);
   assert.equal(cache.getStats().estimatedBytes, sidecarBytes(h));
   assert.deepEqual(recordWrites(h.transactions).map(row => row.gets.filter(key => key.startsWith('r:')).length), [2, 1, 1, 1], '大记录不组成超大事务，单条超限仍沿原单写能力提交');
+});
+
+test('本机读批计时在事务完成后才交付，区分结果回调前、收齐及恢复', async t => {
+  const { h, cache, scope, records, manifest } = await publishedBatch(2, 900);
+  const request = h.indexedDB.open();
+  const database = await new Promise(resolve => { request.onsuccess = () => resolve(request.result); });
+  let clock = 10, reads = 0, completed = false;
+  t.mock.method(performance, 'now', () => clock);
+  const transaction = database.transaction;
+  database.transaction = function (...args) {
+    const tx = transaction.apply(this, args);
+    const store = tx.objectStore();
+    tx.objectStore = () => ({ ...store, get(key) {
+      const row = store.get(key);
+      let handler;
+      Object.defineProperty(row, 'onsuccess', {
+        set(fn) { handler = fn; },
+        get() { return event => { clock += reads++ === 0 ? 31 : 7; handler(event); }; },
+      });
+      return row;
+    } });
+    let done;
+    Object.defineProperty(tx, 'oncomplete', {
+      set(fn) { done = fn; },
+      get() { return event => { completed = true; clock += 91; done(event); }; },
+    });
+    return tx;
+  };
+  const observed = [];
+  const timer = { idbRead(...values) { observed.push([completed, ...values]); } };
+  const ids = records.map(row => row.recordId);
+  const actual = await cache.readRecords(scope, witness, 'floor', ids, manifest, timer);
+  assert.deepEqual(actual, records.map(row => row.envelope));
+  assert.deepEqual(observed, [[true, 'floor', 2, 10, 41, 48, 139, 10]]);
+  assert.equal(h.transactions.length, 1);
+});
+
+test('TT 开档仅在区间键逐个匹配后请求只读事务结束，等待完成且保留回退', async t => {
+  const host = mockWindowsTt(t);
+  const { h, cache, scope, records, manifest } = await publishedBatch(8, 900);
+  const request = h.indexedDB.open();
+  const database = await new Promise(resolve => { request.onsuccess = () => resolve(request.result); });
+  const original = database.transaction;
+  const ids = records.map(row => row.recordId);
+  const expected = records.map(row => row.envelope);
+  const calls = [];
+  let mode;
+  database.transaction = function (...args) {
+    const tx = original.apply(this, args);
+    const store = tx.objectStore();
+    if (mode !== 'unsupported') tx.commit = () => {
+      calls.push('commit');
+      if (mode === 'throws') throw new Error('unsupported');
+      if (mode === 'aborted') tx.abort();
+    };
+    tx.objectStore = () => ({ ...store, transaction: tx, getAllRecords({ query, count }) {
+      const out = {}, keys = store.getAllKeys(query, count);
+      keys.onsuccess = () => {
+        out.result = keys.result.map((key, i) => ({
+          primaryKey: mode === 'mismatch' && i === 7 ? key + 'x' : key,
+          get value() { if (i === 0) calls.push('unpack'); return structuredClone(h.data.get(key)); },
+        }));
+        out.onsuccess();
+      };
+      return out;
+    } });
+    let done;
+    Object.defineProperty(tx, 'oncomplete', {
+      set(fn) { done = fn; },
+      get() { return event => { calls.push('complete'); done(event); }; },
+    });
+    return tx;
+  };
+  for (mode of ['ok', 'unsupported', 'throws', 'mismatch', 'android', 'legacyAndroid', 'unknown', 'nativeST', 'manual', 'aborted']) {
+    Object.defineProperty(globalThis, '__TAURITAVERN__', { configurable: true,
+      value: mode === 'nativeST' ? undefined : host.__TAURITAVERN__ });
+    host.navigator.platform = mode === 'unknown' ? '' : 'Win32';
+    host.navigator.userAgentData = mode === 'android' ? { platform: 'Android' } : undefined;
+    host.navigator.userAgent = mode === 'legacyAndroid' ? 'Android WebView' : '';
+    calls.length = 0;
+    const timer = mode === 'manual' ? null : { idbRead() { calls.push('delivered'); } };
+    const result = await cache.readRecords(scope, witness, 'floor', ids, manifest, timer, true);
+    assert.deepEqual(result, mode === 'aborted' ? Array(8).fill(null) : expected, mode);
+    const events = [];
+    if (['ok', 'throws', 'aborted'].includes(mode)) events.push('commit');
+    if (mode !== 'mismatch') events.push('unpack');
+    if (mode !== 'aborted') events.push('complete');
+    if (timer && mode !== 'aborted') events.push('delivered');
+    assert.deepEqual(calls, events, mode);
+    assert.equal(h.transactions.at(-1).gets.length, mode === 'mismatch' ? 8 : 0, mode);
+  }
+});
+
+test('区间与逐项回退均只记录一次，诊断故障不影响命中，事务中止不冒充读完', async () => {
+  const { h, cache, scope, records, manifest } = await publishedBatch(8, 900);
+  const ids = records.map(row => row.recordId);
+  const expected = records.map(row => row.envelope);
+  const calls = [];
+  const timer = { idbRead(...args) { calls.push(args); throw new Error('optional timer unavailable'); } };
+  assert.deepEqual(await cache.readRecords(scope, witness, 'floor', ids, manifest, timer, true), expected);
+  assert.deepEqual(await cache.readRecords(scope, witness, 'floor', [...ids].reverse(), manifest, timer, true), [...expected].reverse());
+  assert.equal(calls.length, 2);
+  assert.ok(calls.every(([type, count, start, first, collected, end, needed]) =>
+    type === 'floor' && count === 8 && start === needed && start <= first && first <= collected && collected <= end));
+  assert.equal(cache.getStats().hits, 16);
+  h.failNextGet(new Error('mock abort'));
+  assert.deepEqual(await cache.readRecords(scope, witness, 'floor', ids, manifest, timer), Array(8).fill(null));
+  assert.equal(calls.length, 2);
 });
 
 test('批读64条只开启一个只读事务，按输入顺序返回；空批不读、超限拒绝', async () => {

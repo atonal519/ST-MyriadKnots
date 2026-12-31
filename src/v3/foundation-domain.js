@@ -163,6 +163,17 @@ export async function sanitizerFingerprint(options = {}) {
   ]));
 }
 
+function openingBody(raw, options) {
+  // 纯文本中缺少标签和围栏起始符。自定义成对标记可能完全由普通文字组成，交给共享解析器。
+  if (!/[<`~]/u.test(raw)) {
+    const keep = options.keepTags ?? 'content', extra = options.extraTags ?? '';
+    if (typeof keep === 'string' && typeof extra === 'string' && !keep.includes('...') && !extra.includes('...')) {
+      return raw.replace(/\n{3,}/gu, '\n\n').trim();
+    }
+  }
+  return sanitizeMemoryContent(raw, options);
+}
+
 export async function scanAssistantCandidates(chat, {
   sanitizerOptions = {},
   chatId = '',
@@ -185,6 +196,7 @@ export async function scanAssistantCandidates(chat, {
     contentMemo.length = source.length;
   }
   const tt = ttDaily();
+  const cleanBody = tt && ttOpen ? openingBody : sanitizeMemoryContent;
   const pass = tt && coverageRoot ? coveragePass(coverageRoot, chatId, sanitizerOptions) : null;
   const sanitizerHash = await sanitizerFingerprint(sanitizerOptions);
   let assistantSeq = 0;
@@ -200,7 +212,7 @@ export async function scanAssistantCandidates(chat, {
     const cached = pass?.get(messageIndex, selected.rawContent);
     const prior = contentMemo?.[messageIndex];
     const sameBody = prior?.rawContent === selected.rawContent && prior.sanitizerHash === sanitizerHash;
-    const canonicalContent = sameBody ? prior.canonicalContent : cached?.canonical ?? sanitizeMemoryContent(selected.rawContent, sanitizerOptions);
+    const canonicalContent = sameBody ? prior.canonicalContent : cached?.canonical ?? cleanBody(selected.rawContent, sanitizerOptions);
     const messageAnchor = inspectMessageFloorAnchor(message, chatId);
     const memoryExcluded = isMemoryExcludedMessage(message);
     let issueRawFingerprint = null;
@@ -212,6 +224,7 @@ export async function scanAssistantCandidates(chat, {
     if (!canonicalContent && (!chatId || messageAnchor.status === 'none')
       && !((includeExcludedEmpty || excludedEmptyMessageIndexes?.has(messageIndex)) && memoryExcluded)) continue;
     assistantSeq += 1;
+    if (cached && metrics?.measureReuse) metrics.reused = (metrics.reused ?? 0) + 1;
     let rawFingerprint = sameBody ? prior.rawFingerprint : cached?.rawFingerprint, canonicalFingerprint = sameBody ? prior.canonicalFingerprint : cached?.canonicalFingerprint;
     if (!cached && !sameBody) {
       const rawDigest = issueRawFingerprint ?? prefixedHash(selected.rawContent);

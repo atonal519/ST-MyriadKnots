@@ -5,7 +5,9 @@ import { estimateRecallTokens } from './recall-text.js';
 import { rankRecallDocuments } from './recall-ranking.js';
 import { sha256 } from '../identity.js';
 import { buildEntityIdentityDirectory, deriveUserIdentityProjection, isIdentityDeleted, resolveIdentityEntityId } from './entity-identity.js';
-import { MODEL_FIELD_CONFLICT, normalizeModelFields, readModelTaskPacket } from './model-output.js';
+import { MODEL_FIELD_CONFLICT, modelOutputValue, modelOutputFinishReason, normalizeModelFields, readModelTaskPacket } from './model-output.js';
+import { balancedObjects, stripLeadingJsonThought } from '../compact-api-client.js';
+import { normalizeFinishReason, parseJsonWithSymbolRepair } from '../json-symbol-repair.js';
 import { BUILTIN_CALENDAR, TWELVE_MONTHS, calendarDateText, calendarForYear, knownMonthSpan, calendarKey, calendarMonthDays, fixedCalendarDate, normalizeStoryCalendar, shiftCalendarDate,
   axisDateParts, axisMonthShortName, axisPrefix, cnNumber, CN_DIGITS, CN_NUMBER } from './calendar-rules.js';
 
@@ -246,6 +248,13 @@ export function effectiveTime(value, calendar = value?.calendar) {
 }
 export function projectTime(value, anchor = null, { allowShortGregorianYear = false, calendar = anchor?.calendar ?? null, includeMonthName = false, legacySource = false } = {}) {
   if (value === '' && anchor == null && calendar == null) return unknownProjectedTime('时间未知');
+  // A complete, valid Gregorian day has no relative component or clock.
+  // Reuse the existing day/era rules. Leave other calendars, ranges,
+  // annotations, ambiguous dates and invalid dates to the general parser.
+  if (calendar == null && typeof value === 'string' && value.length === 10 && /^[1-9]\d{3}-\d{2}-\d{2}$/u.test(value)) {
+    const day = projectDateSource(value, null, { allowShortGregorianYear, legacySource });
+    if (day.date === value) return { ...day, minute: null, clock: null };
+  }
   const raw = text(value, 500), normalized = normalizeDateDigits(raw);
   anchor = effectiveTime(anchor);
   const approximateParentheticals = [];
@@ -584,10 +593,16 @@ function projectDateSource(value, anchor = null, { allowShortGregorianYear = fal
 }
 
 export function storyTimes(memories, floors, project = projectTime) {
+  return storyTimeSteps(memories, floors, project, false).next().value;
+}
+
+export function* storyTimeSteps(memories, floors, project, sliced = true) {
   const byFloor = new Map(memories.filter(memory => memory.recordStatus === 'active').map(memory => [memory.floorId, memory]));
   const result = new Map();
   let previous = null;
+  let count = 0;
   for (const floor of floors) {
+    if (sliced && ++count % 32 === 0) yield;
     const memory = byFloor.get(floor.id);
     if (!memory) continue;
     let current = project('');
@@ -623,22 +638,28 @@ export function mainlineTimeText(memory) {
   return parseClock(sourceText)?.traditional ? sourceText : time.precision === 'exact' && normalized ? normalized : sourceText;
 }
 
-export function evaluateTimeBatches(batches, reachable) {
+export function evaluateTimeBatches(batches, reachable, readSequences, acceptedSlots) {
   const floorById = new Map((reachable.floors ?? []).map(floor => [floor.id, floor]));
   const floors = new Set(floorById.keys());
   const items = new Map(), deadlineObservations = new Map(), processedSourceKeys = new Set(), bodyReads = new Map(), validBatches = [];
+  let slot = -1;
   for (const batch of batches) {
+    slot++;
     if (!floors.has(batch.cutoffFloorId) || !(batch.dependencies ?? []).every(ref => floors.has(ref.floorId))) continue;
     let complete = true;
-    const changesById = new Map((batch.changes ?? []).map(item => [item.id, item]));
     // A merged update is atomic against its full prior observation set; unrelated valid changes can still replay.
-    const invalidGroupIds = new Set((batch.mergeGroups ?? []).filter(group => group.itemIds.some(id => {
-      const change = changesById.get(id); return !change || change.previousObservationKey && items.get(id)?.observationKey !== change.previousObservationKey;
-    })).flatMap(group => group.itemIds));
+    let invalidGroupIds;
+    if (batch.mergeGroups != null && !Array.isArray(batch.mergeGroups)) throw new TypeError('时间合并记录无效。');
+    if (batch.mergeGroups?.length) {
+      const changesById = new Map((batch.changes ?? []).map(item => [item.id, item]));
+      invalidGroupIds = new Set(batch.mergeGroups.filter(group => group.itemIds.some(id => {
+        const change = changesById.get(id); return !change || change.previousObservationKey && items.get(id)?.observationKey !== change.previousObservationKey;
+      })).flatMap(group => group.itemIds));
+    }
     for (const item of batch.changes ?? []) {
       const prior = items.get(item.id);
       // An update depends on the previously retained observation, including across a second fork.
-      if (invalidGroupIds.has(item.id) || item.previousObservationKey && prior?.observationKey !== item.previousObservationKey) { complete = false; continue; }
+      if (invalidGroupIds?.has(item.id) || item.previousObservationKey && prior?.observationKey !== item.previousObservationKey) { complete = false; continue; }
       if (item.type === 'deadline' && (deadlinePeriod(item.dueTime?.raw) || deadlineDaypart(item.dueTime?.raw) || deadlineWindowDays(item.dueTime?.raw))) {
         const saved = deadlineObservations.get(item.id);
         if (item.dueTime.date || saved?.dueTime.raw !== item.dueTime.raw
@@ -647,7 +668,10 @@ export function evaluateTimeBatches(batches, reachable) {
           deadlineObservations.set(item.id, { dueTime: item.dueTime, observationTime: item.observationTime });
         }
       } else deadlineObservations.delete(item.id);
-      items.set(item.id, structuredClone(item));
+      // Replay only reads the last accepted observation. Copy each surviving
+      // item once below, before exposing it to a caller or projecting dates.
+      items.set(item.id, item);
+      acceptedSlots?.set(item.id, slot);
     }
     if (complete) {
       validBatches.push(batch);
@@ -657,11 +681,14 @@ export function evaluateTimeBatches(batches, reachable) {
           || !Number.isInteger(read.totalCharacters) || read.totalCharacters < 1
           || !Number.isInteger(read.from) || !Number.isInteger(read.to) || read.from < 0 || read.to <= read.from || read.to > read.totalCharacters) continue;
         const ranges = bodyReads.get(read.floorId) ?? []; ranges.push(read); bodyReads.set(read.floorId, ranges);
+        if (readSequences && readSequences.size<64 && ranges.length===1)
+          readSequences.set(read.floorId,floorById.get(read.floorId)?.assistantSeq);
       }
     }
   }
   // 规则只改变读时计算视图；旧增量、观察键和正文来源指纹保持原样。
-  const projectedItems = [...items.values()].map(item => {
+  const projectedItems = [...items.values()].map(saved => {
+    const item = structuredClone(saved);
     const calendar = reachable.calendar;
     const originalDeadline = item.dueTime?.date ? null : deadlineObservations.get(item.id);
     if (!calendar && !originalDeadline) return item;
@@ -1217,10 +1244,49 @@ ${TIME_PREVIOUS_ESTIMATE_CONTRACT}
 每项形状：{"itemId":已有事项ID或null,"sourceKeys":[输入新来源键],"subjectEntityId":输入人物ID或null,"subjectName":"正文明确姓名","type":"body|cycle|deadline","label":"事项","observation":"事项核心事实及相关新观察","occurrenceTime":"明确发生时间或昨天等完整相对表达，未知空串","dueTime":"明确期限或周期预计日，未知空串","periodDays":明确周期天数或null,"status":"active|completed|cancelled|paused","stateRefs":[{"stateId":"输入明确给出的CSE状态ID","sourceFloorId":"其来源楼ID"}],"progression":"截至currentTime的当前状态或谨慎估计，未知空串","retirementReason":"仅已有轻微短期body符合退出条件时写，否则空串","keywords":["可选的事实关键词"]}。
 新项必须绑定sourceKeys并保存原观察。已有项没有相关新观察时sourceKeys空数组，observation沿用；有相关新事实时保留仍有效的核心事实并更新观察，不让无关内容覆盖；新事实与原观察冲突时以新事实为准。非active事项不推演。同处再次受伤是新发生的新项，不移动旧伤起点。取消约定不要补造改期。无明确时间不填现实日期。periodDays只写来源明确给出的周期天数，不用人口平均周期编造个体规律。dueTime 保留未确认的预计节点；只有新的实际观察确认周期后才更新正式周期锚，程序按 occurrenceTime 与 periodDays 计算预计日期，不自动跳过未确认节点。预计周期不是已发生；到期未确认不等于已完成或违约。progression只能估计自然状态，不新增护理、服药、赴约或其他未发生行为。stateRefs只能引用本请求明确提供、同人物且确属同一观察的状态；无明确联系就留空。未出现的新来源不代表旧项消失。无需变化可空changes。
 ${TIME_QIANSHI_LINK_CONTRACT}
-${TIME_MERGE_CONTRACT}`;
+${TIME_MERGE_CONTRACT}
+最终只输出一个完整的 JSON 对象。顶层必须包含 changes 数组，即使没有变化也返回 {"changes":[]}。不要重复输出示例、解释或第二个对象。`;
+
+// Never select among competing answers. A single transport wrapper is removable
+// only on a normal stop. All identity, source and item checks below still apply.
+function readTimePacket(response) {
+  const fields = [['changes'], ['merges']];
+  try { return readModelTaskPacket(response, fields); }
+  catch (error) {
+    if (!['QQJ_COMPLETION_JSON', 'QQJ_OUTPUT_TRUNCATED'].includes(error?.code)) throw error;
+    const raw = modelOutputValue(response);
+    if (typeof raw !== 'string') throw error;
+    const finish = normalizeFinishReason(modelOutputFinishReason(response)) || 'unknown';
+    const text = raw.length <= 65536 ? stripLeadingJsonThought(raw) : '';
+    let shape = text ? 'text' : raw.length > 65536 ? 'large' : 'empty';
+    let packet;
+    if (text.startsWith('[') || text.startsWith('"')) {
+      shape = text.startsWith('[') ? 'array' : 'string';
+      try {
+        const outer = JSON.parse(text);
+        if (Array.isArray(outer) && outer.length === 1) packet = outer[0];
+        else if (typeof outer === 'string') packet = JSON.parse(outer);
+      } catch { /* Malformed wrappers cannot establish an unambiguous result. */ }
+    } else if (text) {
+      const scan = balancedObjects(text, { requireClosedArrays: true });
+      if (scan.candidates.length > 1) shape = 'multiple';
+      else if (scan.unclosed) shape = 'unclosed';
+      else if (scan.candidates.length) shape = 'invalid';
+      if (shape === 'invalid' && finish === 'stop' && error.code === 'QQJ_COMPLETION_JSON') {
+        const fixed = parseJsonWithSymbolRepair(text, { finishReason: finish, allowExtraArrayObjectClose: true });
+        if (fixed?.operations.length === 1 && fixed.operations[0].type === 'remove-extra-array-object-close') packet = fixed.value;
+      }
+    }
+    if (finish === 'stop' && error.code === 'QQJ_COMPLETION_JSON' && Array.isArray(packet?.changes)) {
+      return normalizeModelFields(packet, fields, ['result', 'data']);
+    }
+    error.timeOutput = { shape, finish, characters: raw.length };
+    throw error;
+  }
+}
 
 export async function compileTimeResponse(response, prepared, batches = []) {
-  const data = readModelTaskPacket(response, [['changes'], ['merges']]);
+  const data = readTimePacket(response);
   if (!data || !Array.isArray(data.changes)) throw fail('时间事项结果格式无效。');
   const sourceObservations = prepared.sourceObservations ?? prepared.request.observations;
   const sources = new Map(sourceObservations.map(item => [item.sourceKey, item]));

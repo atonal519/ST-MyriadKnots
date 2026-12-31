@@ -1446,6 +1446,29 @@ test('真实 LLM 入口每轮只建立一份选择上下文，查询和材料变
   assert.equal(currentStateReads, 2, '第二轮必须按新查询和新 CSE 材料重新建立上下文');
 });
 
+test('同题长档候选饱和时保留不同时段的独立过程，点名追问仍优先精确命中', () => {
+  for (const size of [200, 1200]) {
+    const memories = Array.from({ length: size / 2 }, (_, j) => {
+      const i = j * 2, scene = '裴晚生在松林渡修渡轮，';
+      const summary = i === 2 ? scene + '他将银簪藏进母亲留下的木匣中，托船工带往南岸。'
+        : i === size / 2 ? scene + '他后来取回木匣，回去时却丢了钥匙。'
+          : i < 6 || (i % 10 && i < size - 12) ? '出航。' : `航次${i}记录。${scene}依旧值班。`;
+      return recallMemory(j + 1, { summary });
+    });
+    const source = selectorSource({ memories });
+    const poolFor = text => buildRecallHistoryCandidatePool({ source, queryContext: { ...llmQuery, text, latestUserText: text } });
+    for (const text of ['裴晚生还记得以前的事吗？', '裴晚生在松林渡修渡轮时发生过什么？']) {
+      const pool = poolFor(text);
+      assert.match(pool.text, /银簪/u);
+      assert.match(pool.text, /丢了钥匙/u);
+      if (size === 1200) assert.equal(pool.candidates.length, 48);
+      assert.ok(pool.text.length <= 24000);
+      assert.ok(pool.candidates.every(row => row.value.assistantSeq <= memories.length - 4));
+    }
+    assert.match(poolFor('裴晚生的银簪呢？').candidates[0].text, /银簪/u);
+  }
+});
+
 test('LLM 历史宽候选遵守48/24k总边界，可由任一类型占满且不发送BM25分数', () => {
   const directOnly = buildRecallHistoryCandidatePool({ source: wideCandidateSource({ direct: 60 }), queryContext: llmQuery });
   assert.equal(directOnly.candidates.length, 48);
@@ -1589,6 +1612,22 @@ test('Q 正选只保合法用途、人工跟进和独立临期刻度，兼容旧
   assert.equal(empty.qianshiProgress.text, '');
   assert.deepEqual(empty.qianshiProgress.matterIds, []);
   assert.deepEqual(empty.qianshiProgress.eventIds, []);
+});
+
+test('只答有效优先键等同两池空保留数组，去重封顶且不补选其他候选', async () => {
+  const source = wideCandidateSource({ direct: 14 });
+  const keys = buildRecallHistoryCandidatePool({ source, queryContext: llmQuery }).candidates.map(row => row.key);
+  const select = jsonData => selectRecallWithLlm({ source, queryContext: llmQuery, generateUtilityTask: async () => ({ jsonData }) });
+  for (const priority_keys of [['R1'], ['R999', keys[0], ...keys]]) {
+    const result = await select({ priority_keys });
+    const explicit = await select({ priority_keys, history_retain_keys: [], state_retain_keys: [] });
+    assert.equal(result.selectorDiagnostic.historyRetainedCount, priority_keys.length === 1 ? 1 : 8);
+    assert.deepEqual(result.selectorDiagnostic.priority, explicit.selectorDiagnostic.priority);
+    assert.equal(result.injectionText, explicit.injectionText);
+  }
+  for (const priority_keys of [[], ['R999', 'Q1', 'T1'], 'R1']) {
+    await assert.rejects(select({ priority_keys }), { code: 'V3_RECALL_LLM_FIELDS_MISSING' });
+  }
 });
 
 test('同次可选 priority 只接受保留 R/C 键，去重封顶并按最终稳定身份报告入选', async () => {
@@ -2617,6 +2656,13 @@ test('一类候选漏答时使用另一类有效回答；双漏答仍失败而�
   const queryContext = { ...llmQuery, text: '左佐辛夷旧门锁', latestUserText: '左佐辛夷旧门锁' };
   const history = buildRecallHistoryCandidatePool({ source, queryContext });
   const cse = buildRecallCseCandidatePool({ source, queryContext });
+  for (const fields of [{ history_retain_keys: [] }, { state_retain_keys: [] }]) {
+    const priority_keys = [history.candidates[0].key, cse.candidates[0].key];
+    const result = await selectRecallWithLlm({ source, queryContext, generateUtilityTask: async () => ({ jsonData: { ...fields, priority_keys } }) });
+    assert.equal(result.selectorDiagnostic.historyRetainedCount, 1);
+    assert.equal(result.selectorDiagnostic.stateRetainedCount, 1);
+    assert.deepEqual(result.selectorDiagnostic.priority.keys, priority_keys);
+  }
   for (const jsonData of [
     { history_exclude_keys: [history.candidates[0].key] },
     { state_exclude_keys: [cse.candidates[0].key] },
@@ -3545,7 +3591,7 @@ function cseLaggingReachable(removeDeltaId = 'delta-remove') {
   };
 }
 
-function createRuntimeHarness({ sourceReader, selector = selectRecall, useDefaultSelector = false, generateUtilityTask, processingPrompt, semanticProvider, queryBuilder = buildRecallQueryContext, saveChat = true, reachableReader, rootReader, prepareMemory, preparationTimeoutMs, commitTimeTimeoutMs, snapshotHook, fingerprint, memoryStatus, manualMemorySnapshot, realtimeOrigin, notifyUser, identityProjectionProvider, placeWorkspaceDependencyProvider, timeProjectionProvider, qianshiProgressProvider, qianshiDeletionProvider, pluginVersion = TEST_PLUGIN_VERSION, prequel = null, recentBodyFloorLimit, recallTokenLimit, sanitizerOptions } = {}) {
+function createRuntimeHarness({ ttTiming, sourceReader, selector = selectRecall, useDefaultSelector = false, generateUtilityTask, processingPrompt, recallSample = null, semanticProvider, queryBuilder = buildRecallQueryContext, saveChat = true, reachableReader, rootReader, prepareMemory, preparationTimeoutMs, commitTimeTimeoutMs, snapshotHook, fingerprint, memoryStatus, manualMemorySnapshot, realtimeOrigin, notifyUser, identityProjectionProvider, placeWorkspaceDependencyProvider, timeProjectionProvider, qianshiProgressProvider, qianshiDeletionProvider, pluginVersion = TEST_PLUGIN_VERSION, prequel = null, recentBodyFloorLimit, recallTokenLimit, sanitizerOptions } = {}) {
   const prompts = [];
   const handlers = new Map();
   const userMessage = { is_user: true, is_system: false, mes: '阿裴，我们回钟楼赴约。' };
@@ -3566,6 +3612,7 @@ function createRuntimeHarness({ sourceReader, selector = selectRecall, useDefaul
     snapshot: () => { const wrapper = { ...context, chat }; contextWrappers.push(wrapper); const value = { context: wrapper, chat }; snapshots += 1; currentSnapshotHook?.({ count: snapshots, value, chat, userMessage, handlers }); return value; },
   };
   const runtime = createV3RecallRuntime({
+    ttTiming,
     store: {
       readReachable: reachableReader ?? (async () => rawReachableFromSource(source)),
       ...(rootReader ? { readRoot: rootReader } : {}),
@@ -3575,6 +3622,7 @@ function createRuntimeHarness({ sourceReader, selector = selectRecall, useDefaul
     ...(useDefaultSelector ? {} : { selector }),
     ...(generateUtilityTask ? { generateUtilityTask } : {}),
     ...(processingPrompt ? { processingPrompt } : {}),
+    recallSample,
     ...(semanticProvider ? { semanticProvider } : {}),
     queryBuilder,
     ...(sanitizerOptions ? { sanitizerOptions } : {}),
@@ -4530,6 +4578,10 @@ test('局部放行仍拒绝其他chat的图，人工稿不跨聊天进入选材'
 const latestPromptValue = (prompts, slot) => prompts.filter(call => call[0] === slot).at(-1)?.[1];
 const flushReceiptSave = () => new Promise(resolve => setImmediate(resolve));
 
+import { registerTimeRaceTests } from './helpers/time-races.mjs';
+registerTimeRaceTests({ createRuntimeHarness, singleFloorReachable, latestPromptValue, flushReceiptSave,
+  CHAT, GEN, PERSON, RECALL_PROMPT_SLOT, RECALL_RECEIPT_KEY });
+
 test('实际时间投影有前置USER时正常注入并沿用已冻结输入，临提交钟点变化才撤下', async () => {
   const stamp = hour => `<!-- QQJ-start | date=2026-05-02 | weekday=周六 | time=${hour}:00 -->钟楼已经安静。<!-- QQJ-end | date=2026-05-02 | weekday=周六 | time=${hour}:00 -->`;
   for (const mode of ['live', 'frozen', 'clockChanged']) {
@@ -4590,7 +4642,18 @@ function timedRecallFixture({ wait, selector = selectRecall, budget = 20, ...opt
   return { ...h, calls, run };
 }
 
-test('.27 提交前整段超时只剥离时间，千事无旧投影，迟到结果不能再注入或改回执', async () => {
+test('sync12 复核内时间读取单独计时且正常注入', async t=>{
+ const prior=globalThis.__TAURITAVERN__;
+ globalThis.__TAURITAVERN__={api:{extension:{store:{}}}};
+ t.after(()=>{if(prior)globalThis.__TAURITAVERN__=prior;else delete globalThis.__TAURITAVERN__});
+ const h=timedRecallFixture({budget:5000,wait:async time=>{await new Promise(r=>setTimeout(r,115));return time}});
+ const r=await h.run();
+ const {timings,status}=r.lastRecall;
+ console.log('commit-meter',JSON.stringify(timings.commitParts),status,timings.commitMs);
+ assert.equal(status,'ready');assert.equal(h.calls.reads,2);assert.ok(timings.commitParts.time>=103);
+ assert.ok(Object.values(timings.commitParts).reduce((a,b)=>a+b,0)<=timings.commitMs+1);
+ assert.ok(!JSON.stringify(h.userMessage.extra[RECALL_RECEIPT_KEY]).includes('commitParts'));
+});test('.27 提交前整段超时只剥离时间，千事无旧投影，迟到结果不能再注入或改回执', async () => {
   const late = Promise.withResolvers();
   const h = timedRecallFixture({ wait: time => late.promise.then(() => time) });
   const safety = setTimeout(late.resolve, 400);
@@ -7398,6 +7461,88 @@ test('.31 后台根推进后只接续同楼同内容的唯一自动状态，复�
   });
 });
 
+test('记忆版本推进且提交时读不到时间投影，只有已选状态也变了才停正文', async t => {
+  for (const changed of [false, true]) await t.test(changed ? '人物状态也变了' : '仅时间不可用', async () => {
+    const raw = reachable(), stops = [];
+    const base = await readRecallSource({ store: { readReachable: async () => raw }, now: () => new Date(NOW) });
+    const next = structuredClone(base);
+    next.rootRevision++;
+    if (changed) next.currentState[0].situational[0].text = '约定已按时完成';
+    let reads = 0, projections = 0, selections = 0;
+    const h = createRuntimeHarness({
+      sourceReader: async () => ++reads === 1 ? base : next,
+      rootReader: async () => ({ status: 'ready', revision: next.rootRevision, data: raw.root }),
+      timeProjectionProvider: async source => {
+        if (++projections > 1) throw new Error('mock time projection unavailable');
+        const state = source.currentState[0].situational[0];
+        const key = [state.stateId, PERSON, state.sourceFloorId].join('|');
+        return { fingerprint: 'fixture-time', corrections: { [key]: {
+          itemId: 'fixture-correction', text: '临时推测', sourceSignature: 'fixture-signature' } }, reminders: [] };
+      },
+      selector: input => { selections++; return selectRecall(input); },
+    });
+    const { lastRecall: result } = await h.runtime.intercept(h.chat, 12000, flag => stops.push(flag), 'normal');
+    assert.deepEqual([reads, projections, selections], [2, 2, 1]);
+    assert.equal(result.sourceVerification.rootVerified, true);
+    assert.equal(result.status, changed ? 'stale' : 'ready');
+    assert.deepEqual(stops, changed ? [true] : []);
+    assert.doesNotMatch(result.injectionText, /临时推测/u);
+    if (changed) {
+      assert.equal(result.finalVerification.failure.stateMismatch, 'content');
+      assert.equal(result.finalVerification.failure.reference.index, 0);
+      assert.equal(h.saves, 0);
+      assert.ok(h.prompts.every(call => !call[1]));
+    } else assert.match(result.injectionText, /始终记得雨夜承诺/u);
+  });
+});
+
+test('人物状态复核失败只标明差异类别，不重选、不注入、不把内容带入通知', async t => {
+  for (const [mode, expected] of Object.entries({
+    text: 'content', reason: 'content', visibility: 'scope', toward: 'scope', quantity: 'quantity',
+    floor: 'source', id: 'reference', missing: 'missing', subject: 'subject', duplicate: 'ambiguous', migrated: 'migration',
+  })) await t.test(mode, async () => {
+    const base = await readRecallSource({ store: { readReachable: async () => reachable() }, now: () => new Date(NOW) });
+    const next = structuredClone(base);
+    next.rootRevision++;
+    const list = next.currentState[0].situational, item = list[0];
+    const other = '77777777-8888-4777-8777-777777777777';
+    if (mode === 'text' || mode === 'reason') item[mode] = 'PRIVATE_MATERIAL';
+    if (mode === 'visibility') item.visibility = 'observable';
+    if (mode === 'toward') item.towardEntityId = other;
+    if (mode === 'quantity') item.quantification = { expression: 35 };
+    if (mode === 'floor') item.sourceFloorId = other;
+    if (['id','duplicate','migrated'].includes(mode)) item.stateId = other;
+    if (mode === 'duplicate') list.push({ ...item, stateId: '88888888-9999-4999-8999-888888888888' });
+    if (mode === 'migrated') next.migrationDescriptor = { id: other, frozenFloorIds: [FLOOR1], carriedAliases: [] };
+    if (mode === 'missing') list.length = 0;
+    if (mode === 'subject') next.currentState.length = 0;
+    let reads = 0, selections = 0, roots = 0;
+    const stops = [], notices = [];
+    const h = createRuntimeHarness({
+      rootReader: async () => { roots++; return { status: 'ready', revision: next.rootRevision, data: reachable().root }; },
+      sourceReader: async () => ++reads === 1 ? base : next,
+      notifyUser: notice => notices.push(notice.text),
+      selector: input => {
+        selections++;
+        const selected = selectRecall(input), state = input.source.currentState[0].situational[0];
+        return { ...selected, injectionText: state.text, states: [{ ...state, subjectEntityId: PERSON,
+          subject: '裴晚生', layer: 'situational', toward: null, storylineId: '88888888-9999-4999-8999-888888888888' }] };
+      },
+    });
+    const { lastRecall: record } = await h.runtime.intercept(h.chat, 12000, flag => stops.push(flag), 'normal');
+    assert.equal(record.status, 'stale');
+    assert.equal(record.sourceVerification.rootVerified, true);
+    assert.equal(record.finalVerification.failure.reference.kind, 'state');
+    assert.equal(record.finalVerification.failure.reference.index, 0);
+    assert.deepEqual([roots, reads, selections, h.saves], [1, 2, 1, 0]);
+    assert.deepEqual(stops, [true]);
+    assert.ok(h.prompts.every(call => !call[1]));
+    assert.equal(record.finalVerification.failure.stateMismatch, expected);
+    assert.match(notices.at(-1), /人物状态.*未注入.*已请求停止/u);
+    assert.doesNotMatch(JSON.stringify([notices,record.finalVerification]), /PRIVATE_MATERIAL|始终记得雨夜承诺|亲口答应/u);
+  });
+});
+
 test('最终来源核验记录同文状态换ID的准确失败引用，不记录状态正文或reason', async () => {
   const original = reachable();
   const changed = structuredClone(original);
@@ -7711,6 +7856,63 @@ test('来源准备途中停止会冻结在途阶段与计时，迟到准备不�
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(harness.runtime.getState().lastRecall, receipt);
   assert.equal(receipt.timings.preparationAttempts.at(-1).status, 'inProgress');
+});
+
+test('TT 大索引冷查至普通拦截、回执和翻页完整保留向量来源', async t => {
+  mockWindowsTt(t);
+  const source = selectorSource({ memories: Array.from({length:513}, (_, i) => recallMemory(i + 1)) });
+  source.rawSources = await Promise.all(source.floorMemories.map(async m => {
+    const canonicalContent = '合成馆藏钥匙第' + m.assistantSeq + '号已归还。';
+    return { floorId:m.floorId, assistantSeq:m.assistantSeq, floorMemoryId:m.floorMemoryId,
+      memoryFloorId:m.floorId, memoryAssistantSeq:m.assistantSeq, canonicalContent, fingerprint:await fingerprintText(canonicalContent) };
+  }));
+  const records = new Map();
+  const create = () => createVectorIndex({ client:{
+    async get(_, id) {
+      if (!records.has(id)) throw Object.assign(new Error('missing'), {status:404});
+      return structuredClone(records.get(id));
+    },
+    async put(_, id, data, revision) {
+      assert.equal(records.get(id)?.revision ?? 0, revision);
+      const record = {revision:revision + 1,data:structuredClone(data)};
+      records.set(id, record);
+      return record;
+    }
+  }, configProvider:()=>({url:'https://tt.invalid/v1',model:'offline',dimensions:3}),
+    identityProvider:()=>({chatId:source.chatId}), sourceProvider:async()=>source,
+    api:{ embed: async (_, texts) => texts.map(text => [1, Number(/第(\d+)号/u.exec(text)?.[1] ?? 1)/100, 0.25]) } });
+  assert.equal((await create().build()).status,'ready');
+  assert.ok(records.size > 33);
+  const index = create();
+  let queries=0, selections=0, priority;
+  const harness = createRuntimeHarness({useDefaultSelector:true,sourceReader:async()=>structuredClone(source),
+    semanticProvider:async input => {
+      queries++;
+      const result = await index.query({source:input.source,queryContext:input.queryContext,signal:input.signal});
+      assert.equal(result.diagnostic.status,'ready');
+      assert.equal(result.candidates.length,12);
+      return result;
+    },
+    generateUtilityTask:async request => {
+      selections++;
+      const {candidates} = JSON.parse(request.taskMessages[0].content);
+      priority = candidates.find(c=>c.fact.includes('合成馆藏钥匙第1号'))?.key;
+      assert.ok(priority);
+      return {jsonData:{history_exclude_keys:[],state_exclude_keys:[],priority_keys:[priority]}};
+    },
+  });
+  const first = await harness.runtime.intercept(harness.chat, 32000, null, 'normal');
+  assert.equal(first.lastRecall.status,'ready');
+  const receipt=harness.userMessage.extra[RECALL_RECEIPT_KEY];
+  assert.equal(receipt.selectorDiagnostic.semantic.candidateCount,12);
+  assert.deepEqual(receipt.selectorDiagnostic.priority.selectedKeys,[priority]);
+  assert.match(receipt.injectionText,/合成馆藏钥匙第1号/u);
+  const selected=receipt.selectedFloors.find(f=>f.rawWitnesses?.some(w=>w.memoryAssistantSeq===1));
+  assert.equal(selected.floorMemoryId,source.floorMemories[0].floorMemoryId);
+  const again=await harness.runtime.intercept(harness.chat,32000,null,'swipe');
+  assert.equal(again.lastRecall.injectionText,receipt.injectionText);
+  assert.equal(queries,1);
+  assert.equal(selections,1);
 });
 
 test('真实runtime与私有记录器在LLM挂起时保留向量阶段，STOP后留下细步且不留prompt', async t => {
@@ -11658,6 +11860,41 @@ test('第六批时间召回：人工改写清空重填及删项贯通四入口�
   });
 });
 
+for (const platform of ['Windows', 'Android']) test(platform + ' TT 翻页回执核时可取消且不沿用提交时限', async t => {
+  mockWindowsTt(t).navigator.userAgentData = { platform };
+  const gate = Promise.withResolvers(), entered = Promise.withResolvers();
+  const projection = { fingerprint: 'time', corrections: {}, presentItemIds: ['chosen'], manualTimeItems: {},
+    reminders: [{ itemId: 'chosen', type: 'deadline', distance: 0, rankText: '钟楼赴约', text: '钟楼约定', sourceSignature: 'original' }] };
+  let wait = false, reads = 0, options;
+  const h = createRuntimeHarness({ timeProjectionProvider: (_, value) => {
+    reads++; options = value;
+    if (wait) { entered.resolve(); return gate.promise; }
+    return structuredClone(projection);
+  } });
+  await h.runtime.intercept(h.chat, 12000, null, 'normal');
+  const initial = latestPromptValue(h.prompts, RECALL_PROMPT_SLOT), firstReads = reads;
+  const { lastRecall } = await h.runtime.intercept(h.chat, 12000, null, 'swipe');
+  assert.equal(lastRecall.reusedReceipt, true);
+  assert.equal(reads, firstReads + 1);
+  assert.equal(options.readOnly, false);
+  assert.equal(options.timeCheck.phase, 'receipt');
+  assert.deepEqual(lastRecall.timings.timeProjections.map(p => [p.phase, p.status]), [['receipt', 'ready']]);
+  assert.ok(lastRecall.timings.timeProjections[0].budgetMs == null);
+  assert.equal(latestPromptValue(h.prompts, RECALL_PROMPT_SLOT), initial);
+  wait = true;
+  h.handlers.get('generation-started')('swipe');
+  const pending = h.runtime.intercept(h.chat, 12000, null, 'swipe');
+  await entered.promise;
+  h.handlers.get('generation-stopped')();
+  assert.equal((await pending).lastRecall.status, 'stale');
+  assert.equal(options.timeCheck.cancelled(), true);
+  const stopped = latestPromptValue(h.prompts, RECALL_PROMPT_SLOT);
+  gate.resolve(projection);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(latestPromptValue(h.prompts, RECALL_PROMPT_SLOT), stopped);
+  assert.equal(h.runtime.getActivityState().busy, false);
+});
+
 test('第六批时间召回：准备末次核验及冻结刷新等待及时响应停止，迟到结果不注入', async t => {
   for (const stage of ['prepare', 'verify', 'frozen']) for (const late of ['resolve', 'reject']) await t.test(`${stage}/${late}`, async () => {
     let reads = 0, armed = stage !== 'frozen', release, rejected, entered;
@@ -13086,6 +13323,84 @@ test('未知月长下的跨月期限按人工标题和原期限检索，普通�
     assert.equal(result.injectionText.includes('河岸装车'), expected);
     assert.doesNotMatch(result.injectionText, /还有\d+天/u);
   }
+});
+
+test('TT 实际召回提交根请求归属本轮，计时开关不改变模型请求、注入或记忆来源', async t => {
+  const prior = Object.getOwnPropertyDescriptor(globalThis, '__TAURITAVERN__');
+  t.after(() => prior ? Object.defineProperty(globalThis, '__TAURITAVERN__', prior) : delete globalThis.__TAURITAVERN__);
+  Object.defineProperty(globalThis, '__TAURITAVERN__', { configurable: true, value: { api: { extension: { store: {} } } } });
+  const { createTtTiming } = await import('../src/tt-timing.js');
+  const tt = createTtTiming();
+  t.after(() => tt.cancel());
+  tt.begin().finish('idle');
+  const source = runtimeFixture();
+  const run = async ttTiming => {
+    const calls = [];
+    let reads = 0;
+    const h = createRuntimeHarness({ ttTiming, useDefaultSelector: true,
+      sourceReader: async () => structuredClone(source),
+      rootReader: async (_identity, _commit, _signal, trace) => {
+        reads++;
+        const mark = trace?.();
+        mark?.('start', 0, 41); mark?.('queued', 2); mark?.('dequeued', 5);
+        mark?.('nativeStart', 8); mark?.('nativeEnd', 19); mark?.('settled', 21); mark?.('validate'); mark?.('done');
+        return { status: 'ready', revision: source.rootRevision, data: { chatId: source.chatId,
+          narrativeGeneration: source.narrativeGeneration, headCheckpointId: source.headCheckpointId } };
+      },
+      generateUtilityTask: async ({ systemPrompt, taskMessages }) => {
+        calls.push({ systemPrompt, taskMessages });
+        return { jsonData: { history_exclude_keys: [], state_exclude_keys: [] } };
+      },
+    });
+    const { lastRecall } = await h.runtime.intercept(h.chat, 12000, null, 'normal');
+    await flushReceiptSave();
+    assert.equal(lastRecall.status, 'ready');
+    assert.equal(reads, 1);
+    assert.equal(calls.length, 1);
+    const receipt = h.userMessage.extra[RECALL_RECEIPT_KEY];
+    assert.doesNotMatch(JSON.stringify(receipt), /rootReads|ttRecallRoot|recallWork|validateMs|queueMs/);
+    return { calls, text: receipt.injectionText, floors: receipt.selectedFloors, states: receipt.selectedStates,
+      changes: receipt.selectedCseChanges, dependencies: receipt.timeDependencies };
+  };
+  const without = await run(null);
+  assert.deepEqual(await run(tt), without);
+  const send = tt.snapshot().open.send;
+  assert.equal(send.rootReads.length, 1);
+  assert.equal(send.rootReads[0].phase, 'commit');
+  assert.equal(send.rootReads[0].requestId, 41);
+  assert.equal(send.rootReads[0].queueMs, 3);
+  assert.equal(send.rootReads[0].nativeMs, 11);
+  assert.equal(send.rootReads[0].lockMs, undefined);
+  assert.ok(send.attempts[0].localMs >= 0);
+});
+
+test('TT 的实际首发阶段与生成事件同轮关联，重发仍可回看第一次', async t => {
+  const prior = Object.getOwnPropertyDescriptor(globalThis, '__TAURITAVERN__');
+  t.after(() => prior ? Object.defineProperty(globalThis, '__TAURITAVERN__', prior) : delete globalThis.__TAURITAVERN__);
+  Object.defineProperty(globalThis, '__TAURITAVERN__', { configurable: true, value: { api: { extension: { store: {} } } } });
+  const { createTtTiming } = await import('../src/tt-timing.js');
+  const ttTiming = createTtTiming();
+  t.after(() => ttTiming.cancel());
+  const h = createRuntimeHarness({ ttTiming });
+  ttTiming.change('qa-private');
+  ttTiming.begin().finish('idle');
+  h.handlers.get('generation-started')('normal', {}, true);
+  assert.equal(ttTiming.snapshot().open.send, undefined);
+  h.handlers.get('generation-started')('normal');
+  const initial = await h.runtime.intercept(h.chat, 12000, null, 'normal');
+  h.handlers.get('generation-ended')();
+  const first = ttTiming.snapshot().open.firstSend;
+  assert.equal(first.outcome, initial.lastRecall.status);
+  assert.ok(first.hostToInterceptorMs >= 0 && first.afterInterceptorMs >= 0);
+  assert.ok(first.attempts[0].sourceMs >= 0 && first.attempts[0].selectorMs >= 0 && first.attempts[0].commitMs >= 0);
+  assert.ok(first.attempts[0].stages.verify >= 0);
+  h.handlers.get('generation-started')('regenerate');
+  await h.runtime.intercept(h.chat, 12000, null, 'regenerate');
+  h.handlers.get('generation-stopped')();
+  assert.deepEqual(ttTiming.snapshot().open.firstSend, first);
+  assert.equal(ttTiming.snapshot().open.send.interrupted, true);
+  assert.equal(ttTiming.snapshot().open.sendCount, 2);
+  assert.equal(JSON.stringify(ttTiming.snapshot()).includes(h.userMessage.mes), false);
 });
 
 test('后楼继承已删除楼的人物状态，仅保留人工、人设和无楼来源，健康摘要仍能注入', async () => {

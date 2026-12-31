@@ -41,16 +41,10 @@ export function matchFloorCandidates(floors = [], candidates = []) {
   const candidateList = Array.isArray(candidates) ? candidates : [];
   const floorById = new Map(floorList.map((floor, floorIndex) => [floor?.id, { floor, floorIndex }]));
   const floorsByLocator = new Map();
-  const floorsByFingerprint = new Map();
-  const candidatesByFingerprint = new Map();
   // Only unmarked replies can use locator or body fallback.
   if (candidateList.some(candidate => candidate?.messageAnchor?.status === 'none')) {
     floorList.forEach((floor, floorIndex) => {
       addLocator(floorsByLocator, floor?.hostLocator, { floor, floorIndex });
-      addPair(floorsByFingerprint, contentOf(floor).rawFingerprint, contentOf(floor).canonicalFingerprint, { floor, floorIndex });
-    });
-    candidateList.forEach((candidate, candidateIndex) => {
-      addPair(candidatesByFingerprint, candidate?.rawFingerprint, candidate?.canonicalFingerprint, { candidate, candidateIndex });
     });
   }
   const floorMatches = new Map();
@@ -139,9 +133,22 @@ export function matchFloorCandidates(floors = [], candidates = []) {
     else if (matches.length > 1) fail('ambiguousLocatorCanonical', candidateIndex);
   }
 
+  // Build both full fingerprint indexes only on the first locator miss.
+  // Keep all duplicates and conflicts for the original ambiguity checks.
+  let floorsByFingerprint, candidatesByFingerprint;
   for (const [candidateIndex, candidate] of candidateList.entries()) {
     if (candidate?.archiveCandidate === true) continue;
     if (candidateMatches.has(candidateIndex) || candidate?.messageAnchor?.status !== 'none') continue;
+    if (!floorsByFingerprint) {
+      floorsByFingerprint = new Map();
+      candidatesByFingerprint = new Map();
+      floorList.forEach((floor, floorIndex) => {
+        addPair(floorsByFingerprint, contentOf(floor).rawFingerprint, contentOf(floor).canonicalFingerprint, { floor, floorIndex });
+      });
+      candidateList.forEach((value, index) => {
+        addPair(candidatesByFingerprint, value?.rawFingerprint, value?.canonicalFingerprint, { candidate: value, candidateIndex: index });
+      });
+    }
     const matches = pairValues(floorsByFingerprint, candidate?.rawFingerprint, candidate?.canonicalFingerprint)
       .filter(({ floor, floorIndex }) => !floorMatches.has(floorIndex) && !conflictedFloors.has(floorIndex)
         && contentOf(floor).rawFingerprint === candidate?.rawFingerprint
@@ -200,6 +207,7 @@ export function preserveAggregateGaps(graph, candidates, floors = graph?.floors 
 }
 
 export function unregisteredTailCandidates(floors, candidates, bindings = matchFloorCandidates(floors, candidates)) {
+  if (!bindings.unmatchedCandidateIndexes.length) return [];
   const last = floors.length ? bindings.floorMatches.get(floors.length - 1) : null;
   if (floors.length && !last) return [];
   const ordered = [...bindings.floorMatches.values()].sort((left, right) => left.floorIndex - right.floorIndex);

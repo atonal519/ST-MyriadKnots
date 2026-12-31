@@ -221,6 +221,36 @@ test('actual memory runtime getState ordinary unmerged floors: compare one measu
   console.log(`MEMORY_STATE_COUNT_RESULT ${JSON.stringify(results)}`);
 });
 
+test('记忆快照保留各类计数、合并来源次序和未记忆楼，统计与定位数组均只读', async () => {
+  const { runtime, reachable, calls } = await fixture(4);
+  const fields = Object.keys(emptyArrays);
+  const pair = reachable.floorMemories[1];
+  pair.sourceFloorIds = reachable.floors.slice(0, 2).map(floor => floor.id);
+  // The view consumes the lengths from the supplied in-memory graph.
+  for (const [index, field] of fields.entries()) {
+    pair[field] = Array.from({ length: index + 1 }, () => ({}));
+  }
+  reachable.floorMemories = [pair, reachable.floorMemories[2]];
+  await runtime.start();
+  const { floors } = runtime.getState();
+  assert.deepEqual(floors.map(row => row.assistantSeq), [2, 3, 4]);
+  const [merged, ordinary, missing] = floors;
+  assert.deepEqual(merged.sourceFloorIds, pair.sourceFloorIds);
+  assert.deepEqual(merged.sourceAssistantSeqs, [1, 2]);
+  assert.deepEqual(merged.sourceMessageIndexes, [1, 4]);
+  assert.deepEqual(ordinary.sourceMessageIndexes, [7]);
+  assert.deepEqual(missing.sourceMessageIndexes, [10]);
+  assert.equal(missing.memory, null);
+  for (const row of floors) {
+    assert.deepEqual(Object.keys(row.counts), fields);
+    assert.deepEqual(Object.values(row.counts), fields.map((_, i) => row === merged ? i + 1 : 0));
+    for (const field of ['counts', 'sourceFloorIds', 'sourceAssistantSeqs', 'sourceMessageIndexes']) {
+      assert.ok(Object.isFrozen(row[field]), field);
+    }
+  }
+  assert.equal(calls.putRecord + calls.commitRoot + calls.network, 0);
+});
+
 test('actual memory runtime getState preserves migrated source origin and inherited summary metadata', async () => {
   const h = await fixture(2, { migrated: true });
   await h.runtime.start();

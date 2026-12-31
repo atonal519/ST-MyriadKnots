@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { compileQianshiDelta, createQianshiCandidateIndex, prepareQianshiCandidates, projectQianshiGraph, projectQianshiTimeline, projectQianshiRecall, hasUnfinishedQianshiHistory, publicQianshiSnapshot } from '../src/v3/qianshi-domain.js';
+import { compileQianshiDelta, createQianshiCandidateIndex, prepareQianshiCandidates, projectQianshiGraph, projectTimedQianshiGraph, projectQianshiTimeline, projectQianshiRecall, hasUnfinishedQianshiHistory, publicQianshiSnapshot } from '../src/v3/qianshi-domain.js';
 import { linkedDeadline, projectTime } from '../src/v3/time-engine.js';
 const id = n => `${String(n).padStart(8,'0')}-1111-4111-8111-111111111111`;
 const floor = n => ({id:id(n),assistantSeq:n,hostLocator:{messageIndex:n*2},content:{canonicalContent:'场景'}});
@@ -13,6 +13,23 @@ async function fixture() {
   return {prior,bindings,reachable};
 }
 const scene={key:'event-1',title:'准备搬家',description:'烤箱已修好，两人仍在整理搬家物品，并提及下周家宴。',status:'completed',matter:true};
+
+test('时间核验分段投影保留原顺序和关联，取消不返回半张图', async () => {
+  const { prior } = await fixture();
+  const source = { floors: [], floorMemories: [], entities: [] };
+  for (let i = 1; i <= 160; i++) {
+    source.floors.push(floor(i));
+    source.floorMemories.push(memory(i, i === 1 ? prior : undefined));
+  }
+  const expected = projectQianshiGraph(source);
+  let checks = 0;
+  const graph = await projectTimedQianshiGraph(source, {}, { cancelled: () => { checks++; return false; } });
+  assert.ok(checks > 2);
+  assert.ok(graph.matters.length >= 3);
+  assert.deepEqual(graph, expected);
+  checks = 0;
+  assert.equal(await projectTimedQianshiGraph(source, {}, { cancelled: () => ++checks > 2 }), null);
+});
 
 test('术后继续观察时可结清旧排期，新日期按改期楼锚定，刻度人工日期优先', async () => {
   const start = await compile(1, [{ title: '手术及住院观察', description: '需按时到院手术', status: 'planned', matter: true,

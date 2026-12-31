@@ -688,6 +688,44 @@ test('实时自动 CSE 提交后只核验root，不重复读取整图', async ()
   assert.equal(h.readReachableModes.length, readsAtCse, '提交图已采用；后处理只读root并复用匹配图');
 });
 
+test('TT 推敲改写最新楼期间旧楼摘要和人物分析照常派发且不重复', async t => {
+  const key = Symbol.for('st.tuiqiao.job-state.v1');
+  const oldTT = globalThis.__TAURITAVERN__, oldAPI = globalThis[key];
+  const pending = Promise.withResolvers();
+  t.after(() => {
+    pending.resolve('cancelled');
+    if (oldTT === undefined) delete globalThis.__TAURITAVERN__; else globalThis.__TAURITAVERN__ = oldTT;
+    if (oldAPI === undefined) delete globalThis[key]; else globalThis[key] = oldAPI;
+  });
+  let measuring = false, summaries = 0, analyses = 0;
+  const h = harness({ initialChat: [user('开始'), assistant('已归档的旧楼。'), assistant('等待确认的回复。')],
+    automation: { enabled: true, batchSize: 1 },
+    utility: async options => {
+      if (options.systemPrompt === EXTRACTOR_SYSTEM_PROMPT) {
+        if (measuring) summaries++;
+        return { jsonData: { summary: '合成摘要。' } };
+      }
+      if (measuring) analyses++;
+      return { jsonData: reviewedCsePacket(options) };
+    } });
+  await primeRealtimeTail(h);
+  const ticket = { roundId: 1, done: pending.promise };
+  globalThis.__TAURITAVERN__ = { api: { extension: { store: {} } } };
+  globalThis[key] = { apiVersion: 1, probe: q => q.chatId === h.context.chatId && q.messageIndex === 4
+    && q.swipeId === 0 ? ticket : null };
+  measuring = true;
+  h.context.chat.push(user('确认上一楼'));
+  h.emit('MESSAGE_SENT', 3);
+  h.context.chat.push(assistant('最新待改写回复。'));
+  h.emit('MESSAGE_RECEIVED', 4, 'normal');
+  await waitFor(() => summaries === 1 && analyses === 1 && !h.runtime.getState().memoryWorkBusy);
+  h.context.chat[4].mes = h.context.chat[4].swipes[0] = '合成改写完成。';
+  h.emit('MESSAGE_UPDATED', 4);
+  pending.resolve('saved');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual([summaries, analyses], [1, 1]);
+});
+
 test('.31 召回占用时暂缓自动摘要，已发出的摘要可收尾，释放后只补一次，停用清退', async t => {
   for (const mode of ['beforeSummary', 'afterDispatch', 'disable']) await t.test(mode, async () => {
     const listeners = new Set(), finish = Promise.withResolvers();
@@ -6223,6 +6261,39 @@ test('memory commit replaces a legacy index layout rather than reusing its floor
   assert.ok(keys.every(key => saved.run.preparedRecordRefs.includes(key)));
 });
 
+test('TT 摘要保存超时与失败审计分开，串行提交不重发模型，保留首个失败类型',async t=>{
+  const previous=Object.getOwnPropertyDescriptor(globalThis,'__TAURITAVERN__');
+  t.after(()=>{if(previous)Object.defineProperty(globalThis,'__TAURITAVERN__',previous);else delete globalThis.__TAURITAVERN__;});
+  globalThis.__TAURITAVERN__={api:{extension:{store:{}}}};
+  const h=harness({initialChat:[assistant('本轮合成测试'),user('收到')]});
+  await h.runtime.start();
+  const id=h.runtime.getState().floors[0].floorId, put=h.backend.client.put;
+  const tags=[];
+  let pending=0,peak=0,fail=true;
+  h.backend.client.put=async(...args)=>{
+    const [,,data,,options]=args;
+    const audit=data.phase==='retryableError';
+    tags.push([audit?'audit':data.recordType,Boolean(options?.ttSummaryWrite)]);
+    peak=Math.max(peak,++pending);
+    try{
+      await new Promise(r=>setImmediate(r));
+      if(fail&&(data.recordType==='floorMemory'||audit))throw Object.assign(new Error('timeout'),{code:'BACKEND_TIMEOUT'});
+      return await put(...args);
+    }finally{pending--;}
+  };
+  const state=await h.runtime.extractFloor(id,{analyzeState:false});
+  assert.equal(state.rememberedCount,0);
+  assert.equal(state.lastExtractorError.recordType,'floorMemory');
+  assert.ok(tags.some(([kind,marked])=>kind==='floorMemory'&&marked));
+  assert.deepEqual(tags.at(-1),['audit',false]);
+  fail=false;
+  const saved=await h.runtime.extractFloor(id,{analyzeState:false});
+  assert.equal(saved.rememberedCount,1);
+  assert.ok(tags.some(([kind,marked])=>kind==='root'&&!marked));
+  assert.equal(peak,1);
+  assert.equal(h.calls.filter(call=>call.systemPrompt===EXTRACTOR_SYSTEM_PROMPT).length,1);
+});
+
 test('保存重试按父版本冻结候选与模型准备信息，root推进后刷新提交时间且每次失败审计独立', async () => {
   let clock = Date.parse(NOW);
   const clockNow = () => new Date(clock);
@@ -8226,6 +8297,68 @@ test('已有记忆关闭并重新开启只复用已保存摘要与CSE，不重�
   assert.equal(reopened.floors[0].summary, '已保存的旧摘要。');
   assert.equal(reopened.cseReady, true);
 });
+
+for (const scenario of ['稳定', '版本变化', '停用自动维护', '切换聊天', '暂停补齐']) {
+  test('摘要排队期间' + scenario + '，核验后才允许发送且不重复提取', async () => {
+    const h = harness({ modernAnchors: true, automation: { enabled: true, batchSize: 1 },
+      initialChat: [user('开始'), assistant('第一段'), user('确认第一段'), assistant('新一段')],
+      utility: options => options.systemPrompt === EXTRACTOR_SYSTEM_PROMPT
+        ? { jsonData: { summary: '一楼一次' } } : { jsonData: reviewedCsePacket(options) } });
+    await h.runtime.start();
+    if (scenario !== '暂停补齐') {
+      await h.runtime.startHistoricalRebuild();
+      await waitFor(() => registeredGraphCaughtUp(h.runtime.getState()));
+      h.calls.splice(0);
+    }
+    const get = h.backend.client.get;
+    const release = Promise.withResolvers();
+    let checks = 0, signal;
+    h.backend.client.get = async (collection, key, options) => {
+      if (options?.summaryCheck) {
+        assert.equal(key, 'v3-root');
+        checks++;
+        signal = options.signal;
+        await release.promise;
+        if (checks === 1 && scenario === '版本变化') {
+          const record = h.backend.records.get(collection + '/' + key);
+          h.backend.records.set(collection + '/' + key, { ...record, revision: record.revision + 1 });
+        }
+      }
+      return get(collection, key, options);
+    };
+    let job;
+    if (scenario === '暂停补齐') job = h.runtime.startHistoricalRebuild();
+    else {
+      h.context.chat.push(user('继续'));
+      h.emit('MESSAGE_SENT', h.context.chat.length - 1);
+    }
+    await waitFor(() => checks !== 0 || h.calls.length > 0);
+    assert.equal(checks, 1);
+    assert.equal(h.calls.length, 0, '根记录未核验，不调用模型');
+    if (scenario === '停用自动维护') {
+      h.setAutomation({ enabled: false, batchSize: 1 });
+      await h.runtime.refreshAutomation();
+    }
+    if (scenario === '切换聊天') {
+      h.context.chatId = 'other-chat';
+      h.context.chatMetadata.qianqianjie.chatId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+      h.context.chat = [assistant('另一个聊天')];
+      h.emit('CHAT_CHANGED');
+    }
+    if (scenario === '暂停补齐') h.runtime.pauseHistoricalRebuild();
+    const cancelled = !['稳定', '版本变化'].includes(scenario);
+    assert.equal(signal.aborted, cancelled);
+    release.resolve();
+    await job;
+    await waitFor(() => !h.runtime.getState().memoryWorkBusy);
+    assert.equal(checks, scenario === '版本变化' ? 2 : 1);
+    assert.equal(h.calls.filter(call => call.systemPrompt === EXTRACTOR_SYSTEM_PROMPT).length, cancelled ? 0 : 1);
+    if (!cancelled) {
+      assert.equal(h.runtime.getState().rememberedCount, 2);
+      assert.equal(h.runtime.getState().lastAutomationError, null);
+    }
+  });
+}
 
 test('runtime 的缺失或非法批次兜底为 1，首个稳定楼即可正常完成', async () => {
   for (const batchSize of [undefined, 0, 21, 1.5, 'bad']) {

@@ -91,7 +91,7 @@ function recordsWithOld(oldCount = 3) {
 
 function fixture({ oldCount = 3, busy = false, rootChanged = false, rootChatId = CHAT, removeHook = null, warmCache = false,
   cacheRootChanged = false, scanFailure = null, stableCount = 10, autoEnabled = false, vectorRuntime = null,
-  trashGcSupport = undefined, pluginEnabled = true, trashGcCompletedAt = '', trashGcPages = null, streamRecords = false,
+  trashGcSupport = undefined, pluginEnabled = true, trashGcCompletedAt = '', trashGcPages = null, streamRecords = false, onStreamRecord,
   extraRecords = [], reachableOverride = null, rootHeadCheckpointId = null, settingsStore = null, memoryRuntimeOverride = null,
   trashGcProgressStore = null, foregroundBusy = false, studioRewriteBusy = false, tuiqiao = null,
   documentRef, maintenance, isMaintenanceBusy } = {}) {
@@ -124,7 +124,7 @@ function fixture({ oldCount = 3, busy = false, rootChanged = false, rootChatId =
   let trashHealthCalls = 0, trashCollectCalls = 0, trashPageIndex = 0, trashGcOnCall = null;
   const client = {
     async list() { listCalls += 1; if (listFailure) { const failure = listFailure; listFailure = null; throw failure; } return structuredClone(items); },
-    ...(streamRecords ? { async *iterRecords() { for (const item of items) { streamedRecords += 1; yield structuredClone(item); } } } : {}),
+    ...(streamRecords ? { async *iterRecords() { for (const item of items) { streamedRecords += 1; onStreamRecord?.(streamedRecords); yield structuredClone(item); } } } : {}),
     async get(_collection, recordId) {
       assert.equal(recordId, 'v3-root');
       if (maintenanceRootFailure) { const failure = maintenanceRootFailure; maintenanceRootFailure = null; throw failure; }
@@ -341,6 +341,81 @@ test('TT 首页整理和查看占用不创建聊天，离开首页、停用和�
   assert.deepEqual(f.sessionCalls, []);
   f.manager.dispose();
 });
+
+for (const platform of ['Win32', 'Android']) {
+  test(platform + ' TT 259 楼已记忆但待复核，不启动自动扫描，恢复空闲才重核', async t => {
+    mockWindowsTt(t).navigator.platform = platform;
+    t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1234567 });
+    const f = fixture({ autoEnabled: true, stableCount: 259, maintenance: async () => assert.fail(), streamRecords: true });
+    t.after(() => f.manager.dispose());
+    f.setMemoryActivity({ memorySyncStatus: 'needsReview', busy: false });
+    t.mock.timers.tick(1500); await tick();
+    assert.equal(f.counts().fullReads, 0);
+    assert.equal(f.counts().streamedRecords, 0);
+    assert.equal(f.manager.getState().autoPending, true);
+    assert.equal(f.settingsValue.storageAutoCleanupProgress[CHAT], 249);
+    assert.equal(f.manager.getAutomaticScanDiagnostic().reason, 'needsReview');
+    f.setMemoryActivity({ memorySyncStatus: 'idle', busy: true });
+    t.mock.timers.tick(1500); await tick();
+    assert.equal(f.counts().fullReads, 0);
+    f.setMemoryActivity({ busy: false });
+    t.mock.timers.tick(1499); await tick();
+    assert.equal(f.counts().fullReads, 0);
+    t.mock.timers.tick(1);
+    t.mock.timers.reset();
+    assert.equal(await waitForOperationSettled(f.manager), true);
+    assert.equal(f.counts().fullReads, 1);
+    assert.equal(f.settingsValue.storageAutoCleanupProgress[CHAT], 259);
+    assert.equal(f.manager.getAutomaticScanDiagnostic().rows, f.records().length);
+    assert.equal(f.removes.length, 0);
+  });
+
+  test(platform + ' TT 推敲晚到且没有通知，自动扫描在下一批内停下并释放等待', async t => {
+    mockWindowsTt(t).navigator.platform = platform;
+    t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1234567 });
+    const job = Promise.withResolvers();
+    const chat = [{ is_user: false, swipe_id: 1 }];
+    let ticket;
+    const api = { apiVersion: 1, probe: () => ticket };
+    const tuiqiao = createTuiqiaoActivity(() => ({ chatId: HOST, chat }), {
+      __TAURITAVERN__: {}, [Symbol.for('st.tuiqiao.job-state.v1')]: api });
+    const f = fixture({ autoEnabled: true, stableCount: 259, oldCount: 110, streamRecords: true, tuiqiao,
+      maintenance: async () => assert.fail(), onStreamRecord(n) { if (n === 2) ticket = { done: job.promise }; } });
+    t.after(() => { f.manager.dispose(); job.resolve(); });
+    t.mock.timers.tick(1500);
+    t.mock.timers.reset();
+    await waitForState(() => f.manager.getAutomaticScanDiagnostic()?.state === 'paused');
+    assert.ok(f.counts().streamedRecords >= 2 && f.counts().streamedRecords <= 32);
+    assert.equal(f.manager.hasStudioBlockingActivity(), false);
+    assert.equal(f.manager.getAutomaticScanDiagnostic().reason, 'rewrite');
+    assert.equal(f.settingsValue.storageAutoCleanupProgress[CHAT], 249);
+    assert.equal(f.removes.length, 0);
+    assert.deepEqual(f.sessionCalls, []);
+  });
+
+  test(platform + ' TT 读取途中前台接手，终止只读自动统计并保留原进度', async t => {
+    mockWindowsTt(t).navigator.platform = platform;
+    t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1234567 });
+    const gate = Promise.withResolvers();
+    const f = fixture({ autoEnabled: true, oldCount: 102, stableCount: 259, maintenance: async () => assert.fail() });
+    t.after(() => { gate.resolve(); f.manager.dispose(); });
+    const read = f.store.readReachable;
+    let signal;
+    f.store.readReachable = async options => { signal = options.signal; await gate.promise; return read(); };
+    t.mock.timers.tick(1500); await tick();
+    assert.ok(signal);
+    assert.equal(f.manager.hasStudioBlockingActivity(), true);
+    f.setForegroundBusy(true);
+    assert.equal(signal.aborted, true);
+    assert.equal(f.manager.hasStudioBlockingActivity(), false);
+    gate.resolve(); await tick();
+    assert.equal(f.counts().listCalls, 0);
+    assert.equal(f.removes.length, 0);
+    assert.deepEqual(f.sessionCalls, []);
+    assert.equal(f.settingsValue.storageAutoCleanupProgress[CHAT], 249);
+    assert.equal(f.manager.getAutomaticScanDiagnostic().reason, 'foreground');
+  });
+}
 
 for (const platform of ['Win32', 'Android']) test(platform + ' TT 1000 次活动通知在面板关闭时不重建状态，隐藏期间不扫描，返回空闲后只扫一次', async t => {
   mockWindowsTt(t).navigator.platform = platform;

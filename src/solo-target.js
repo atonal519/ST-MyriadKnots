@@ -12,6 +12,9 @@ function deviceKey() {
     return /^Win/i.test(platform) ? windowsKey : null;
   } catch { return null; }
 }
+export function windowsTtHost() {
+  return deviceKey() === windowsKey;
+}
 export function soloHost() {
   return !!deviceKey();
 }

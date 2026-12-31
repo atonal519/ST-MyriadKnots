@@ -4,7 +4,13 @@ const stableSnapshotKey = (state, config, getSourceKey, account) => {
   const targetKey = state.chatId;
   const sourceKey = getSourceKey();
   if (sourceKey === null) return null;
-  return { targetKey, signature: JSON.stringify([account, targetKey, sourceKey, config]), sourceKey, account,
+  // The attempt signature is process-local. Keep a large source string
+  // verbatim after one complete JSON array. The tagged prefix cannot equal
+  // a legacy JSON signature, and the array fixes the suffix boundary.
+  const signature = typeof sourceKey === 'string' && sourceKey.length >= 65536
+    ? 'raw:' + JSON.stringify([account, targetKey, null, config]) + sourceKey
+    : JSON.stringify([account, targetKey, sourceKey, config]);
+  return { targetKey, signature, sourceKey, account,
     targetIdentity: Object.freeze({ chatId: state.chatId }),
     config: structuredClone(config) };
 };

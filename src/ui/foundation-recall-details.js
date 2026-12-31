@@ -2,6 +2,8 @@ import { publicErrorMessage } from '../public-error.js';
 import { statusCopy, generationTypeCopy, floorCopy, cseActionCopy, skipReasonCopy, selectorFailureCopy, userFloorCopy, localTimeCopy, selectorModeCopy, errorMessage } from './foundation-view-support.js';
 
 import { projectionDiagnostic } from '../v3/recall-time-check.js';
+import { receiptPhaseLabels, describeSwipe } from '../tt-first-send.js';
+import { stateMismatchCode, stateMismatchText } from './recall-state-failure.js';
 
 const VERIFY_STEP = { selectedReference: '已选材料', shape: '材料格式', sourcePreparation: '来源准备', rootVerification: '记忆版本',
   sourceBodyGuard: '来源楼正文', coveredBodyGuard: '覆盖正文', finalSync: '注入前复核', timeDependencies: '时间依赖', timeBodyWitness: '时间来源正文' };
@@ -24,6 +26,7 @@ export function recallVerificationDiagnostic(record) {
   const key = (map, value) => typeof value === 'string' && Object.hasOwn(map, value) ? value : null;
   const count = value => Number.isSafeInteger(value) && value >= 0 ? value : null;
   const reference = key(VERIFY_REFERENCE, failure?.reference?.kind);
+  const stateMismatch = stateMismatchCode(failure);
   const positions = {};
   for (const field of ['messageIndex', 'previousMessageIndex', 'otherMessageIndex']) {
     const value = count(failure?.reference?.[field]);
@@ -33,7 +36,7 @@ export function recallVerificationDiagnostic(record) {
     rootVerified: typeof source?.rootVerified === 'boolean' ? source.rootVerified : null,
     step: key(VERIFY_STEP, failure?.step), reason: key(VERIFY_REASON, failure?.reason), reference,
     index: reference ? count(failure.reference.index) : null, reboundStates: count(record.reboundStates) ?? 0,
-    hostStop: key(HOST_STOP, record.hostStop) };
+    ...(stateMismatch && { stateMismatch }), hostStop: key(HOST_STOP, record.hostStop) };
 }
 
 function recallVerificationCopy(value) {
@@ -44,7 +47,7 @@ function recallVerificationCopy(value) {
     value.messageIndex != null ? `酒馆第 ${value.messageIndex} 楼` : '',
     value.otherMessageIndex != null ? `酒馆第 ${value.otherMessageIndex} 楼` : '',
     value.previousMessageIndex != null ? `选材时在酒馆第 ${value.previousMessageIndex} 楼` : '',
-    VERIFY_REASON[reason], reboundStates ? `已核实同楼同内容的人物状态 ${reboundStates} 条，已更新引用` : '', HOST_STOP[hostStop]].filter(Boolean).join(' · ');
+    stateMismatchText(value.stateMismatch) || VERIFY_REASON[reason], reboundStates ? `已核实同楼同内容的人物状态 ${reboundStates} 条，已更新引用` : '', HOST_STOP[hostStop]].filter(Boolean).join(' · ');
 }
 
 export function createFoundationRecallDetails({ element, row, stageRow, setDetailsState }, { copy, readRecallState }) {
@@ -113,20 +116,31 @@ export function createFoundationRecallDetails({ element, row, stageRow, setDetai
     }
     if (uncommitted && record.diagnosticAttempt) timingCopy = `选材与读取耗时来自第 ${record.diagnosticAttempt} 次尝试 · ${timingCopy}`;
     if (selector?.semantic) timingCopy += ` · 向量 ${semanticStatus(selector.semantic.status)} · 候选 ${selector.semantic.candidateCount} · ${Number(selector.semantic.durationMs).toFixed(1)} ms`;
-    const filterReasons = (record.skipReasons ?? []).filter(value => value !== 'historySelectionFallback').map(skipReasonCopy);
+    const lastTiming=record.attemptDiagnostics?.at(-1)?.timings ?? timings;
+    const checkedReceipt=uncommitted && (lastTiming?.timeProjections?.some(item=>item.phase==='receipt')
+      || Number.isFinite(lastTiming?.recallWork?.stages?.receiptTime));
+    if (checkedReceipt) {
+      stageCopy.main='已找到旧回执，复核未通过，本轮未注入';
+      timingCopy='核对旧回执，未重新选材'+(Number.isFinite(timings?.totalMs)?' · 本轮等待 '+Math.round(timings.totalMs)+' ms':'');
+    }
+    const incomplete=lastTiming?.timeOutcome?.reason==='incompleteRead' || timings?.timeOutcome?.reason==='incompleteRead';
+    const filterReasons = (record.skipReasons ?? []).filter(value => value !== 'historySelectionFallback').map(value=>
+      value==='selectedRefsChanged' && incomplete ? '时间记录未能完整核验，本轮未注入'
+      : value==='selectedRefsChanged' && checkedReceipt && lastTiming?.timeOutcome?.reason==='batchInputsChanged'
+        ? '本次时间核验无法确认与旧回执一致' : skipReasonCopy(value));
     const selectorMetadataCopy = selector?.code ? `${selectorFailureCopy(selector.code)}${selector.httpStatus ? ` · HTTP ${selector.httpStatus}` : ''}${selector.formatStage ? ` · 格式阶段 ${selector.formatStage}` : ''}${selector.sourceStage ? ` · 阶段 ${selector.sourceStage}` : ''}${selector.finishReason ? ` · 结束原因 ${selector.finishReason}` : ''}${selector.sourceLabel && selector.sourceLabel !== '未命名 API' ? ` · 来源 ${selector.sourceLabel}` : ''}${selector.model && selector.model !== 'unknown' ? ` · 模型 ${selector.model}` : ''}${Number.isSafeInteger(selector.transportAttempts) ? ` · 网络尝试 ${selector.transportAttempts}` : ''}${Number.isSafeInteger(selector.requestCharacters) ? ` · 请求约 ${selector.requestCharacters} 字符 / ${selector.requestEstimatedTokens} token` : ''}` : '';
     const errorMetadataCopy = record.error ? `${record.error.code}${record.error.httpStatus ? ` · HTTP ${record.error.httpStatus}` : ''}${record.error.formatStage ? ` · 格式阶段 ${record.error.formatStage}` : ''}${record.error.sourceStage ? ` · 阶段 ${record.error.sourceStage}` : ''}${record.error.finishReason ? ` · 结束原因 ${record.error.finishReason}` : ''}${record.error.sourceLabel && record.error.sourceLabel !== '未命名 API' ? ` · 来源 ${record.error.sourceLabel}` : ''}${record.error.model && record.error.model !== 'unknown' ? ` · 模型 ${record.error.model}` : ''}${Number.isSafeInteger(record.error.transportAttempts) ? ` · 网络尝试 ${record.error.transportAttempts}` : ''}` : '';
-    const details = element('dl', 'v3-foundation-grid'); details.append(row('触发用户楼', userFloorCopy(record.userMessageIndex)), row('生成时间', localTimeCopy(record.createdAt)), row('生成类型', generationTypeCopy(record.generationType)), row('收据', record.legacyReadOnly ? '旧版只读记录' : record.restoredReceipt ? '从聊天记录读取 · 本次仅恢复显示' : `${record.reusedReceipt ? '复用' : '新算'} · ${persistenceCopy[record.receiptPersistence] ?? record.receiptPersistence ?? '未知'}`), row('召回旧楼', floors), row('当前人物状态', states), row('人物状态历史变化', changes), row('覆盖范围', coverage ? `记忆 ${coverage.rememberedAiFloors}/${coverage.stableAiFloors} · ${coverage.cseThroughAssistantSeq ? `CSE 到${floorCopy(foundationState, { assistantSeq: coverage.cseThroughAssistantSeq }, '终点楼号未提供')}` : 'CSE 尚未覆盖'}` : '本轮未读取'), stageRow('筛选阶段', stageCopy), row('选材方式', selector?.code ? '智能选材失败' : selectorModeCopy(selector?.mode)), row('智能选材计数', selectorCountCopy), ...(selectorMetadataCopy ? [row('选材失败诊断', selectorMetadataCopy)] : []), ...(errorMetadataCopy ? [row('失败诊断', errorMetadataCopy)] : []), row('耗时', timingCopy), row('来源读取', sourceReadCopy), row('普通过滤说明', filterReasons.join('、') || '无'));
+    const details = element('dl', 'v3-foundation-grid'); details.append(row('触发用户楼', userFloorCopy(record.userMessageIndex)), row('生成时间', localTimeCopy(record.createdAt)), row('生成类型', generationTypeCopy(record.generationType)), row('收据', checkedReceipt ? '旧回执未通过核验' : record.legacyReadOnly ? '旧版只读记录' : record.restoredReceipt ? '从聊天记录读取 · 本次仅恢复显示' : `${record.reusedReceipt ? '复用' : '新算'} · ${persistenceCopy[record.receiptPersistence] ?? record.receiptPersistence ?? '未知'}`), row('召回旧楼', floors), row('当前人物状态', states), row('人物状态历史变化', changes), row('覆盖范围', coverage ? `记忆 ${coverage.rememberedAiFloors}/${coverage.stableAiFloors} · ${coverage.cseThroughAssistantSeq ? `CSE 到${floorCopy(foundationState, { assistantSeq: coverage.cseThroughAssistantSeq }, '终点楼号未提供')}` : 'CSE 尚未覆盖'}` : '本轮未读取'), stageRow('筛选阶段', stageCopy), row('选材方式', selector?.code ? '智能选材失败' : selectorModeCopy(selector?.mode)), row('智能选材计数', selectorCountCopy), ...(selectorMetadataCopy ? [row('选材失败诊断', selectorMetadataCopy)] : []), ...(errorMetadataCopy ? [row('失败诊断', errorMetadataCopy)] : []), row('耗时', timingCopy), row('来源读取', sourceReadCopy), row('普通过滤说明', filterReasons.join('、') || '无'));
     const verification = recallVerificationCopy(recallVerificationDiagnostic(record));
     if (verification) details.append(row('提交核验详情', verification));
-    if (record.diagnosticPhase) details.append(row('所示诊断阶段', `${record.diagnosticAttempt ? `第 ${record.diagnosticAttempt} 次尝试 · ` : ''}${phaseCopy(record.diagnosticPhase)} · ${selectionCopy(record.selectionStatus)}${record.pendingStep ? ` · ${terminationStatus ? '终止时步骤' : '正在'} ${stepCopy(record.pendingStep)}` : ''}${record.lastCompletedStep ? ` · 上一步 ${stepCopy(record.lastCompletedStep)}` : ''}${uncommitted ? ' · 本轮未注入' : ''}`));
+    if (record.diagnosticPhase) details.append(row('所示诊断阶段', `${record.diagnosticAttempt ? `第 ${record.diagnosticAttempt} 次尝试 · ` : ''}${phaseCopy(record.diagnosticPhase)} · ${selectionCopy(record.selectionStatus)}${record.pendingStep ? ` · ${terminationStatus || record.status==='stale' ? '终止时步骤' : '正在'} ${stepCopy(record.pendingStep)}` : ''}${record.lastCompletedStep ? ` · 上一步 ${stepCopy(record.lastCompletedStep)}` : ''}${uncommitted ? ' · 本轮未注入' : ''}`));
     const appendProjection = (value, prefix = '') => {
       const data = projectionDiagnostic(value);
       if (data.recallWork) {
         const { stages, maxHeartbeatGapMs, from, to, hidden } = data.recallWork;
-        const labels = { input: '输入', source: '来源', history: '历史评分', semantic: '向量查询', characters: '人物评分',
+        const labels = { ...receiptPhaseLabels, input: '输入', source: '来源', history: '历史评分', semantic: '向量查询', fragments:'片段与关联', characters: '人物评分',
           candidates: '候选准备', model: '选材接口', parse: '解析', selection: '选材排版', background: '跨线背景', verify: '提交核验' };
-        const parts = Object.entries(stages).map(([key, ms]) => labels[key] + ' ' + ms + ' ms');
+        const parts = Object.entries(stages).map(([key, ms]) => (labels[key] ?? '其他处理') + ' ' + ms + ' ms');
         if (parts.length) details.append(row(prefix + '召回分段', parts.join(' · ')));
         if (maxHeartbeatGapMs != null) {
           const interval = [labels[from], from === to ? null : labels[to]].filter(Boolean).join(' → ');
@@ -138,11 +152,14 @@ export function createFoundationRecallDetails({ element, row, stageRow, setDetai
       if (data.commitAuxiliaryMs != null) details.append(row(prefix + '提交前准备',
         (data.commitBodyMatchMs == null ? '沿用正文匹配' : '正文匹配 ' + data.commitBodyMatchMs + ' ms') + ' · 辅助材料 ' + data.commitAuxiliaryMs + ' ms'));
       for (const item of data.timeProjections ?? []) {
-        const label = prefix + (item.phase === 'commit' ? '提交前' : '选材前') + '时间投影';
+        const label = prefix + (item.phase === 'commit' ? '提交前' : item.phase==='receipt'?'旧回执核验':'选材前') + '时间投影';
         const status = { ready: '完成', unavailable: '未取得投影', timeout: '超时', stopped: '已停止', inProgress: '进行中' }[item.status];
         const parts = [status, '共 ' + item.totalMs + ' ms'];
         if (item.budgetMs != null) parts.push('上限 ' + item.budgetMs + ' ms');
         if (item.cacheHit) parts.push('投影缓存命中');
+        if (item.swipeGate || item.swipeCheck || item.swipeScope) parts.push(describeSwipe(item));
+        if (item.headRecheck) parts.push('后台登记与核验重叠，'+(item.headRecheck==='confirmed'?'目录补读一致'
+          :item.headRecheck==='waiting'?'等待登记结束':item.headRecheck==='reading'?'正在补读目录':'目录补读未通过'));
         if (['timeout', 'stopped'].includes(item.status)) parts.push('停在' + names[item.stage]);
         for (const [key, name] of Object.entries(names)) if (item[key + 'Ms'] != null) parts.push(name + ' ' + item[key + 'Ms'] + ' ms');
         if (item.maxHeartbeatGapMs != null) parts.push('最大心跳间隔 ' + item.maxHeartbeatGapMs + ' ms');

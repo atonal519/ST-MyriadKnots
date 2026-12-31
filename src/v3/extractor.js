@@ -1,3 +1,4 @@
+import { resumedWork } from './rewrite-save-window.js';
 import { sourceAnchorId } from './exact-anchor.js';
 import { isModelObject, modelOutputFinishReason, modelOutputValue, stableModelValue } from './model-output.js';
 import { RECALL_KNOWLEDGE_GUIDANCE } from './recall-text.js';
@@ -2158,6 +2159,7 @@ async function compileSemanticPacket(options) {
 
 export async function normalizeExtractorResponse(options) {
   const compiled = await compileSemanticPacket(options);
+  if (options.resumeWork) await options.resumeWork();
   const { qianshiPacket, ...normalized } = compiled;
   let qianshiDelta;
   try {
@@ -2370,7 +2372,9 @@ export async function runExtractorRequest({ generateUtilityTask, envelope, floor
       candidate = modelOutputValue(result);
       metadata = sanitizeTaskMetadata(result?.taskMetadata);
       responseFingerprint = `sha256:${await sha256(JSON.stringify(candidate))}`;
-      const normalized = await normalizeExtractorResponse({ response: candidate, finishReason: modelOutputFinishReason(result), envelope, floor, calendar, existingEntities, now, supersedes, preservedSummary, expectedScope });
+      const resumeWork = resumedWork(transportBudget, signal);
+      const normalized = await normalizeExtractorResponse({ response: candidate, finishReason: modelOutputFinishReason(result), envelope, floor, calendar, existingEntities, now, supersedes, preservedSummary, expectedScope, resumeWork });
+      if (resumeWork) await resumeWork();
       const successfulIssues = normalized.isolated.map(item => ({ code: item.code, path: item.path, field: item.field, index: item.index }));
       return Object.freeze({ ...normalized, attempts, transportAttempts: transportBudget.used || metadata.transportAttempts, metadata, responseFingerprint, validationErrors: Object.freeze([...validationErrors, ...successfulIssues].slice(-20)) });
     } catch (error) {

@@ -17,7 +17,7 @@ import { MIGRATION_ALIAS_KEY } from '../src/v3/migration-prefix.js';
 import { createTauriBackendFetch } from '../src/tauri-backend.js';
 import { createBackendClient } from '../src/backend-client.js';
 import { createCompactApiClient } from '../src/compact-api-client.js';
-import { readStudioRewriteBlocker, studioInputBoundary } from '../src/v3/studio-rewrite-blocker.js';
+import { createTuiqiaoActivity, readStudioRewriteBlocker, studioInputBoundary } from '../src/v3/studio-rewrite-blocker.js';
 const CHAT = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', PERSON = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
 class UiNode {
   constructor(tag) { this.tag = tag; this.children = []; this.listeners = {}; this.textContent = ''; this.className = ''; this.disabled = false; this.value = ''; this.open = false; this.attributes = {}; }
@@ -60,6 +60,327 @@ async function harness({ count=2, unstable=false, generate=()=>({changes:[]}), s
   let runtime=createTimeRuntime(options);
   return {get source(){return source;},setSource:value=>{source=value;},chat,store,back,seal,hostAdapter,foundationStore:options.foundationStore,get runtime(){return runtime;},reload(){runtime=createTimeRuntime(options);return runtime;},calls:()=>calls,setChat:value=>chatId=value,setEnabled:value=>on=value,setSync:value=>sync=value,body:()=>readTimeBody(source,hostAdapter.snapshot(),{sanitizerOptions:sanitizer,storyClockReferenceTags:tags})};
 }
+
+function mockTimeHost(t) {
+  const host=Object.getOwnPropertyDescriptor(globalThis,'__TAURITAVERN__');
+  globalThis.__TAURITAVERN__={api:{extension:{store:{}}}};
+  t.after(()=>{if(host)Object.defineProperty(globalThis,'__TAURITAVERN__',host);else delete globalThis.__TAURITAVERN__});
+}
+async function priorTimeTurn(options={}) {
+  const h=await harness({count:1,unstable:true,...options});
+  await h.runtime.runBatch();
+  assert.equal(h.calls(),0);
+  h.chat.push({is_user:true,mes:'继续'},{is_user:false,mes:raw(1,'新楼尚未稳定')});
+  await h.seal();
+  assert.equal(h.source.floors.length,1);
+  return h;
+}
+
+function timeRewriteProbe(h, overrides={}) {
+  const {chat}=h;
+  return readStudioRewriteBlocker({chat,messageId:2,message:chat[2]},{
+    currentHost:h.hostAdapter.snapshot(), timeRuntime:h.runtime, tuiqiao:true,
+    memoryRuntime:{getStudioRewriteWaits:()=>[]}, otherActivity:()=>false,
+    compactClient:{hasStudioBlockingActivity:()=>false}, ...overrides,
+  });
+}
+
+test('TT 新楼可在上一楼时间请求、保存、回读与失败收尾期间改写，其他任务和页面仍受保护',async t=>{
+  mockTimeHost(t);
+  let budget;
+  const h=await priorTimeTurn({generate:(_payload,_n,task)=>{ budget=task.transportBudget; check('request'); return {changes:[]}; }});
+  const {get,put}=h.back.client, phases=[];
+  const old=h.chat[0].mes;
+  let lost=false, attempt=0;
+  function check(phase) {
+    const target=h.chat[2], host=h.hostAdapter.snapshot();
+    const allowed=timeRewriteProbe(h);
+    const denials=[
+      timeRewriteProbe(h,{tuiqiao:false}),
+      timeRewriteProbe(h,{otherActivity:()=> 'recall'}),
+      timeRewriteProbe(h,{memoryRuntime:{getStudioRewriteWaits:()=>null}}),
+      timeRewriteProbe(h,{compactClient:{hasStudioBlockingActivity:()=>true}}),
+      timeRewriteProbe(h,{currentHost:{...host,chatId:'another'}}),
+    ];
+    target.swipe_id=1; denials.push(timeRewriteProbe(h)); delete target.swipe_id;
+    target.swipes=[target.mes,'other'];denials.push(timeRewriteProbe(h));delete target.swipes;
+    target.extra={qianqianjie_floor:'already-bound'};denials.push(timeRewriteProbe(h));delete target.extra;
+    h.chat.push({is_user:true,mes:'再下一条'});denials.push(timeRewriteProbe(h));h.chat.pop();
+    h.chat[2]={...target};denials.push(timeRewriteProbe(h));h.chat[2]=target;
+    const user=h.chat[1];h.chat[1]={...user};denials.push(timeRewriteProbe(h));h.chat[1]=user;
+    h.chat[0].mes='旧楼已编辑';denials.push(timeRewriteProbe(h));h.chat[0].mes=old;
+    h.chat[0].swipes=['旧楼页内容已切换'];denials.push(timeRewriteProbe(h));delete h.chat[0].swipes;
+    user.swipe_id=1;denials.push(timeRewriteProbe(h));delete user.swipe_id;
+    const proof=h.source.floors[0].stability.proof;
+    h.source.floors[0]={...h.source.floors[0],stability:{...h.source.floors[0].stability,proof:{...proof,fingerprint:'changed'}}};
+    denials.push(timeRewriteProbe(h));
+    h.source.floors[0].stability.proof=proof;
+    const previous=h.source.root.narrativeGeneration;
+    h.source.root.narrativeGeneration='other';denials.push(timeRewriteProbe(h));h.source.root.narrativeGeneration=previous;
+    const own=phase==='request'?timeRewriteProbe(h,{compactClient:{hasStudioBlockingActivity:budgets=>!budgets.has(budget)}}):'';
+    phases.push({phase,allowed,denials:denials.every(Boolean),own});
+  }
+  h.back.client.put=async(c,id,data,...args)=>{
+    if(id.startsWith('v3-time-batch-')){
+      attempt++;
+      check('saving');
+      lost=true;
+      throw Object.assign(new Error('mock'),{code:'BACKEND_TIMEOUT',ttWriteSubmitted:true});
+    }
+    if(data.lastRun?.status==='failed') check('persist-failure');
+    return put(c,id,data,...args);
+  };
+  h.back.client.get=async(c,id,...args)=>{
+    if(lost)check(id.startsWith('v3-time-batch-')?'confirm':'directory');
+    return get(c,id,...args);
+  };
+  await h.runtime.runBatch();
+  assert.deepEqual(phases.map(x=>x.phase),['request','saving','confirm','directory','persist-failure']);
+  for(const row of phases){
+    assert.equal(row.allowed,'',row.phase+' only touches old floors');
+    assert.equal(row.own,'',row.phase+' allows its own transport');
+    assert.ok(row.denials,row.phase+' must retain safety checks');
+  }
+  assert.equal(h.calls(),1);assert.equal(attempt,1);
+  assert.equal(h.runtime.getState().last.status,'failed');
+  assert.equal(h.runtime.getState().last.persisted,true);
+  assert.equal(h.runtime.hasStudioBlockingActivity(),false);
+});
+
+test('TT 未确认插入只核对最新目录，保留旧批次并拒绝覆盖其他轮次的结果',async t=>{
+  mockTimeHost(t);
+  for(const mutation of ['same','newer','different-head','different-generation','missing']){
+    const h=await harness({count:2});
+    const source=await h.body(),[first]=planTimeBody(source,[],{history:true}).groups.flat();
+    const batch=await compileTimeResponse({changes:[]},await prepareTimeRequest(source,[],{fragments:[first]}),[]);
+    const {get,put}=h.back.client;
+    let lost=false, heads=0,checks=0,history=0,errors=0;
+    h.back.client.put=async(c,id,data,...args)=>{
+      if(id.startsWith('v3-time-batch-')&&id!==batch.id){
+        lost=true;
+        const key=c+'/v3-time-head',head=h.back.records.get(key);
+        if(mutation==='newer'){head.revision++;head.data.lastRun={status:'completed'};}
+        if(mutation==='different-head')head.data.lastRun={status:'completed'};
+        if(mutation==='different-generation')head.generationId='changed';
+        if(mutation==='missing')h.back.records.delete(key);
+        throw Object.assign(new Error('mock'),{code:'BACKEND_TIMEOUT',ttWriteSubmitted:true});
+      }
+      if(lost)errors++;
+      const saved=await put(c,id,data,...args);
+      h.back.records.get(c+'/'+id).generationId='g1';
+      return {...saved,generationId:'g1'};
+    };
+    h.back.client.get=async(c,id,...args)=>{
+      if(lost){if(id===batch.id)history++;else if(id==='v3-time-head')heads++;else checks++;}
+      return get(c,id,...args);
+    };
+    await h.store.putBatch(CHAT,batch);
+    await h.store.putHead(CHAT,{schemaVersion:1,chatId:CHAT,batchIds:[batch.id],bodyStart:{floorId:'floor-1'}},0);
+    await h.runtime.runBatch();
+    assert.equal(h.calls(),1);assert.equal(h.runtime.getState().last.status,'failed');
+    assert.deepEqual([heads,checks,history,errors],[1,1,0,mutation==='same'?1:0],mutation);
+    assert.equal(h.runtime.getState().last.persisted,mutation==='same');
+    if(mutation==='same'){
+      const saved=await h.store.read(CHAT);
+      assert.equal(history,0,'unchanged confirmed history also stays warm for the next consumer');
+      assert.deepEqual(saved.head.batchIds,[batch.id]);assert.equal(saved.head.lastRun.status,'failed');
+      assert.equal(saved.batches.length,1);
+    }
+  }
+});
+
+test('TT 运行标记尚未写成就遇到其他轮次更新，不回扫历史或给其他轮次写失败',async t=>{
+  mockTimeHost(t);
+  const h=await harness({count:2});
+  const source=await h.body(),[first]=planTimeBody(source,[],{history:true}).groups.flat();
+  const batch=await compileTimeResponse({changes:[]},await prepareTimeRequest(source,[],{fragments:[first]}),[]);
+  await h.store.putBatch(CHAT,batch);
+  await h.store.putHead(CHAT,{schemaVersion:1,chatId:CHAT,batchIds:[batch.id],bodyStart:{floorId:'floor-1'}},0);
+  const {get,put}=h.back.client;
+  let conflict=false,history=0,writes=0;
+  h.back.client.put=async(c,id,data,...args)=>{
+    if(data.lastRun?.status==='running'){
+      conflict=true;
+      const newer=h.back.records.get(c+'/'+id);
+      newer.revision++;newer.data.lastRun={status:'completed'};
+      throw Object.assign(new Error('conflict'),{status:409,ttWriteSubmitted:false});
+    }
+    if(conflict)writes++;
+    return put(c,id,data,...args);
+  };
+  h.back.client.get=async(c,id,...args)=>{
+    if(conflict&&id===batch.id)history++;
+    return get(c,id,...args);
+  };
+  await h.runtime.runBatch();
+  assert.equal(conflict,true);
+  assert.deepEqual([h.calls(),history,writes],[0,0,0]);
+  assert.equal(h.runtime.getState().last.persisted,false);
+  assert.equal((await h.store.read(CHAT)).head.lastRun.status,'completed');
+});
+
+test('TT 旧楼时间任务收到模拟推敲探测，改写新楼后仍核验并保存上一楼，改写内容随后可正常入批', {timeout:6000},async t=>{
+  mockTimeHost(t);
+  const entered=Promise.withResolvers(), reply=Promise.withResolvers(), job=Promise.withResolvers();
+  const compactClient=createCompactApiClient({fetchImpl:async()=>{entered.resolve();return reply.promise}});
+  const h=await priorTimeTurn({generate:async (payload,n,{transportBudget,signal})=>{
+    if(n===1)await compactClient.generateTask({config:{url:'https://fixture.invalid',key:'test',model:'test',timeoutSec:5,stream:false},
+      taskMessages:[{role:'user',content:'synthetic'}],transportBudget,signal});
+    return bodyModel(payload);
+  }});
+  const ticket={done:job.promise,roundId:1};
+  const root={__TAURITAVERN__:globalThis.__TAURITAVERN__,[Symbol.for('st.tuiqiao.job-state.v1')]:{
+    apiVersion:1,probe:({chatId,messageIndex,swipeId})=>chatId==='host'&&messageIndex===2&&swipeId===0?ticket:null}};
+  const tracker=createTuiqiaoActivity(h.hostAdapter.snapshot,root);
+  const running=h.runtime.runBatch();
+  try{
+    await entered.promise;
+    const target={chat:h.chat,messageId:2,message:h.chat[2]};
+    assert.equal(tracker.probe(target),true);
+    assert.equal(timeRewriteProbe(h,{compactClient,tuiqiao:tracker.probe(target)}),'');
+    assert.ok(timeRewriteProbe(h,{compactClient,tuiqiao:false}));
+    h.chat[2].mes=raw(1,'推敲确认后的新内容');
+    assert.equal(timeRewriteProbe(h,{compactClient}),'');
+  }finally{
+    reply.resolve(Response.json({choices:[{message:{content:'{"changes":[]}'}}]}));
+    job.resolve('saved');await running;
+  }
+  const first=await h.store.read(CHAT);
+  assert.equal(first.head.lastRun.status,'completed');
+  assert.equal(first.batches.length,1);
+  assert.equal(first.batches[0].changes.length,1);
+  assert.deepEqual(first.batches[0].bodyReads.map(r=>r.floorId),['floor-1']);
+  await h.runtime.runBatch();assert.equal(h.calls(),1);
+  h.chat.push({is_user:true,mes:'继续'});await h.seal();await h.runtime.runBatch();
+  const saved=await h.store.read(CHAT);
+  assert.equal(h.calls(),2);
+  assert.deepEqual(saved.batches.flatMap(row=>row.bodyReads.map(r=>r.floorId)),['floor-1','floor-2']);
+  assert.equal(saved.batches[1].bodyReads[0].canonicalFingerprint,(await h.body()).bodyFloors[1].canonicalFingerprint);
+});
+
+test('TT 新楼写回只给已证实的上一楼任务，排队中新到的楼可写，收尾后不保留许可',async t=>{
+  mockTimeHost(t);
+  const h=await priorTimeTurn();
+  const draft=h.chat.pop(), ready=Promise.withResolvers(),resume=Promise.withResolvers();
+  const {get}=h.back.client;
+  h.back.client.get=async(...args)=>{ready.resolve();await resume.promise;return get(...args)};
+  const task=h.runtime.runBatch();
+  try{
+    await ready.promise;h.chat.push(draft);
+    assert.equal(timeRewriteProbe(h),'');
+    assert.ok(timeRewriteProbe(h,{tuiqiao:false}));
+    draft.mes=raw(1,'新楼改写不改旧楼');
+  }finally{resume.resolve();await task}
+  assert.equal(h.calls(),1);
+  assert.equal(h.runtime.hasStudioBlockingActivity(),false);
+  assert.equal(h.runtime.getStudioRewriteWindow({chat:h.chat,messageId:2,message:draft},h.hostAdapter.snapshot()),null);
+  assert.equal((await h.store.read(CHAT)).head.lastRun.status,'empty');
+});
+
+test('TT 旧楼时间目录排队前新楼已存在，仅本档已核实的旧起点允许改写，失效后撤销',async t=>{
+  mockTimeHost(t);
+  for(const mode of ['old','invalidated','switch','missing','replaced']){
+    const h=await priorTimeTurn();
+    const {get,put}=h.back.client;
+    if(mode==='invalidated')h.store.invalidate(CHAT);
+    const checks=[],writes=[];
+    h.back.client.get=async(c,id,...args)=>{
+      if(id==='v3-time-head' && !checks.length){
+        checks.push(Boolean(timeRewriteProbe(h)));
+        if(mode==='switch'){
+          h.store.invalidate(CHAT);
+          checks.push(Boolean(timeRewriteProbe(h)));
+        }
+        if(mode==='missing' || mode==='replaced'){
+          h.chat[2].mes=raw(2,'目录返回前完成的改写');
+          h.back.records.delete(c+'/'+id);
+          if(mode==='replaced'){
+            const start=timeBodyStart(await h.body());
+            await put(c,id,{schemaVersion:1,chatId:CHAT,batchIds:[],bodyStart:start},0);
+          }
+        }
+      }
+      return get(c,id,...args);
+    };
+    h.back.client.put=async(c,id,data,...args)=>{
+      writes.push(Boolean(timeRewriteProbe(h)));
+      return put(c,id,data,...args);
+    };
+    await h.runtime.runBatch();
+    assert.deepEqual(checks,mode==='switch'?[false,true]:[mode==='invalidated'],mode);
+    if(mode==='missing' || mode==='replaced'){
+      assert.equal(h.calls(),0);
+      assert.ok(writes.every(Boolean));
+      const saved=await h.store.read(CHAT);
+      assert.deepEqual(saved.head.bodyStart,timeBodyStart(await h.body()));
+    }else assert.equal(h.calls(),1);
+  }
+});
+
+test('TT 时间任务保护手动整理、首次未绑定、错误身份、已稳定楼和非 TT 宿主', async t=>{
+  for(const mode of ['manual','initial','wrong-host','same-floor','st']){
+    await t.test(mode,async t=>{
+      if(mode!=='st')mockTimeHost(t);
+      const probes=[];
+      const h=await priorTimeTurn({generate:()=>{
+        const target=mode==='same-floor'?0:2;
+        const host=h.hostAdapter.snapshot();
+        probes.push(readStudioRewriteBlocker({chat:h.chat,messageId:target,message:h.chat[target]},{
+          currentHost:mode==='wrong-host'?{...host,context:{chatMetadata:{qianqianjie:{chatId:'different'}}}}:host,
+          memoryRuntime:{getStudioRewriteWaits:()=>[]},compactClient:{hasStudioBlockingActivity:()=>false},
+          timeRuntime:h.runtime,tuiqiao:true,otherActivity:()=>false,
+        }));
+        return {changes:[]};
+      }});
+      if(mode==='initial'){
+        const empty=await harness({count:1,unstable:true}),{get,put}=empty.back.client;
+        empty.chat.unshift({is_user:false,mes:raw(0)},{is_user:true,mes:'确认'});
+        await empty.seal();
+        empty.back.client.get=async(...args)=>{probes.push(timeRewriteProbe(empty));return get(...args)};
+        empty.back.client.put=async(...args)=>{probes.push(timeRewriteProbe(empty));return put(...args)};
+        await empty.runtime.runBatch();
+      }else if(mode==='manual')await h.runtime.organize(await h.runtime.prepareHistoryPlan());
+      else await h.runtime.runBatch();
+      assert.ok(probes.length>0);assert.ok(probes.every(Boolean),mode);
+    });
+  }
+});
+
+test('TT 时间保存迟到确认不会漏记、重复生成或承认已经变化的旧正文',async t=>{
+  mockTimeHost(t);
+  for(const changeOld of [false,true]){
+    const h=await priorTimeTurn({generate:payload=>bodyModel(payload)});
+    const {get,put}=h.back.client;
+    let writes=0, confirms=0, id;
+    h.back.client.put=async(c,key,data,...args)=>{
+      const saved=await put(c,key,data,...args);
+      if(key.startsWith('v3-time-batch-')){
+        writes++;id=key;
+        throw Object.assign(new Error('mock'),{code:'BACKEND_TIMEOUT',ttWriteSubmitted:true});
+      }
+      return saved;
+    };
+    const permissions=[];
+    h.back.client.get=async(c,key,...args)=>{
+      if(key===id){
+        confirms++;permissions.push(timeRewriteProbe(h));
+        h.chat[changeOld?0:2].mes=raw(1,'正文更新');
+        if(changeOld)permissions.push(timeRewriteProbe(h));
+      }
+      return get(c,key,...args);
+    };
+    await h.runtime.runBatch();
+    assert.deepEqual(permissions.map(Boolean),changeOld?[false,true]:[false]);
+    assert.equal(h.calls(),1);assert.equal(writes,1);assert.equal(confirms,1);
+    const snap=await h.store.read(CHAT);
+    assert.equal(snap.head.lastRun.status,changeOld?'failed':'completed');
+    assert.equal(snap.batches.length,changeOld?0:1);
+    if(!changeOld){
+      assert.equal(snap.batches[0].changes.length,1);
+      h.reload();await h.runtime.runBatch();assert.equal(h.calls(),1);
+    }
+  }
+});
 
 test('千结全部替换近期事项的名称和描述，冷读可见，旧确认不得覆盖新编辑', async () => {
   const h = await harness({ generate: bodyModel });
@@ -268,6 +589,37 @@ test('TT后台慢批读期间，千事模型返回后的来源核验仍能读取
     await Promise.allSettled([pendingBatch]);
   }
 });
+
+for (const target of ['batch', 'head', 'missing', 'revision']) {
+  test('TT 时间事项保存超时核对 ' + target + '，不重复调用也不把其他修订当成成功', async () => {
+    const h = await harness({ count:1, generate:() => ({ changes:[] }) });
+    const put = h.back.client.put;
+    let batchWrites = 0, lost = 0;
+    h.back.client.put = async (c,id,data,revision,options) => {
+      const isBatch = id.startsWith('v3-time-batch-');
+      if (isBatch) batchWrites++;
+      if (lost || !(target === 'head' ? data.lastRun?.status === 'empty' : isBatch)) return put(c,id,data,revision,options);
+      assert.equal(options.ttTimeStore,true);
+      lost++;
+      if (target !== 'missing') await put(c,id,data,revision,options);
+      if (target === 'revision') h.back.records.get(c + '/' + id).revision++;
+      throw Object.assign(new Error('time write timeout'), {name:'TimeoutError',code:'BACKEND_TIMEOUT',ttWriteSubmitted:true});
+    };
+    const state = await h.runtime.organize(await h.runtime.prepareHistoryPlan());
+    const saved = await h.store.read(CHAT);
+    const confirmed = target === 'batch' || target === 'head';
+    assert.equal(lost,1);
+    assert.equal(batchWrites,1);
+    assert.equal(h.calls(),1);
+    assert.equal(state.last.status,confirmed ? 'empty' : 'failed');
+    if (!confirmed) {
+      assert.equal(state.last.failure.phase,'saving');
+      assert.equal(state.last.failure.code,'BACKEND_TIMEOUT');
+    }
+    assert.equal(saved.head.batchIds.length,confirmed ? 1 : 0);
+    assert.equal(saved.head.lastRun.status,confirmed ? 'empty' : 'failed');
+  });
+}
 
 test('等待诊断边界下一组来源校验失败不继承上一组saving阶段',async()=>{
   const h=await harness({count:21,generate:()=>({changes:[]})});
@@ -987,6 +1339,105 @@ test('状态栏范围日期判歧义并阻止后续纯钟点楼继承旧日期',
     assert.equal(recent.at(-1)?.observationTime.date, null, range);
     assert.equal(recent.at(-1)?.observationTime.clock, '10:30', range);
     assert.equal(h.calls(), 0);
+  }
+});
+
+test('时间单层封装只接受明确结束且唯一的完整对象，仍校验来源', async () => {
+  const h = await harness({ count: 1 }), source = await h.body();
+  const prepared = await prepareTimeRequest(source, [], { fragments: planTimeBody(source, [], { history: true }).groups[0] });
+  const packet = bodyModel(prepared.request);
+  const compile = (textData, finishReason = 'stop') => compileTimeResponse({ textData, taskMetadata: { finishReason } }, prepared);
+  for (const raw of [JSON.stringify([packet]), JSON.stringify(JSON.stringify(packet)), JSON.stringify(packet).replace('}]}', '}}]}')]) {
+    const batch = await compile(raw);
+    assert.equal(batch.changes.length, 1);
+    assert.deepEqual(batch.bodyReads, (await compileTimeResponse(packet, prepared)).bodyReads);
+  }
+  for (const raw of [JSON.stringify([packet, packet]), JSON.stringify([[packet]]), '[]', '{"changes":[]} {"changes":[]}', 'no-result']) {
+    await assert.rejects(compile(raw), { code: 'QQJ_COMPLETION_JSON' });
+  }
+  await assert.rejects(compile(JSON.stringify([packet]), 'length'), { code: 'QQJ_OUTPUT_TRUNCATED' });
+  await assert.rejects(compile(JSON.stringify([packet]), 'content_filter'), { code: 'QQJ_COMPLETION_JSON' });
+  await assert.rejects(compile(JSON.stringify([bodyModel(prepared.request,{sourceKeys:['S9']})])), { code: 'QQJ_TIME_INVALID' });
+});
+
+test('时间格式错误只在下一楼同一合规批次补入一次，刷新不连发，诊断不含返回原文', async () => {
+  const requests = [];
+  const h = await harness({ count: 1, generate: (request, n) => {
+    requests.push(request);
+    return n === 1 ? { textData: '{"private":"SECRET"} {"changes":[]}', taskMetadata: { finishReason: 'stop' } } : bodyModel(request);
+  } });
+  await h.runtime.runBatch();
+  const first = await h.store.read(CHAT);
+  assert.equal(first.batches.length, 0);
+  assert.equal(first.head.lastRun.failure.code, 'QQJ_COMPLETION_JSON');
+  assert.equal(first.head.lastRun.failure.output.shape, 'multiple');
+  assert.doesNotMatch(JSON.stringify(first.head.lastRun), /SECRET|private/);
+  h.reload(); await h.runtime.runBatch(); assert.equal(h.calls(), 1);
+  h.chat.push({ is_user:false, mes:raw(1) }, { is_user:true, mes:'继续' });
+  await h.seal(); await h.runtime.runBatch();
+  assert.equal(h.calls(), 2);
+  assert.equal(requests[1].observations.length, 2);
+  assert.equal((await h.runtime.prepareHistoryPlan()).floorCount, 0);
+  await h.runtime.runBatch(); assert.equal(h.calls(), 2);
+});
+
+test('时间格式错误可单独补查，旧确认、已改正文和 API 故障不套用格式补查', async () => {
+  const h = await harness({ count: 3, generate: (r, n) => n === 1 ? { textData: 'bad' } : bodyModel(r) });
+  await h.runtime.runBatch();
+  h.reload(); await h.runtime.refreshStatus({force:true});
+  assert.equal(h.runtime.getState().canRetryTimeBody, true);
+  const plan = await h.runtime.prepareHistoryPlan({ failedOnly: true });
+  assert.equal(plan.floorCount,1); assert.equal(plan.apiCalls,1);
+  await h.runtime.organize(plan); await h.runtime.organize(plan);
+  assert.equal(h.calls(),2); assert.equal((await h.runtime.prepareHistoryPlan()).floorCount,2);
+  assert.equal(h.runtime.getState().canRetryTimeBody,false);
+  for (const kind of ['edit','api','repeat']) {
+    const seen = [];
+    const f = await harness({ count:1, generate:(r,n) => {
+      seen.push(r.observations.length);
+      if (kind === 'api' && n === 1) throw Object.assign(new Error(), {code:'QQJ_TIMEOUT'});
+      return { textData:'bad' };
+    } });
+    await f.runtime.runBatch();
+    if (kind === 'edit') f.chat[0].mes = raw(0,'完全改写后的正文');
+    for (const i of [1,2]) {
+      f.chat.push({is_user:false,mes:raw(i)},{is_user:true,mes:'继续'});
+      await f.seal(); await f.runtime.runBatch();
+    }
+    assert.deepEqual(seen,kind === 'repeat' ? [1,2,1] : [1,1,2]);
+  }
+});
+
+test('旧版正文失败记录字段被存储层重排后仍可按原范围补查一次',async()=>{
+  const h=await harness({count:1,generate:(request,n)=>n===1?{textData:'bad'}:bodyModel(request)});
+  await h.runtime.runBatch();
+  const {head,revision}=await h.store.read(CHAT);
+  const attempt=head.lastRun.failedBodyAttempts[0];
+  attempt.fragments=attempt.fragments.map(row=>Object.fromEntries(Object.entries(row).reverse()));
+  delete attempt.failure.output;
+  await h.store.putHead(CHAT,head,revision);
+  h.reload();
+  const plan=await h.runtime.prepareHistoryPlan({failedOnly:true});
+  assert.equal(plan.apiCalls,1);
+  await h.runtime.organize(plan);
+  assert.equal(h.calls(),2);
+  assert.equal((await h.store.read(CHAT)).batches.length,1);
+});
+
+test('时间补查确认后改文、换档、变更代次或修改目录，均不得发送旧计划或覆盖失败记录',async()=>{
+  for (const change of ['edit','switch','generation','revision']) {
+    const h=await harness({count:1,generate:()=>({textData:'no-packet'})});
+    await h.runtime.runBatch();
+    const plan=await h.runtime.prepareHistoryPlan({failedOnly:true});
+    assert.equal(plan.apiCalls,1);
+    if(change==='edit'){h.chat[0].mes=raw(0,'下一段完全不同。');await h.seal();}
+    if(change==='switch')h.setChat('another');
+    if(change==='generation')h.source.root.narrativeGeneration='other-gen';
+    if(change==='revision'){const v=await h.store.read(CHAT);await h.store.putHead(CHAT,v.head,v.revision);}
+    const before=await h.store.read(CHAT);
+    await h.runtime.organize(plan);
+    assert.equal(h.calls(),1,change);
+    assert.deepEqual(await h.store.read(CHAT),before,change);
   }
 });
 

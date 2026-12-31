@@ -1,6 +1,6 @@
 // Never capture bodies, file names, chat identifiers or request URLs in diagnostics.
 const now = () => globalThis.performance?.now?.() ?? Date.now();
-export function observeFrames(data) {
+export function observeFrames(data, origin = now()) {
   if (typeof globalThis.requestAnimationFrame !== 'function' || typeof globalThis.cancelAnimationFrame !== 'function') return () => {};
   let stopped = false, previous = now(), id;
   function frame() {
@@ -8,7 +8,10 @@ export function observeFrames(data) {
     const current = now();
     if (!globalThis.document?.hidden && previous != null) {
       data.frames = (data.frames ?? 0) + 1;
-      data.maxFrameGapMs = Math.max(data.maxFrameGapMs ?? 0, current - previous);
+      if (current - previous > (data.maxFrameGapMs ?? 0)) {
+        data.maxFrameGapMs = current - previous;
+        data.maxFrameGapAtMs = Math.max(0, previous - origin);
+      }
     }
     previous = globalThis.document?.hidden ? null : current;
     if (!stopped && current - begin < 300000) id = globalThis.requestAnimationFrame(frame);
@@ -65,11 +68,40 @@ export function requestObservation(start, send, end) {
   } catch { /* No Resource Timing support in this host. */ }
 }
 
+// The host's existing per-generation observer can still see a resource
+// after the page Resource Timing buffer fills. Keep only relative numbers.
+export function observedRequest(start, send, read) {
+  if (!read || send.interrupted || send.interceptorEndMs == null) return;
+  try {
+    const base = globalThis.performance?.timeOrigin + start;
+    if (!Number.isFinite(base)) return;
+    const observed = read();
+    if (observed.status !== 'complete' || observed.droppedCount) return;
+    const rows = observed.requests.filter(row => row.label === '生成请求' &&
+      row.startedAt >= base + send.interceptorEndMs && row.startedAt <= base + send.endMs);
+    if (rows.length > 1) return { status: 'ambiguous' };
+    if (!rows.length) return;
+    const row = rows[0];
+    return { status: 'resourceCandidate',
+      fetchStartMs: (row.fetchStartedAt ?? row.startedAt) - base,
+      requestStartMs: row.requestStartedAt == null ? null : row.requestStartedAt - base,
+      ...(row.responseStartedAt >= row.requestStartedAt && row.requestStartedAt != null &&
+        { responseWaitMs: row.responseStartedAt - row.requestStartedAt }) };
+  } catch { /* Optional observer data must never interrupt host cleanup. */ }
+}
+
 export function snapshotOpen(open) {
   if (!open) return;
   const { data } = open;
-  if (!data.send) return data;
-  const send = data.send;
-  const http = requestObservation(open.start, send, send.endMs ?? now() - open.start);
-  return { ...data, send: { ...send, http: http ?? { status: 'unobserved' } } };
+  if (!data.send) return { ...data };
+  const measure = send => {
+    const { observedHttp, ...details } = send;
+    const resource = requestObservation(open.start, send, send.endMs ?? send.cutoffMs ?? now() - open.start);
+    const mismatch = observedHttp && resource && (resource.status !== observedHttp.status ||
+      Math.abs(resource.fetchStartMs - observedHttp.fetchStartMs) > 1);
+    const http = mismatch ? { status: 'ambiguous' } : observedHttp ?? resource ?? { status: 'unobserved' };
+    return { ...details, http };
+  };
+  const send = measure(data.send);
+  return { ...data, send, firstSend: data.firstSend === data.send ? send : measure(data.firstSend) };
 }

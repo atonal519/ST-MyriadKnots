@@ -1673,6 +1673,30 @@ test('楼内召回按已绑定阶段区分准备与模型选择，其他运行�
   assert.equal(view.status.attributes['aria-label'], '准备召回中');
 });
 
+test('人物状态复核失败可直接展开查看原因，保留停止回调结果，其他终止事件优先', async () => {
+  const record = { status:'stale', userMessageIndex:0, hostStop:'requested', injectionText:'', skipReasons:['selectedRefsChanged'],
+    selectedFloors:[], selectedStates:[], sourceVerification:{selectedSource:{revision:41},checkedRoot:{revision:42},rootVerified:true},
+    finalVerification:{failure:{step:'selectedReference',reason:'changed',reference:{kind:'state',index:0,text:'PRIVATE_RECORD'},stateMismatch:'content'}} };
+  const recallState = { recallStatus:'stale', activeRecall:null, lastRecallBinding:{chatId:'chat-a',userMessageIndex:0}, lastRecall:record };
+  const h=createHarness({ chat:[{is_user:true,mes:'继续'}],memoryState:{floors:[],memoryEntities:[]},recallState });
+  try {
+    h.chatRoot.append(messageElement(0, {user:true})); h.renderer.start(); await h.flushMicrotasks();
+    const view=h.chatRoot.querySelector('[data-qqj-inline-host="true"]').__qqjInlineCard;
+    assert.match(view.status.textContent,/人物状态.*已请求停止正文/u);
+    assert.match(view.status.attributes['aria-label'],/第 1 条.*内容.*未注入/u);
+    const reads = h.memoryStateReads;
+    view.toggle.click(); await h.flushMicrotasks();
+    assert.equal(h.memoryStateReads, reads);
+    assert.match(descendantText(view.body),/41 → 42.*第 1 条.*内容.*未注入/u);
+    assert.doesNotMatch(descendantText(view.body),/PRIVATE_RECORD|本轮未召回/u);
+    for (const hostStop of ['failed','unavailable']) assert.match(projectInlineRecallReceipt({...record,hostStop}).statusText,/手动停止/u);
+    assert.equal(projectInlineRecallReceipt({...record,terminationEvent:'GENERATION_STOPPED'}).statusText,'召回已停止');
+    const unknown=projectInlineRecallReceipt({...record,finalVerification:{failure:{...record.finalVerification.failure,stateMismatch:'PRIVATE_REASON'}}});
+    assert.doesNotMatch(unknown.statusDetail,/PRIVATE_/u);
+    assert.match(unknown.statusDetail,/未通过复核/u);
+  } finally { h.renderer.destroy(); }
+});
+
 test('楼内终止回执生产 renderer 显示宿主终止原因与阶段耗时提示', async () => {
   const chat = [{ is_user: true, is_system: false, mes: '当前用户楼' }];
   const record = { status: 'stale', userMessageIndex: 0, terminationEvent: 'GENERATION_ENDED', diagnosticPhase: 'selecting', pendingStep: 'utilityTask',

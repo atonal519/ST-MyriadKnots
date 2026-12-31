@@ -1,11 +1,12 @@
 import { sliceRecall, finishRecallWork, scheduleRecallWork } from './recall-work.js';
+import { createRecallRanker } from './recall-ranking.js';
 import { backgroundSteps, backgroundCandidateSteps } from './recall-background.js';
 import { applyRecallSceneChecks, prepareRecallSceneChecks, RECALL_SCENE_CHECKS_GUIDANCE } from './recall-knowledge.js';
 import { RECALL_KNOWLEDGE_GUIDANCE } from './recall-text.js';
 import { withBaseProcessingPrompt } from '../internal-processing-prompt.js';
 import { prepareRequestedFragments, addSemanticHistory, mergeSemanticHistoryPool, semanticHistoryCharacters, groupRecallPlaces, placeRecallText } from './recall-selector.js';
 import { MODEL_FIELD_CONFLICT, readModelTaskPacket } from './model-output.js';
-import { buildRecallAnnualCandidatePool, buildRecallDeadlineCandidates, csePoolSteps, historyPoolSteps, cseSelectionSteps, estimateRecallTokens, historySelectionContext, scheduledHistorySelection, recallBudget, selectionSteps } from './recall-selector.js';
+import { buildRecallAnnualCandidatePool, buildRecallDeadlineCandidates, csePoolSteps, historyPoolSteps, cseSelectionSteps, estimateRecallTokens, historySelectionContext, historyTextCache, scheduledHistorySelection, recallBudget, selectionSteps } from './recall-selector.js';
 import { formatChronologyAnchor, readRecallSelectionUserEvidence } from './recall-source.js';
 import { formatStoryTime } from './time-engine.js';
 import { sanitizeTaskMetadata } from './safe-metadata.js';
@@ -215,8 +216,20 @@ const diagnostic = ({ semantic = null, mode, metadata = null, error = null, prio
   });
 };
 
-export async function selectRecallWithLlm({
+// Only count fields the selector already reads. Never stringify a source, a
+// vector, or a candidate graph just to measure its size.
+const textSize = rows => rows?.reduce((n, row) => {
+  const text = row.text ?? row.summary ?? row.fact?.description ?? row.fact ?? row.displayName ?? row.after?.text ?? row.before?.text;
+  return n + (typeof text === 'string' ? text.length : 0);
+}, 0) ?? 0;
+export async function selectRecallWithLlm(options = {}) {
+  try { return await selectWithTrace(options); }
+  finally { options.work?.finish(); }
+}
+
+async function selectWithTrace({
   source,
+  selectionEvidence,
   queryContext,
   contextSize = 8192,
   recallTokenLimit = 8000,
@@ -228,9 +241,10 @@ export async function selectRecallWithLlm({
   processingPrompt = '',
   signal,
   transportBudget = { remaining: 3, used: 0 },
-  semanticProvider = null,
+  semanticProvider = null, onVectorResult = null,
   onProgress = null,
-  onWorkPhase = null,
+  onWorkPhase = null, onWorkYield = null,
+  work,
 } = {}) {
   let systemPrompt = withBaseProcessingPrompt(RECALL_LLM_SYSTEM_PROMPT, typeof processingPrompt === 'function' ? processingPrompt() : processingPrompt);
   const selectorStarted = Date.now();
@@ -248,25 +262,58 @@ export async function selectRecallWithLlm({
   };
   updateStep('semanticQuery');
   const cooperative = sliceRecall(source);
+  const clock = () => globalThis.performance?.now?.() ?? Date.now();
+  let lastInputTurn = clock();
   const yieldForInput = async () => {
-    await (globalThis.scheduler?.yield?.() ?? new Promise(resolve => setTimeout(resolve, 0)));
+    const state = onWorkYield?.screen?.();
+    const waiting = onWorkYield && clock();
+    work?.wait('yield');
+    let scheduled = false;
+    if (typeof globalThis.scheduler?.yield === 'function') {
+      try { await globalThis.scheduler.yield(); scheduled = true; }
+      catch { /* Some WebViews expose the API but cannot resume this task. */ }
+    }
+    if (!scheduled && !signal?.aborted) {
+      await new Promise(resolve => setTimeout(resolve, 0));
+      lastInputTurn = clock();
+    }
+    onWorkYield?.(clock() - waiting, scheduled ? 'stageScheduler' : 'stageTimer', waiting, state);
+    // Boosted continuations can run ahead of input and cancellation tasks.
+    // Keep the original yield and avoid extra timers in throttled background tabs.
+    if (!signal?.aborted && scheduled
+      && globalThis.document?.visibilityState === 'visible' && clock() - lastInputTurn >= 12) {
+      const timerState = onWorkYield?.screen?.();
+      const timerStart = onWorkYield && clock();
+      await new Promise(resolve => setTimeout(resolve, 0));
+      lastInputTurn = clock();
+      onWorkYield?.(lastInputTurn - timerStart, 'stageTimer', timerStart, timerState);
+    }
+    work?.resume();
     if (signal?.aborted) throw abortError(signal.reason);
   };
-  const run = steps => scheduleRecallWork(steps, signal);
+  const run = steps => scheduleRecallWork(steps, signal, work, onWorkYield);
   onWorkPhase?.('history');
   if (cooperative) await yieldForInput();
+  let normalizeHistory = cooperative ? historyTextCache() : undefined;
   let historyContext = cooperative
-    ? await scheduledHistorySelection(source, queryContext, signal)
+    ? await scheduledHistorySelection(source, queryContext, signal, normalizeHistory, onWorkYield)
     : historySelectionContext(source, queryContext);
   onWorkPhase?.('semantic');
   let semantic = { candidates: [], diagnostic: { status: 'disabled', candidateCount: 0, durationMs: 0 } };
   if (historyContext && typeof semanticProvider === 'function') {
     try { semantic = await semanticProvider({ source, queryContext, signal, eligibleFloorMemoryIds: historyContext.oldMemories.map(value => value.floorMemoryId) }); }
     catch { semantic = { candidates: [], diagnostic: { status: 'unavailable', candidateCount: 0, durationMs: 0 } }; }
+    onVectorResult?.(semantic?.diagnostic);
     if (signal?.aborted) throw abortError(signal.reason);
   }
+  onWorkPhase?.('fragments');
   updateStep('candidateBuild');
-  if (historyContext?.requested.fragments.length) historyContext.requestedFragments = await prepareRequestedFragments(historyContext, source, queryContext);
+  if (historyContext?.requested.fragments.length) {
+    work?.enter('fragments', historyContext.requested.fragments.length);
+    work?.wait('async');
+    historyContext.requestedFragments = await prepareRequestedFragments(historyContext, source, queryContext);
+    work?.resume();
+  }
   let nativeHistoryContext = historyContext;
   if (semantic.candidates?.length) historyContext = addSemanticHistory(historyContext, semantic.candidates, source);
   if (historyContext?.semantic?.length) {
@@ -281,20 +328,35 @@ export async function selectRecallWithLlm({
     historyContext = {...historyContext,direct:[...historyContext.direct,...linked]};
   }
   onWorkPhase?.('characters');
-  const characters = cseSelectionSteps(source, queryContext);
+  work?.enter('characters', (source.entities?.length ?? 0) + (source.currentState?.reduce((n, row) =>
+    n + (row.core?.length ?? 0) + (row.adaptive?.length ?? 0) + (row.situational?.length ?? 0), 0) ?? 0) + (source.cseChanges?.length ?? 0),
+    textSize(source.entities) + textSize(source.cseChanges) + (source.currentState?.reduce((n, row) =>
+      n + textSize(row.core) + textSize(row.adaptive) + textSize(row.situational), 0) ?? 0));
+  const changeRank = cooperative && source.cseChanges?.length >= 64 ? createRecallRanker(true, true) : undefined;
+  const characters = cseSelectionSteps(source, queryContext, changeRank);
   const cseContext = cooperative ? await run(characters) : finishRecallWork(characters);
-  const baseInput = { source, queryContext, historyContext, cseContext, contextSize, recallTokenLimit, maxFloors, maxItems, reservedTokens, reservedCharacters };
+  work?.output((cseContext?.states.length ?? 0) + (cseContext?.changes.length ?? 0), textSize(cseContext?.states) + textSize(cseContext?.changes));
+  const baseInput = { source, queryContext, historyContext, cseContext, changeRank, contextSize, recallTokenLimit, maxFloors, maxItems, reservedTokens, reservedCharacters };
   // 向量定位原文。已人工校准的来源改送有效摘要，沿用同一候选预算。
   const hasSemantic = historyContext.semantic?.length > 0;
   onWorkPhase?.('candidates');
+  work?.enter('historyPool', nativeHistoryContext.direct.length + nativeHistoryContext.adjacent.length + (nativeHistoryContext.manualArtifacts?.length ?? 0),
+    textSize(nativeHistoryContext.direct) + textSize(nativeHistoryContext.adjacent) + textSize(nativeHistoryContext.manualArtifacts));
   if (cooperative) await yieldForInput();
-  const pool = historyPoolSteps({ source, queryContext, historyContext: nativeHistoryContext, maxCandidates: hasSemantic ? 36 : 48, maxCharacters: 24000 - semanticHistoryCharacters(historyContext) });
+  const pool = historyPoolSteps({ source, queryContext, normalizeHistory, historyContext: nativeHistoryContext, maxCandidates: hasSemantic ? 36 : 48, maxCharacters: 24000 - semanticHistoryCharacters(historyContext) });
   const nativeHistoryPool = cooperative ? await run(pool) : finishRecallWork(pool);
+  normalizeHistory = undefined;
   const historyPool = hasSemantic ? mergeSemanticHistoryPool(nativeHistoryPool, historyContext) : nativeHistoryPool;
+  work?.output(historyPool.candidates.length, textSize(historyPool.candidates));
+  work?.enter('statePool', cseContext.states.length + cseContext.changes.length, textSize(cseContext.states) + textSize(cseContext.changes));
   const statePool = csePoolSteps({ source, queryContext, cseContext, historyCandidates: historyPool.candidates });
   const csePool = cooperative ? await run(statePool) : finishRecallWork(statePool);
+  work?.output(csePool.candidates.length, csePool.text.length);
+  work?.enter('annual', source.timeProjection?.reminders?.length ?? 0, textSize(source.timeProjection?.reminders));
   const annualCandidates = buildRecallAnnualCandidatePool({ source, queryContext, historyContext });
+  work?.output(annualCandidates.length, textSize(annualCandidates));
   const qianshiCandidates = Array.isArray(source?.qianshiCandidates) ? source.qianshiCandidates : [];
+  work?.enter('qianshi', qianshiCandidates.length, textSize(qianshiCandidates));
   const suppliedQianshiTokens = qianshiTokens(source?.qianshiProgress);
   const suppliedQianshiCharacters = qianshiCharacters(source?.qianshiProgress);
   const externalReservedTokens = Math.max(0, reservedTokens - suppliedQianshiTokens);
@@ -311,6 +373,8 @@ export async function selectRecallWithLlm({
     ? { characters: QIANSHI_SHELL.length + qianshiContentBudget, tokens: QIANSHI_SHELL_TOKENS + qianshiContentBudget }
     : { characters: 0, tokens: 0 };
   const allCandidates = [...historyPool.candidates, ...csePool.candidates];
+  work?.output(qianshiCandidates.length, textSize(qianshiCandidates));
+  work?.enter('plan', source.floorMemories?.length ?? 0, textSize(source.floorMemories));
   const candidateCounts = { historyCandidateCount: historyPool.candidates.length, stateCandidateCount: csePool.candidates.length };
   const selectionMemories = source?.floorMemories ?? [];
   const memoryById = new Map(selectionMemories.map(memory => [memory.floorMemoryId, memory]));
@@ -321,11 +385,13 @@ export async function selectRecallWithLlm({
       placeFacts: groupRecallPlaces((selection.manualPlaces ?? []).filter(place => place.correctionFloorIds?.includes(floor.floorId))).map(rows => placeRecallText(rows)) })))
     .map((value, index) => [`P${index + 1}`, value]));
   if (!allCandidates.length && !annualCandidates.length) {
+    work?.finish();
     updateStep('localSelection');
     const projectedQianshi = qianshiCandidates.length ? projectCandidates([]) : source?.qianshiProgress ?? null;
     const qianshiProgress = projectedQianshi;
     onWorkPhase?.('selection');
-    const primary = selectionSteps({ ...baseInput,
+    const primary = selectionSteps({ ...baseInput, selectionEvidence,
+      plainLocal:!hasSemantic && !historyContext.requestedFragments?.length && !qianshiCandidates.length,
       reservedTokens: externalReservedTokens + qianshiTokens(qianshiProgress),
       reservedCharacters: externalReservedCharacters + qianshiCharacters(qianshiProgress),
       selectedHistoryCandidates: [], selectedCseCandidates: [], selectedAnnualReminderIds: [] });
@@ -352,11 +418,20 @@ export async function selectRecallWithLlm({
   const cseByKeyForPayload = new Map(csePool.candidates.map(candidate => [candidate.key, candidate]));
   const recentByKey = recentKeys(planned);
   const recentContinuation = [...recentByKey.values()];
-  const backgroundPool = backgroundCandidateSteps({ source, historyContext,
+  work?.output(recentContinuation.length, textSize(recentContinuation));
+  work?.enter('backgroundPool', (historyContext.floorMemories ?? selectionMemories).length, textSize(historyContext.floorMemories ?? selectionMemories));
+  const backgroundPool = backgroundCandidateSteps({ source, historyContext, work,
     historyCandidates: historyPool.candidates, qianshiCandidates, recentContinuation });
   const backgroundCandidates = cooperative ? await run(backgroundPool) : finishRecallWork(backgroundPool);
+  const backgroundChars = work ? backgroundCandidates.reduce((total, row) => total + row.title.length + textSize(row.evidence), 0) : 0;
+  work?.output(backgroundCandidates.length, backgroundChars);
+  work?.enter('deadlines', source.timeProjection?.reminders?.length ?? 0, textSize(source.timeProjection?.reminders));
   const { overdueCandidates, deadlineCandidates } = buildRecallDeadlineCandidates({ source, queryContext, historyContext, planned,
     budget: recallBudget(contextSize, { reservedTokens: externalReservedTokens, reservedCharacters: externalReservedCharacters }, recallTokenLimit) });
+  work?.output(overdueCandidates.length + deadlineCandidates.length, textSize(overdueCandidates) + textSize(deadlineCandidates));
+  work?.enter('payload', allCandidates.length + annualCandidates.length + backgroundCandidates.length + deadlineCandidates.length
+    + overdueCandidates.length + qianshiCandidates.length, textSize(historyPool.candidates) + csePool.text.length + backgroundChars + textSize(annualCandidates) + textSize(deadlineCandidates)
+    + textSize(overdueCandidates) + textSize(qianshiCandidates));
   if (deadlineCandidates.length) systemPrompt += '\n\ndeadlineCandidates 是上次登记的期限，可能落后于最近正文。逐项核对 query.recentAssistant、本轮已发生的事实、P/Q/R 和故事时点。输出 deadline_exclude_keys 数组，只列有证据已履行、明确取消或已被改期替代的旧提醒 L 键。正文可通过结果、转场回顾等交代履行。仅时间已过、正在办理、后文没提或只有未来要求时保留。核对各自的目标和期限，不连带排除同一事项其他安排；Q 中同一过时待办也不再选。没有要排除的给 []。';
   if (backgroundCandidates.length) systemPrompt += '\n\nbackgroundCandidates 是精简的跨线旧事候选。可选输出 background_select_keys，按重要性只列确实能解释本轮选择、反应或后果的 B 键，且 P/R/C/Q 没有充分提供。仅同人、同地点或预算有空余无需添加。R/Q 未保留的同份事实不得从 B 回填。省略或空数组不补。';
   if (overdueCandidates.length) systemPrompt += '\n\noverdueCandidates 记录已经过期的约定，履行情况待剧情确认。可选输出 overdue_retain_keys，只列本轮要接续或查询的 D 键。结合最近正文、P/Q/R 判断约定是否已经履行、取消或改期；有这些证据或与本轮无关时省略该键。缺少履行记录不能视为违约。';
@@ -480,6 +555,8 @@ export async function selectRecallWithLlm({
     // The runtime and transport share this logical selection budget.
     const taskMessages = [{ role: 'user', content: serializedTaskInput }];
     updateStep('utilityTask');
+    work?.output(1, requestCharacters);
+    work?.finish();
     onWorkPhase?.('model');
     result = await generateUtilityTask({
       systemPrompt,
@@ -497,6 +574,8 @@ export async function selectRecallWithLlm({
     updateStep('responseParse');
     onWorkPhase?.('parse');
     const parsed = readModelTaskPacket(result, RECALL_OUTPUT_FIELDS);
+    selectionEvidence?.model(systemPrompt, serializedTaskInput, parsed, result?.taskMetadata,
+      [allCandidates,annualCandidates,deadlineCandidates,overdueCandidates,backgroundCandidates,qianshiCandidates]);
     const historyAllowed = new Set(historyPool.candidates.map(candidate => candidate.key));
     const stateAllowed = new Set(csePool.candidates.map(candidate => candidate.key));
     const artifactAllowed = new Set(historyPool.candidates.filter(candidate => candidate.sourceKind === 'manualArtifact').map(candidate => candidate.key));
@@ -507,7 +586,9 @@ export async function selectRecallWithLlm({
       .filter(key => (historyAllowed.has(key) || stateAllowed.has(key)) && !explicitlyExcluded.has(key)
         && (!artifactAllowed.has(key) || artifactKeys.includes(key))).slice(0, 8);
     const selectPool = (allowed, excludeField, retainField) => {
-      const raw = parsed[retainField];
+      // 有有效优先键时，漏答的池只保留本池优先项；旧版排除答复仍按排除规则处理。
+      const priorityOnly = offeredPriority.length > 0 && !Object.hasOwn(parsed, retainField) && !Object.hasOwn(parsed, excludeField);
+      const raw = priorityOnly ? [] : parsed[retainField];
       const retained = Array.isArray(raw) ? [...raw, ...offeredPriority].filter(key => allowed.has(key)) : [];
       const positive = Array.isArray(raw) && (!raw.length || retained.length > 0);
       const excluded = validateExcludedKeys(parsed, excludeField, allowed, positive);
@@ -568,7 +649,7 @@ export async function selectRecallWithLlm({
     if (cooperative) await yieldForInput();
     onWorkPhase?.('selection');
     const primary = selectionSteps({
-        ...finalInput,
+        ...finalInput, selectionEvidence,
         selectedHistoryCandidates: retainedHistory,
         preferSummaryOverUnprioritizedRaw: !historyChoice.positive,
         selectedCseCandidates: retainedCse,

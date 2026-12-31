@@ -1,18 +1,26 @@
+import { ttDaily, recallTurn } from '../tt-daily.js';
 import { capturePrecedingUserInputFromSnapshot, memoriesBySourceFloor, storedSourceUserInput } from './user-input-source.js';
 import { isConfirmedGenerationPlaceholder, scanAssistantCandidates, selectAssistantMessage } from './foundation-domain.js';
 import { matchFloorCandidates, preserveAggregateGaps } from './floor-binding.js';
 import { floorProvenanceForReachable, migrationPartition, partitionScannedCandidates } from './migration-prefix.js';
 import { resolveStoryClock } from '../story-clock.js';
-import { projectTime, projectTimeSource, storyTimes, timeFingerprint, timeBodyReads, createTimeBodyRequest, estimateTimeRequestTokens, TIME_INPUT_TOKENS, TIME_BODY_AUXILIARY_TOKENS, TIME_SYSTEM_PROMPT, mainlineTimeText } from './time-engine.js';
+import { projectTime, projectTimeSource, storyTimeSteps, storyTimes, timeFingerprint, timeBodyReads, createTimeBodyRequest, estimateTimeRequestTokens, TIME_INPUT_TOKENS, TIME_BODY_AUXILIARY_TOKENS, TIME_SYSTEM_PROMPT, mainlineTimeText } from './time-engine.js';
 import { inferCanonicalCurrentTime } from './extractor.js';
 import { normalizeStoryClockReferenceTags } from '../story-clock.js';
 import { stripMemoryTagBlocks } from '../memory-content-sanitizer.js';
 import { isMemoryExcludedMessage } from './memory-exclusion.js';
 
+function clockTags(referenceTags) {
+  return new Set([...normalizeStoryClockReferenceTags(referenceTags), 'bbs_start', 'bbs_end'].map(name => name.toLocaleLowerCase('en-US')));
+}
+
 export function clockContentWitness(rawContent, referenceTags = '') {
+  return readClockWitness(rawContent, clockTags(referenceTags));
+}
+
+function readClockWitness(rawContent, configured) {
   const raw = String(rawContent ?? '');
   const clocks = [...raw.matchAll(/<!--\s*(?:QQJ|SDC|myknots)-(?:start|end)\b[\s\S]*?-->/giu)].map(match => match[0]);
-  const configured = new Set([...normalizeStoryClockReferenceTags(referenceTags), 'bbs_start', 'bbs_end'].map(name => name.toLocaleLowerCase('en-US')));
   const open = new Map(), references = [];
   const tagPattern = /<\s*(\/?)\s*(\p{L}[\p{L}\p{N}_-]*~?)(?=[\s/>])[^>]*>/giu;
   for (const token of raw.matchAll(tagPattern)) {
@@ -122,18 +130,51 @@ export async function readTimeBody(reachable, host, { sanitizerOptions = {}, sto
   }), context: { chatMetadata: { qianqianjie: { chatId: host.context?.chatMetadata?.qianqianjie?.chatId } } } };
   const partition = migrationPartition(reachable);
   const frozenFloors = partition.frozenFloors;
+  // Share only the existing bounded raw-text calculations for this root.
+  // The snapshot, selected swipe, anchors, visibility, binding, provenance
+  // and all clock / reference checks are still rebuilt for every projection.
+  const metrics = timeCheck && ttDaily() ? { measureReuse: true } : null;
+  const pause = metrics && globalThis.document?.hidden === false ? recallTurn(timeCheck.pause) : null;
   const scanned = await scanAssistantCandidates(host.chat ?? [], { sanitizerOptions, chatId: reachable.root.chatId, captureRawContent: true,
+    ...(metrics && { coverageRoot: reachable.root, metrics }),
     ...(timeCheck && { yieldControl: async () => {
       if (timeCheck.cancelled()) throw new DOMException('Time projection cancelled', 'AbortError');
-      await new Promise(resolve => setTimeout(resolve, 0));
+      if (pause) await pause();
+      else await new Promise(resolve => setTimeout(resolve, 0));
+      if (timeCheck.cancelled()) throw new DOMException('Time projection cancelled', 'AbortError');
     } }) });
   if (timeCheck?.cancelled()) return null;
+  if (metrics) timeCheck.scan?.(scanned.length, metrics.reused ?? 0);
   const live = partitionScannedCandidates(reachable, host.chat ?? [], reachable.root.chatId, scanned).live;
   const candidates = preserveAggregateGaps(reachable, live, partition.liveFloors);
   const binding = matchFloorCandidates(partition.liveFloors, candidates);
   if (binding.issue) throw Object.assign(new Error('正文楼绑定不唯一，未完成检查。'), { code: 'QQJ_TIME_BINDING' });
-  const manualTimes = storyTimes(reachable.floorMemories ?? [], reachable.floors ?? [], (raw, anchor) => projectTime(raw, anchor, { calendar }));
-  const manualSourceTimes = storyTimes(reachable.floorMemories ?? [], reachable.floors ?? [], projectTimeSource);
+  // A manually edited live clock still depends on the full ordered history.
+  const tags = clockTags(storyClockReferenceTags);
+  let manualTimes, manualSourceTimes, noBodyTime, emptyClock;
+  // Only reuse byte-identical fingerprint inputs in this one projection.
+  function lastFingerprint() {
+    let key, value;
+    return input => {
+      const next = JSON.stringify(input);
+      if (next !== key) { key = next; value = timeFingerprint(input); }
+      return value;
+    };
+  }
+  const stampTime = metrics ? lastFingerprint() : timeFingerprint;
+  const stampClock = metrics ? lastFingerprint() : timeFingerprint;
+  const now = () => globalThis.performance?.now?.() ?? Date.now();
+  let sliceStart = now();
+  async function collect(project) {
+    const steps = storyTimeSteps(reachable.floorMemories ?? [], reachable.floors ?? [], project);
+    for (let step = steps.next(); ; step = steps.next()) {
+      if (step.done) return step.value;
+      if (now() - sliceStart < 6 || globalThis.document?.hidden) continue;
+      await pause();
+      if (timeCheck.cancelled()) return null;
+      sliceStart = now();
+    }
+  }
   const provenance = floorProvenanceForReachable(reachable);
   const manualTime = floorId => Boolean(floorId && provenance[floorId]?.timeEdited === true);
   const memoryByFloor = new Map((reachable.floorMemories ?? []).filter(memory => memory.recordStatus === 'active').map(memory => [memory.floorId, memory]));
@@ -142,6 +183,11 @@ export async function readTimeBody(reachable, host, { sanitizerOptions = {}, sto
   let previousHistory = null, previousVisible = null, previousHistorySource = null, previousVisibleSource = null;
   for (const [index, candidate] of candidates.entries()) {
     if (timeCheck && index % 32 === 0 && timeCheck.cancelled()) return null;
+    if (pause && index % 8 === 0 && now() - sliceStart >= 6 && !globalThis.document?.hidden) {
+      await pause();
+      if (timeCheck.cancelled()) return null;
+      sliceStart = now();
+    }
     const match = binding.candidateMatches.get(index);
     const message = host.chat?.[candidate.hostLocator?.messageIndex];
     if (candidate.memoryExcluded === true || isMemoryExcludedMessage(message)) continue;
@@ -153,6 +199,12 @@ export async function readTimeBody(reachable, host, { sanitizerOptions = {}, sto
     const sourceClock = calendar ? currentBodyClock(candidate.rawContent, candidate.canonicalContent, storyClockReferenceTags) : clock;
     const sourceRaw = sourceClock?.text ?? '';
     const manual = manualTime(match?.floor.id);
+    if (manual && !manualTimes) {
+      manualTimes = pause ? await collect((raw, anchor) => projectTime(raw, anchor, { calendar })) : storyTimes(reachable.floorMemories ?? [], reachable.floors ?? [], (raw, anchor) => projectTime(raw, anchor, { calendar }));
+      if (timeCheck?.cancelled()) return null;
+      manualSourceTimes = pause ? await collect(projectTimeSource) : storyTimes(reachable.floorMemories ?? [], reachable.floors ?? [], projectTimeSource);
+      if (timeCheck?.cancelled()) return null;
+    }
     const ambiguous = !manual && clock?.status === 'ambiguous' && !clock.text;
     const summaryRaw = !manual && !ambiguous && !clock?.text ? mainlineTimeText(memoryByFloor.get(match?.floor.id)) : '';
     const raw = clock?.text ?? summaryRaw;
@@ -165,7 +217,9 @@ export async function readTimeBody(reachable, host, { sanitizerOptions = {}, sto
         : sourceTimeRaw ? projectTimeSource(sourceTimeRaw.split(/\s*(?:→|->|⟶)\s*/u).at(-1), sourceClock?.meta && !sourceClock.meta.date ? null : previousSource) : projectTimeSource('');
     previousHistory = time; previousHistorySource = sourceTime;
     if (visible) { previousVisible = time; previousVisibleSource = sourceTime; }
-    const timeSourceFingerprint = await timeFingerprint(manual ? [sourceTime.date, sourceTime.clock, sourceTime.date ? null : sourceTime.raw]
+    const timeSourceFingerprint = timeCheck && !manual && sourceClock?.status !== 'ambiguous' && !sourceTimeRaw
+      ? noBodyTime ??= await timeFingerprint(['no-body-time'])
+      : await stampTime(manual ? [sourceTime.date, sourceTime.clock, sourceTime.date ? null : sourceTime.raw]
       : sourceClock?.status === 'ambiguous' ? ['ambiguous-body-time', sourceClock.signature]
         : sourceTimeRaw ? [sourceTime.date, sourceTime.clock, sourceTime.date ? null : sourceTimeRaw] : ['no-body-time']);
     const memory = memoryBySource.get(match?.floor.id);
@@ -186,8 +240,9 @@ export async function readTimeBody(reachable, host, { sanitizerOptions = {}, sto
         { sourceType: 'precedingUserInput', sourceSnapshotIndex, messageIndex: message.messageIndex }));
       append(candidate.canonicalContent, { sourceType: 'canonicalContent' });
     }
-    const clockWitness = clockContentWitness(candidate.rawContent, storyClockReferenceTags);
-    const clockFingerprint = await timeFingerprint(clockWitness);
+    const clockWitness = readClockWitness(candidate.rawContent, tags);
+    const clockFingerprint = timeCheck && !clockWitness[0].length && !clockWitness[1].length
+      ? emptyClock ??= await timeFingerprint(clockWitness) : await stampClock(clockWitness);
     const body = { stable: Boolean(candidate.stabilityProof), proofIndex: candidate.stabilityProof?.messageIndex, timeSourceKind: manual ? 'manual' : summaryRaw ? 'summary' : raw || ambiguous ? 'body' : 'unknown', timeSourceFingerprint, floorId: match?.floor.id ?? null, assistantSeq: candidate.assistantSeq, canonicalFingerprint: candidate.canonicalFingerprint,
       rawFingerprint: candidate.rawFingerprint, clockContentFingerprint: clockFingerprint, rawContent: candidate.rawContent, canonicalContent: candidate.canonicalContent, clockWitness, clockSignature: clock?.signature ?? null, hostLocator: candidate.hostLocator, content, observationTime: time,
       ...(!memory ? { livePrecedingUserInput: precedingUserInput } : {}), ...(userInputFingerprint ? { userInputFingerprint, sourceParts } : {}) };
@@ -242,9 +297,10 @@ export async function resolveReplacedTimeStart(start, source, host, { sanitizerO
     && old.rawFingerprint === start.rawFingerprint && old.canonicalFingerprint === start.canonicalFingerprint ? body : null;
 }
 
-export function planTimeBody(source, batches, { start = null, history = false, inputTokens = TIME_INPUT_TOKENS } = {}) {
+export function planTimeBody(source, batches, { start = null, history = false, inputTokens = TIME_INPUT_TOKENS, onlyFloors = null } = {}) {
   const reads = timeBodyReads(batches, source), startBody = resolveTimeStart(start, source);
-  const eligible = source.bodyFloors.filter(body => body.floorId && (history || startBody && body.assistantSeq >= startBody.assistantSeq));
+  const eligible = source.bodyFloors.filter(body => body.floorId && (!onlyFloors || onlyFloors.has(body.floorId))
+    && (history || startBody && body.assistantSeq >= startBody.assistantSeq));
   const fragments = [], groups = [];
   const fits = rows => new Set(rows.map(row => row.floorId)).size <= 20
     && estimateTimeRequestTokens(createTimeBodyRequest(source, rows, rows.at(-1)), TIME_SYSTEM_PROMPT) <= inputTokens - TIME_BODY_AUXILIARY_TOKENS;

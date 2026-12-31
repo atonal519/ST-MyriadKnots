@@ -1,9 +1,11 @@
 import { diagnosticCode, errorFields } from '../v3/error-diagnostic.js';
 import { ttDaily } from '../tt-daily.js';
+import { recallHistoryPanel } from './recall-history-panel.js';
+import { describeTiming } from '../tt-first-send.js';
 import { projectionDiagnostic } from '../v3/recall-time-check.js';
 import { errorMessage } from './foundation-view-support.js';
 import { memoryParticipantsForDisplay } from '../v3/memory-participants.js';
-import { sanitizeSensitiveText } from '../v3/safe-metadata.js';
+import { recordPersistenceDiagnostic, sanitizeSensitiveText } from '../v3/safe-metadata.js';
 import { preparationContextDiagnostic } from '../v3/preparation-diagnostic.js';
 import { projectCseSubjectDiagnostic } from '../v3/cse-failure-diagnostic.js';
 import { safePrefixDifference } from '../v3/memory-prefix-diagnostic.js';
@@ -24,6 +26,27 @@ const timeFailureCopy = state => state?.active || ['waiting', 'disabled'].includ
   : state?.last?.automaticFailure || state?.last?.status === 'failed' || state?.status === 'failed' ? '更新失败'
     : state?.last?.status === 'partial' || state?.status === 'partial' ? '部分未更新'
       : state?.last?.status === 'interrupted' ? '更新未完成' : '';
+// A saved failure can reappear on reopening the chat. Show its original time.
+function timeFailureDetail(state) {
+  const failure = state?.last?.failure;
+  const badPacket = state?.last?.status === 'partial' && failure?.phase === 'compile' && failure.code === 'QQJ_COMPLETION_JSON';
+  if (state?.last?.automaticFailure || !(badPacket || state?.last?.status === 'failed'
+    && failure?.phase === 'saving' && failure.code === 'BACKEND_TIMEOUT')) return '';
+  const date = new Date(Number.isSafeInteger(failure.at) && failure.at > 0 ? failure.at : NaN);
+  const pad = value => String(value).padStart(2, '0');
+  const when = Number.isFinite(date.getTime())
+    ? `（${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}）` : '';
+  return (badPacket ? '上次返回格式异常' : '上次保存超时') + when;
+}
+function timeOutputDiagnostic(failure) {
+  const data = failure?.output;
+  if (failure?.phase !== 'compile' || !data) return {};
+  return { output: {
+    shape: ['array','string','multiple','invalid','unclosed','large','text','empty'].includes(data.shape) ? data.shape : 'unknown',
+    finish: ['stop','length','max_tokens','content_filter','tool_calls','function_call','other'].includes(data.finish) ? data.finish : 'unknown',
+    characters: countDiagnostic(data.characters),
+  } };
+}
 // 只复制时间校验器的固定原因；旧汇总 message 仅用于命中这些常量，不输出自由文本。
 const TIME_ITEM_FAILURE_REASONS = new Set([
   '当前评估只能更新选入的活跃事项。', '当前评估缺少推测、无法判断原因或退出理由。',
@@ -210,7 +233,7 @@ const floorTimeDisplay = (memory, floor) => {
   return extracted || saved;
 };
 
-export function createV3FoundationView({ runtime, recallRuntime = null, vectorRuntime = null, onOpenVectorSettings = null, peopleRuntime = null, timeRuntime = null, memoryManagement = null, sessionStateProvider = null, prepareSession = null, backendDiagnosticProvider = null, pluginDiagnosticProvider = null, pluginVersion = 'unknown', documentRef = globalThis.document, navigatorRef = globalThis.navigator, confirmImpl: rawConfirmImpl = options => globalThis.confirm?.(typeof options === 'string' ? options : `${options?.title ?? '请确认'}\n\n${options?.body ?? ''}`) === true, chooseImpl = null, infoImpl = () => Promise.resolve(true), customImpl: rawCustomImpl = null, cancelDialogImpl = null } = {}) {
+export function createV3FoundationView({ runtime, recallRuntime = null, vectorRuntime = null, onOpenVectorSettings = null, peopleRuntime = null, timeRuntime = null, memoryManagement = null, sessionStateProvider = null, prepareSession = null, rewriteActivity = null, backendDiagnosticProvider = null, pluginDiagnosticProvider = null, pluginVersion = 'unknown', documentRef = globalThis.document, navigatorRef = globalThis.navigator, confirmImpl: rawConfirmImpl = options => globalThis.confirm?.(typeof options === 'string' ? options : `${options?.title ?? '请确认'}\n\n${options?.body ?? ''}`) === true, chooseImpl = null, infoImpl = () => Promise.resolve(true), customImpl: rawCustomImpl = null, cancelDialogImpl = null } = {}) {
   if (!runtime || ['getState', 'refreshStatus', 'confirmLatest'].some(name => typeof runtime[name] !== 'function')) throw new TypeError('V3 foundation view runtime 无效');
   if (recallRuntime && typeof recallRuntime.getState !== 'function') throw new TypeError('V3 recall view runtime 无效');
   if (peopleRuntime && typeof peopleRuntime.getState !== 'function') throw new TypeError('V3 people workspace runtime 无效');
@@ -397,7 +420,7 @@ export function createV3FoundationView({ runtime, recallRuntime = null, vectorRu
     if (state.activeExtraction?.phase === 'analyzingCse') return '摘要已保存，正在分析人物状态';
     if (!memoryBusy(state) && !cseBusy(state) && !workBusy(state) && !errorCopy(state)) {
       if (time?.active) return time.phase === 'saving' ? '正在保存时间事项' : time.phase === 'projecting' ? '正在推算时间状态' : '正在整理时间事项';
-      if (page === 'management' && timeFailureCopy(time)) return `时间事项${timeFailureCopy(time)}`;
+      if (page === 'management' && timeFailureCopy(time)) return `时间事项${timeFailureDetail(time) || timeFailureCopy(time)}`;
     }
     if (page === 'memories') {
       if (state.activeMemoryWork?.kind === 'auto' && state.activeMemoryWork.phase === 'reconciling' && !state.activeExtraction) return `正在同步楼层 · 已记忆 ${state.rememberedCount ?? 0}/${state.stableCount ?? 0} 楼`;
@@ -497,11 +520,16 @@ export function createV3FoundationView({ runtime, recallRuntime = null, vectorRu
     for (const control of memoryWorkControls) control.node.disabled = control.disabled(state);
   };
   const managementBusy = state => Boolean(workBusy(state) || managementState?.workBusy || ['deleting', 'failed'].includes(managementState?.status));
+  const reviewingRewrite = state => state?.memorySyncStatus === 'needsReview'
+    && state.foundationStatus === 'ready' && state.memorySnapshotStatus === 'ready'
+    && !state.reviewReason && !state.memorySyncError && !state.lastError && !state.bindingIssues?.length
+    && !state.contentIssues?.length && rewriteActivity?.probeMemory?.(state.chatId) === true;
   const reviewCopy = state => {
     const reason = state?.reviewReason;
     if (state?.memorySnapshotStatus === 'ready' && (state.bindingIssues?.length || state.floors?.some(floor => floor.sourceUnavailable))) {
       return '异常楼已跳过，原记录保留。其余已确认楼可继续摘要。可在本页查看对应楼，或复制状态诊断。';
     }
+    if (reviewingRewrite(state)) return '推敲正在改写正文，记忆对应关系待核对。请等待回写完成。';
     const copy = ({ stableCountMismatch: '当前消息楼与已存记忆尚未同步。', markerMismatch: '有消息的记忆标记无法对应。', candidateCountMismatch: '有已存记忆楼尚未对应当前消息。', locatorMismatch: '有已存记忆楼的位置尚未对应。', fingerprintMismatch: '有消息与已存记录的正文版本依据不一致。', memoryExclusionChanged: '无需记录的楼标记尚未同步。', indexNeedsReseal: '记忆索引尚待同步。', missingRoot: '当前记忆记录尚未就绪。' })[reason?.code] || '当前记忆的对应关系尚未确认。';
     return copy + (managementBusy(state) || pluginActivity.busy ? '当前任务仍在进行，请等待结束后再刷新状态。'
       : '请点击“刷新状态”。');
@@ -509,8 +537,12 @@ export function createV3FoundationView({ runtime, recallRuntime = null, vectorRu
   const routineFeedback = () => !feedback || ['正在处理', '需要核对当前聊天记忆', '记忆状态已刷新。', '记忆状态已显示。', '当前聊天已读取完成。', '当前聊天尚未建立记忆，状态已读取完成。', '状态已显示。'].includes(feedback)
     || refreshFeedback !== null && feedback === refreshFeedback;
   const currentFeedback = state => {
-    if (!routineFeedback()) return feedback;
+    // A successful diagnostic copy shares this line with the review warning.
+    const copiedDuringReview = feedback === '已复制。' && state?.memorySyncStatus === 'needsReview'
+      && ['memories', 'management'].includes(page) && !refreshSyncing(state) && !pluginActivity.busy;
+    if (!routineFeedback() && !copiedDuringReview) return feedback;
     const error = errorCopy(state); if (error) return error;
+    if (copiedDuringReview) return feedback + reviewCopy(state);
     if (pluginActivity.busy && ['memories', 'management'].includes(page)) return '';
     if (['memories', 'management'].includes(page) && !refreshSyncing(state) && (effectiveStatus(state) === 'needsReview' || state.memorySyncStatus === 'needsReview')) return reviewCopy(state);
     if (page === 'management' && refreshRequestEpoch === null && !refreshSyncing(state)) return '';
@@ -613,18 +645,20 @@ export function createV3FoundationView({ runtime, recallRuntime = null, vectorRu
     block.append(healthNode); return block;
   };
 
-  async function copy(value, { local = false } = {}) {
-    if (!local) feedbackFailure = null;
+  async function copy(value, { onFallback } = {}) {
+    if (!onFallback) feedbackFailure = null;
     if (navigatorRef?.clipboard?.writeText) {
       try {
-        await navigatorRef.clipboard.writeText(value); if (!local) fallbackText = '';
+        await navigatorRef.clipboard.writeText(value); if (!onFallback) fallbackText = '';
         // 剪贴板写入成功才提示；通知失败不应误报复制失败或切到手动复制。
         try { globalThis.toastr?.success?.('已复制。'); } catch {}
         return '已复制。';
       }
       catch { /* 浏览器或壳层拒绝剪贴板权限时改用只读文本框。 */ }
     }
-    if (!local) fallbackText = value; return '浏览器不允许直接复制，请在下方文本框长按全选复制。';
+    if (onFallback) onFallback(value);
+    else fallbackText = value;
+    return '浏览器不允许直接复制，请在下方文本框长按全选复制。';
   }
   const readDiagnosticState = provider => { try { return provider?.() ?? null; } catch { return null; } };
   const stateDiagnostic = () => {
@@ -732,7 +766,7 @@ export function createV3FoundationView({ runtime, recallRuntime = null, vectorRu
             cutoffAssistantSeq: countDiagnostic(time.last.cutoffAssistantSeq), failedBatchCount: countDiagnostic(time.last.failedBatchCount),
             itemErrorIndexScope: 'batch', itemErrors, itemErrorsTruncated: rawErrors.length > 12,
             knownReasons, reasonStatus: knownReasons.length ? 'known' : 'unknown',
-            batchFailures: failures.slice(0, 12).map(item => ({ ...errorDiagnostic(item.failure, Boolean(item.failure)),
+            batchFailures: failures.slice(0, 12).map(item => ({ ...errorDiagnostic(item.failure, Boolean(item.failure)), ...timeOutputDiagnostic(item.failure),
               phase: enumDiagnostic(item.failure?.phase, TIME_FAILURE_PHASES), at: countDiagnostic(item.failure?.at), currentReview: booleanDiagnostic(item.currentReview), fromAssistantSeq: countDiagnostic(item.fromAssistantSeq),
               toAssistantSeq: countDiagnostic(item.toAssistantSeq), cutoffAssistantSeq: countDiagnostic(item.cutoffAssistantSeq) })),
             batchFailuresTruncated: failures.length > 12 || time.last.failureDiagnosticsTruncated === true, failureDetails: time.last.failure || failures.some(item => item.failure) ? 'recorded' : 'unknown',
@@ -776,6 +810,16 @@ export function createV3FoundationView({ runtime, recallRuntime = null, vectorRu
       memory: {
         snapshotStatus: enumDiagnostic(memory?.memorySnapshotStatus, DIAGNOSTIC_STATUS),
         syncStatus: enumDiagnostic(memory?.memorySyncStatus, DIAGNOSTIC_STATUS),
+        ...(reviewingRewrite(memory) ? { rewriteActive: true } : {}),
+        ...(memory?.memorySyncStatus === 'needsReview' && ['readOnlyView','displayNotice','displayDiscarded','foundationRead','reviewUnbound','foundationEvent'].includes(memory.syncReviewOrigin)
+          ? { syncReviewOrigin: memory.syncReviewOrigin } : {}),
+        ...(memory?.memoryReview && { memoryReview: {
+          ...Object.fromEntries(['adoptedAt','rootRevision','readyAt','readyRevision','checkedAt','incrementAt','incrementRevision']
+            .map(key => [key, countDiagnostic(memory.memoryReview[key])])),
+          ...Object.fromEntries(['awaitingAtAdoption','awaitingAtReady','awaitingAtIncrement']
+            .map(key => [key, booleanDiagnostic(memory.memoryReview[key])])),
+          result: ['confirmed', 'unverified'].includes(memory.memoryReview.result) ? memory.memoryReview.result : 'pending',
+        } }),
         rebuildStatus: enumDiagnostic(memory?.rebuildStatus, DIAGNOSTIC_STATUS),
         rememberedCount: countDiagnostic(memory?.rememberedCount),
         stableCount: countDiagnostic(memory?.stableCount),
@@ -784,7 +828,8 @@ export function createV3FoundationView({ runtime, recallRuntime = null, vectorRu
         activeExtraction: memoryKnown ? operationDiagnostic(memory.activeExtraction) : { present: 'unknown', phase: 'unknown' },
         activeAutoMemory: memoryKnown ? operationDiagnostic(memory.activeAutoMemory) : { present: 'unknown', phase: 'unknown' },
         syncError: errorDiagnostic(memory?.memorySyncError, memoryKnown),
-        lastExtractorError: errorDiagnostic(memory?.lastExtractorError ?? memory?.savedExtractorDiagnostic, memoryKnown),
+        lastExtractorError: { ...errorDiagnostic(memory?.lastExtractorError ?? memory?.savedExtractorDiagnostic, memoryKnown),
+          ...(memoryKnown && recordPersistenceDiagnostic(memory?.lastExtractorError ?? memory?.savedExtractorDiagnostic)) },
         request: requestDiagnostic(memory?.extractorRequest),
         lastAutomationError: automationErrorDiagnostic(memory?.lastAutomationError, memoryKnown),
       },
@@ -875,10 +920,10 @@ export function createV3FoundationView({ runtime, recallRuntime = null, vectorRu
   const copyStateDiagnostic = async (timingOnly = false) => {
     let value;
     if (timingOnly) {
-      const { timing, latestRootRead, timedOutRootRead, coreCache, recallIO } = readDiagnosticState(backendDiagnosticProvider) ?? {};
+      const { timing, latestRootRead, timedOutRootRead, queuedSummaryRootRead, coreCache, recallIO } = readDiagnosticState(() => backendDiagnosticProvider?.(true)) ?? {};
       const recall = readDiagnosticState(() => recallRuntime?.getState?.());
       const projection = projectionDiagnostic((recall?.activeRecall ?? recall?.lastRecall)?.timings);
-      value = JSON.stringify({ pluginVersion, timing, timedOutRootRead, recallIO,
+      value = JSON.stringify({ pluginVersion, 计时摘要: describeTiming(timing?.pending ?? timing?.open, timing?.commits, projection), timing, timedOutRootRead, queuedSummaryRootRead, recallIO,
         ...((projection.timeProjections?.length || projection.recallWork) && { projection }),
         latestRootRead: latestRootRead && latestRootRead.requestId !== timedOutRootRead?.requestId ? latestRootRead : undefined,
         cache: { enabled: coreCache?.enabled, available: coreCache?.available, writeFailures: coreCache?.writeFailures } });
@@ -1211,7 +1256,8 @@ export function createV3FoundationView({ runtime, recallRuntime = null, vectorRu
     const failureNotice = timeFailureCopy(state);
     clockReminder.hidden = state?.clockContentChanged !== true;
     const timeStatus = failureNotice === '更新失败' ? 'failed' : failureNotice === '部分未更新' ? 'partial' : failureNotice === '更新未完成' ? 'interrupted' : !clockReminder.hidden ? 'clock' : '';
-    const notices = [failureNotice, !clockReminder.hidden ? clockReminder.textContent : ''].filter(Boolean);
+    const detail = failureNotice && timeFailureDetail(state);
+    const notices = [detail || failureNotice, !clockReminder.hidden ? clockReminder.textContent : ''].filter(Boolean);
     toggle.setAttribute('data-time-status', timeStatus);
     const toggleLabel = [toggle.textContent, ...notices].join('：');
     toggle.setAttribute('title', toggleLabel);
@@ -1221,6 +1267,8 @@ export function createV3FoundationView({ runtime, recallRuntime = null, vectorRu
     status.textContent = [label, Array.isArray(tracked) ? `追踪中 ${tracked.length} 项` : '', state?.progress ? `本次进度 ${state.progress.completed}/${state.progress.total}` : ''].filter(Boolean).join(' · ');
     status.className = ['failed', 'partial'].includes(result?.status) ? 'settings-result error' : 'settings-result';
     organize.textContent = '补查历史';
+    recentItemsUi.retryBody.hidden = !failureNotice || !state?.canRetryTimeBody;
+    recentItemsUi.retryBody.disabled = !state?.canRetryTimeBody || Boolean(recentItemsUi.pendingAction);
     organize.disabled = state?.canOrganize !== true || result?.reason === 'read' || Boolean(recentItemsUi.pendingAction);
     if (stop) { stop.hidden = !state?.active || state.phase === 'saving'; stop.disabled = !state?.active; }
     retryRead.hidden = result?.reason !== 'read'; retryRead.disabled = state?.active === true || state?.status === 'disabled' || state?.status === 'waiting';
@@ -1246,6 +1294,8 @@ export function createV3FoundationView({ runtime, recallRuntime = null, vectorRu
     ].filter(Boolean).join('；') : '';
     reason.textContent = state?.disabledReason || recentItemsUi.planFeedback
       || (result?.reason === 'read' ? '近期事项读取失败，请点击“重试读取”。' : '')
+      || (detail && state?.canRetryTimeBody ? `${detail}。可单独补查失败批次，已保存的事项保留。` : '')
+      || (detail ? `${detail}。可先查看已有记录，仍有缺失时再补查历史。` : '')
       || (failureNotice ? `事项更新未完成，可点击“${organize.textContent}”重试。` : '')
       || (state?.status === 'waiting' ? '记忆同步后读取近期事项。' : coverageCopy);
     if (recentItemDraft) {
@@ -1476,6 +1526,7 @@ export function createV3FoundationView({ runtime, recallRuntime = null, vectorRu
     const row = element('div', 'qqj-profile-switch-row'), copy = element('div');
     const status = element('p', 'settings-result'); status.setAttribute('role', 'status');
     const organize = element('button', 'secondary-action compact', '补查历史'); organize.type = 'button';
+    const retryBody = element('button', 'secondary-action compact', '仅补失败批次'); retryBody.type = 'button'; retryBody.hidden = true;
     const retryRead = element('button', 'secondary-action', '重试读取'); retryRead.type = 'button';
     const stop = element('button', 'secondary-action', '停止补查'); stop.type = 'button'; stop.hidden = true;
     stop.addEventListener('click', () => timeRuntime?.stop?.());
@@ -1483,7 +1534,7 @@ export function createV3FoundationView({ runtime, recallRuntime = null, vectorRu
     const reason = element('p', 'settings-hint'), list = element('div', 'v3-foundation');
     const stoppedToggle = element('button', 'secondary-action compact', '已停止'); stoppedToggle.type = 'button';
     const batchEntry = element('button', 'secondary-action compact', '批量管理'); batchEntry.type = 'button';
-    buttons.append(stoppedToggle, batchEntry);
+    buttons.append(retryBody, stoppedToggle, batchEntry);
     const batchControls = element('div', 'qqj-recent-batch-controls'); batchControls.hidden = true;
     const batchAll = element('button', 'secondary-action', '选择当前列表'), batchProblems = element('button', 'secondary-action', '选择问题项'); batchAll.type = 'button'; batchProblems.type = 'button';
     const batchActions = [['批量完成', 'completed'], ['批量暂停', 'paused'], ['批量移除', 'cancelled']].map(([label, value]) => { const button = element('button', `secondary-action${value === 'cancelled' ? ' danger' : ''}`, label); button.type = 'button'; button.addEventListener('click', () => changeRecentStatuses(value, batchFeedback)); return button; });
@@ -1495,7 +1546,7 @@ export function createV3FoundationView({ runtime, recallRuntime = null, vectorRu
     batchAll.addEventListener('click', () => { if (batchAll.disabled) return; selectedRecentItems.clear(); for (const item of showStoppedItems ? timeRuntime.getState().stoppedItems ?? [] : timeRuntime.getState().trackedItems ?? []) selectedRecentItems.set(item.id, item.observationKey); recentItemsUi.listSignature = null; updateRecentItems(); });
     batchProblems.addEventListener('click', () => { if (batchProblems.disabled) return; selectedRecentItems.clear(); for (const item of timeRuntime.getState().trackedItems ?? []) if (item.failureReason || item.assessmentReason || item.reviewStatus === 'unanswered') selectedRecentItems.set(item.id, item.observationKey); recentItemsUi.listSignature = null; updateRecentItems(); });
     copy.append(status, reason, clockReminder); row.append(copy); body.append(row, buttons, batchControls, batchFeedback, list); actions.append(toggle); section.append(actions);
-    recentItemsUi = { section, toggle, body, status, organize, retryRead, reason, list, addItem, stoppedToggle, stop, batchEntry, batchControls, batchAll, batchProblems, batchActions, batchDelete, clockReminder, itemControls: [], listSignature: null };
+    recentItemsUi = { section, toggle, body, status, organize, retryBody, retryRead, reason, list, addItem, stoppedToggle, stop, batchEntry, batchControls, batchAll, batchProblems, batchActions, batchDelete, clockReminder, itemControls: [], listSignature: null };
     toggle.addEventListener('click', () => {
       if (recentItemsOpen) {
         recentItemsOpen = false;
@@ -1505,20 +1556,29 @@ export function createV3FoundationView({ runtime, recallRuntime = null, vectorRu
       openRecentItemsDialog();
       void timeRuntime?.refreshStatus?.();
     });
-    organize.addEventListener('click', async () => {
-      if (organize.disabled) return;
+    const requestPlan = async failedOnly => {
+      if (failedOnly ? retryBody.disabled || retryBody.hidden : organize.disabled) return;
       const ui = recentItemsUi, mine = epoch, originalChatId = chatId;
       const pending = {}; ui.pendingAction = pending; ui.planFeedback = ''; updateRecentItems();
       try {
-        const plan = await timeRuntime?.prepareHistoryPlan?.();
+        const plan = await timeRuntime?.prepareHistoryPlan?.({ failedOnly });
         if (!plan || !active || recentItemsUi !== ui || epoch !== mine || chatId !== originalChatId) return;
+        if (failedOnly) {
+          if (!plan.failedOnly || plan.apiCalls !== 1) { ui.planFeedback = '失败批次已处理或来源已变化，可用「补查历史」重新核对。'; return; }
+          const range = plan.fromAssistantSeq === plan.toAssistantSeq ? plan.fromAssistantSeq : `${plan.fromAssistantSeq} 至 ${plan.toAssistantSeq}`;
+          const confirmed = await confirmRecentAction({ title: '仅补失败批次', body: `只处理第 ${range} 个 AI 楼的失败范围。最多调用一次召回 API，保留已有结果。`, confirmText: '开始补查', cancelText: '取消' }, ui, originalChatId, mine);
+          if (confirmed && active && recentItemsUi === ui && epoch === mine && chatId === originalChatId) await timeRuntime.organize(plan);
+          return;
+        }
         if (!plan.apiCalls) { ui.planFeedback = plan.annualSetting?.pending ? `有 ${plan.annualSetting.pending} 个年度设定来源超过单次输入预算，未截断、未标记为已处理；请缩短对应基础资料后重试。` : '当前正文与年度设定已检查，暂无需要补算的事项。'; return; }
         const confirmed = await confirmRecentAction({ title: plan.retryCurrentReview ? '重新更新当前事项' : plan.supplement ? '更新当前时间事项' : '补查历史正文',
           body: `${plan.floorCount} 个 AI 楼，正文 ${plan.bodyBatchCount ?? plan.batchCount} 批；最多独立调用召回 API ${plan.apiCalls} 次。${plan.currentReview ? '含一次当前事项评估。' : ''}${plan.annualSetting?.shouldRequest ? '含一次年度设定读取。' : ''}${plan.supplement ? '正文已查，本次只更新活跃事项一次。' : '每批最多20楼，长楼分片；失败、部分完成或停止后暂停，已保存结果保留。'}不自动重试，未评估或依据不足的事项会列出。`, confirmText: '开始补查', cancelText: '取消' }, ui, originalChatId, mine);
         if (confirmed && active && recentItemsUi === ui && epoch === mine && chatId === originalChatId) await timeRuntime.organize(plan);
       } catch (error) { if (recentItemsUi === ui) ui.planFeedback = publicErrorMessage(error, { fallback: '历史计划读取失败，请重试。' }); }
       finally { if (ui.pendingAction === pending) ui.pendingAction = null; updateRecentItems(); }
-    });
+    };
+    organize.addEventListener('click', () => requestPlan(false));
+    retryBody.addEventListener('click', () => requestPlan(true));
     retryRead.addEventListener('click', async () => { if (retryRead.disabled) return; await timeRuntime?.refreshStatus?.({ force: true }); updateRecentItems(); });
     updateRecentItems();
     if (recentItemsOpen) void timeRuntime?.refreshStatus?.();
@@ -1726,9 +1786,10 @@ export function createV3FoundationView({ runtime, recallRuntime = null, vectorRu
       const timingButton = element('button', 'secondary-action', '复制加载与存储计时');
       timingButton.type = 'button';
       timingButton.addEventListener('click', () => { void copyStateDiagnostic(true); });
-      timingAction.append(timingButton, element('span', 'settings-hint', '仅含本次页面的加载、缓存和根记录读取计时，不含聊天编号、正文或人物信息。'));
+      timingAction.append(timingButton, element('span', 'settings-hint', '含开档、上轮向量、首发召回和存储计时。分项可能重叠，正文请求仅供参考。不含聊天编号、正文或人物信息。'));
       body.append(timingAction);
     }
+    if (typeof recallRuntime?.getRecallHistory === 'function') body.append(recallHistoryPanel(element, recallRuntime, copy));
 
     if (typeof runtime.copySafeDiagnostic === 'function' && typeof runtime.copyFullDiagnostic === 'function' && state.floors?.length) {
       const floorDrawer = setDetailsState(element('details', 'qqj-management-drawer qqj-floor-diagnostics'), 'floor-diagnostics', false);
@@ -1940,7 +2001,7 @@ export function createV3FoundationView({ runtime, recallRuntime = null, vectorRu
       for (const draft of drafts.values()) for (const control of draft.controls ?? []) control.disabled = draft.saving === true || workBusy(state);
       return;
     }
-    const safeButtons = new Set(['取消', '分析记录', '返回当前状态', '复制安全诊断', '复制完整诊断', '复制状态诊断', '复制调用示例']);
+    const safeButtons = new Set(['取消', '分析记录', '返回当前状态', '复制安全诊断', '复制完整诊断', '复制状态诊断', '复制调用示例', '复制召回记录']);
     const visit = node => {
       for (const child of Array.from(node?.children ?? [])) {
         const tag = String(child?.tagName ?? child?.tag ?? '').toLowerCase();
@@ -1997,6 +2058,15 @@ export function createV3FoundationView({ runtime, recallRuntime = null, vectorRu
   function subscribe() {
     if (!active || !container || unsubscribe) return;
     const releases = [];
+    if (typeof rewriteActivity?.subscribeActivity === 'function') {
+      const release = rewriteActivity.subscribeActivity(() => {
+        if (!active || !container || foundationState?.memorySyncStatus !== 'needsReview'
+          || !['memories', 'management'].includes(page)) return;
+        updatePageFeedback(foundationState);
+        updateManagementFeedback(foundationState);
+      });
+      if (typeof release === 'function') releases.push(release);
+    }
     if (typeof runtime.subscribe === 'function') { const release = runtime.subscribe(snapshot => { if (refreshFeedback !== null && refreshRequestEpoch === null) { if (feedback !== refreshFeedback) refreshFeedback = null; else { feedback = refreshResult(snapshot); refreshFeedback = refreshSyncing(snapshot) || pluginActivity.busy ? feedback : null; } } if (snapshot?.status === 'ready' && feedback === statusCopy('stale')) feedback = '记忆状态已刷新。'; if (feedback === '正在读取当前聊天…' && snapshot?.memorySnapshotStatus !== 'syncing' && snapshot?.memorySyncStatus !== 'syncing') feedback = snapshot?.status === 'ready' ? '记忆状态已刷新。' : ''; if (active && container) receiveFoundation(snapshot); }); if (typeof release === 'function') releases.push(release); }
     if (typeof recallRuntime?.subscribe === 'function') { const release = recallRuntime.subscribe(snapshot => { recallState = snapshot; if (active && container && page === 'management') render(foundationState); }); if (typeof release === 'function') releases.push(release); }
     if (typeof peopleRuntime?.subscribe === 'function') { const release = peopleRuntime.subscribe(snapshot => { peopleState = snapshot; if (active && container && page === 'people') render(foundationState); }); if (typeof release === 'function') releases.push(release); }

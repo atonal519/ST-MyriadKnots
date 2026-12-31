@@ -23,6 +23,38 @@ function projection() {
   check.step('read');
   return check;
 }
+for (const platform of ['Windows','Android','ST']) {
+  test('perf23 '+platform+' 追加后并行读者、后端数据与私有缓存分别隔离',async t=>{
+    const {store,chatId,records,append,calls,reset}=setup(t,platform,360);
+    const first=await store.read(chatId);
+    const next=await append();
+    reset();
+    const [left,right]=await Promise.all([store.read(chatId),store.read(chatId)]);
+    assert.equal(calls.heads,1);
+    assert.equal(calls.reads.length,platform==='ST'?361:1);
+    assert.equal(calls.reads.at(-1),next);
+    assert.equal(left.batches.at(-1),left.batchRecords.at(-1).data);
+    assert.notEqual(left.batches[0],right.batches[0]);
+    left.batches[0].label='caller';
+    left.batchRecords.at(-1).data.label='caller';
+    left.head.batchIds.length=0;
+    records.get(next).data.label='transport';
+    assert.equal(right.batches[0].label,first.batches[0].label);
+    assert.equal(right.batches.at(-1).label,'checked-'+next);
+    const result=await store.read(chatId);
+    assert.deepEqual(result,right);
+    assert.equal(calls.heads,2);
+    assert.equal(calls.reads.length,platform==='ST'?361:1);
+    records.get(next).data.label='checked-'+next;
+    const last=await append();
+    reset();
+    const value=await store.read(chatId);
+    assert.equal(value.batches.length,362);
+    assert.equal(value.batches[360].label,'checked-'+next);
+    assert.equal(value.batches[361].id,last);
+    assert.equal(calls.reads.length,platform==='ST'?362:1);
+  });
+}
 for (const platform of ['Windows', 'Android']) {
   test(platform + ' TT 前一批写完后重验记录头并只取新增记录，仍按原来15秒截止', async t => {
     const { clock, store, chatId, append, calls, reset } = setup(t, platform);

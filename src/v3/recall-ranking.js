@@ -1,4 +1,5 @@
 import { ttDaily } from '../tt-daily.js';
+import { recallLower } from './recall-text.js';
 
 const HAN_RUN = /[\p{Script=Han}]+/gu;
 const LATIN_NUMBER_WORD = /[\p{Script=Latin}\p{N}_]+/gu;
@@ -13,7 +14,7 @@ export const BM25_DEFAULTS = Object.freeze({ k1: 1.2, b: 0.75 });
  * text index (Apache-2.0), src/index/text.rs at 406a948b44d535efae1ef755367b2ee074b9cc12.
  */
 export function tokenizeRecallText(value) {
-  const normalized = String(value ?? '').normalize('NFKC').toLocaleLowerCase('zh-CN');
+  const normalized = recallLower(String(value ?? '').normalize('NFKC'));
   const tokens = [];
   // Whole runs avoid match metadata. Iterate by code point so supplementary
   // Han characters stay intact, including a run of just one character.
@@ -41,9 +42,9 @@ export function rankRecallDocuments(options = {}) {
 const queryTerms = text => [...new Set(tokenizeRecallText(text))];
 const emptyTokens = Object.freeze([]);
 
-// Owned by one scoring pass. Only queries and entity labels are
-// reused. Each corpus retains empty documents and computes its own statistics.
-export function createRecallRanker(reuseTerms = ttDaily()) {
+// Owned by one selection. The optional change ranker also reuses exact
+// text tokens between two corpora. Never cache scores or corpus statistics.
+export function createRecallRanker(reuseTerms = ttDaily(), reuseChangeText = false) {
   if (!reuseTerms) return rankRecallDocuments;
   const queries = new Map(), entities = new Map();
   function terms(text) {
@@ -54,23 +55,31 @@ export function createRecallRanker(reuseTerms = ttDaily()) {
   }
   const budget = 1024 * 1024;
   let used = 0;
-  function entityTokens(text) {
+  function entityTokens(text, limit = 1024, bytes = budget) {
     if (text == null || text === '') return emptyTokens;
     if (typeof text !== 'string' || text.length > 8192) return tokenizeRecallText(text);
     const hit = entities.get(text);
     if (hit) return hit;
     const tokens = tokenizeRecallText(text);
+    if (entities.size >= limit || used >= bytes) return tokens;
     // UTF-16 payload plus an allowance per token. This is not a JS heap measurement.
     let size = text.length * 2 + 64;
     for (const token of tokens) size += token.length * 2 + 24;
-    if (entities.size >= 1024 || used + size > budget) return tokens;
+    if (used + size > bytes) return tokens;
     entities.set(text, tokens);
     used += size;
     return tokens;
   }
-  const tokensFor = field => field === 'entity' ? entityTokens : tokenizeRecallText;
+  // Large change collections often contain thousands of unique sentences
+  // but the same names on every floor. Leave room within the original cap.
+  const longText = text => entityTokens(text, 128, budget / 4);
+  const tokensFor = (field, count) => field === 'entity' ? entityTokens
+    : reuseChangeText && field === 'text' ? (count >= 4096 ? longText : entityTokens) : tokenizeRecallText;
   const rank = (options, field) => rankDocuments(options, tokensFor(field), terms);
   rank.steps = (options, field) => rankSteps(options, tokensFor(field), terms, true);
+  // The selector only consumes the normalized branch arrays. Keep the
+  // public ranker and diagnostic scores intact for other callers.
+  rank.branches = (options, field) => rankSteps(options, tokensFor(field, options?.documents?.length), terms, true, true);
   return rank;
 }
 
@@ -80,9 +89,9 @@ function rankDocuments(options, tokenize, terms = queryTerms) {
 
 // Slices share one corpus and one set of complete branch statistics.
 // A boundary is a scheduling point only, never an independent BM25 query.
-function* rankSteps({ documents = [], queries = [], k1 = BM25_DEFAULTS.k1, b = BM25_DEFAULTS.b } = {}, tokenize, terms, sliced) {
+function* rankSteps({ documents = [], queries = [], k1 = BM25_DEFAULTS.k1, b = BM25_DEFAULTS.b } = {}, tokenize, terms, sliced, branchesOnly = false) {
   const input = Array.isArray(documents) ? documents : [];
-  if (!input.length) return [];
+  if (!input.length) return branchesOnly ? new Map() : [];
   const safeK1 = Number.isFinite(Number(k1)) && Number(k1) >= 0 ? Number(k1) : BM25_DEFAULTS.k1;
   const safeB = Number.isFinite(Number(b)) ? Math.max(0, Math.min(1, Number(b))) : BM25_DEFAULTS.b;
   const activeQueries = (Array.isArray(queries) ? queries : []).map((query, index) => ({
@@ -106,41 +115,46 @@ function* rankSteps({ documents = [], queries = [], k1 = BM25_DEFAULTS.k1, b = B
     for (const token of tokens) {
       const list = postings.get(token);
       if (!list) continue;
-      const last = list[list.length - 1];
-      if (last?.index === index) last.frequency++;
-      else list.push({ index, frequency: 1 });
+      // Interleave the document index and frequency without allocating an
+      // object per token hit. The posting order is the original document order.
+      const end = list.length;
+      if (end && list[end - 2] === index) list[end - 1]++;
+      else list.push(index, 1);
     }
   }
   const averageLength = totalLength / corpus.length || 1;
+  if (branchesOnly && (!activeQueries.length || weightTotal <= 0)) return new Map();
   if (!activeQueries.length || weightTotal <= 0) return corpus.map(document => ({ id: document.id, score: 0, branchScores: Object.freeze({}), branchRawScores: Object.freeze({}), branchMatchCounts: Object.freeze({}), documentLength: document.length }));
 
   const rawByBranch = new Map(), normalizedByBranch = new Map();
   const matchesByBranch = new Map();
   for (const query of activeQueries) {
-    const matches = new Array(corpus.length).fill(0);
+    const matches = branchesOnly ? null : new Array(corpus.length).fill(0);
     const raw = new Array(corpus.length).fill(0);
     // Each document accumulates terms in exactly the original query order.
     let seen = 0, maximum = 0;
     for (const token of query.terms) {
       const list = postings.get(token);
-      const df = list.length;
+      const df = list.length / 2;
       const idf = Math.log(1 + ((corpus.length - df + 0.5) / (df + 0.5)));
-      for (const { index, frequency } of list) {
+      for (let i = 0; i < list.length; i += 2) {
+        const index = list[i], frequency = list[i + 1];
         if (sliced && ++seen % 1024 === 0) yield;
-        matches[index]++;
+        if (matches) matches[index]++;
         const denominator = frequency + safeK1 * (1 - safeB + safeB * (corpus[index].length / averageLength));
         raw[index] += idf * ((frequency * (safeK1 + 1)) / denominator);
         maximum = Math.max(maximum, raw[index]);
       }
     }
-    rawByBranch.set(query.key, raw);
+    if (!branchesOnly) rawByBranch.set(query.key, raw);
     // Do not promote a corpus-wide, low-IDF overlap to a perfect branch hit.
     // Strong branches are normalized to their best document; weak branches keep
     // their absolute BM25 magnitude so generic words cannot be amplified to 1.
     const divisor = Math.max(1, maximum);
     normalizedByBranch.set(query.key, raw.map(score => score / divisor));
-    matchesByBranch.set(query.key, matches);
+    if (matches) matchesByBranch.set(query.key, matches);
   }
+  if (branchesOnly) return normalizedByBranch;
 
   const result = [];
   for (const document of corpus) {
@@ -166,7 +180,17 @@ const RELATION_STOP_WORDS = Object.freeze([
 const RELATION_STOP_TOKENS = new Set([...RELATION_STOP_WORDS, '的', '了', '很', '并', '与', '和', '又', '也', '都', '他', '她']);
 const RELATION_STOP_PATTERN = new RegExp(`(?:${RELATION_STOP_WORDS.join('|')})`, 'gu');
 
-export function relationTokens(value, entityTokenSet) {
+function relationWords(value) {
   const withoutNarrativeGlue = String(value ?? '').normalize('NFKC').replace(/<[^>]*>/g, ' ').replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 12000).replace(RELATION_STOP_PATTERN, ' ');
-  return new Set(tokenizeRecallText(withoutNarrativeGlue).filter(token => !entityTokenSet.has(token) && !RELATION_STOP_TOKENS.has(token)));
+  return tokenizeRecallText(withoutNarrativeGlue);
+}
+
+export function relationTokens(value, entityTokenSet) {
+  return new Set(relationWords(value).filter(token => !entityTokenSet.has(token) && !RELATION_STOP_TOKENS.has(token)));
+}
+
+// The query went through relationTokens with the same names and stop words.
+// A hit therefore survives both filters. No set of candidate terms is needed.
+export function matchesRelationTerms(value, filteredQuery) {
+  return filteredQuery.size > 0 && relationWords(value).some(token => filteredQuery.has(token));
 }

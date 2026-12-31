@@ -1,27 +1,31 @@
 import { migrationPartition, MIGRATION_ALIAS_KEY } from './migration-prefix.js';
 import { recordStudioKnotsTiming } from './studio-message.js';
 
-// Only the optional TT maintenance scheduler consumes this signal. The job
+// TT maintenance and the pending-review hint use this read-only signal. The job
 // ticket grants no write permission and its completion carries no chat data.
 export function createTuiqiaoActivity(snapshot, root = globalThis) {
   const listeners = new Set();
-  let active = null;
+  let active = null, sequence = 0;
   const notify = () => { for (const listener of listeners) { try { listener(); } catch { /* optional observer */ } } };
-  function probe(target) {
+  const finished = new WeakSet();
+  function probe(target, memoryChatId) {
     try {
       if (!root.__TAURITAVERN__) return false;
       const api = root[Symbol.for('st.tuiqiao.job-state.v1')];
       if (api?.apiVersion !== 1 || typeof api.probe !== 'function') return false;
-      const { chatId, chat } = snapshot();
+      const { chatId, chat, context } = snapshot();
+      if (memoryChatId !== undefined && context?.chatMetadata?.qianqianjie?.chatId !== memoryChatId) return false;
       if (!chatId || !Array.isArray(chat)) return false;
       const messageIndex = target ? target.messageId : active?.index ?? chat.length - 1;
       const row = chat[messageIndex];
       if (!row || (target && (chat !== target.chat || row !== target.message))) return false;
       const ticket = api.probe({ chatId, messageIndex, swipeId: row.swipe_id ?? 0 });
       if (!ticket || typeof ticket.done?.then !== 'function') return false;
+      if (memoryChatId !== undefined && finished.has(ticket)) return false;
       if (active?.ticket !== ticket) {
+        sequence += 1;
         const job = { ticket, index: messageIndex, announced: false };
-        const finish = () => { if (active === job) { active = null; notify(); } };
+        const finish = () => { finished.add(ticket); if (active === job) { active = null; notify(); } };
         active = job;
         Promise.resolve(ticket.done).then(finish, finish);
       }
@@ -33,7 +37,8 @@ export function createTuiqiaoActivity(snapshot, root = globalThis) {
       return true;
     } catch { return false; }
   }
-  return { probe, subscribeActivity(listener) { listeners.add(listener); return () => listeners.delete(listener); } };
+  return { probe, probeMemory: id => Boolean(id) && probe(undefined, id), sequence: () => sequence,
+    subscribeActivity(listener) { listeners.add(listener); return () => listeners.delete(listener); } };
 }
 
 export function studioInputBoundary(source, chat) {
@@ -79,9 +84,10 @@ export function studioRequestScope(host, owner, source, budget) {
 }
 
 export function readStudioRewriteBlocker({ chat, messageId, message } = {}, {
-  currentHost, memoryRuntime, compactClient, otherActivity,
+  currentHost, memoryRuntime, timeRuntime, tuiqiao = false, compactClient, otherActivity, onBlocked, parkedReply,
 }) {
   const blocked = (source, text) => {
+    onBlocked?.(source);
     recordStudioKnotsTiming(chat, { operation: 'studio-rewrite-blocker', phase: 'waiting', source, floor: messageId });
     return text;
   };
@@ -89,12 +95,20 @@ export function readStudioRewriteBlocker({ chat, messageId, message } = {}, {
     || !message || chat[messageId] !== message || message.is_user !== false || message.is_system === true) {
     return blocked('chat-or-target', '千千结暂时无法核对当前聊天或目标楼。');
   }
+  const timeBusy = timeRuntime?.hasStudioBlockingActivity();
+  const timeWindow = timeBusy && tuiqiao && timeRuntime.getStudioRewriteWindow?.({ chat, messageId, message }, currentHost);
   const additionalWaits = [];
-  const other = otherActivity(additionalWaits);
+  // For the TT rewrite ticket keep the narrower automatic-task proof,
+  // including the selected swipe and queue generation. Standard Studio
+  // requests may use upstream's captured wait scopes and transport checks.
+  const other = otherActivity(additionalWaits) || (timeBusy && !timeWindow && 'story-time');
   if (other) return blocked(typeof other === 'string' ? other : 'other-memory-activity', '千千结正在准备、核对或写入记忆，请稍候。');
   const waiting = memoryRuntime.getStudioRewriteWaits();
   if (!waiting) return blocked(memoryRuntime.getActivityState?.()?.phase ?? 'floor-memory-activity', '千千结正在准备、核对或写入楼层记忆，请稍候。');
   const budgets = new Set();
+  // The compact client still checks that this precise request is waiting for
+  // its reply. No other request or memory job inherits the exception.
+  if (timeWindow?.budget) budgets.add(timeWindow.budget);
   const memoryChatId = currentHost.context?.chatMetadata?.qianqianjie?.chatId;
   for (const task of [...waiting, ...additionalWaits]) {
     // TT reuses the same array when switching chats.
@@ -102,7 +116,9 @@ export function readStudioRewriteBlocker({ chat, messageId, message } = {}, {
       || task.chatId !== memoryChatId || !Number.isSafeInteger(task.through) || task.through < 0 || task.through >= messageId) {
       return blocked('memory-depends-on-target', '千千结正在处理目标楼或相关材料，请稍候。');
     }
-    if (!compactClient.isWaitingForReply(task.budget)) return blocked('model-prepare-or-verify', '千千结正在准备或处理模型回包，请稍候。');
+    // A parked reply can only pass its own rewrite's second check. All
+    // identity, dependency and competing-work checks still apply.
+    if (!compactClient.isWaitingForReply(task.budget) && !(waiting.includes(task) && parkedReply?.(task.budget, currentHost))) return blocked('model-prepare-or-verify', '千千结正在准备或处理模型回包，请稍候。');
     budgets.add(task.budget);
   }
   return compactClient.hasStudioBlockingActivity(budgets)

@@ -1,7 +1,7 @@
-import { MAX_RECALL_ITEM_TEXT } from './recall-text.js';
+import { MAX_RECALL_ITEM_TEXT, recallLower } from './recall-text.js';
 import { estimateRecallTokens, formatRecallInjection, recallBudget, relationTokens } from "./recall-selector.js";
 import { tokenizeRecallText } from "./recall-ranking.js";
-const compact = (value) => String(value ?? "").normalize("NFKC").toLocaleLowerCase("zh-CN").replace(/[^\p{L}\p{N}]+/gu, "");
+const compact = (value) => recallLower(String(value ?? "").normalize("NFKC")).replace(/[^\p{L}\p{N}]+/gu, "");
 const statuses = {
   planned: "待办",
   inProgress: "进行中",
@@ -12,34 +12,51 @@ const statuses = {
 };
 const sourceIds = (memory) => memory.sourceFloorIds?.length ? memory.sourceFloorIds : [memory.floorId];
 function* summaryLines(memories, entities) {
-  const names = new Set(entities.flatMap((entity) => [
-    entity.displayName,
-    ...entity.labels ?? [],
-    ...entity.aliases ?? []
-  ]).flatMap(tokenizeRecallText));
-  const records = [];
-  for (const [index, memory] of memories.entries()) {
+  const names = new Set();
+  for (const [index, entity] of entities.entries()) {
     if (index % 64 === 0) yield;
+    for (const name of [entity.displayName, ...entity.labels ?? [], ...entity.aliases ?? []]) {
+      for (const token of tokenizeRecallText(name)) names.add(token);
+    }
+  }
+  const records = [], frequency = new Map();
+  for (const [index, memory] of memories.entries()) {
+    if (index % 16 === 0) yield;
+    const tokens = relationTokens(memory.summary, names);
+    for (const token of tokens) {
+      if (token.length < 2) tokens.delete(token);
+      else frequency.set(token, (frequency.get(token) ?? 0) + 1);
+    }
     records.push({
-    memory,
-    text: memory.summary,
-    floorId: memory.floorId,
-    assistantSeq: memory.assistantSeq,
-    people: new Set((memory.participants ?? []).map((person) => person.entityId).filter(Boolean)),
-    tokens: new Set([...relationTokens(memory.summary, names)].filter((token) => token.length >= 2))
+      memory,
+      text: memory.summary,
+      floorId: memory.floorId,
+      assistantSeq: memory.assistantSeq,
+      people: new Set((memory.participants ?? []).map((person) => person.entityId).filter(Boolean)),
+      tokens
     });
   }
-  const frequency = new Map();
-  for (const row of records) for (const token of row.tokens) frequency.set(token, (frequency.get(token) ?? 0) + 1);
   const rareLimit = Math.max(3, Math.ceil(records.length * .2));
   const groups = [], postings = new Map(), groupByRecord = new WeakMap();
-  for (const row of records.sort((a, b) => a.assistantSeq - b.assistantSeq)) {
+  // Count intersections in first-encounter order. Singleton terms still
+  // count towards each row's denominator, but cannot link any two records.
+  const counts = new Uint32Array(records.length), touched = [];
+  for (const [i, row] of records.sort((a, b) => a.assistantSeq - b.assistantSeq).entries()) {
     yield;
-    const candidates = new Map();
-    for (const token of row.tokens) if (frequency.get(token) <= rareLimit) for (const other of postings.get(token) ?? []) candidates.set(other, (candidates.get(other) ?? 0) + 1);
+    touched.length = 0;
+    for (const token of row.tokens) {
+      const freq = frequency.get(token);
+      if (freq === 1 || freq > rareLimit) continue;
+      let list = postings.get(token);
+      if (!list) postings.set(token, list = []);
+      for (const j of list) if (counts[j]++ === 0) touched.push(j);
+      list.push(i);
+    }
     // 每行的词已去重，倒排表计数就是稀有词交集。同分沿用最先遇到的记录。
     let prior = null, best = 1;
-    for (const [other, count] of candidates) {
+    for (const j of touched) {
+      const other = records[j], count = counts[j];
+      counts[j] = 0;
       if (count <= best || count / Math.min(row.tokens.size, other.tokens.size) < .14) continue;
       if (count === 2 && ![...row.people].some(id => other.people.has(id))) continue;
       prior = other;
@@ -49,16 +66,17 @@ function* summaryLines(memories, entities) {
     if (!prior) groups.push(group);
     groupByRecord.set(row, group);
     group.push(row);
-    for (const token of row.tokens) if (frequency.get(token) <= rareLimit) {
-      const values = postings.get(token) ?? [];
-      values.push(row);
-      postings.set(token, values);
-    }
   }
   // 共用人物不构成剧情线；旧格式只保留有独立主题连续性的来源组。
-  return groups.filter((rows) => rows.length > 1).map((rows) => {
+  const lines = [];
+  for (const rows of groups) {
+    if (rows.length <= 1) continue;
+    yield;
     const shared = new Map();
-    for (const row of rows) for (const token of row.tokens) if (frequency.get(token) <= rareLimit) shared.set(token, (shared.get(token) ?? 0) + 1);
+    for (const [index, row] of rows.entries()) {
+      if (index && index % 64 === 0) yield;
+      for (const token of row.tokens) if (postings.has(token)) shared.set(token, (shared.get(token) ?? 0) + 1);
+    }
     const terms = new Set([...shared].filter(([, count]) => count > 1).map(([token]) => token));
     // 全组参与关联统计，候选和注入只取首尾两条的完整句。
     const records = rows.map((row, position) => {
@@ -78,13 +96,14 @@ function* summaryLines(memories, entities) {
         text: sentences.filter((_, index) => selected.has(index)).join("")
       };
     });
-    return {
+    lines.push({
       lineId: `summary:${rows[0].floorId}`,
       title: "相关旧事记录",
       kind: "summary",
       records
-    };
-  });
+    });
+  }
+  return lines;
 }
 const recordContent = record => record.text ?? record.description;
 const endpointsOf = line => line.records.length === 1
@@ -100,7 +119,8 @@ export function buildRecallBackgroundCandidates(options) {
   return finishRecallWork(backgroundCandidateSteps(options));
 }
 
-export function* backgroundCandidateSteps({ source, historyContext, historyCandidates = [], qianshiCandidates = [], recentContinuation = [] }) {
+export function* backgroundCandidateSteps({ source, historyContext, historyCandidates = [], qianshiCandidates = [], recentContinuation = [], work }) {
+  work?.background();
   if (source?.status !== 'ready') return [];
   const memories = usableMemories(source, historyContext);
   const memoryIds = new Set(memories.flatMap(sourceIds));
@@ -109,6 +129,7 @@ export function* backgroundCandidateSteps({ source, historyContext, historyCandi
     ...(fact?.events ?? []).map(event => event.description)]),
     ...recentContinuation.map(row => row.summary), source.qianshiProgress?.text].map(compact).filter(value => value.length >= 12);
   const matchesKnown = (known, value) => {
+    if (!known.length) return false;
     const text = compact(value);
     return text.length >= 12 && known.some(other => other.includes(text) || text.includes(other));
   };

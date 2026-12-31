@@ -19,6 +19,7 @@ import { createFoundationRuntime } from '../src/v3/foundation-runtime.js';
 import { createV3RecallRuntime } from '../src/v3/recall-runtime.js';
 import { normalizeIdentityProjection } from '../src/v3/entity-identity.js';
 import { createV3MemoryRuntime } from '../src/v3/memory-runtime.js';
+import { createRewriteSaveWindow } from '../src/v3/rewrite-save-window.js';
 import { createPeopleWorkspaceStore, createPeopleWorkspaceRuntime } from '../src/v3/people-workspace.js';
 import { createPluginUpdates } from '../src/plugin-updates.js';
 import { readRecallSource } from '../src/v3/recall-source.js';
@@ -322,6 +323,7 @@ test('生产入口行为接线：V3 memory 区分分析与摘要 API，session/l
   define('./src/v3/vector-index.js', { createVectorIndex: options => { vectorOptions = options; return vectorRuntime; } });
   let vectorWakeCount = 0;
   define('./src/v3/vector-auto-update.js', { createVectorAutoUpdater: options => { vectorAutoOptions = options; return { dispose() {}, refresh() { vectorWakeCount += 1; } }; } });
+  define('./src/v3/recall-history.js', { createRecallHistory: options => ({ testOwner: options.account }) });
   define('./src/v3/recall-source.js', { readRecallSource: async options => options });
   define('./src/v3/vector-source-reader.js', { readVectorSource: async options => options });
   let scannedWorldInfoSources = null;
@@ -406,6 +408,7 @@ test('生产入口行为接线：V3 memory 区分分析与摘要 API，session/l
     },
   });
   define('./src/v3/public-memory-bridge.js', { installPublicMemoryBridge: options => { publicMemoryBridgeOptions = options; return { bridge: {}, cleanup() {} }; } });
+  define('./src/v3/rewrite-save-window.js', { createRewriteSaveWindow });
   define('./src/v3/studio-rewrite-blocker.js', { createTuiqiaoActivity: () => ({ probe: () => false }), readStudioRewriteBlocker: (_target, { otherActivity }) => otherActivity(_target.studioWaits) ? 'busy' : '' });
   define('./src/v3/studio-message.js', { timeStudioKnotsStep: (_chat, _operation, task) => task() });
   define('./src/v3/public-qianshi-bridge.js', { installPublicQianshiBridge: options => { publicQianshiBridgeOptions = options; return { bridge: {}, cleanup() {} }; } });
@@ -479,6 +482,8 @@ test('生产入口行为接线：V3 memory 区分分析与摘要 API，session/l
   assert.equal(coreCacheOptions.accountHandleProvider(), 'isolated-test-user');
   assert.equal(vectorCacheOptions.localForage, hostLocalForage);
   assert.equal(vectorCacheOptions.accountHandleProvider(), 'isolated-test-user');
+  assert.equal(v3RecallOptions.recallHistory.testOwner(), 'isolated-test-user');
+  assert.equal(typeof v3MemoryOptions.rewriteActivity.probe, 'function');
   assert.equal(vectorCacheFactoryCalls, 1);
   assert.equal(vectorOptions.vectorCache, vectorCache);
   assert.equal(branchInitializerOptions.coreRecordCacheProvider(), coreRecordCache, '分支延迟取得正常读取使用的同一核心缓存');
@@ -527,7 +532,9 @@ test('生产入口行为接线：V3 memory 区分分析与摘要 API，session/l
   const optionalPeople = await v3MemoryOptions.identityProjectionProvider({ chatId: 'stored-chat' }, { includePlaces: false, allowUnavailable: true });
   assert.deepEqual(nativeJson(optionalPeople.unavailableSources), ['people'], 'CSE目录辅助失败沿现有allowUnavailable合同返回');
   peopleReadError = null; placeReadError = null;
-  assert.equal(v3MemoryOptions.generateAnalysisTask, analysisTask);
+  assert.equal(typeof publicMemoryBridgeOptions.beginRewriteSave, 'function');
+  assert.notEqual(v3MemoryOptions.generateAnalysisTask, analysisTask);
+  assert.deepEqual(await v3MemoryOptions.generateAnalysisTask({}), await analysisTask({}));
   assert.equal(timeOptions.generateTimeTask, recallTask);
   assert.equal(v3MemoryOptions.combineExtractorTask, undefined);
   assert.equal(v3MemoryOptions.onSummaryWorkSettled, undefined);
@@ -686,7 +693,8 @@ test('生产入口行为接线：V3 memory 区分分析与摘要 API，session/l
   productionHostContext.characters[0].avatar = 'char.png'; peer.characterExcludeAvatars = 'prefix-char.png-suffix'; assert.equal(ledgerEnabled(), true, '非数组排除池不作字符串子串匹配'); peer.characterExcludeAvatars = [];
   peer.ledgerInject = false; assert.equal(ledgerEnabled(), false);
   assert.equal(typeof v3RecallOptions.timeProjectionProvider, 'function');
-  assert.equal(v3MemoryOptions.generateUtilityTask, utilityTask);
+  assert.notEqual(v3MemoryOptions.generateUtilityTask, utilityTask);
+  assert.deepEqual(await v3MemoryOptions.generateUtilityTask({}), await utilityTask({}));
   assert.notEqual(v3MemoryOptions.generateAnalysisTask, v3MemoryOptions.generateUtilityTask);
   assert.equal(await hostAdapterOptions.worldInfoBindings.loadWorldInfo('全局书'), nativeWorld);
   assert.deepEqual(hostAdapterOptions.worldInfoBindings.getSelectedWorldInfo(), ['全局书']);

@@ -1,3 +1,4 @@
+import { resumedWork } from './rewrite-save-window.js';
 import { deliveryRecipients } from './delivery-evidence.js';
 import { MODEL_FIELD_CONFLICT, isModelObject, modelOutputFinishReason, modelOutputValue, normalizeModelFields } from './model-output.js';
 import { effectiveSummary } from './memory-snapshot.js';
@@ -1518,7 +1519,9 @@ export async function runCseRequest({ generateAnalysisTask, envelope, previousCu
       if (transportBudget.diagnostic) Object.assign(transportBudget.diagnostic, { phase: 'compile', phaseStartedAt: Date.now(), attemptEndedAt: Date.now(), outcome: 'running', endedAt: null });
       candidate = modelOutputValue(result);
       metadata = sanitizeTaskMetadata(result?.taskMetadata);
+      const resumeWork = resumedWork(transportBudget, signal);
       const compiled = await compileCseResponse({ response: candidate, finishReason: result?.taskMetadata?.finishReason, envelope, previousCurrentState, now, deltaId, userCoreExtraction: envelope.scope.userCoreExtraction });
+      if (resumeWork) await resumeWork();
       return Object.freeze({ ...compiled, metadata, attempts, transportAttempts: transportBudget.used || result?.taskMetadata?.transportAttempts || null, responseFingerprint: `sha256:${await sha256(JSON.stringify(candidate))}` });
     } catch (error) {
       if (signal?.aborted) throw new DOMException('The operation was aborted.', 'AbortError');

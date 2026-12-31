@@ -17,7 +17,7 @@ import {
 } from './foundation-schema.js';
 import { reverseRefShardPrefix } from './foundation-domain.js';
 import { LONG_LIST_SIZE, RECORD_BATCH_SIZE, yieldToHost } from './record-batches.js';
-import { projectEntityFloorBounds, validateEntityRecord, validateFloorMemory, validateMemoryGraph } from './memory-schema.js';
+import { projectEntityFloorBounds, validateEntityRecord, validateFloorMemory, validateMemoryGraph, validateOpeningFloorMemory } from './memory-schema.js';
 import { validateBaselineRecord, validateCurrentStateRecord, validateCseGraph, validateStateDeltaRecord } from './cse-schema.js';
 import { migrationDescriptorRecordKey, validateMigrationDescriptor } from './migration-prefix.js';
 
@@ -55,10 +55,14 @@ function sameIdentity(left, right) {
     && left.characterLocator === right.characterLocator
     && left.personaLocator === right.personaLocator;
 }
-function validateEnvelope(envelope, validator, chatId) {
+function validateEnvelope(envelope, validator, chatId, orderedBatch = false) {
   if (!envelope || typeof envelope !== 'object' || Array.isArray(envelope)
     || !Number.isSafeInteger(envelope.revision) || envelope.revision < 1) fail('V3_STORE_ENVELOPE_INVALID');
-  const value = { data: validator(envelope.data, { expectedChatId: chatId }), revision: envelope.revision,
+  const options = { expectedChatId: chatId };
+  const record = orderedBatch && validator === validateFloorMemory
+    ? validateOpeningFloorMemory(envelope.data, options)
+    : { data: validator(envelope.data, options) };
+  const value = { ...record, revision: envelope.revision,
     generationId: typeof envelope.generationId === 'string' ? envelope.generationId : null };
   Object.defineProperty(value, 'rawEnvelope', { value: envelope, enumerable: false });
   return Object.freeze(value);
@@ -135,6 +139,7 @@ function activeFloorViews(floors, indexes) {
 }
 
 function buildReachableResult({
+  openingGraph,
   root,
   rootRevision,
   checkpoint,
@@ -154,7 +159,7 @@ function buildReachableResult({
   migrationDescriptor = undefined,
 }) {
   const indexes = indexResults.filter(result => result.status === 'ready').map(result => result.data);
-  const floors = activeFloorViews(floorResults.map(result => result.data), indexes);
+  const floors = openingGraph?.floors ?? activeFloorViews(floorResults.map(result => result.data), indexes);
   const floorMemories = memoryResults.map(result => result.data);
   const stateDeltas = deltaResults.map(result => result.data);
   return {
@@ -168,7 +173,7 @@ function buildReachableResult({
     floorRevisions: Object.fromEntries(floorResults.map(result => [result.data.id, result.revision])),
     floorMemories,
     memoryRevisions: Object.fromEntries(memoryResults.map(result => [result.data.id, result.revision])),
-    entities: projectEntityFloorBounds(entityResults.map(result => result.data), floors, floorMemories, stateDeltas),
+    entities: openingGraph?.entities ?? projectEntityFloorBounds(entityResults.map(result => result.data), floors, floorMemories, stateDeltas),
     entityRevisions: Object.fromEntries(entityResults.map(result => [result.data.id, result.revision])),
     baseline: baselineResult?.data ?? null,
     baselineRevision: baselineResult?.revision ?? null,
@@ -213,10 +218,23 @@ export function createFoundationStore({ client, contextProvider, isEnabled = tru
     if (!cacheScope || !CACHED_CONTENT_TYPES.has(recordType) || !envelope || typeof envelope.generationId !== 'string' || !Number.isSafeInteger(envelope.revision)) return;
     stagedCoreRecords.set(confirmedKey(current, key), { recordId: key, envelope });
   };
-  const confirmedCopy = value => ({ status: 'ready', data: structuredClone(value.data), revision: value.revision, generationId: value.generationId ?? null, recordId: value.recordId });
-  const rememberConfirmed = (current, value, operation) => {
+  // Only the detached, validated v3 floor can take this path. All remaining
+  // fields are primitives. The graph and the commit cache must never share
+  // mutable nested data, including a next-user stability proof.
+  const copyCheckedFloor = floor => {
+    const stability = { ...floor.stability };
+    if (stability.proof) stability.proof = { ...stability.proof };
+    return { ...floor, hostLocator: { ...floor.hostLocator }, content: { ...floor.content },
+      stability, processing: { ...floor.processing } };
+  };
+  const confirmedCopy = (value, checkedFloor = false) => ({ status: 'ready',
+    data: value.openingCopy ? value.openingCopy.copy()
+      : checkedFloor ? copyCheckedFloor(value.data) : structuredClone(value.data),
+    revision: value.revision, generationId: value.generationId ?? null, recordId: value.recordId });
+  const rememberConfirmed = (current, value, operation, checkedFloor = false) => {
     if (value?.status !== 'ready' || !CONFIRMED_CONTENT_TYPES.has(value.data?.recordType)) return value;
-    (operation?.provisional ?? confirmedContent).set(confirmedKey(current, value.recordId), confirmedCopy(value));
+    const stored = value.openingCopy ? { ...value, data: undefined } : confirmedCopy(value, checkedFloor);
+    (operation?.provisional ?? confirmedContent).set(confirmedKey(current, value.recordId), stored);
     return value;
   };
   const readConfirmed = (current, key, validator, operation = null) => {
@@ -295,11 +313,17 @@ export function createFoundationStore({ client, contextProvider, isEnabled = tru
   // TT maps adjacent address prefixes to the same physical page. Group
   // cold reads before the 64-key split, then restore checkpoint order.
   async function readManyBatched(operation, values, recordType, identityValue, reader, { settled = false } = {}) {
-    const items = Array.from(values ?? []);
+    let items = Array.from(values ?? []);
     if (!items.length || typeof client.getMany !== 'function') {
       return readMany(operation, items, value => reader(value, null), { settled });
     }
     const results = new Array(items.length);
+    const rangeOrder = operation.ttOpen && operation.cacheManifest && !operation.provisional
+      ? coreRecordCache?.recordReadOrder?.(operation.cacheManifest, recordType, items, RECORD_PREFIX[recordType]) : null;
+    if (rangeOrder) items = rangeOrder.map(row => items[row.index]);
+    // Exact, dense, same-version ranges only. Never carry a result to another read.
+    const pipeline = rangeOrder && operation.ttOpen && !operation.provisional && items.length >= 512
+      ? { signal: operation.signal, version: operation.cacheVersion, next: null, pending: null } : null;
     const canGroup = operation.frozenIds && items.length > 64
       && (recordType === 'floor' || recordType === 'floorMemory') && selectedCollection(collection(identityValue));
     // A directory can outlive most of its payloads. Sample one ordinary batch
@@ -324,15 +348,22 @@ export function createFoundationStore({ client, contextProvider, isEnabled = tru
       if (before !== 'current') throw Object.assign(new Error(`V3_${before.toUpperCase()}`), { operationStatus: before });
       const indices = order?.slice(offset - windowStart, offset - windowStart + 64);
       const chunk = indices ? indices.map(row => items[row.index]) : items.slice(offset, offset + 64);
-      const keys = recordType === 'mixed' ? chunk.map(row => row.key)
+      const keys = rangeOrder && !groupPages ? rangeOrder.slice(offset, offset + 64).map(row => row.key)
+        : recordType === 'mixed' ? chunk.map(row => row.key)
         : chunk.map(value => String(value).startsWith('v3-') ? String(value) : `${RECORD_PREFIX[recordType] ?? ''}${value}`);
       try {
         let cached = null;
         if (operation.cacheManifest && CACHED_CONTENT_TYPES.has(recordType)) {
-          const cacheRead = { operation, witness: operation.cacheWitness, manifest: operation.cacheManifest, recordType };
+          const cacheRead = { operation, witness: operation.cacheWitness, manifest: operation.cacheManifest, recordType,
+            orderedBatch: Boolean(rangeOrder && !groupPages) };
           let envelopes;
           if (typeof coreRecordCache?.readRecords === 'function') {
-            try { envelopes = await coreRecordCache.readRecords(operation.cacheScope, operation.cacheWitness, recordType, keys, operation.cacheManifest, operation.ttOpen); }
+            const plan = cacheRead.orderedBatch ? pipeline : null;
+            if (plan) plan.next = rangeOrder.slice(offset + 64, offset + 128).map(row => row.key);
+            try {
+              envelopes = await coreRecordCache.readRecords(operation.cacheScope, operation.cacheWitness, recordType,
+                keys, operation.cacheManifest, operation.ttOpen, cacheRead.orderedBatch, plan);
+            }
             catch { envelopes = null; }
           } else envelopes = await readMany(operation, keys, async key => {
             try { return await coreRecordCache.readRecord(operation.cacheScope, operation.cacheWitness, recordType, key, operation.cacheManifest); }
@@ -354,7 +385,9 @@ export function createFoundationStore({ client, contextProvider, isEnabled = tru
         if (missing.length) {
           const missingKeys = missing.map(index => keys[index]);
           let batch, transportFailure = null;
-          try { batch = await client.getMany(collection(identityValue), missingKeys, { signal: operation.signal, ...(ttBatch && { ttBatch }), ...(operation.ttCommit && { ttCommit: operation.ttCommit }) }); }
+          try { batch = await client.getMany(collection(identityValue), missingKeys, { signal: operation.signal,
+            ttBatchSource: operation.ttOpen ? 'open' : operation.ttCommit ? 'commit' : 'foundation', ttBatchType: recordType,
+            ...(ttBatch && { ttBatch }), ...(operation.ttCommit && { ttCommit: operation.ttCommit }) }); }
           catch (reason) { if (!settled) throw reason; transportFailure = reason; }
           if (transportFailure) {
             for (const index of missing) loaded[index] = { status: 'rejected', reason: transportFailure };
@@ -370,7 +403,8 @@ export function createFoundationStore({ client, contextProvider, isEnabled = tru
         }
         for (let index = 0; index < loaded.length; index++) {
           const result = loaded[index];
-          const destination = indices ? indices[index].index : offset + index;
+          const position = indices ? indices[index].index : offset + index;
+          const destination = rangeOrder ? rangeOrder[position].index : position;
           if (settled) results[destination] = result;
           else if (result.status === 'rejected') throw result.reason;
           else results[destination] = result.value;
@@ -408,11 +442,14 @@ export function createFoundationStore({ client, contextProvider, isEnabled = tru
     rows.forEach(({ type, index }, i) => { result[type][index] = loaded[i]; });
     return result;
   }
-  async function checkFloor(floor, chatId, operation) {
+  async function checkFloor(floor, chatId, operation, orderedBatch = false) {
     const timing = operation?.ttOpen;
     timing?.fingerprint(true);
     try {
-      if (operation?.frozenIds?.has(floor.id)) await verifyFrozenFloorContent(floor);
+      // validateEnvelope already returned a private, shape-checked copy. On
+      // exact-cache TT opens use the existing one-use digest for this same
+      // content object only. The graph rechecks shape, owner, text and digest.
+      if (orderedBatch || operation?.frozenIds?.has(floor.id)) await verifyFrozenFloorContent(floor);
       else await validateFoundationFloorContent(floor, { expectedChatId: chatId });
     } finally { timing?.fingerprint(false); }
   }
@@ -427,14 +464,15 @@ export function createFoundationStore({ client, contextProvider, isEnabled = tru
           try {
             const { ttOpen } = cacheRead.operation;
             const checkStart = ttOpen && monotonic();
-            const safe = validateEnvelope(cachedEnvelope, validator, identityValue.chatId);
+            const safe = validateEnvelope(cachedEnvelope, validator, identityValue.chatId, cacheRead.orderedBatch);
             ttOpen?.stage?.('cacheValidateMs', checkStart);
-            if (validator === validateFoundationFloor) await checkFloor(safe.data, identityValue.chatId, cacheRead.operation);
+            if (validator === validateFoundationFloor) await checkFloor(safe.data, identityValue.chatId, cacheRead.operation, cacheRead.orderedBatch);
             cacheRead.operation.cacheHits += 1;
             const result = { status: 'ready', ...safe, recordId: key };
             Object.defineProperty(result, 'rawEnvelope', { value: cachedEnvelope, enumerable: false });
             const copyStart = ttOpen && monotonic();
-            const confirmed = rememberConfirmed(identityValue, result, cacheRead.operation);
+            const confirmed = rememberConfirmed(identityValue, result, cacheRead.operation,
+              cacheRead.orderedBatch && validator === validateFoundationFloor);
             ttOpen?.stage?.('cacheCopyMs', copyStart);
             return confirmed;
           } catch {
@@ -445,11 +483,12 @@ export function createFoundationStore({ client, contextProvider, isEnabled = tru
     }
     return null;
   }
-  async function read(identityValue, key, validator, missingStatus = 'missing', cacheRead = null, batchItem = null, operation = null) {
+  async function read(identityValue, key, validator, missingStatus = 'missing', cacheRead = null, batchItem = null, operation = null, traceRoot = null) {
     const before = operationState(operation);
     if (before !== 'current') throw Object.assign(new Error(`V3_${before.toUpperCase()}`), { operationStatus: before });
     const cached = await readCached(identityValue, key, validator, cacheRead);
     if (cached) return cached;
+    let ttRecallRoot;
     try {
       const state = operationState(operation);
       if (state !== 'current') throw Object.assign(new Error(`V3_${state.toUpperCase()}`), { operationStatus: state });
@@ -460,7 +499,12 @@ export function createFoundationStore({ client, contextProvider, isEnabled = tru
         error.code = batchItem.error;
         throw error;
       }
-      const envelope = batchItem ? batchItem.envelope : await client.get(collection(identityValue), key, { signal: operation?.signal, ...(operation?.ttCommit && { ttCommit: operation.ttCommit }) });
+      ttRecallRoot = traceRoot?.();
+      const envelope = batchItem ? batchItem.envelope : await client.get(collection(identityValue), key, { signal: operation?.signal,
+        ...(ttRecallRoot && { ttRecallRoot }),
+        ...(operation?.openingRoot && key === V3_ROOT_RECORD_ID && { ttOpeningRoot: true }),
+        ...(operation?.summaryCheck && { summaryCheck: true }), ...(operation?.ttCommit && { ttCommit: operation.ttCommit }) });
+      ttRecallRoot?.('validate');
       const safe = validateEnvelope(envelope, validator, identityValue.chatId);
       if (validator === validateFoundationFloor) await checkFloor(safe.data, identityValue.chatId, operation);
       if (cacheRead?.operation?.cacheScope && cacheRead.witness && cacheRead.recordType && safe.rawEnvelope) {
@@ -473,6 +517,8 @@ export function createFoundationStore({ client, contextProvider, isEnabled = tru
     } catch (error) {
       if (error?.status === 404) return { status: missingStatus };
       throw error;
+    } finally {
+      ttRecallRoot?.('done');
     }
   }
   async function verifyCacheRootGeneration(current, signal = null) {
@@ -485,9 +531,10 @@ export function createFoundationStore({ client, contextProvider, isEnabled = tru
       throw error;
     }
   }
-  function readRoot(identityOverride = null, ttCommit = null) {
+  function readRoot(identityOverride = null, ttCommit = null, summarySignal = null, traceRoot = null) {
     return execute(current => read(current, V3_ROOT_RECORD_ID, validateFoundationRoot, 'uninitialized', null, null,
-      ttCommit ? { identity: current, ttCommit } : null), identityOverride);
+      summarySignal ? { identity: current, signal: summarySignal, summaryCheck: true }
+        : ttCommit ? { identity: current, ttCommit } : null, traceRoot), identityOverride, summarySignal);
   }
   function readRecord(recordType, idOrKey, identityOverride = null) {
     return execute(current => {
@@ -495,14 +542,14 @@ export function createFoundationStore({ client, contextProvider, isEnabled = tru
       return read(current, key, validatorFor(recordType));
     }, identityOverride);
   }
-  function putRecord(record, { signal, reuseLibraryPlace = false } = {}, identityOverride = null) {
+  function putRecord(record, { signal, reuseLibraryPlace = false, ttSummaryWrite = false } = {}, identityOverride = null) {
     return execute(async (current, operation) => {
       const validator = validatorFor(record?.recordType);
       const safe = validator(record, { expectedChatId: current.chatId });
       if (safe.recordType === 'floor') await validateFoundationFloorContent(safe, { expectedChatId: current.chatId });
       const key = recordKey(safe);
       try {
-        const envelope = await client.put(collection(current), key, safe, 0, { signal });
+        const envelope = await client.put(collection(current), key, safe, 0, { signal, ...(ttSummaryWrite && { ttSummaryWrite: true }) });
         const saved = validateEnvelope(envelope, validator, current.chatId);
         if (!sameJson(saved.data, safe)) fail('V3_STORE_RESPONSE_MISMATCH');
         const result = { status: 'saved', ...saved, recordId: key };
@@ -537,6 +584,11 @@ export function createFoundationStore({ client, contextProvider, isEnabled = tru
       }
       if (new Set(prepared.map(item => item.recordId)).size !== prepared.length) fail('V3_STORE_BATCH_INVALID');
       const byId = new Map(prepared.map(item => [item.recordId, item])), results = [];
+      // Only the two immutable extractor records on serial fallback. Do not
+      // replay a failed batch or treat a root update as an insert.
+      const ttSummaryWrite = serialBudget && ttDaily() && prepared.length === 2
+        && prepared[0].data.recordType === 'run' && prepared[0].data.diagnostics?.kind === 'extractor'
+        && prepared[1].data.recordType === 'checkpoint' && prepared[1].data.runId === prepared[0].data.id;
       let completed = 0;
       for (const group of recordWriteBatches(prepared.map(({ validator, ...item }) => item))) {
         const response = !group.single && typeof client.putMany === 'function'
@@ -547,7 +599,7 @@ export function createFoundationStore({ client, contextProvider, isEnabled = tru
           await Promise.all(Array.from({ length: serialBudget ? 1 : Math.min(4, group.records.length) }, async () => {
             while (!firstError) {
               const index = cursor++; if (index >= group.records.length) return;
-              try { batchResults[index] = await putRecord(group.records[index].data, { signal }, current); }
+              try { batchResults[index] = await putRecord(group.records[index].data, { signal, ttSummaryWrite }, current); }
               catch (error) { firstError ??= error; }
             }
           }));
@@ -609,7 +661,7 @@ export function createFoundationStore({ client, contextProvider, isEnabled = tru
       }
     }, identityOverride);
   }
-  async function validateCommitGraph(current, root, operation, onProgress) {
+  async function validateCommitGraph(current, root, operation, onProgress, trace) {
     if (!root.headCheckpointId) fail('V3_STORE_CHECKPOINT_MISSING');
     let migrationDescriptorResult = null;
     if (root.migrationDescriptorId) {
@@ -681,6 +733,7 @@ export function createFoundationStore({ client, contextProvider, isEnabled = tru
     if (baselineResult && baselineResult.status !== 'ready') fail('V3_STORE_BASELINE_MISSING');
     if (deltaResults.some(result => result.status !== 'ready')) fail('V3_STORE_STATE_DELTA_MISSING');
     if (currentStateResults.some(result => result.status !== 'ready')) fail('V3_STORE_CURRENT_STATE_MISSING');
+    trace?.mark?.('verify');
     const activeFloors = activeFloorViews(floorResults.map(result => result.data), indexResults.map(result => result.data));
     await validateCseGraph({
       root,
@@ -708,19 +761,21 @@ export function createFoundationStore({ client, contextProvider, isEnabled = tru
       migrationDescriptor: migrationDescriptorResult?.data ?? null,
     };
   }
-  function commitRoot(root, expectedRevision, { signal, awaitCoreCachePublish = false, onProgress = null } = {}, identityOverride = null) {
+  function commitRoot(root, expectedRevision, { signal, awaitCoreCachePublish = false, onProgress = null, ttCommit = null } = {}, identityOverride = null) {
     return execute(async (current, operation) => {
       const safe = validateFoundationRoot(root, { expectedChatId: current.chatId });
       if (!Number.isSafeInteger(expectedRevision) || expectedRevision < 0) fail('V3_STORE_REVISION_INVALID');
       // 根入口提交前先读取并校验图记录，再执行根 CAS；两步没有跨记录事务，后端须保证这段期间图记录不可改写。
       let validatedGraph;
-      try { validatedGraph = await validateCommitGraph(current, safe, operation, onProgress); }
+      try { validatedGraph = await validateCommitGraph(current, safe, operation, onProgress, ttCommit); }
       catch (error) { clearStagedIdentity(current); throw error; }
       try {
+        ttCommit?.mark?.('proof');
         const ttCoreProof = ttDaily() && operation.cacheScope
           ? await coreProof(safe, expectedRevision + 1, validatedGraph, signal) : null;
         if (operationState(operation) !== 'current') return { status: operationState(operation) };
         onProgress?.({ phase: 'committing' });
+        ttCommit?.mark?.('root');
         let envelope;
         try {
           envelope = await client.put(collection(current), V3_ROOT_RECORD_ID, safe, expectedRevision,
@@ -735,6 +790,7 @@ export function createFoundationStore({ client, contextProvider, isEnabled = tru
         }
         const saved = validateEnvelope(envelope, validateFoundationRoot, current.chatId);
         if (!sameJson(saved.data, safe)) fail('V3_STORE_RESPONSE_MISMATCH');
+        ttCommit?.mark?.('refresh');
         const reachable = await annotateQianshiFollowingReviews(buildReachableResult({
           root: saved.data,
           rootRevision: saved.revision,
@@ -792,10 +848,11 @@ export function createFoundationStore({ client, contextProvider, isEnabled = tru
       throw error;
     }
   }
-  async function readReachable({ mode = V3_READ_MODES.full, ttOpen, ttCommit, deferProjectionCache = null, allowRecallCseFallback = false, identity: identityOverride = null, bypassCache = false, signal = null } = {}, repair = null) {
+  async function readReachable({ mode = V3_READ_MODES.full, ttOpen, ttCommit, traceRoot, openingScan, deferProjectionCache = null, allowRecallCseFallback = false, identity: identityOverride = null, bypassCache = false, signal = null } = {}, repair = null) {
     if (!Object.values(V3_READ_MODES).includes(mode)) fail('V3_STORE_READ_MODE_INVALID');
     return execute(async (current, operation) => {
     operation.ttOpen = ttOpen;
+    operation.openingRoot = Boolean(openingScan);
     operation.ttCommit = ttCommit;
     let repairCache = false;
     const readType = (recordType, idOrKey, batchItem = null) => {
@@ -806,13 +863,46 @@ export function createFoundationStore({ client, contextProvider, isEnabled = tru
         : null, batchItem, operation);
     };
     const rootReadStart = ttOpen && monotonic();
-    const rootResult = await read(current, V3_ROOT_RECORD_ID, validateFoundationRoot, 'uninitialized', null, null, operation);
-    ttOpen?.stage?.('rootReadMs', rootReadStart);
+    let rootResult;
+    try {
+      rootResult = await read(current, V3_ROOT_RECORD_ID, validateFoundationRoot, 'uninitialized', null, null, operation, traceRoot ?? ttOpen?.rootRead);
+    } finally { ttOpen?.stage?.('rootReadMs', rootReadStart); }
+    if (openingScan) {
+      // The native lock has already been released. Never start reading the
+      // graph before the scan and its identity check have both completed.
+      const readEnd = monotonic(), scanEnd = await openingScan;
+      if (scanEnd === null || operationState(operation) !== 'current') return { status:'stale' };
+      const overlap = Math.min(readEnd, scanEnd) - rootReadStart;
+      if (overlap > 0) ttOpen?.addStage?.('scanRootOverlapMs', overlap);
+      if (operation.cacheVersion && !sameJson(operation.cacheVersion, coreRecordCache.captureIdentityVersion(current))) {
+        return readReachable({ mode, ttOpen, signal, deferProjectionCache, bypassCache:true });
+      }
+    }
     if (rootResult.status !== 'ready') return rootResult;
     const root = rootResult.data;
-    let migrationDescriptor = null;
+    let migrationDescriptor = null, checkpointItem = null;
     if (root.migrationDescriptorId) {
-      const descriptorResult = await readConfirmed(current, `${RECORD_PREFIX.migrationDescriptor}${root.migrationDescriptorId}`, validateMigrationDescriptor, operation);
+      const descriptorKey = RECORD_PREFIX.migrationDescriptor + root.migrationDescriptorId;
+      // Both addresses are pinned by this root. Use one ordered TT read
+      // window, with the normal validators and cancellation on both rows.
+      let descriptorItem = null;
+      if (openingScan && ttDaily() && root.headCheckpointId && typeof client.getMany === 'function'
+        && !confirmedContent.has(confirmedKey(current,descriptorKey))) {
+        const start = monotonic(), keys = [descriptorKey, RECORD_PREFIX.checkpoint + root.headCheckpointId];
+        const rows = await client.getMany(collection(current),keys,
+          {signal:operation.signal,ttBatchSource:'open',ttBatchType:'openingMetadata'});
+        ttOpen?.stage?.('openingMetadataMs',start);
+        if (!Array.isArray(rows) || rows.length !== keys.length
+          || keys.some((key,i)=>rows[i]?.recordId !== key || ![200,404,500].includes(rows[i].status))) {
+          fail('V3_STORE_BATCH_RESPONSE_INVALID');
+        }
+        [descriptorItem,checkpointItem] = rows;
+      }
+      const migrationStart = ttOpen && monotonic();
+      const descriptorResult = descriptorItem
+        ? await read(current,descriptorKey,validateMigrationDescriptor,'missing',null,descriptorItem,operation)
+        : await readConfirmed(current,descriptorKey,validateMigrationDescriptor,operation);
+      ttOpen?.stage?.('migrationReadMs', migrationStart);
       if (descriptorResult.status !== 'ready' || descriptorResult.data.id !== root.migrationDescriptorId) fail('V3_STORE_MIGRATION_DESCRIPTOR_MISSING');
       migrationDescriptor = descriptorResult.data;
       if (ttDaily() && mode === V3_READ_MODES.projection && migrationDescriptor.frozenFloorIds.length) {
@@ -821,7 +911,7 @@ export function createFoundationStore({ client, contextProvider, isEnabled = tru
     }
     if (!root.headCheckpointId) return { ...rootResult, checkpoint: null, floors: [], indexes: [], ...(migrationDescriptor ? { migrationDescriptor } : {}) };
     const checkpointReadStart = ttOpen && monotonic();
-    const checkpointResult = await readType('checkpoint', root.headCheckpointId);
+    const checkpointResult = await readType('checkpoint', root.headCheckpointId, checkpointItem);
     ttOpen?.stage?.('checkpointReadMs', checkpointReadStart);
     if (checkpointResult.status !== 'ready') fail('V3_STORE_CHECKPOINT_MISSING');
     const checkpoint = checkpointResult.data;
@@ -869,6 +959,8 @@ export function createFoundationStore({ client, contextProvider, isEnabled = tru
       }
     }
     operation.pause = ttOpen && checkpoint.producedRefs.floors.length >= 64 ? loadTurns(ttOpen) : null;
+    ttOpen?.graphPhase?.(false);
+    const recordStart = ttOpen && monotonic();
     const cold = !allowRecallCseFallback && !legacySnapshot
       ? await coldGroups(operation, current, checkpoint.producedRefs, readType) : null;
     const floorResults = cold?.floor ?? await readManyBatched(operation, checkpoint.producedRefs.floors, 'floor', current, (id, item) => readType('floor', id, item));
@@ -888,11 +980,15 @@ export function createFoundationStore({ client, contextProvider, isEnabled = tru
     let deltaFailed = false;
     let currentStateFailed = false;
     if (!allowRecallCseFallback) {
+      const baselineStart = ttOpen && monotonic();
       baselineResult = root.baselineId ? await readType('baseline', root.baselineId) : null;
       if (baselineResult && baselineResult.status !== 'ready') fail('V3_STORE_BASELINE_MISSING');
+      ttOpen?.stage?.('baselineReadMs', baselineStart);
       deltaResults = cold?.stateDelta ?? await readManyBatched(operation, checkpoint.producedRefs.stateDeltas, 'stateDelta', current, (id, item) => readType('stateDelta', id, item));
       if (deltaResults.some(result => result.status !== 'ready')) fail('V3_STORE_STATE_DELTA_MISSING');
+      const stateStart = ttOpen && monotonic();
       currentStateResults = await readManyBatched(operation, checkpoint.producedRefs.currentStates, 'currentState', current, (id, item) => readType('currentState', id, item));
+      ttOpen?.stage?.('currentStateReadMs', stateStart);
       if (currentStateResults.some(result => result.status !== 'ready')) fail('V3_STORE_CURRENT_STATE_MISSING');
     } else {
       const baselineSettled = root.baselineId ? await readManyBatched(operation, [root.baselineId], 'baseline', current, (id, item) => readType('baseline', id, item), { settled: true }) : [];
@@ -915,7 +1011,7 @@ export function createFoundationStore({ client, contextProvider, isEnabled = tru
     }
     const retryFresh = (repair = null) => {
       if (reuse && operation.provisional) { reuse.status = 'fallback'; reuse.discarded = operation.cacheHits; }
-      return readReachable({ mode, allowRecallCseFallback, identity: current, bypassCache: true, signal, deferProjectionCache, ttOpen, ttCommit }, repair);
+      return readReachable({ mode, allowRecallCseFallback, identity: current, bypassCache: true, signal, deferProjectionCache, ttOpen, ttCommit, traceRoot }, repair);
     };
     if ((operation.provisional && operation.cacheHits) || repairCache) {
       const actual = await coreProof(root, rootResult.revision, { floorResults, memoryResults, entityResults, deltaResults }, signal);
@@ -925,6 +1021,8 @@ export function createFoundationStore({ client, contextProvider, isEnabled = tru
         repairCache = false;
       }
     }
+    ttOpen?.stage?.('recordLoadMs', recordStart);
+    ttOpen?.graphPhase?.(true);
     const graphStart = ttOpen && monotonic();
     const indexes = indexResults.filter(result => result.status === 'ready').map(result => result.data);
     const indexKeys = indexResults.filter(result => result.status === 'ready').map(result => result.recordId);
@@ -939,13 +1037,17 @@ export function createFoundationStore({ client, contextProvider, isEnabled = tru
       if (operation.cacheHits > 0 && !bypassCache) return retryFresh();
       throw error;
     }
+    ttOpen?.stage?.('graphPrepareMs', graphStart);
+    const checkStart = ttOpen && monotonic();
+    if (operation.pause) await operation.pause();
     const graphInput = {
       root,
       pauseValidation: operation.pause,
       checkpoint,
       run: runResult.data,
       floors: activeFloors,
-      floorMemories: activeMemories,
+      floorMemories: memoryResults.some(result => result.openingCopy)
+        ? memoryResults.map(result => result.openingCopy ?? result.data) : activeMemories,
       entities: activeEntities,
       indexes,
       indexKeys,
@@ -980,8 +1082,11 @@ export function createFoundationStore({ client, contextProvider, isEnabled = tru
       }
     }
     if (operation.pause) await operation.pause();
+    ttOpen?.stage?.('graphCheckMs', checkStart);
+    const buildStart = ttOpen && monotonic();
     let reachable;
     try { reachable = buildReachableResult({
+      openingGraph: ttOpen && !allowRecallCseFallback && !cseUnavailable && reuse?.status === 'exact' ? graphInput : null,
       root,
       rootRevision: rootResult.revision,
       checkpoint,
@@ -1006,17 +1111,20 @@ export function createFoundationStore({ client, contextProvider, isEnabled = tru
     if (operation.provisional) {
       // A write, reset, deletion or account switch while checking voids the
       // candidate set. Re-read the root before any publication or hand-off.
-      const live = await read(current, V3_ROOT_RECORD_ID, validateFoundationRoot, 'uninitialized', null, null, operation);
+      const live = await read(current, V3_ROOT_RECORD_ID, validateFoundationRoot, 'uninitialized', null, null, operation, ttOpen?.rootRead);
       const version = coreRecordCache.captureIdentityVersion?.(current);
       if (live.status !== 'ready' || !sameJson(cacheWitness(live.data, live), operation.cacheWitness)
         || live.rawEnvelope?.coreProof !== proof || !sameJson(version, operation.cacheVersion)) return retryFresh();
     }
+    // Finish the private graph before yielding. Recheck cancellation before any publication.
+    if (operation.pause && !operation.provisional && reuse?.status === 'exact') await operation.pause();
     const state = operationState(operation);
     if (state !== 'current') return { status: state };
     if (operation.provisional) {
       for (const [key, row] of operation.provisional) confirmedContent.set(key, row);
       if (reuse) { reuse.status = operation.cacheHits ? 'verified' : 'cold'; reuse.records = operation.cacheHits; }
     }
+    ttOpen?.stage?.('graphBuildMs', buildStart);
     ttOpen?.stage('graphMs', graphStart);
     if ((!bypassCache || repairCache) && operation.cacheScope && operation.cacheWitness && reachable.status === 'ready' && !manifestNeedsReseal && !cseUnavailable) {
       const updateCache = () => {
@@ -1056,7 +1164,7 @@ export function createFoundationStore({ client, contextProvider, isEnabled = tru
       catch { clearConfirmedIdentity(fixedIdentity); }
     };
     return Object.freeze({
-      readRoot: (_, ttCommit) => readRoot(fixedIdentity, ttCommit),
+      readRoot: (_, ttCommit, summarySignal, traceRoot) => readRoot(fixedIdentity, ttCommit, summarySignal, traceRoot),
       readRecord: (recordType, idOrKey) => readRecord(recordType, idOrKey, fixedIdentity),
       readReachable: (options = {}) => readReachable({ ...options, identity: fixedIdentity }),
       putRecord: (record, options = {}) => putRecord(record, options, fixedIdentity),
