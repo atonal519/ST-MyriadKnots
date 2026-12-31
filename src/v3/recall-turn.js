@@ -1,17 +1,21 @@
 // A swipe asks about the selected turn, never the state after its reply.
-// Persist only positions and a digest inside the existing signed receipt.
+// Persist only positions, eligibility bits and a digest in the signed receipt.
 import { sha256 } from '../identity.js';
 import { stableJson } from '../memory-transfer-json.js';
 import { isMemoryExcludedMessage } from './memory-exclusion.js';
+import { AUTO_HIDE_MARKER_KEY, ownsAutoHideMarker } from './auto-hide.js';
 
-function inputAt(chat, index) {
-  const m=chat[index];
-  return m && [index,!!m.is_user,!!m.is_system,!!m.is_hidden,!!m.hidden,
+function ordinaryMessage(m) {
+  return typeof m?.is_user==='boolean' && !m.extra?.type && !m.is_hidden && !m.hidden;
+}
+
+function inputAt(m, index, autoHidden=false) {
+  return m && [index,!!m.is_user,!!m.is_system && !autoHidden,!!m.is_hidden,!!m.hidden,
     isMemoryExcludedMessage(m),m.mes,m.swipe_id,m.swipes?.[m.swipe_id ?? 0]];
 }
 
-function material(rows, chat, positions, settings, annual, context, limit) {
-  return sha256(stableJson([rows,positions.map(i=>inputAt(chat,i)),settings,annual,context,limit]));
+function material(rows, inputs, settings, annual, context, limit) {
+  return sha256(stableJson([rows,inputs,settings,annual,context,limit]));
 }
 
 export function turnRecorder(stored, acceptedSlots, projection, reachable, settings, annual) {
@@ -49,8 +53,16 @@ export function turnRecorder(stored, acceptedSlots, projection, reachable, setti
     for(const i of [...positions])if(host.chat[i-1]?.is_user)positions.add(i-1);
     if(positions.size>512)return;
     const messages=[...positions], slots=[...selected.keys()];
-    const digest=await material([...selected.values()],host.chat,messages,settings,annual,context,limit);
-    return {count,slots,messages,digest};
+    // One bit per referenced position. Never infer original visibility from
+    // a later marker, which can also survive an earlier hide/unhide cycle.
+    let visible='';
+    const inputs=messages.map(i=>{
+      const m=host.chat[i];
+      visible+=ordinaryMessage(m) && !m.is_system && !Object.hasOwn(m.extra??{},AUTO_HIDE_MARKER_KEY) ? '1':'0';
+      return inputAt(m,i);
+    });
+    const digest=await material([...selected.values()],inputs,settings,annual,context,limit);
+    return {count,slots,messages,visible,digest};
   };
 }
 
@@ -95,6 +107,17 @@ export async function checkTurn(store, chatId, turn, host, settings, annual, che
     const issue=automatic(rows[i],i===rows.length-1?lastRun:null,head.head);
     if(issue)return finish(false,issue);
   }
-  const digest=await material(rows.slice(0,saved.slots.length),host.chat,saved.messages,settings,annual,context,limit);
+  // Only undo our own visible -> hidden transition in this comparison.
+  // Leave the host and the live commit guard untouched. Legacy receipts
+  // have no visibility evidence and retain the original exact comparison.
+  const visible=saved.visible;
+  const canRestore=typeof visible==='string' && visible.length===saved.messages.length && /^[01]+$/.test(visible);
+  const inputs=saved.messages.map((i,slot)=>{
+    const m=host.chat[i];
+    const autoHidden=canRestore && visible[slot]==='1' && m?.is_system===true
+      && ordinaryMessage(m) && ownsAutoHideMarker(m.extra,chatId);
+    return inputAt(m,i,autoHidden);
+  });
+  const digest=await material(rows.slice(0,saved.slots.length),inputs,settings,annual,context,limit);
   return finish(digest===saved.digest,digest!==saved.digest?'material':!added?'exact':lastRun.status==='completed'?'automatic':'append');
 }

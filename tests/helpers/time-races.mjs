@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mockWindowsTt } from './windows-tt-solo.mjs';
+import { createAutoHideController, ownsAutoHideMarker } from '../../src/v3/auto-hide.js';
 import { createTimeRuntime, createTimeStore } from '../../src/v3/time-runtime.js';
 import { TIME_HEAD_ID, projectTime } from '../../src/v3/time-engine.js';
 import { createFloorRecord, scanAssistantCandidates } from '../../src/v3/foundation-domain.js';
@@ -258,6 +259,66 @@ export function registerTimeRaceTests({ createRuntimeHarness, singleFloorReachab
       assert.equal(f.prompt(),replacement.injectionText);
       return diag.rejectedReceipt;
     }
+    if (platform !== 'ST') test('perf32 '+platform+' automatic hide after save keeps frozen time on repeated swipes', async t => {
+      device(t);
+      let queries=0, calls=0;
+      const f=await fixture({
+        pair:'same', initialHead:601, manualMemorySnapshot:()=>f.raw, useDefaultSelector:true,
+        semanticProvider:async()=>{ queries++; return {candidates:[],diagnostic:{status:'ready'}}; },
+        generateUtilityTask:async()=>{ calls++; return {jsonData:{history_exclude_keys:[],state_exclude_keys:[]}}; },
+      });
+      const {chat,userMessage}=f.h;
+      // The oldest pair supplies both selected reminders. The new reply pushes
+      // just that pair outside the three history slots plus current reply.
+      for(let i=0;i<3;i++)chat.splice(-1,0,{is_user:true,mes:'取件 '+i},
+        {is_user:false,is_system:false,mes:chat[1].mes.replace('安静','安静'+i)});
+      const commands=[];
+      const controller=createAutoHideController({
+        settings:{get:()=>({autoHideEnabled:true,autoHideKeepAiCount:3})},
+        memoryRuntime:{getState:()=>({chatId:CHAT,memorySnapshotStatus:'ready',floors:[
+          {floorId:f.raw.floors[0].id,assistantSeq:1,messageIndex:1,memoryId:'first',status:'ready',cse:{status:'ready'}},
+        ]})},
+        hostAdapter:{snapshot:()=>({chat,chatId:'host',context:{
+          chatMetadata:{qianqianjie:{chatId:CHAT}},
+          executeSlashCommandsWithOptions:async command=>{
+            commands.push(command);
+            assert.equal(command,'/hide 0-1');
+            chat[0].is_system=chat[1].is_system=true;
+          },
+        }})},
+      });
+      t.after(()=>controller.dispose());
+      assert.equal((await controller.reconcile()).status,'unchanged');
+      f.raw.rootRevision=f.h.source.rootRevision=601;
+      f.raw.root.headCheckpointId=f.raw.checkpoint.id=f.h.source.headCheckpointId;
+      assert.equal((await f.run()).status,'ready');
+      const receipt=structuredClone(userMessage.extra[RECALL_RECEIPT_KEY]), original=f.prompt();
+      assert.equal(receipt.timeDependencies.reminders.length,2);
+      const mes='收到回信。';
+      chat.push({is_user:false,is_system:false,mes,swipe_id:0,swipes:[mes,'另一页']});
+      f.raw.rootRevision=f.h.source.rootRevision=604;
+      f.raw.root.headCheckpointId=f.raw.checkpoint.id=f.h.source.headCheckpointId='head-saved';
+      await f.revise();
+      f.time.invalidate();
+      assert.equal((await controller.reconcile()).status,'applied');
+      assert.deepEqual(commands,['/hide 0-1']);
+      assert.ok(ownsAutoHideMarker(chat[1].extra,CHAT));
+      for(const expected of ['exact','cached']){
+        const reads=f.counts();
+        const swipe=await f.run('swipe');
+        assert.equal(swipe.reusedReceipt,true);
+        const check=swipe.timings.timeProjections[0];
+        assert.equal(check.swipeCheck,expected);
+        assert.equal(check.audit.verified.replayed,false);
+        if(expected==='cached')assert.deepEqual(f.counts(),reads);
+        assert.deepEqual([calls,queries],[1,1]);
+        assert.deepEqual(userMessage.extra[RECALL_RECEIPT_KEY],receipt);
+        assert.equal(f.prompt(),original);
+      }
+      chat[1].mes+='内容有变。';
+      assertReselected(f,await f.run('swipe'),receipt);
+      assert.deepEqual([calls,queries],[2,2]);
+    });
     for(const mode of ['history','again','cold','editedValid','editedSwipe','editedRegen','changedInput',
       'missing','invalidTail','order','unrelatedOrder','changed','afterRead','switch','emptyQuery','unrelatedEdit',
       'editedLate','editedFailedRead','editedSwitch','newPage','editedFresh','noHead','newlyLost',
