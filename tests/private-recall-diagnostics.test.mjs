@@ -272,9 +272,13 @@ test('时间投影只记录分段数字和读取归属，不记录正文、缓�
   const state = fixture();
   const item = { phase: 'commit', stage: 'read', status: 'timeout', totalMs: 15005, bodyKey: 'SECRET', bodyMs: 'SECRET',
     read: { id: 4, shared: true, owner: 'time', joins: 1, nativeMs: 440, raw: 'SECRET' } };
-  state.lastRecall.timings.timeProjections = [item, { ...item, phase: 'SECRET', read: { owner: 'SECRET' } }, item, item];
+  // .39 retains up to four projections when a manual retry checks the old receipt.
+  state.lastRecall.timings.timeProjections = [item, { ...item, phase: 'SECRET', read: { owner: 'SECRET' } },
+    item, { ...item, phase: 'receipt' }, { ...item, totalMs: 99999 }];
   const rows = projectPrivateRecallDiagnostic(state, null).last.timings.timeProjections;
-  assert.equal(rows.length, 3);
+  assert.equal(rows.length, 4);
+  assert.equal(rows[3].phase, 'receipt');
+  assert.equal(rows.some(row => row.totalMs === 99999), false);
   assert.equal(rows[0].read.nativeMs, 440);
   assert.equal(rows[0].read.owner, 'time');
   assert.equal(rows[1].phase, null);

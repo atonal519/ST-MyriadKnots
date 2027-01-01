@@ -1,6 +1,7 @@
 // One TT opening only. Keep references to the selected strings instead of
 // serializing chat history or retaining another copy beyond this operation.
 import { selectUserStabilityAnchor } from './foundation-domain.js';
+import { scanTurn } from '../tt-daily.js';
 
 export function displayWitness(snapshot, graph, tags, calendar, bindingScanInput, sanitizerOptions) {
   const { chat, chatId, context } = snapshot;
@@ -39,12 +40,24 @@ export function displayWitness(snapshot, graph, tags, calendar, bindingScanInput
 
 // Yield between complete floors only. Never publish an intermediate map.
 export async function runDisplaySlices(floors, project, current, display, ttOpen) {
+  // For large foreground opens, combine at most two short display batches.
+  // Keep the original 128-floor invalidation boundary and the first yield.
+  const large = floors.length >= 1024;
+  const turn = large && typeof globalThis.scheduler?.postTask === 'function' ? scanTurn({ ordinaryTasks:true }) : null;
+  const now = () => globalThis.performance?.now?.() ?? Date.now();
+  let resumedAt = 0, nextTurn = 0, turns = 0;
   for (let offset = 0; offset < floors.length; offset += 128) {
-    const start = ttOpen && (globalThis.performance?.now?.() ?? Date.now());
-    // A chain of boosted continuations can still starve animation frames in a WebView.
-    if (globalThis.scheduler?.yield && (offset / 128) % 4 !== 3) await globalThis.scheduler.yield();
-    else await new Promise(resolve => setTimeout(resolve, 0));
-    ttOpen?.stage?.('displayYieldMs', start);
+    const start = now();
+    const visible = globalThis.document?.hidden === false;
+    if (!large || !visible || offset >= nextTurn || start - resumedAt >= 4) {
+      turns++;
+      if (visible && turn) await turn();
+      else if (globalThis.scheduler?.yield && turns % 4) await globalThis.scheduler.yield();
+      else await new Promise(resolve => setTimeout(resolve, 0));
+      resumedAt = now();
+      nextTurn = offset + 256;
+      ttOpen?.stage?.('displayYieldMs', start);
+    }
     if (!current()) return false;
     const end = Math.min(floors.length, offset + 128);
     for (let i = offset; i < end; i++) project(floors[i]);

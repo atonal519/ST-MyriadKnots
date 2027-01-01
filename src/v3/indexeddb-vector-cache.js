@@ -164,7 +164,7 @@ export function createIndexedDbVectorCache({
       yields++;
       yieldMs += ms;
       longestYieldMs = Math.max(longestYieldMs, ms);
-    });
+    }, 'adaptive');
     let slice = Date.now(), flying = 0, highWater = 0, refills = 0, waitingSince = null, ahead = rolling, singleProof = -1;
     let failures = 0, budgetReady = 0;
     const drainingLive = () => !globalThis.document?.hidden && options.foreground();

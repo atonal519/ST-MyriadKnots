@@ -1087,6 +1087,24 @@ test('完整诊断必须显式确认，clipboard 不可用时显示可选择文�
   const fallback = flatten(container).find(node => node.className === 'v3-diagnostic-fallback'); assert.match(fallback.value, /canonicalContent/);
 });
 
+for (const platform of ['Windows','Android','ST']) test('perf34 诊断入口导出本轮时间线 '+platform,async t=>{
+  const prior = globalThis.__TAURITAVERN__;
+  t.after(()=>{if(prior===undefined)delete globalThis.__TAURITAVERN__;else globalThis.__TAURITAVERN__=prior;});
+  globalThis.__TAURITAVERN__=platform==='ST'?undefined:{api:{extension:{store:{}}}};
+  const state={status:'idle',pluginEnabled:true,chatId:null,foundationStatus:'uninitialized',stableCount:0,rememberedCount:0,floors:[]};
+  const runtime={getState:()=>state,refreshStatus:async()=>state,confirmLatest:async()=>state};
+  const recallRuntime={getState:()=>({}),getSendTimeline:()=>({attempts:[],interceptMs:0,interceptEndMs:17,terminal:'ended'})};
+  const container=new Node('main');let copied;
+  const view=createV3FoundationView({runtime,recallRuntime,documentRef,backendDiagnosticProvider:()=>({}),
+    navigatorRef:{userAgentData:{platform},clipboard:{writeText:async text=>{copied=JSON.parse(text);}}}});
+  view.mount(container);
+  const label=platform==='ST'?'复制发送计时':'复制加载与存储计时';
+  const button=flatten(container).find(node=>node.textContent===label);
+  assert.ok(button);button.click();await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(copied.发送时间线.interceptEndMs,17);
+  assert.match(JSON.stringify(copied.本轮发送),/拦截 17ms/);
+});
+
 test('专用界面诊断入口退出，普通状态诊断仍可使用', () => {
  const state={status:'idle',pluginEnabled:true,chatId:null,foundationStatus:'uninitialized',stableCount:0,rememberedCount:0,floors:[]};let reads=0;
  const runtime={getState:()=>state,refreshStatus:async()=>state,confirmLatest:async()=>state};const container=new Node('main');
@@ -4837,6 +4855,26 @@ test('双丝网保用户锚和人物条浏览，用户与NPC编辑分别保存�
   input.value = '乙已出发'; input.fire('input'); await submitEditor(); assert.equal(saved[1].id, 'b');
   flatten(container).find(node => node.className.includes('qqj-relation-more-toggle')).click();
   assert.match(flatten(container).map(node => node.textContent).join('|'), /第三人/);
+  view.deactivate();
+});
+
+test('开档校验失效后，管理页原地解除同步遮罩并允许重新核对', () => {
+  let report;
+  const state = { status: 'ready', foundationStatus: 'ready', pluginEnabled: true, chatId: CHAT, floors: [],
+    memorySnapshotStatus: 'syncing', memorySyncStatus: 'syncing', cseSubjects: [], rebuildStatus: 'notReady' };
+  const runtime = { getState: () => state, subscribe(listener) { report = listener; return () => {}; },
+    refreshStatus: async () => state, confirmLatest: async () => state };
+  const container = new Node('main'), view = createV3FoundationView({ runtime, documentRef });
+  view.mount(container, { page: 'management' });
+  const refresh = () => flatten(container).find(node => node.textContent === '刷新状态');
+  view.setActivity({ busy: true, phase: 'syncing', copy: '正在读取当前聊天记忆' });
+  report(state);
+  assert.equal(refresh().disabled, true);
+  const done = { ...state, memorySnapshotStatus: 'unavailable', memorySyncStatus: 'needsReview', syncReviewOrigin: 'displayDiscarded' };
+  report(done);
+  view.setActivity({ busy: false, phase: null, copy: '' });
+  assert.equal(refresh().disabled, false);
+  assert.match(flatten(container).map(node => node.textContent).join('|'), /请点击“刷新状态”重新核对/);
   view.deactivate();
 });
 

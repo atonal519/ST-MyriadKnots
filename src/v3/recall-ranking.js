@@ -1,8 +1,13 @@
 import { ttDaily } from '../tt-daily.js';
-import { recallLower } from './recall-text.js';
+import { cleanRecallLiteral, recallLower } from './recall-text.js';
 
 const HAN_RUN = /[\p{Script=Han}]+/gu;
 const LATIN_NUMBER_WORD = /[\p{Script=Latin}\p{N}_]+/gu;
+// After NFKC, plain CJK ideographs and ASCII have the same boundaries
+// under these two simpler expressions. Other scripts use the Unicode rules.
+const SIMPLE_TEXT = /^[\x00-\x7f\u2000-\u206f\u3000-\u3004\u3008-\u301f\u3400-\u4dbf\u4e00-\u9fff]*$/u;
+const SIMPLE_HAN = /[\u3400-\u4dbf\u4e00-\u9fff]+/g;
+const SIMPLE_WORD = /[a-zA-Z0-9_]+/g;
 
 export const BM25_DEFAULTS = Object.freeze({ k1: 1.2, b: 0.75 });
 
@@ -18,7 +23,13 @@ export function tokenizeRecallText(value) {
   const tokens = [];
   // Whole runs avoid match metadata. Iterate by code point so supplementary
   // Han characters stay intact, including a run of just one character.
-  for (const run of normalized.match(HAN_RUN) ?? []) {
+  const simple = SIMPLE_TEXT.test(normalized);
+  for (const run of normalized.match(simple ? SIMPLE_HAN : HAN_RUN) ?? []) {
+    if (simple) {
+      if (run.length === 1) tokens.push(run);
+      for (let i = 1; i < run.length; i++) tokens.push(run.slice(i - 1, i + 1));
+      continue;
+    }
     let previous = '';
     for (const character of run) {
       if (previous) tokens.push(previous + character);
@@ -26,7 +37,7 @@ export function tokenizeRecallText(value) {
     }
     if (previous === run) tokens.push(run);
   }
-  for (const word of normalized.match(LATIN_NUMBER_WORD) ?? []) tokens.push(word);
+  for (const word of normalized.match(simple ? SIMPLE_WORD : LATIN_NUMBER_WORD) ?? []) tokens.push(word);
   return tokens;
 }
 
@@ -79,7 +90,8 @@ export function createRecallRanker(reuseTerms = ttDaily(), reuseChangeText = fal
   rank.steps = (options, field) => rankSteps(options, tokensFor(field), terms, true);
   // The selector only consumes the normalized branch arrays. Keep the
   // public ranker and diagnostic scores intact for other callers.
-  rank.branches = (options, field) => rankSteps(options, tokensFor(field, options?.documents?.length), terms, true, true);
+  rank.branches = (options, field) => rankSteps(options, tokensFor(field, options?.documents?.length), terms, true, true,
+    field === 'text' && options?.documents?.length >= (reuseChangeText ? 4096 : 512));
   return rank;
 }
 
@@ -89,7 +101,7 @@ function rankDocuments(options, tokenize, terms = queryTerms) {
 
 // Slices share one corpus and one set of complete branch statistics.
 // A boundary is a scheduling point only, never an independent BM25 query.
-function* rankSteps({ documents = [], queries = [], k1 = BM25_DEFAULTS.k1, b = BM25_DEFAULTS.b } = {}, tokenize, terms, sliced, branchesOnly = false) {
+function* rankSteps({ documents = [], queries = [], k1 = BM25_DEFAULTS.k1, b = BM25_DEFAULTS.b } = {}, tokenize, terms, sliced, branchesOnly = false, direct = false) {
   const input = Array.isArray(documents) ? documents : [];
   if (!input.length) return branchesOnly ? new Map() : [];
   const safeK1 = Number.isFinite(Number(k1)) && Number(k1) >= 0 ? Number(k1) : BM25_DEFAULTS.k1;
@@ -104,22 +116,24 @@ function* rankSteps({ documents = [], queries = [], k1 = BM25_DEFAULTS.k1, b = B
   // document order, but count every token (and empty document) in the mean.
   const postings = new Map();
   for (const query of activeQueries) for (const token of query.terms) postings.set(token, []);
+  const scan = direct ? queryScanner(postings) : null;
   const corpus = [];
   let totalLength = 0;
   for (let index = 0; index < input.length; index++) {
     if (sliced && index % 64 === 0) yield;
     const document = input[index];
-    const tokens = tokenize(document?.text);
-    totalLength += tokens.length;
-    corpus.push({ id: document?.id ?? index, index, length: tokens.length });
+    const directLength = scan?.(document?.text, index);
+    const tokens = directLength === undefined ? tokenize(document?.text) : null;
+    const length = directLength ?? tokens.length;
+    totalLength += length;
+    corpus.push({ id: document?.id ?? index, index, length });
+    if (!tokens) continue;
     for (const token of tokens) {
       const list = postings.get(token);
       if (!list) continue;
       // Interleave the document index and frequency without allocating an
       // object per token hit. The posting order is the original document order.
-      const end = list.length;
-      if (end && list[end - 2] === index) list[end - 1]++;
-      else list.push(index, 1);
+      addPosting(list, index);
     }
   }
   const averageLength = totalLength / corpus.length || 1;
@@ -174,6 +188,49 @@ function* rankSteps({ documents = [], queries = [], k1 = BM25_DEFAULTS.k1, b = B
   return result;
 }
 
+function addPosting(list, index) {
+  const end = list.length;
+  if (end && list[end - 2] === index) list[end - 1]++;
+  else list.push(index, 1);
+}
+
+// A long TT text corpus is usually unique. Count all terms, but only keep
+// occurrences of query terms. BMP Han pairs have an exact two-code-unit key.
+// Supplementary input (including compatibility forms) uses the regular tokenizer.
+function queryScanner(postings) {
+  const pairs = new Map();
+  for (const [term, list] of postings) {
+    if (term.length === 2 && /^\p{Script=Han}{2}$/u.test(term))
+      pairs.set(term.charCodeAt(0) * 65536 + term.charCodeAt(1), list);
+  }
+  return (text, index) => {
+    if (typeof text !== 'string') return;
+    const normalized = recallLower(text.normalize('NFKC'));
+    if (/[\ud800-\udbff]/.test(normalized)) return;
+    let length = 0;
+    const simple = SIMPLE_TEXT.test(normalized);
+    for (const run of normalized.match(simple ? SIMPLE_HAN : HAN_RUN) ?? []) {
+      if (run.length === 1) {
+        length++;
+        const list = postings.get(run);
+        if (list) addPosting(list, index);
+      } else {
+        length += run.length - 1;
+        for (let i = 1; i < run.length; i++) {
+          const list = pairs.get(run.charCodeAt(i - 1) * 65536 + run.charCodeAt(i));
+          if (list) addPosting(list, index);
+        }
+      }
+    }
+    for (const word of normalized.match(simple ? SIMPLE_WORD : LATIN_NUMBER_WORD) ?? []) {
+      length++;
+      const list = postings.get(word);
+      if (list) addPosting(list, index);
+    }
+    return length;
+  };
+}
+
 const RELATION_STOP_WORDS = Object.freeze([
   '当时', '后来', '之后', '此后', '随后', '如今', '现在', '已经', '仍然', '继续', '最后', '发生', '事情', '情况', '对方', '处理', '很多', '他们', '她们', '众人',
 ]);
@@ -181,12 +238,16 @@ const RELATION_STOP_TOKENS = new Set([...RELATION_STOP_WORDS, '的', '了', '很
 const RELATION_STOP_PATTERN = new RegExp(`(?:${RELATION_STOP_WORDS.join('|')})`, 'gu');
 
 function relationWords(value) {
-  const withoutNarrativeGlue = String(value ?? '').normalize('NFKC').replace(/<[^>]*>/g, ' ').replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 12000).replace(RELATION_STOP_PATTERN, ' ');
+  const withoutNarrativeGlue = cleanRecallLiteral(String(value ?? '').normalize('NFKC'), 12000).replace(RELATION_STOP_PATTERN, ' ');
   return tokenizeRecallText(withoutNarrativeGlue);
 }
 
 export function relationTokens(value, entityTokenSet) {
-  return new Set(relationWords(value).filter(token => !entityTokenSet.has(token) && !RELATION_STOP_TOKENS.has(token)));
+  const result = new Set();
+  for (const token of relationWords(value)) {
+    if (!entityTokenSet.has(token) && !RELATION_STOP_TOKENS.has(token)) result.add(token);
+  }
+  return result;
 }
 
 // The query went through relationTokens with the same names and stop words.

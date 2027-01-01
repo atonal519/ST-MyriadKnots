@@ -141,6 +141,16 @@ export function observeRecallWork(timings, signal) {
 // Used for copied diagnostics only. These details stay out of persistent recall receipts.
 export function projectionDiagnostic(timings) {
   const result = safeNumbers(timings, ['pendingStepMs', 'commitBodyMatchMs', 'commitAuxiliaryMs']);
+  if (timings?.reselectionReason) result.reselectionReason = safeTimeOutcome({ reason:timings.reselectionReason }).reason;
+  const comparison=timings?.retryComparison;
+  if (['duplicate','absent','text','source','correction','missingProof','count','inputs'].includes(comparison?.cause)) {
+    result.retryComparison = {cause:comparison.cause,
+      ...(['automatic','review','manual'].includes(comparison.latest) && {latest:comparison.latest})};
+    for (const key of ['previous','current','oldInputs','newInputs']) {
+      const n=comparison[key];
+      if (Number.isSafeInteger(n) && n>=0 && n<=1000000) result.retryComparison[key]=n;
+    }
+  }
   if (timings?.timeOutcome) result.timeOutcome = safeTimeOutcome(timings.timeOutcome);
   if (timings?.modelAudit) result.modelAudit = safeModelAudit(timings.modelAudit);
   const work = timings?.recallWork;
@@ -167,7 +177,7 @@ export function projectionDiagnostic(timings) {
     to: workPhases.includes(work.to) ? work.to : null,
   };
   if (Array.isArray(timings?.timeProjections)) {
-    result.timeProjections = timings.timeProjections.slice(0, 3).map(item => ({
+    result.timeProjections = timings.timeProjections.slice(0, 4).map(item => ({
       phase: ['source', 'commit', 'receipt'].includes(item?.phase) ? item.phase : null,
       status: ['ready', 'unavailable', 'timeout', 'stopped', 'inProgress'].includes(item?.status) ? item.status : null,
       stage: stages.includes(item?.stage) ? item.stage : null,

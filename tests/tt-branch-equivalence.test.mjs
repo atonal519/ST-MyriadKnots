@@ -11,25 +11,29 @@ const finish = steps => {
 
 test('分支评分保留完整语料统计、词频、空文档和无效查询的处理', () => {
   const rank = createRecallRanker(true, true);
-  const texts = ['', 'cat cat 狗', '苹果', 'ＡＢＣ 苹果 dog', '猫 猫 cat', '苹果 apple Apple 苹果', '★'];
+  const texts = ['', 'cat cat 狗', '苹果', 'ＡＢＣ 苹果 dog', '猫 猫 cat', '苹果 apple Apple 苹果', '★',
+    '猫猫猫猫 ABC_１２', '𠀀苹果𠀀', '\ufa6c猫', '苹果２.5', null, 'ÀÉç œß'];
   const queries = [
     {key:'context', text:'苹果 苹果 dog', weight:.875},
     {key:'last', text:'cat cat Apple 猫', weight:1},
     {key:2, text:'ＡＢＣ', weight:.25},
     {key:'inactive', text:'猫', weight:0},
     {key:'empty', text:'', weight:1},
+    {key:'mixed', text:'猫猫 𠀀苹 果𠀀 ABC_12 \ufa6c猫 àéç 2',weight:.125},
   ];
-  for (const n of [0, 1, 11, 65, 2049]) {
+  for (const n of [0, 1, 11, 65, 511, 512, 2049, 4096, 4097]) {
     const documents = Array.from({length:n}, (_, i) => ({id:'d'+i, text:texts[i%texts.length]}));
     for (const list of [queries, queries.slice(-2), []]) {
       const options = { documents, queries:list };
       const expected = rankRecallDocuments(options);
       assert.deepEqual(finish(rank.steps(options,'text')), expected);
-      const columns = finish(rank.branches(options, 'entity'));
-      assert.ok(columns instanceof Map);
-      for (const q of list) {
-        const values = columns.get(String(q.key));
-        for (const [i, row] of expected.entries()) assert.equal(values?.[i], row.branchScores[q.key]);
+      for(const [ranker,field] of [[rank,'entity'],[rank,'text'],[createRecallRanker(true),'text']]){
+        const columns = finish(ranker.branches(options, field));
+        assert.ok(columns instanceof Map);
+        for (const q of list) {
+          const values = columns.get(String(q.key));
+          for (const [i, row] of expected.entries()) assert.equal(values?.[i], row.branchScores[q.key]);
+        }
       }
     }
   }

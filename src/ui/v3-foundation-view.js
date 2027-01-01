@@ -1,6 +1,7 @@
 import { diagnosticCode, errorFields } from '../v3/error-diagnostic.js';
 import { ttDaily } from '../tt-daily.js';
 import { recallHistoryPanel } from './recall-history-panel.js';
+import { describeSend } from '../v3/send-timeline.js';
 import { describeTiming } from '../tt-first-send.js';
 import { projectionDiagnostic } from '../v3/recall-time-check.js';
 import { errorMessage } from './foundation-view-support.js';
@@ -530,6 +531,9 @@ export function createV3FoundationView({ runtime, recallRuntime = null, vectorRu
       return '异常楼已跳过，原记录保留。其余已确认楼可继续摘要。可在本页查看对应楼，或复制状态诊断。';
     }
     if (reviewingRewrite(state)) return '推敲正在改写正文，记忆对应关系待核对。请等待回写完成。';
+    if (state.syncReviewOrigin === 'displayDiscarded' && !managementBusy(state) && !pluginActivity.busy) {
+      return '读取期间聊天或人物资料发生变化，已停止显示旧结果。请点击“刷新状态”重新核对。';
+    }
     const copy = ({ stableCountMismatch: '当前消息楼与已存记忆尚未同步。', markerMismatch: '有消息的记忆标记无法对应。', candidateCountMismatch: '有已存记忆楼尚未对应当前消息。', locatorMismatch: '有已存记忆楼的位置尚未对应。', fingerprintMismatch: '有消息与已存记录的正文版本依据不一致。', memoryExclusionChanged: '无需记录的楼标记尚未同步。', indexNeedsReseal: '记忆索引尚待同步。', missingRoot: '当前记忆记录尚未就绪。' })[reason?.code] || '当前记忆的对应关系尚未确认。';
     return copy + (managementBusy(state) || pluginActivity.busy ? '当前任务仍在进行，请等待结束后再刷新状态。'
       : '请点击“刷新状态”。');
@@ -919,11 +923,15 @@ export function createV3FoundationView({ runtime, recallRuntime = null, vectorRu
   };
   const copyStateDiagnostic = async (timingOnly = false) => {
     let value;
-    if (timingOnly) {
+    if (timingOnly === 'send') {
+      const send = readDiagnosticState(() => recallRuntime?.getSendTimeline?.());
+      value = JSON.stringify({ pluginVersion, 本轮发送: describeSend(send) ?? '暂无本轮记录', 发送时间线: send });
+    } else if (timingOnly) {
       const { timing, latestRootRead, timedOutRootRead, queuedSummaryRootRead, coreCache, recallIO } = readDiagnosticState(() => backendDiagnosticProvider?.(true)) ?? {};
       const recall = readDiagnosticState(() => recallRuntime?.getState?.());
       const projection = projectionDiagnostic((recall?.activeRecall ?? recall?.lastRecall)?.timings);
-      value = JSON.stringify({ pluginVersion, 计时摘要: describeTiming(timing?.pending ?? timing?.open, timing?.commits, projection), timing, timedOutRootRead, queuedSummaryRootRead, recallIO,
+      const send = readDiagnosticState(() => recallRuntime?.getSendTimeline?.());
+      value = JSON.stringify({ pluginVersion, 本轮发送: describeSend(send), 发送时间线: send ?? undefined, 计时摘要: describeTiming(timing?.pending ?? timing?.open, timing?.commits, projection), timing, timedOutRootRead, queuedSummaryRootRead, recallIO,
         ...((projection.timeProjections?.length || projection.recallWork) && { projection }),
         latestRootRead: latestRootRead && latestRootRead.requestId !== timedOutRootRead?.requestId ? latestRootRead : undefined,
         cache: { enabled: coreCache?.enabled, available: coreCache?.available, writeFailures: coreCache?.writeFailures } });
@@ -1786,8 +1794,13 @@ export function createV3FoundationView({ runtime, recallRuntime = null, vectorRu
       const timingButton = element('button', 'secondary-action', '复制加载与存储计时');
       timingButton.type = 'button';
       timingButton.addEventListener('click', () => { void copyStateDiagnostic(true); });
-      timingAction.append(timingButton, element('span', 'settings-hint', '含开档、上轮向量、首发召回和存储计时。分项可能重叠，正文请求仅供参考。不含聊天编号、正文或人物信息。'));
+      timingAction.append(timingButton, element('span', 'settings-hint', '含本轮发送时间线、开档、向量、首发召回和存储计时。分项可能重叠，未确认的正文候选仅供参考。不含聊天编号、正文或人物信息。'));
       body.append(timingAction);
+    } else if (typeof recallRuntime?.getSendTimeline === 'function') {
+      const button = element('button', 'secondary-action', '复制发送计时');
+      button.type = 'button';
+      button.addEventListener('click', () => { void copyStateDiagnostic('send'); });
+      body.append(button);
     }
     if (typeof recallRuntime?.getRecallHistory === 'function') body.append(recallHistoryPanel(element, recallRuntime, copy));
 
@@ -2001,7 +2014,7 @@ export function createV3FoundationView({ runtime, recallRuntime = null, vectorRu
       for (const draft of drafts.values()) for (const control of draft.controls ?? []) control.disabled = draft.saving === true || workBusy(state);
       return;
     }
-    const safeButtons = new Set(['取消', '分析记录', '返回当前状态', '复制安全诊断', '复制完整诊断', '复制状态诊断', '复制调用示例', '复制召回记录']);
+    const safeButtons = new Set(['取消', '分析记录', '返回当前状态', '复制安全诊断', '复制完整诊断', '复制状态诊断', '复制发送计时', '复制加载与存储计时', '复制调用示例', '复制召回记录']);
     const visit = node => {
       for (const child of Array.from(node?.children ?? [])) {
         const tag = String(child?.tagName ?? child?.tag ?? '').toLowerCase();

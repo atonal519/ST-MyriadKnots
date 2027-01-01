@@ -1654,12 +1654,17 @@ function summarizeActualChange(change, knownBindings) {
   return `新增${categoryName}：${after}`.slice(0, 2000);
 }
 
-export function deriveCseTimeline(stateDeltas = []) {
+export function deriveCseTimeline(stateDeltas = [], { changesOnly = false } = {}) {
   const timeline = [];
   for (const delta of stateDeltas) {
     const changes = Object.hasOwn(delta, 'fixedChanges')
       ? delta.fixedChanges.map(subject => Object.freeze({ subjectEntityId: subject.subjectEntityId, items: Object.freeze(subject.items.map(item => Object.freeze(item))) }))
       : [];
+    // 普通召回只读取变更；完整末态仍由 replayCurrentState 按原规则核验。
+    if (changesOnly) {
+      timeline.push(Object.freeze({ deltaId: delta.id, floorId: delta.floorId, changes: Object.freeze(changes) }));
+      continue;
+    }
     const endStateSubjects = delta.subjectSnapshots.map(subject => Object.freeze({ subjectEntityId: subject.subjectEntityId, core: Object.freeze([...(subject.core ?? [])]), adaptive: Object.freeze([...(subject.adaptive ?? [])]), situational: Object.freeze([...(subject.situational ?? [])]) }));
     timeline.push(Object.freeze({ deltaId: delta.id, floorId: delta.floorId, noMaterialChange: delta.noMaterialChange, changes: Object.freeze(changes), endStateSubjects: Object.freeze(endStateSubjects), isolationSummary: delta.source?.isolationSummary ? Object.freeze({ count: delta.source.isolationSummary.count, codes: Object.freeze([...delta.source.isolationSummary.codes]) }) : null }));
   }

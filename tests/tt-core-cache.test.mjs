@@ -1,6 +1,7 @@
 import test from 'node:test';
 import { createMigrationDescriptor } from '../src/v3/migration-prefix.js';
 import { createTtTiming } from '../src/tt-timing.js';
+import { scanAssistantCandidates } from '../src/v3/foundation-domain.js';
 import { sha256 } from '../src/identity.js';
 import { validateEvidenceRef, validateMemoryGraph, validateOpeningFloorMemory } from '../src/v3/memory-schema.js';
 import { mockWindowsTt } from './helpers/windows-tt-solo.mjs';
@@ -10,8 +11,10 @@ import assert from 'node:assert/strict';
 import { createTauriBackendFetch } from '../src/tauri-backend.js';
 import { createBackendClient } from '../src/backend-client.js';
 import { createFoundationStore } from '../src/v3/foundation-store.js';
+import { projectFloorPosition, validateFoundationFloorContent, validateOpeningFloor, verifyFrozenFloorContent } from '../src/v3/foundation-schema.js';
 import { createFoundationRuntime } from '../src/v3/foundation-runtime.js';
 import { createV3MemoryRuntime } from '../src/v3/memory-runtime.js';
+import { createPlaceWorkspaceStore, emptyPlaceWorkspace } from '../src/v3/place-workspace.js';
 import { createHostAdapter } from '../src/v3/host-adapter.js';
 import { createIndexedDbCoreRecordCache } from '../src/v3/indexeddb-core-cache.js';
 import { createChatSession } from '../src/chat-session.js';
@@ -95,6 +98,74 @@ async function fixture(writePages = true, size = 24) {
   }) }));
   return { native, client, idb, nativeReads, context, identity, host, memory, makeCache, makeRuntime, cache, settleCache, reopen, slots };
 }
+
+for (const platform of ['Windows','Android']) for(const mode of ['exact','short','cold','hidden'])
+test('perf38 '+platform+' TT 开档地点与本机恢复并行 '+mode,async t=>{
+  const host=mockWindowsTt(t);
+  const previous=Object.getOwnPropertyDescriptor(globalThis,'document');
+  Object.defineProperty(globalThis,'document',{configurable:true,value:{hidden:mode==='hidden'}});
+  t.after(()=>{ if(previous)Object.defineProperty(globalThis,'document',previous);else delete globalThis.document; });
+  host.navigator.userAgentData={platform};
+  const size=mode==='short'?360:512;
+  const f=await fixture(true,size), seed=f.makeRuntime(f.cache);
+  await seed.foundation.inspect('seed');
+  const graph=seed.foundation.getReachable();
+  await f.settleCache(graph);
+  const trace=createTtTiming();
+  const calls=[];
+  const places=createPlaceWorkspaceStore({client:{async get(){
+    calls.push('places');
+    throw Object.assign(new Error('no workspace'),{status:404});
+  }}});
+  const {foundation,store}=f.makeRuntime(mode==='cold'?f.makeCache(localForageHarness()):f.cache);
+  const measured={...foundation,inspect:async(...args)=>{
+    const state=await foundation.inspect(...args);
+    calls.push('graph');
+    return state;
+  }};
+  const memory=createV3MemoryRuntime({foundationRuntime:measured,store,hostAdapter:f.host,ttTiming:trace,
+    placeWorkspaceStore:places,identityProjectionProvider:async identity=>{
+      calls.push('identity');
+      const x=await places.read(identity);
+      return {placeWorkspace:x.data,placeWorkspaceRevision:x.revision};
+    },automationSettings:()=>({enabled:false}),generateUtilityTask:assert.fail,generateAnalysisTask:assert.fail});
+  t.after(()=>memory.invalidate());
+  await memory.start();
+  const open=trace.snapshot().open;
+  // An entirely new local store has no prior manifest to verify.
+  if(mode!=='hidden')assert.equal(open.reuse.status,mode==='cold'?'noProof':'exact');
+  if(mode==='exact') assert.deepEqual(calls.slice(0,3),['places','graph','identity']);
+  else assert.ok(calls.includes('identity')&&calls.indexOf('places')>calls.indexOf('identity'),calls.join(','));
+  assert.equal(calls.filter(name=>name==='places').length,1);
+  assert.equal(open.display.commits,1);
+  assert.equal(open.display.retries,0);
+  if(mode==='exact'||mode==='short')assert.equal(open.cache.floor.hit,size);
+  if(mode==='exact')assert.ok(open.stages.placeAheadMs>=0);
+  else assert.equal(open.stages.placeAheadMs,undefined);
+  assert.equal(places.startOpeningRead({chatId:CHAT}),null);
+  assert.deepEqual(foundation.getReachable().floors,graph.floors);
+});
+
+test('perf38 切档、写入和失败不得让迟到地点覆盖新资料',async()=>{
+  const key={chatId:CHAT}, data=emptyPlaceWorkspace(CHAT);
+  for(const mode of ['invalidate','write','failure']) {
+    let release,reads=0;
+    const places=createPlaceWorkspaceStore({client:{
+      get:async()=>++reads===1 ? new Promise((resolve,reject)=>{release=()=>mode==='failure'?reject(new Error('offline')):resolve({revision:1,data});}) : {revision:2,data},
+      put:async()=>({revision:2,data})
+    }});
+    const first=places.startOpeningRead(key);
+    assert.equal(places.startOpeningRead(key),null);
+    if(mode==='invalidate')places.invalidate(CHAT);
+    if(mode==='write')await places.put(key,data,1);
+    if(mode!=='failure')assert.equal((await places.read(key)).revision,2);
+    release();
+    if(mode==='failure')await assert.rejects(first,/offline/);
+    else await first;
+    assert.equal((await places.read(key)).revision,2);
+    assert.equal(reads,mode==='write'?1:2);
+  }
+});
 
 for (const platform of ['Windows','Android']) test(platform+' TT .31 migrated opening metadata is ordered, checked and cancellable',async t=>{
   const host=mockWindowsTt(t);
@@ -668,6 +739,52 @@ test('TT 有序读取的记忆仍按正文、楼层引用和字段检查，错�
   assert.deepEqual(again.reachable.floorMemories, baseline.floorMemories);
 });
 
+test('perf42 同次开档的规范正文逐字相同才复用计算，改字、错位、异档与错误指纹仍会校验', async t => {
+  mockWindowsTt(t);
+  const f = await fixture();
+  const raw = (await f.reopen().store.readReachable()).floors[0];
+  const scan = { chatId: CHAT };
+  await scanAssistantCandidates(f.context.chat, { chatId: CHAT, coverageRoot: scan });
+  const original = crypto.subtle.digest.bind(crypto.subtle);
+  const spy = t.mock.method(crypto.subtle, 'digest', original);
+  const check = value => verifyFrozenFloorContent(validateOpeningFloor(value), scan);
+  await check(raw);
+  assert.equal(spy.mock.callCount(), 0);
+  const wrong = structuredClone(raw);
+  wrong.content.canonicalFingerprint = 'sha256:' + '0'.repeat(64);
+  await assert.rejects(check(wrong), { code: 'V3_GRAPH_FLOOR_CANONICAL_FINGERPRINT_INVALID' });
+  const changed = structuredClone(raw);
+  changed.content.canonicalContent += '修订';
+  await assert.rejects(check(changed), { code: 'V3_GRAPH_FLOOR_CANONICAL_FINGERPRINT_INVALID' });
+  await check({ ...raw, chatId: crypto.randomUUID() });
+  await check({ ...raw, hostLocator: { ...raw.hostLocator, messageIndex: raw.hostLocator.messageIndex + 2 } });
+  assert.equal(spy.mock.callCount(), 3);
+});
+
+test('perf41 开档只复用独立校验过的楼层，楼序、归属、翻页位置和正文仍核对', async () => {
+  const f = await fixture();
+  const raw = (await f.reopen().store.readReachable()).floors[0];
+  const floor = validateOpeningFloor(raw, { expectedChatId: CHAT });
+  await verifyFrozenFloorContent(floor);
+  const text = floor.content.canonicalContent;
+  raw.content.canonicalContent = '外部更改';
+  assert.equal(floor.content.canonicalContent, text);
+  for (const part of [floor, floor.content, floor.processing, floor.stability, floor.hostLocator, floor.stability.proof].filter(Boolean))
+    assert.ok(Object.isFrozen(part));
+  const check = (row, expectedChatId = CHAT) => validateFoundationFloorContent(row, { expectedChatId });
+  const locator = { ...floor.hostLocator, selectedSwipeIndex: 2 };
+  const view = projectFloorPosition(floor, 2, CHAT, locator);
+  assert.deepEqual(await check(view), { ...floor, assistantSeq: 2, predecessorFloorId: CHAT, hostLocator: locator });
+  await assert.rejects(check(view, crypto.randomUUID()), { code: 'V3_FLOOR_INVALID' });
+  locator.selectedSwipeIndex = -1;
+  await assert.rejects(check(view), { code: 'V3_FLOOR_INVALID' });
+  for (const [seq, prev] of [[0, null], [1, 'broken']])
+    await assert.rejects(check(projectFloorPosition(floor, seq, prev, floor.hostLocator)), { code: 'V3_FLOOR_INVALID' });
+  const forged = Object.freeze({ ...floor, processing: { ...floor.processing, sourceSaved: false } });
+  await assert.rejects(check(projectFloorPosition(forged, 1, null, floor.hostLocator)), { code: 'V3_FLOOR_INVALID' });
+  await assert.rejects(check(validateOpeningFloor(raw)), { code: 'V3_GRAPH_FLOOR_CANONICAL_FINGERPRINT_INVALID' });
+});
+
 test('TT 长档按实际键读满批次，跨设备还原检查点原序，漏项、错位和坏值回源', async t => {
   const f = await syncPair(t, 'Android', 1024);
   const baseline = (await f.read(0, null)).graph;
@@ -690,6 +807,12 @@ test('TT 长档按实际键读满批次，跨设备还原检查点原序，漏�
   assert.ok(exact.data.stages.graphBuildMs >= 0);
   assert.ok(exact.data.stages.recordLoadMs >= 0);
   assert.deepEqual(exact.graph, baseline);
+  const edited = exact.graph.floors[0];
+  edited.content.canonicalContent += '临时编辑';
+  edited.hostLocator.messageIndex++;
+  edited.stability.stabilizedBy = 'manual';
+  edited.processing.sourceSaved = false;
+  assert.deepEqual((await f.read(0)).graph, baseline);
   const data = f.devices[0].data;
   const keys = [...data.keys()].filter(k => k.startsWith('r:') && k.includes(':floor:')).sort();
   assert.equal(keys.length, 1024);

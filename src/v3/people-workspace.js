@@ -251,16 +251,21 @@ export function validatePeopleWorkspace(value, expectedChatId) {
   });
 }
 
-export function createPeopleWorkspaceStore({ client } = {}) {
+export function createPeopleWorkspaceStore({ client, ttTiming = null } = {}) {
   if (!client || typeof client.get !== 'function' || typeof client.put !== 'function') throw new TypeError('人物工作区需要 record/CAS client');
   const collection = chatId => `chat-${chatId}`;
-  async function read(identity) {
+  async function read(identity, source = 'direct') {
     if (!isUuid(identity?.chatId)) throw errorWith('QQJ_PEOPLE_IDENTITY_INVALID', '当前聊天身份不可用。');
+    const trace = ttTiming?.peopleRead?.(identity.chatId, source);
     try {
-      const envelope = await client.get(collection(identity.chatId), PEOPLE_WORKSPACE_RECORD_ID);
+      const envelope = await client.get(collection(identity.chatId), PEOPLE_WORKSPACE_RECORD_ID,
+        trace && { ttShardMark: trace.mark });
       if (!Number.isSafeInteger(envelope?.revision) || envelope.revision < 1) throw errorWith('QQJ_PEOPLE_WORKSPACE_INVALID', '人物工作区版本无效。');
-      return Object.freeze({ data: validatePeopleWorkspace(envelope.data, identity.chatId), revision: envelope.revision });
+      const result = Object.freeze({ data: validatePeopleWorkspace(envelope.data, identity.chatId), revision: envelope.revision });
+      trace?.finish('ok', result.revision);
+      return result;
     } catch (error) {
+      trace?.finish(error?.status === 404 ? 'absent' : 'failed');
       if (error?.status === 404) return Object.freeze({ data: null, revision: 0 });
       throw error;
     }
@@ -1090,7 +1095,11 @@ export function createPeopleWorkspaceRuntime({
     if(adopted)notify();
     return adopted;
   }
-  async function latest(operation) { const result = await store.read(operation.identity); assertActive(operation); return result; }
+  async function latest(operation) {
+    const result = await store.read(operation.identity, operation.kind === 'loading' ? 'refresh' : 'operation');
+    assertActive(operation);
+    return result;
+  }
   async function mutate(operation, updater, { expectedRevision = null } = {}) {
     for (let attempt = 0; attempt < 4; attempt += 1) {
       const current = await latest(operation);

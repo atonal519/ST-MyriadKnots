@@ -337,6 +337,21 @@ export function createTtTiming() {
       observePrior(pending);
       clicked = null;
     },
+    beforeMemory() {
+      if (!pending) return;
+      const owner = pending, start = monotonic();
+      let ready;
+      return {
+        identityReady() {
+          if (owner !== pending) return;
+          ready = monotonic();
+          owner.data.preload = { beforeMs: ms(start - owner.start - owner.data.eventMs), identityMs: ms(ready - start) };
+        },
+        prepared() {
+          if (owner === pending && ready !== undefined) owner.data.preload.callbackMs = elapsed(ready);
+        },
+      };
+    },
     begin() {
       if (active && !active.data.status && !pending) return active;
       const start = pending?.start ?? monotonic();
@@ -429,8 +444,49 @@ export function createTtTiming() {
       if (stopped) send.interrupted = true;
       else if (send.interceptorEndMs != null) {
         send.afterInterceptorMs = Math.max(0, send.endMs - send.interceptorEndMs);
-        if (send === open.data.firstSend) send.observedHttp = observedRequest(open.start, send, readRequests);
+        send.observedHttp = observedRequest(open.start, send, readRequests);
       }
+    },
+    // Keep only phase durations and fixed categories. A pending event has
+    // no verified owner yet, so don't count it as a confirmed same-chat read.
+    peopleRead(chatId, source) {
+      const session = current();
+      if (!session || !chatId || session.data.send || (session.target && session.target !== chatId)) return;
+      const { data, start } = session;
+      const atMs = elapsed(start);
+      // onPrepared refreshes the people workspace just after memory.start.
+      if (data.status && (source !== 'refresh' || atMs > data.totalMs + 2000)) return;
+      const reads = data.peopleReads ??= [];
+      if (reads.length >= 8) { data.omittedPeopleReads = (data.omittedPeopleReads ?? 0) + 1; return; }
+      const row = { source: ['projection','recall','history','bridge','refresh','operation'].includes(source) ? source : 'direct',
+        atMs, sameChat: session.target === chatId };
+      reads.push(row);
+      let queued, lock, native;
+      return {
+        mark(phase) {
+          const at = monotonic();
+          if (phase === 'queued') queued = at;
+          if (phase === 'dequeued' && queued != null) row.queueMs = ms(at - queued);
+          if (phase === 'webLock') lock = at;
+          if (phase === 'entered' && lock != null) row.lockMs = ms(at - lock);
+          if (phase === 'sharedPeople') row.shared = true;
+          if (phase === 'nativeStart') { native = at; row.submitted = true; }
+          if (phase === 'nativeEnd' && native != null) row.nativeMs = ms(at - native);
+        },
+        finish(outcome, revision) {
+          if (active?.data === data && active.target === chatId) {
+            row.sameChat = true;
+            // Compare completed independent reads only. A revision number is
+            // diagnostic evidence, never authority to reuse a later result.
+            if (row.submitted && outcome === 'ok' && Number.isSafeInteger(revision)) {
+              if (active.peopleRevision != null) row.sameRevision = active.peopleRevision === revision;
+              active.peopleRevision = revision;
+            }
+          }
+          row.outcome = ['ok','absent'].includes(outcome) ? outcome : 'failed';
+          row.totalMs = Math.max(0, elapsed(start) - atMs);
+        },
+      };
     },
     query() { return trackQuery(current()?.data.send); },
     indexTimeline(chatId) {

@@ -1,3 +1,4 @@
+import { startRecallCall, vectorTimeline } from './send-timeline.js';
 import { diagnosticCode } from './error-diagnostic.js';
 import { newIdentityUuid, sha256 } from '../identity.js';
 import { ttDaily, scanTurn } from '../tt-daily.js';
@@ -1223,6 +1224,7 @@ export function createVectorIndex({ client, api, ttTiming, configProvider, sourc
 
   async function query({ source, queryContext, signal, eligibleFloorMemoryIds = null } = {}) {
     const started = Date.now();
+    const queryTrace = vectorTimeline(signal);
     const requestScope = requestScopeFor(signal);
     let requestDiagnostic = null, requestConfig = null, requestText = '';
     const legacyResult = (status, candidates = []) => ({ candidates, diagnostic: { status, candidateCount: candidates.length, durationMs: Date.now() - started,
@@ -1268,6 +1270,7 @@ export function createVectorIndex({ client, api, ttTiming, configProvider, sourc
       publish();
     };
     const complete = (status, candidates = []) => {
+      queryTrace?.('end');
       operation.status = status; operation.candidateCount = candidates.length;
       const incomplete = ['timeout', 'cancelled', 'changed', 'error'].includes(status) || /^VECTOR_/u.test(status)
         || status === 'unavailable' && operation.load?.exitReason === 'readFailed';
@@ -1323,11 +1326,14 @@ export function createVectorIndex({ client, api, ttTiming, configProvider, sourc
     };
     const sendQueryRequest = async () => {
       if (requestScope.requestAttempts.length >= 2) throw errorWith('VECTOR_QUERY_BUDGET_EXHAUSTED', '向量请求次数已达本轮上限。');
+      const trace = startRecallCall(signal, 'vector');
       const attemptIndex = requestScope.requestAttempts.length;
       requestScope.requestAttempts[attemptIndex] = { ...requestSnapshot({ timeoutMs: VECTOR_QUERY_TIMEOUT_MS, deadlineMs: VECTOR_QUERY_TIMEOUT_MS }), result: 'running', errorCode: null };
       operation.request = requestScope.requestAttempts[attemptIndex];
       syncRequestScope();
       const update = value => {
+        if (value?.pendingStage === 'fetch_call_start') trace?.('fetchMs');
+        if (value?.pendingStage === 'response_headers') trace?.('responseMs');
         const snapshot = requestSnapshot(value);
         const fetchStarted = value?.pendingStage === 'fetch_called' || value?.lastSuccessfulStage === 'fetch_called'
           || ['response_headers', 'response_body', 'complete'].includes(value?.pendingStage);
@@ -1343,8 +1349,10 @@ export function createVectorIndex({ client, api, ttTiming, configProvider, sourc
           onProgress: update, onDiagnostic: update }))[0];
         requestScope.requestAttempts[attemptIndex] = { ...requestScope.requestAttempts[attemptIndex], result: 'succeeded', errorCode: null };
         operation.request = requestScope.requestAttempts[attemptIndex]; requestDiagnostic = operation.request; syncRequestScope();
+        trace?.('endMs', 'ok');
         return vector;
       } catch (error) {
+        trace?.('endMs', error?.code === 'VECTOR_TIMEOUT' ? 'timeout' : error?.code === 'VECTOR_ABORTED' ? 'aborted' : 'error');
         if (!requestScope.requestSent[attemptIndex] && (requestScope.requestAttempts[attemptIndex].pendingStage === 'fetch_called'
           || requestScope.requestAttempts[attemptIndex].lastSuccessfulStage === 'fetch_called')) { requestScope.requestSent[attemptIndex] = true; requestScope.requestCount++; }
         const errorCode = /^VECTOR_[A-Z0-9_]{1,80}$/u.test(error?.code ?? '') ? error.code : null;
@@ -1371,6 +1379,7 @@ export function createVectorIndex({ client, api, ttTiming, configProvider, sourc
       requestConfig = config;
       if (changed(signature)) return complete('changed');
       if (cached?.key !== key) {
+        queryTrace?.('indexStart');
         step('indexLoad');
         // 索引读取单独受十五秒 deadline 约束；这不是向量 API timeout。
         let timer, onAbort, reason = 'complete';
@@ -1388,6 +1397,7 @@ export function createVectorIndex({ client, api, ttTiming, configProvider, sourc
             }, INDEX_LOAD_TIMEOUT_MS);
           })]);
         } finally {
+          queryTrace?.('indexEnd');
           clearTimeout(timer); operation.controller.signal.removeEventListener('abort', onAbort);
           lease.leave(reason);
         }
@@ -1398,6 +1408,7 @@ export function createVectorIndex({ client, api, ttTiming, configProvider, sourc
           return complete('unavailable');
         }
       } else {
+        queryTrace?.('memoryHit');
         operation.indexMemoryHit = true;
         operation.loadId = cached.loadId;
         timelineFor(source)?.event(cached.loadId, 'hit', { purpose: 'query' });
@@ -1406,6 +1417,7 @@ export function createVectorIndex({ client, api, ttTiming, configProvider, sourc
       const indexSnapshot = cached;
       const indexDimensions = indexSnapshot.dimensions;
       operation.totalIndexRows = indexSnapshot.rows.length;
+      queryTrace?.('eligible');
       step('eligibility');
       const rawFor = queryRawSource(source.rawSources ?? [], ttDaily() && indexSnapshot.rows.length >= 1024);
       const covered = new Set(source.bodyMatch?.recentBodyFloorIds ?? source.bodyMatch?.coveredFloorIds ?? []);
@@ -1443,6 +1455,7 @@ export function createVectorIndex({ client, api, ttTiming, configProvider, sourc
       const reused = lastQuery?.key === key && lastQuery.text === text;
       let vector;
       if (reused) {
+        queryTrace?.('cacheHit');
         step('queryCache'); operation.cached = true; vector = lastQuery.vector; finishStep(); publish();
       } else {
         if (requestScope.terminalCode) {
@@ -1491,24 +1504,35 @@ export function createVectorIndex({ client, api, ttTiming, configProvider, sourc
       if (changed(signature)) return complete('changed');
       if (vector.length !== indexDimensions) return complete('dimensionMismatch');
       if (!reused) lastQuery = { key, text, vector };
+      queryTrace?.('score');
       step('scoring');
       const scored = [];
-      // Keep every 256-row checkpoint and a regular timer turn between scheduler continuations.
-      const turn = ttDaily() && rows.length >= 1024 ? scanTurn() : null;
+      // Keep every 256-row cancellation check. Fast foreground blocks can
+      // share a turn, bounded by elapsed work and by row count even if the
+      // WebView clock is coarse. Never charge a scheduler wait to the slice.
+      const turn = ttDaily() && rows.length >= 1024 ? scanTurn({ ordinaryTasks: true }) : null;
+      const paced = turn && rows.length >= 4096;
+      let resumedAt = 0, nextTurn = 255;
       for (let index = 0; index < rows.length; index += 1) {
         const row = rows[index];
         let score = 0;
         for (let dimension = 0; dimension < vector.length; dimension += 1) score += vector[dimension] * row.vector[dimension];
-        scored.push({ ...row, score });
+        scored.push({ witness: row.witness, score });
         if (index % 256 === 255) {
-          const pauseStart = reportTiming && Date.now();
-          if (turn) await turn();
-          else await new Promise(resolve => setTimeout(resolve, 0));
-          if (reportTiming) operation.timings.scoringYieldMs = (operation.timings.scoringYieldMs ?? 0) + Math.max(0, Date.now() - pauseStart);
+          const now = Date.now();
+          if (!paced || globalThis.document?.hidden !== false || index >= nextTurn
+            || now - resumedAt >= 4 || index + 256 >= rows.length) {
+            if (turn) await turn();
+            else await new Promise(resolve => setTimeout(resolve, 0));
+            resumedAt = Date.now();
+            nextTurn = index + 2048;
+            if (reportTiming) operation.timings.scoringYieldMs = (operation.timings.scoringYieldMs ?? 0) + Math.max(0, resumedAt - now);
+          }
           if (changed(signature)) return complete('changed');
         }
       }
       scored.sort((a, b) => b.score - a.score || a.witness.assistantSeq - b.witness.assistantSeq || a.witness.offset - b.witness.offset);
+      queryTrace?.('verify');
       step('witnessVerification');
       const candidates = [];
       for (const row of scored.slice(0, 12)) {
