@@ -792,23 +792,37 @@ const timeUrgencyBoost = value => value?.alwaysRemind === true ? 0.12
   : ['cycle', 'deadline', 'annual'].includes(value?.type) && Number.isFinite(value.distance) && Math.abs(value.distance) <= 7
     ? 0.12 * (1 - Math.abs(value.distance) / 8) : 0;
 
-function rankedTimeReminders(source, queryContext, query, entityById) {
-  const candidates = (source.timeProjection?.reminders ?? []).map((value, index) => ({
-    ...value, _rankText: value.rankText ?? value.text,
+function rankedTimeReminders(source, queryContext, query, entityById, memo) {
+  const reminders = source.timeProjection?.reminders;
+  if (!reminders?.length) return [];
+  const queries = recallQueries(queryContext, query);
+  const candidates = reminders.map((value, index) => ({
+    _rankText: value.rankText ?? value.text,
     _entityText: entityNameText([value.subjectEntityId], entityById), _sourceOrder: index,
   }));
-  return scoreCandidates(candidates, recallQueries(queryContext, query), { keepUnmatched: true })
-    .map(value => ({ ...value, score: value.score + timeUrgencyBoost(value) }))
+  // 只在一次选材中复用相同语料的文本分。模型返回后仍读取当前提醒、时限和来源。
+  // 语料顺序也参与比较，避免同轮换序、改名或无提醒重放时沿用旧分数。
+  const prior = memo?.scores;
+  const same = prior?.length === candidates.length && memo.queries.length === queries.length
+    && queries.every((q, i) => q.key === memo.queries[i].key && q.text === memo.queries[i].text
+      && q.normalizedWeight === memo.queries[i].normalizedWeight)
+    && candidates.every((row, i) => row._rankText === prior[i]._rankText && row._entityText === prior[i]._entityText);
+  const scores = same ? prior : scoreCandidates(candidates, queries, { keepUnmatched: true });
+  if (memo && !same && candidates.length <= 512 && candidates.every(row => typeof row._rankText === 'string')) {
+    memo.queries = queries;
+    memo.scores = scores;
+  }
+  return scores.map((row, i) => ({ ...reminders[i], ...row, score: row.score + timeUrgencyBoost(reminders[i]) }))
     .sort((a, b) => b.score - a.score || a._sourceOrder - b._sourceOrder);
 }
 
-export function buildRecallAnnualCandidatePool({ source, queryContext, historyContext = null } = {}) {
+export function buildRecallAnnualCandidatePool({ source, queryContext, historyContext = null, timeScores } = {}) {
   const context = historyContext ?? historySelectionContext(source, queryContext);
   if (!context) return [];
   const candidates = [];
   let characters = 0;
   // 人名匹配只负责送入候选池；没有可靠临期依据的年度设定由同次选材判断用途。
-  for (const value of rankedTimeReminders(source, queryContext, context.query, context.entityById)) {
+  for (const value of rankedTimeReminders(source, queryContext, context.query, context.entityById, timeScores)) {
     if (value.type !== 'annual' || timeUrgencyBoost(value) > 0 || value.score <= 0) continue;
     if (candidates.length >= 24) break;
     if (characters + value.text.length > 4000) continue;
@@ -818,8 +832,8 @@ export function buildRecallAnnualCandidatePool({ source, queryContext, historyCo
   return candidates;
 }
 
-export function buildRecallDeadlineCandidates({ source, queryContext, historyContext, budget, planned } = {}) {
-  const ranked = historyContext ? rankedTimeReminders(source, queryContext, historyContext.query, historyContext.entityById) : [];
+export function buildRecallDeadlineCandidates({ source, queryContext, historyContext, budget, planned, timeScores } = {}) {
+  const ranked = historyContext ? rankedTimeReminders(source, queryContext, historyContext.query, historyContext.entityById, timeScores) : [];
   const overdueCandidates = ranked
     .filter(value => value.reviewOverdue && value.score > 0).slice(0, 8)
     .map((value, index) => {
@@ -1605,7 +1619,9 @@ function* expandLinkedCse({ source, historyContext, selectedHistory, linkedHisto
 }
 
 function* buildStorylinePlan({ context, history, states, changes }) {
-  if (!context) return { storylines: [], history: [], states: [], changes: [] };
+  if (!context || (!history.length && !states.length && !changes.length)) {
+    return { storylines: [], history: [], states: [], changes: [] };
+  }
   // These memo tables belong to this plan only; later plans can have a different history corpus and rarity boundary.
   const compactByText = new Map();
   const compactForPlan = value => {
@@ -2638,7 +2654,7 @@ export function* selectionSteps(options = {}) {
   for (const value of recentHistory) tryAddHistory(value);
   const annualSelection = Array.isArray(selectedAnnualReminderIds) ? new Set(selectedAnnualReminderIds) : null;
   const overdueSelection = Array.isArray(selectedOverdueReminderIds) ? new Set(selectedOverdueReminderIds) : null;
-  const timeRanked = rankedTimeReminders(source, queryContext, query, entityById)
+  const timeRanked = rankedTimeReminders(source, queryContext, query, entityById, options.timeScores)
     .filter(value => !excludedDeadlineIds.includes(value.itemId))
     .filter(value => value.type !== 'annual' || timeUrgencyBoost(value) > 0 || annualSelection === null || annualSelection.has(value.itemId))
     .filter(value => !value.reviewOverdue || (overdueSelection ? overdueSelection.has(value.itemId) : value.distance >= -7));

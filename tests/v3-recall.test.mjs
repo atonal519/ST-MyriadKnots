@@ -3648,6 +3648,7 @@ function createRuntimeHarness({ ttTiming, sourceReader, selector = selectRecall,
     eventSource: { on(event, handler) { handlers.set(event, handler); } },
     eventTypes: {
       MESSAGE_SENT: 'message-sent', GENERATION_STARTED: 'generation-started', GENERATION_STOPPED: 'generation-stopped', GENERATION_ENDED: 'generation-ended',
+      GENERATE_AFTER_DATA: 'data-ready', CHAT_COMPLETION_SETTINGS_READY: 'settings-ready', STREAM_TOKEN_RECEIVED: 'stream',
       CHAT_CHANGED: 'chat-changed', MESSAGE_EDITED: 'message-edited', MESSAGE_DELETED: 'message-deleted', MESSAGE_SWIPED: 'message-swiped', MESSAGE_SWIPE_DELETED: 'message-swipe-deleted',
     },
   });
@@ -3660,6 +3661,40 @@ test('点名楼号只看本轮完整输入，支持相邻汉字、开场、多�
   assert.deepEqual(buildRecallQueryContext({ coreChat, currentUserInput: '<inputs title="#2">回想第 54 楼，第68楼和第 40–42 楼。</inputs>' }).requestedFloorIndexes, [54, 68, 40, 41, 42]);
   const currentUserInput = '字'.repeat(4100) + '回想#54那一天，#0、#54楼、#54-58楼。https://x.io/a#10 #ABC #123def 颜色 #123 #654321 #2-900000 #8-4';
   assert.deepEqual(buildRecallQueryContext({ coreChat, currentUserInput }).requestedFloorIndexes, [54, 0, 55, 56, 57, 58]);
+});
+
+test('perf34 计时串联生成、准备、选材、提交、宿主流和下一轮取消', async () => {
+  const h = createRuntimeHarness({ useDefaultSelector: true,
+    generateUtilityTask: async () => ({jsonData:{history_exclude_keys:[],state_exclude_keys:[]}}) });
+  const emit = (key,...args) => h.handlers.get(key)(...args);
+  emit('generation-started','normal');
+  await h.runtime.intercept(h.chat, 12000, null, 'normal');
+  emit('data-ready', {}, false);
+  emit('settings-ready', {});
+  emit('stream','');
+  emit('stream','test-only-stream-secret');
+  emit('generation-ended');
+  const row = h.runtime.getSendTimeline();
+  const a = row.attempts[0];
+  assert.equal(row.attemptId,'1.1');
+  assert.equal(row.terminal,'ended');
+  assert.ok(a.preparation.length >= 1);
+  assert.ok(a.phases.model <= a.phases.parse && a.phases.parse <= a.parsedMs);
+  assert.ok(a.commitMs <= a.commitPassMs && a.commitPassMs <= row.interceptEndMs);
+  assert.ok(row.interceptEndMs <= row.dataMs && row.dataMs <= row.settingsMs && row.settingsMs <= row.firstEventMs);
+  assert.ok(row.firstEventMs <= row.textMs && row.textMs <= row.endMs);
+  assert.doesNotMatch(JSON.stringify(row),/test-only-stream-secret|阿裴/);
+  emit('generation-started','swipe');
+  await h.runtime.intercept(h.chat, 12000, null, 'swipe');
+  emit('generation-stopped');
+  emit('generation-ended');
+  const next = h.runtime.getSendTimeline();
+  assert.equal(next.attemptId,'2.1');
+  assert.equal(next.terminal,'stopped');
+  assert.equal(next.textMs, undefined);
+  assert.equal(next.attempts[0].phases.model, undefined);
+  emit('chat-changed');
+  assert.equal(h.runtime.getSendTimeline(),undefined);
 });
 
 async function requestedFloorChat(count, focusIndex, focusText) {

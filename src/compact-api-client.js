@@ -1,3 +1,4 @@
+import { startRecallCall } from './v3/send-timeline.js';
 import { createActivitySignal } from './plugin-activity.js';
 import { withBaseProcessingPrompt } from './internal-processing-prompt.js';
 import { getSharedProcessingPrompt, prependProcessingPrompt, resolveSharedProcessingPrompt } from './shared-processing-prompt.js';
@@ -335,7 +336,7 @@ async function readJsonReply(response, readReply, signal) {
   }
 }
 
-async function readSseResponse(response, { requireSse = false, signal, secrets = [], readReply, toolMode = false }) {
+async function readSseResponse(response, { trace, requireSse = false, signal, secrets = [], readReply, toolMode = false }) {
   const reader = response.body?.getReader?.();
   if (!reader) {
     if (requireSse) throw safeError('stream-protocol');
@@ -367,6 +368,7 @@ async function readSseResponse(response, { requireSse = false, signal, secrets =
   try {
     while (!complete) {
       const { done, value } = await readReply(() => reader.read());
+      if (!done && value?.byteLength && trace) { trace('chunkMs'); trace = null; }
       if (done) { eof = true; buffer += decoder.decode(); if (buffer) line(buffer); flush(); break; }
       buffer += decoder.decode(value, { stream: true });
       const lines = buffer.split('\n'); buffer = lines.pop() || '';
@@ -485,10 +487,18 @@ export function createCompactApiClient({ fetchImpl, headers = () => ({}), retryW
         const linked = linkedController(signal, config.timeoutSec, timeoutMs);
         const readReply = task => waitForReply(studioRequest, task, linked.controller.signal);
         requestProgress(transportBudget, 'fetch', { attemptStartedAt: Date.now(), attemptEndedAt: null, timeoutMs: linked.timeoutMs, outcome: 'running', error: null, endedAt: null });
+        const trace = startRecallCall(transportBudget, 'model');
         try {
-          const response = await readReply(() => resolveFetch()(path, { method: 'POST', headers: { ...headers(), 'Content-Type': 'application/json' }, body: JSON.stringify(body), signal: linked.controller.signal }));
+          const response = await readReply(() => {
+            const send = resolveFetch();
+            const init = { method: 'POST', headers: { ...headers(), 'Content-Type': 'application/json' }, body: JSON.stringify(body), signal: linked.controller.signal };
+            trace?.('fetchMs');
+            return send(path, init);
+          });
+          trace?.('responseMs');
           if (!response.ok) {
             if ((response.status === 429 || response.status >= 500) && attempt < retries && retryAvailable()) {
+              trace?.('endMs', 'error');
               requestFailure(transportBudget, mapHttpError(response.status));
               try { Promise.resolve(response.body?.cancel?.()).catch(() => {}); } catch {}
               attempt += 1; linked.cleanup(); await retryWait(Math.min(400 * 2 ** attempt, 2000), signal); continue;
@@ -510,13 +520,14 @@ export function createCompactApiClient({ fetchImpl, headers = () => ({}), retryW
               return toolMode ? toolCompletionDetails(data) : completionDetails(data);
             }
             requestProgress(transportBudget, 'sseBody');
-            return await abortable(() => readSseResponse(response, { requireSse: contentType === 'text/event-stream', signal: linked.controller.signal, secrets, readReply, toolMode }), linked.controller.signal);
+            return await abortable(() => readSseResponse(response, { trace, requireSse: contentType === 'text/event-stream', signal: linked.controller.signal, secrets, readReply, toolMode }), linked.controller.signal);
           }
           requestProgress(transportBudget, 'responseBody');
           const data = await readJsonReply(response, readReply, linked.controller.signal);
           throwResponseError(data, secrets);
           return data;
         } catch (error) {
+          trace?.('endMs', linked.timedOut() ? 'timeout' : signal?.aborted || error?.name === 'AbortError' ? 'aborted' : 'error');
           if (linked.timedOut() && !error?.httpStatus) error = safeError('timeout');
           if (signal?.aborted || error?.name === 'AbortError') { requestFailure(transportBudget, abortError(), true); throw abortError(); }
           requestFailure(transportBudget, error);
@@ -526,7 +537,7 @@ export function createCompactApiClient({ fetchImpl, headers = () => ({}), retryW
           if (error instanceof TypeError) throw safeError('network');
           if (error instanceof SyntaxError) throw safeError('http-response-json');
           throw error;
-        } finally { linked.cleanup(); }
+        } finally { trace?.('endMs', 'ok'); linked.cleanup(); }
       }
     } finally {
       changeBusy(-1);

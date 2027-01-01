@@ -355,7 +355,7 @@ export async function projectRecallSource(first, now, sourceReadAttempts = null,
   try {
     if (first.cseUnavailable === true) throw new TypeError('V3_RECALL_CSE_UNAVAILABLE');
     trustedDeltas = projectCseDeltasForSources({ floors, stateDeltas: first.stateDeltas ?? [], confirmedFloorIds: bodyFloorIds });
-    cseTimeline = deriveCseTimeline(trustedDeltas);
+    cseTimeline = deriveCseTimeline(trustedDeltas, { changesOnly: true });
     if (first.baseline) {
       const timestamp = now();
       replayed = await replayCurrentState({ chatId: first.root.chatId, narrativeGeneration: first.root.narrativeGeneration, baselineId: first.baseline.id, floors, floorMemories: first.floorMemories ?? [], stateDeltas: trustedDeltas, now: timestamp?.toISOString?.() ?? String(timestamp) });

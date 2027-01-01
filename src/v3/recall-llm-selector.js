@@ -243,7 +243,7 @@ async function selectWithTrace({
   transportBudget = { remaining: 3, used: 0 },
   semanticProvider = null, onVectorResult = null,
   onProgress = null,
-  onWorkPhase = null, onWorkYield = null,
+  onWorkPhase = null, onWorkYield = null, onParsed = null,
   work,
 } = {}) {
   let systemPrompt = withBaseProcessingPrompt(RECALL_LLM_SYSTEM_PROMPT, typeof processingPrompt === 'function' ? processingPrompt() : processingPrompt);
@@ -336,7 +336,8 @@ async function selectWithTrace({
   const characters = cseSelectionSteps(source, queryContext, changeRank);
   const cseContext = cooperative ? await run(characters) : finishRecallWork(characters);
   work?.output((cseContext?.states.length ?? 0) + (cseContext?.changes.length ?? 0), textSize(cseContext?.states) + textSize(cseContext?.changes));
-  const baseInput = { source, queryContext, historyContext, cseContext, changeRank, contextSize, recallTokenLimit, maxFloors, maxItems, reservedTokens, reservedCharacters };
+  const timeScores = {};
+  const baseInput = { source, queryContext, historyContext, cseContext, changeRank, contextSize, recallTokenLimit, maxFloors, maxItems, reservedTokens, reservedCharacters, timeScores };
   // 向量定位原文。已人工校准的来源改送有效摘要，沿用同一候选预算。
   const hasSemantic = historyContext.semantic?.length > 0;
   onWorkPhase?.('candidates');
@@ -353,7 +354,7 @@ async function selectWithTrace({
   const csePool = cooperative ? await run(statePool) : finishRecallWork(statePool);
   work?.output(csePool.candidates.length, csePool.text.length);
   work?.enter('annual', source.timeProjection?.reminders?.length ?? 0, textSize(source.timeProjection?.reminders));
-  const annualCandidates = buildRecallAnnualCandidatePool({ source, queryContext, historyContext });
+  const annualCandidates = buildRecallAnnualCandidatePool({ source, queryContext, historyContext, timeScores });
   work?.output(annualCandidates.length, textSize(annualCandidates));
   const qianshiCandidates = Array.isArray(source?.qianshiCandidates) ? source.qianshiCandidates : [];
   work?.enter('qianshi', qianshiCandidates.length, textSize(qianshiCandidates));
@@ -426,7 +427,7 @@ async function selectWithTrace({
   const backgroundChars = work ? backgroundCandidates.reduce((total, row) => total + row.title.length + textSize(row.evidence), 0) : 0;
   work?.output(backgroundCandidates.length, backgroundChars);
   work?.enter('deadlines', source.timeProjection?.reminders?.length ?? 0, textSize(source.timeProjection?.reminders));
-  const { overdueCandidates, deadlineCandidates } = buildRecallDeadlineCandidates({ source, queryContext, historyContext, planned,
+  const { overdueCandidates, deadlineCandidates } = buildRecallDeadlineCandidates({ source, queryContext, historyContext, planned, timeScores,
     budget: recallBudget(contextSize, { reservedTokens: externalReservedTokens, reservedCharacters: externalReservedCharacters }, recallTokenLimit) });
   work?.output(overdueCandidates.length + deadlineCandidates.length, textSize(overdueCandidates) + textSize(deadlineCandidates));
   work?.enter('payload', allCandidates.length + annualCandidates.length + backgroundCandidates.length + deadlineCandidates.length
@@ -642,6 +643,7 @@ async function selectWithTrace({
       ? projectCandidates(qianshiKeys)
       : source?.qianshiProgress ?? null;
     const qianshiProgress = projectedQianshi;
+    onParsed?.();
     updateStep('localSelection');
     const finalInput = { ...baseInput,
       reservedTokens: externalReservedTokens + qianshiTokens(qianshiProgress),

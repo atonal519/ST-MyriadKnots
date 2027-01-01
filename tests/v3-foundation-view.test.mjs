@@ -1087,6 +1087,24 @@ test('完整诊断必须显式确认，clipboard 不可用时显示可选择文�
   const fallback = flatten(container).find(node => node.className === 'v3-diagnostic-fallback'); assert.match(fallback.value, /canonicalContent/);
 });
 
+for (const platform of ['Windows','Android','ST']) test('perf34 诊断入口导出本轮时间线 '+platform,async t=>{
+  const prior = globalThis.__TAURITAVERN__;
+  t.after(()=>{if(prior===undefined)delete globalThis.__TAURITAVERN__;else globalThis.__TAURITAVERN__=prior;});
+  globalThis.__TAURITAVERN__=platform==='ST'?undefined:{api:{extension:{store:{}}}};
+  const state={status:'idle',pluginEnabled:true,chatId:null,foundationStatus:'uninitialized',stableCount:0,rememberedCount:0,floors:[]};
+  const runtime={getState:()=>state,refreshStatus:async()=>state,confirmLatest:async()=>state};
+  const recallRuntime={getState:()=>({}),getSendTimeline:()=>({attempts:[],interceptMs:0,interceptEndMs:17,terminal:'ended'})};
+  const container=new Node('main');let copied;
+  const view=createV3FoundationView({runtime,recallRuntime,documentRef,backendDiagnosticProvider:()=>({}),
+    navigatorRef:{userAgentData:{platform},clipboard:{writeText:async text=>{copied=JSON.parse(text);}}}});
+  view.mount(container);
+  const label=platform==='ST'?'复制发送计时':'复制加载与存储计时';
+  const button=flatten(container).find(node=>node.textContent===label);
+  assert.ok(button);button.click();await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(copied.发送时间线.interceptEndMs,17);
+  assert.match(JSON.stringify(copied.本轮发送),/拦截 17ms/);
+});
+
 test('专用界面诊断入口退出，普通状态诊断仍可使用', () => {
  const state={status:'idle',pluginEnabled:true,chatId:null,foundationStatus:'uninitialized',stableCount:0,rememberedCount:0,floors:[]};let reads=0;
  const runtime={getState:()=>state,refreshStatus:async()=>state,confirmLatest:async()=>state};const container=new Node('main');

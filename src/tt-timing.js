@@ -429,7 +429,7 @@ export function createTtTiming() {
       if (stopped) send.interrupted = true;
       else if (send.interceptorEndMs != null) {
         send.afterInterceptorMs = Math.max(0, send.endMs - send.interceptorEndMs);
-        if (send === open.data.firstSend) send.observedHttp = observedRequest(open.start, send, readRequests);
+        send.observedHttp = observedRequest(open.start, send, readRequests);
       }
     },
     query() { return trackQuery(current()?.data.send); },

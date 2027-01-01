@@ -109,6 +109,30 @@ function harness(source, { api = { embed: async (_config, texts) => vectors(text
   return { index, records, calls, client, setSource: value => { current = value; }, setConfig: value => { route = value; }, setIdentity: value => { identity = value; } };
 }
 
+test('perf34 向量首查与同文命中按轮计时，不记录内容',async()=>{
+  const { createSendTimeline }=await import('../src/v3/send-timeline.js');
+  const source=await sourceFixture(), h=harness(source,{api:createVectorApiClient({fetchImpl:async()=>Response.json({data:[{index:0,embedding:[1,0]}]})})});
+  assert.equal((await h.index.build()).status,'ready');
+  const timeline=createSendTimeline();
+  for (const calls of [1,0]) {
+    const signal=new AbortController().signal;
+    const run=timeline.intercept(timeline.start('normal'),'normal')(1,{},signal);
+    await h.index.query({source,queryContext:{text:'test-only-qa-private'},signal});
+    run.finish(false,'ready');
+    const row=timeline.snapshot(),requests=row.attempts[0].calls;
+    assert.equal(requests.length,calls);
+    const vector=row.attempts[0].vector;
+    assert.ok(vector.memoryHitMs<=vector.eligibleMs && vector.scoreMs<=vector.verifyMs && vector.verifyMs<=vector.endMs);
+    assert.equal(vector.cacheHitMs!=null,!calls);
+    if(calls){
+      const c=requests[0];
+      assert.equal(c.kind,'vector');
+      assert.ok(c.fetchMs<=c.responseMs && c.responseMs<=c.endMs);
+    }
+    assert.doesNotMatch(JSON.stringify(row),/test-only|test-key|vector.invalid/);
+  }
+});
+
 test('向量查询文本在6000字符内逐字保留，长上下文保留完整本轮输入', async t => {
   const latest = `本轮苹果问题:${'新'.repeat(3900)}本轮问题结束。`;
   const longContext = length => buildRecallQueryContext({ coreChat: [

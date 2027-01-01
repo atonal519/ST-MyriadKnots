@@ -22,6 +22,7 @@ import { sanitizeMemoryContent } from '../memory-content-sanitizer.js';
 import { PREQUEL_METADATA_KEY, PREQUEL_PROMPT_SLOT, selectPrequel } from './recall-prequel.js';
 import { publicErrorMessage } from '../public-error.js';
 import { normalizeAutoHideKeepAiCount, normalizeRecallTokenLimit } from '../settings.js';
+import { createSendTimeline } from './send-timeline.js';
 import { createRecallRequestDiagnostic } from './recall-request-diagnostic.js';
 import { MIGRATION_ALIAS_KEY, migrationPartition } from './migration-prefix.js';
 import { readLocationReference } from './location-reference.js';
@@ -764,6 +765,7 @@ export function createV3RecallRuntime({ store, hostAdapter, ttTiming = null, rec
   const subscribers = new Set(), generationQueue = [];
   let sentStudioFeedback = null, legacyStudioGeneration = null;
   const requestDiagnostic = createRecallRequestDiagnostic();
+  const timeline = createSendTimeline(() => hostAdapter.getContext?.());
   const receiptSaveCandidates = new WeakMap();
   let sessionReceipt = null, lastRecallReceiptOwner = null, lastTerminated = null;
   const enabled = () => { try { return enabledOverride ?? ((typeof isEnabled === 'function' ? isEnabled() : isEnabled) === true); } catch { return false; } };
@@ -833,6 +835,7 @@ export function createV3RecallRuntime({ store, hostAdapter, ttTiming = null, rec
     const started = Date.now(), budgetMs = Math.max(1, Number(preparationTimeoutMs) || DEFAULT_PREPARATION_TIMEOUT_MS);
     const timing = { phase: sourceToVerify ? 'commit' : 'source', mode: fresh ? 'fresh' : 'cached', stage: 'identity', status: 'unavailable', totalMs: 0, budgetMs,
       identityMs: 0, rootMs: 0, prepareMs: 0, readMs: 0, projectionMs: 0 };
+    const preparedAt = operation?.trace?.prepare(Boolean(sourceToVerify));
     const timeout = Symbol('memoryPreparationTimeout'), stale = Symbol('memoryPreparationStale');
     let timer = null, closed = false, stepStarted = null, abortListener, auxiliaryFallback = null;
     let auxiliaryProjection = { unavailableSources: ['people', 'places'] };
@@ -985,6 +988,7 @@ export function createV3RecallRuntime({ store, hostAdapter, ttTiming = null, rec
       if (abortListener) operation.controller.signal.removeEventListener('abort', abortListener);
       if (stepStarted !== null) timing[`${timing.stage}Ms`] += Date.now() - stepStarted;
       closed = true;
+      preparedAt?.();
       timing.totalMs = Date.now() - started;
       if (sourceToVerify) updateSourceVerification({ sourceStatus: result?.status ?? 'unavailable', rootVerified: result?.rootVerified === false ? false : sourceVerification.rootVerified });
       timing.status = result?.rootVerified === false ? 'stale' : ['ready', 'uninitialized', 'timeout', 'stale', 'disabled'].includes(result?.status) ? result.status : 'unavailable';
@@ -2169,6 +2173,7 @@ export function createV3RecallRuntime({ store, hostAdapter, ttTiming = null, rec
       if (studioRecallBypassed(firstSnapshot?.chat, type)) return getState();
     }
     const sendTiming = ttTiming?.intercept?.(type, lifecycle?.startTiming);
+    const beginAttempt = enabled() && SUPPORTED_TYPES.has(type) ? timeline.intercept(lifecycle?.trace, type) : null;
     const token = ++epoch;
     if (active) {
       const previous = active;
@@ -2235,6 +2240,7 @@ export function createV3RecallRuntime({ store, hostAdapter, ttTiming = null, rec
       operation.diagnostics.push(diagnostic);
       let retrying = false;
       const monitor = operation.monitor = ttDaily() ? observeRecallWork(timings, operation.controller.signal) : null;
+      const trace = operation.trace = beginAttempt?.(attempt + 1, operation.transportBudget, operation.controller.signal);
       try {
       if (lifecycle?.stopped) return finishStale(operation, timings, 'stopped');
       if (!enabled()) return finishSkipped(operation, 'disabled', timings);
@@ -2347,6 +2353,7 @@ export function createV3RecallRuntime({ store, hostAdapter, ttTiming = null, rec
         fitReusedPrequel(operation, candidate, contextSize);
         diagnostic.selectionStatus = 'receiptCandidate'; diagnostic.coverage = clone(candidate.coverage); diagnostic.stages = clone(candidate.stages); diagnostic.selectorDiagnostic = clone(candidate.selectorDiagnostic);
         monitor?.mark('verify');
+        trace?.stamp('commitMs');
         operation.phase = diagnostic.phase = 'commit'; advanceOperation(operation, 'commitVerification');
         const endHost = monitor?.section('hostCheck');
         const committed = commitFrozenReceiptIfCurrent({ operation, receipt: candidate, userIndex: user.index, hostGuard });
@@ -2355,6 +2362,7 @@ export function createV3RecallRuntime({ store, hostAdapter, ttTiming = null, rec
         // A host setter can synchronously start another write. Frozen receipts
         // have no subsequent async signing step, so check before saving here.
         if (!timeCommitCurrent(operation, candidate, 'sealed')) return stopForFinalSafety('selectedRefsChanged', candidate);
+        trace?.stamp('commitPassMs');
         if (manualReceipt && !projected.unavailable) {
           const owner = Object.freeze({ chatId: operation.chatId, hostChatId: operation.hostChatId, userMessage: committed.user.message, userText: operation.userText });
           const receiptPersistence = typeof committed.snapshot.context?.saveChat === 'function' ? 'saving' : 'sessionOnly';
@@ -2463,7 +2471,8 @@ export function createV3RecallRuntime({ store, hostAdapter, ttTiming = null, rec
       const selectionEvidence = createSelectionEvidence(source, operation.prequelSourceText, operation);
       const audit = selectionEvidence && operation.modelAudit;
       try { selection = await selectionRunner({ source, queryContext, selectionEvidence, contextSize, recallTokenLimit: operation.recallTokenLimit, signal: operation.controller.signal, transportBudget: operation.transportBudget,
-        onWorkPhase: audit ? name=>{ monitor?.mark(name); audit.phase(name); } : monitor?.mark, onWorkYield: monitor?.yielded,
+        onWorkPhase: name => { monitor?.mark(name); audit?.phase(name); trace?.mark(name); }, onWorkYield: monitor?.yielded,
+        onParsed: () => trace?.stamp('parsedMs'),
         onVectorResult: operation.finishHistory || audit ? value => {
           if (operation.finishHistory) operation.vectorResult = value;
           audit?.vector(value);
@@ -2576,6 +2585,7 @@ export function createV3RecallRuntime({ store, hostAdapter, ttTiming = null, rec
       receiptBase.completionStatus = receiptBase.injectionText ? 'ready' : 'empty';
       diagnostic.selectionStatus = 'completed'; diagnostic.coverage = clone(receiptBase.coverage); diagnostic.stages = clone(receiptBase.stages); diagnostic.selectorDiagnostic = clone(receiptBase.selectorDiagnostic);
       const commitStarted = Date.now();
+      trace?.stamp('commitMs');
       let committed, sealedReceipt;
       for (let commitAttempt = 0; commitAttempt < 2; commitAttempt += 1) {
         try {
@@ -2613,6 +2623,7 @@ export function createV3RecallRuntime({ store, hostAdapter, ttTiming = null, rec
       if (token !== epoch || operation.controller.signal.aborted) return finishStale(operation, timings);
       // 核验包括来源复核、删除见证和封签。准备完成立即放行，宿主原 saveChat 在后台完成。
       if (!timeCommitCurrent(operation, sealedReceipt, 'sealed')) return stopForFinalSafety('selectedRefsChanged', sealedReceipt);
+      trace?.stamp('commitPassMs');
       timings.commitMs = Date.now() - commitStarted;
       monitor?.end();
       operation.phase = diagnostic.phase = 'receipt';
@@ -2685,6 +2696,7 @@ export function createV3RecallRuntime({ store, hostAdapter, ttTiming = null, rec
           try { operation.finishHistory(operation, operation.token === epoch ? lastRecall : null); }
           catch { /* Diagnostics must never change intercept, stop or commit. */ }
         }
+        trace?.finish(retrying, operation.token === epoch ? lastRecall?.status : 'cancelled', timings.recallWork);
         if (sendTiming) {
           sendTiming.attempt(timings, attempt + 1);
           if (!retrying) sendTiming(operation.token === epoch ? lastRecall?.status : 'cancelled');
@@ -2728,6 +2740,7 @@ export function createV3RecallRuntime({ store, hostAdapter, ttTiming = null, rec
     const interrupted = active;
     active = null;
     requestDiagnostic.clear();
+    timeline.clear();
     epoch += 1;
     if (interrupted) {
       if (ttDaily() && !['stopped', 'disabled'].includes(reason)) stopHostOnce(interrupted);
@@ -2781,6 +2794,7 @@ export function createV3RecallRuntime({ store, hostAdapter, ttTiming = null, rec
     const previous = generationQueue.at(-1);
     const chainId = generationType === 'continue' && previous && !previous.stopped ? previous.chainId : ++generationSerial;
     generationQueue.push({ token: null, type: generationType, chainId, stopped: false,
+      trace: enabled() && SUPPORTED_TYPES.has(generationType) ? timeline.start(generationType) : undefined,
       startTiming: SUPPORTED_TYPES.has(generationType) ? ttTiming?.generationStart?.() : undefined,
       requestDiagnosticId: enabled() && SUPPORTED_TYPES.has(generationType) ? requestDiagnostic.start() : null });
   }
@@ -2813,6 +2827,7 @@ export function createV3RecallRuntime({ store, hostAdapter, ttTiming = null, rec
     if (!generation || generation.startTiming) ttTiming?.endGeneration?.(true, generation?.startTiming);
     if (!generation) { if (slotOwner !== null) clearSlot(slotOwner); return; }
     requestDiagnostic.finish(generation.requestDiagnosticId);
+    timeline.end(generation.trace, true);
     if (!cancelGenerationOperation(generation ? { ...generation, sourceEvent: 'GENERATION_STOPPED' } : generation) && slotOwner === generation.token) clearSlot(generation.token);
     for (const value of generationQueue) if (value.chainId === generation.chainId) value.stopped = true;
     const stoppedChainIds = [...new Set(generationQueue.filter(value => value.stopped).map(value => value.chainId))];
@@ -2832,6 +2847,7 @@ export function createV3RecallRuntime({ store, hostAdapter, ttTiming = null, rec
     const chain = first ? generationQueue.filter(value => value.chainId === first.chainId) : [];
     const generation = chain.at(-1) ?? null;
     requestDiagnostic.finish(generation?.requestDiagnosticId);
+    timeline.end(generation?.trace, false, () => requestDiagnostic.snapshot(generation?.requestDiagnosticId));
     if (!generation || generation.startTiming) ttTiming?.endGeneration?.(false, generation?.startTiming,
       () => requestDiagnostic.snapshot(generation?.requestDiagnosticId));
     if (first) for (let index = generationQueue.length - 1; index >= 0; index -= 1) if (generationQueue[index].chainId === first.chainId) generationQueue.splice(index, 1);
@@ -2848,6 +2864,13 @@ export function createV3RecallRuntime({ store, hostAdapter, ttTiming = null, rec
     on('GENERATION_STARTED', onGenerationStarted);
     on('GENERATION_STOPPED', onGenerationStopped);
     on('GENERATION_ENDED', onGenerationEnded);
+    const hostMark = event => {
+      const generation = generationQueue.at(-1);
+      if (generation?.trace && !generation.stopped) timeline.host(generation.trace, event);
+    };
+    on('GENERATE_AFTER_DATA', (_, dryRun) => { if (dryRun !== true) hostMark('data'); });
+    on('CHAT_COMPLETION_SETTINGS_READY', () => hostMark('settings'));
+    on('STREAM_TOKEN_RECEIVED', text => hostMark(typeof text === 'string' && text.length ? 'text' : 'event'));
     on('CHAT_CHANGED', () => invalidate('chatChanged', 'CHAT_CHANGED'));
     on('CHAT_RENAMED', () => invalidate('chatChanged', 'CHAT_RENAMED'));
     for (const name of ['MESSAGE_EDITED', 'MESSAGE_DELETED', 'MESSAGE_SWIPED', 'MESSAGE_SWIPE_DELETED']) on(name, value => {
@@ -2945,7 +2968,7 @@ export function createV3RecallRuntime({ store, hostAdapter, ttTiming = null, rec
     });
   }
 
-  return Object.freeze({ intercept, bind, setEnabled, clearCurrent, restorePersistedReceipt, waitForNormalRecall,
+  return Object.freeze({ getSendTimeline: timeline.snapshot, intercept, bind, setEnabled, clearCurrent, restorePersistedReceipt, waitForNormalRecall,
     ...(recallHistory && { getRecallHistory: () => recallHistory.read(currentChatId(hostAdapter.snapshot())) }),
     getActivityState: () => ({ busy: active !== null, phase: active?.phase ?? null }),
     hasStudioBlockingActivity: () => active !== null || chatWrites > 0, getPrequel, savePrequel, getState, getPromptSnapshot, readStudioRewriteRecall, invalidate, subscribe(listener) { subscribers.add(listener); return () => subscribers.delete(listener); } });

@@ -400,9 +400,11 @@ export function describeTiming(open, commits, projection) {
   if (attr?.receiptTime) summary.最近观测的回执时间核验 = attribution(attr,attr.receiptTime,'复核共 ' + duration(attr.receiptTime.elapsedMs));
   describePages(summary, s, open.timeline, true);
   if (open.sendCount > 1 && open.send) describePages(summary, open.send, open.timeline, false);
-  summary.正文请求 = s.http?.status === 'resourceCandidate' ? '浏览器候选，拦截结束到发起 ' + duration(s.http.fetchStartMs - s.interceptorEndMs)
-    + (s.http.responseWaitMs == null ? '' : '，请求到响应 ' + duration(s.http.responseWaitMs))
-    : s.http?.status === 'ambiguous' ? '多个候选，无法确定' : '未观测到唯一请求';
+  // The first operation may be a swipe. Do not label its resource as the latest request.
+  const latest = open.send ?? s;
+  summary.正文请求 = latest.http?.status === 'resourceCandidate' ? '浏览器候选，拦截结束到发起 ' + duration(latest.http.fetchStartMs - latest.interceptorEndMs)
+    + (latest.http.responseWaitMs == null ? '' : '，请求到响应 ' + duration(latest.http.responseWaitMs))
+    : latest.http?.status === 'ambiguous' ? '多个候选，无法确定' : '未观测到唯一请求';
   return summary;
 }
 

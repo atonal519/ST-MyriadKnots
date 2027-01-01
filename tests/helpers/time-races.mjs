@@ -486,7 +486,8 @@ export function registerTimeRaceTests({ createRuntimeHarness, singleFloorReachab
         const start=performance.now();
         const result=await f.run(['editedRegen','runRegen'].includes(mode)?'regenerate':'swipe');
         const ms=Math.round(performance.now()-start);
-        const expectReuse=(large || platform!=='ST') && ['autoBound574Order','autoBound574Multi','unrelatedOrder','autoBound574','autoBound574Reload','history','again','cold','editedValid','newPage','runRegen','autoBound','autoBoundReload','autoBoundPage','autoBoundSummary','autoBoundSameCount','autoSaved','autoReload','autoPage'].includes(mode);
+        // 2.1.0 also checks saved swipe evidence on native ST. Regenerate still has its own host path.
+        const expectReuse=['autoBound574Order','autoBound574Multi','unrelatedOrder','autoBound574','autoBound574Reload','history','again','cold','editedValid','newPage','runRegen','autoBound','autoBoundReload','autoBoundPage','autoBoundSummary','autoBoundSameCount','autoSaved','autoReload','autoPage'].includes(mode);
         const fresh = mode === 'changedInput';
         if(mode==='history')t.diagnostic(JSON.stringify({platform,ms,calls,queries,reads:f.counts(),status:result?.status,trace:result?.timings?.timeProjections?.[0]?.swipeCheck}));
         if(mode==='runRegen' && platform==='ST'){
@@ -659,7 +660,7 @@ export function registerTimeRaceTests({ createRuntimeHarness, singleFloorReachab
         assert.deepEqual([selections,queries],[1,1]);
         return;
       }
-      const allow=platform!=='ST' && ['saved','again','cold','rootOnly','exact'].includes(fault);
+      const allow=['saved','again','cold','rootOnly','exact'].includes(fault);
       const status=swipe.timings.timeOutcome;
       assert.equal(swipe.status,allow?'ready':'stale',JSON.stringify([swipe.reason,status,swipe.timings.timeProjections?.[0]?.swipeScope]));
       assert.equal(f.prompt(),allow?before:'');
@@ -721,8 +722,9 @@ export function registerTimeRaceTests({ createRuntimeHarness, singleFloorReachab
         f.h.chat.push({is_user:false,is_system:false,mes,swipe_id:0,swipes:[mes,'另一个答复']});
         const swipe=await f.run('swipe');
         if(write)await write;
-        const allow=fault==='cold' && platform!=='ST';
+        const allow=fault==='cold';
         assert.equal(swipe.status,allow?'ready':'stale',JSON.stringify(swipe.timings.timeOutcome));
+        if(allow)assert.equal(swipe.reusedReceipt,true);
         assert.equal(f.prompt(),allow?initial:'');
         assert.equal(calls,1);
       });
