@@ -1,8 +1,13 @@
 import { ttDaily } from '../tt-daily.js';
-import { recallLower } from './recall-text.js';
+import { cleanRecallLiteral, recallLower } from './recall-text.js';
 
 const HAN_RUN = /[\p{Script=Han}]+/gu;
 const LATIN_NUMBER_WORD = /[\p{Script=Latin}\p{N}_]+/gu;
+// After NFKC, plain CJK ideographs and ASCII have the same boundaries
+// under these two simpler expressions. Other scripts use the Unicode rules.
+const SIMPLE_TEXT = /^[\x00-\x7f\u2000-\u206f\u3000-\u3004\u3008-\u301f\u3400-\u4dbf\u4e00-\u9fff]*$/u;
+const SIMPLE_HAN = /[\u3400-\u4dbf\u4e00-\u9fff]+/g;
+const SIMPLE_WORD = /[a-zA-Z0-9_]+/g;
 
 export const BM25_DEFAULTS = Object.freeze({ k1: 1.2, b: 0.75 });
 
@@ -18,7 +23,13 @@ export function tokenizeRecallText(value) {
   const tokens = [];
   // Whole runs avoid match metadata. Iterate by code point so supplementary
   // Han characters stay intact, including a run of just one character.
-  for (const run of normalized.match(HAN_RUN) ?? []) {
+  const simple = SIMPLE_TEXT.test(normalized);
+  for (const run of normalized.match(simple ? SIMPLE_HAN : HAN_RUN) ?? []) {
+    if (simple) {
+      if (run.length === 1) tokens.push(run);
+      for (let i = 1; i < run.length; i++) tokens.push(run.slice(i - 1, i + 1));
+      continue;
+    }
     let previous = '';
     for (const character of run) {
       if (previous) tokens.push(previous + character);
@@ -26,7 +37,7 @@ export function tokenizeRecallText(value) {
     }
     if (previous === run) tokens.push(run);
   }
-  for (const word of normalized.match(LATIN_NUMBER_WORD) ?? []) tokens.push(word);
+  for (const word of normalized.match(simple ? SIMPLE_WORD : LATIN_NUMBER_WORD) ?? []) tokens.push(word);
   return tokens;
 }
 
@@ -197,7 +208,8 @@ function queryScanner(postings) {
     const normalized = recallLower(text.normalize('NFKC'));
     if (/[\ud800-\udbff]/.test(normalized)) return;
     let length = 0;
-    for (const run of normalized.match(HAN_RUN) ?? []) {
+    const simple = SIMPLE_TEXT.test(normalized);
+    for (const run of normalized.match(simple ? SIMPLE_HAN : HAN_RUN) ?? []) {
       if (run.length === 1) {
         length++;
         const list = postings.get(run);
@@ -210,7 +222,7 @@ function queryScanner(postings) {
         }
       }
     }
-    for (const word of normalized.match(LATIN_NUMBER_WORD) ?? []) {
+    for (const word of normalized.match(simple ? SIMPLE_WORD : LATIN_NUMBER_WORD) ?? []) {
       length++;
       const list = postings.get(word);
       if (list) addPosting(list, index);
@@ -226,12 +238,16 @@ const RELATION_STOP_TOKENS = new Set([...RELATION_STOP_WORDS, '的', '了', '很
 const RELATION_STOP_PATTERN = new RegExp(`(?:${RELATION_STOP_WORDS.join('|')})`, 'gu');
 
 function relationWords(value) {
-  const withoutNarrativeGlue = String(value ?? '').normalize('NFKC').replace(/<[^>]*>/g, ' ').replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 12000).replace(RELATION_STOP_PATTERN, ' ');
+  const withoutNarrativeGlue = cleanRecallLiteral(String(value ?? '').normalize('NFKC'), 12000).replace(RELATION_STOP_PATTERN, ' ');
   return tokenizeRecallText(withoutNarrativeGlue);
 }
 
 export function relationTokens(value, entityTokenSet) {
-  return new Set(relationWords(value).filter(token => !entityTokenSet.has(token) && !RELATION_STOP_TOKENS.has(token)));
+  const result = new Set();
+  for (const token of relationWords(value)) {
+    if (!entityTokenSet.has(token) && !RELATION_STOP_TOKENS.has(token)) result.add(token);
+  }
+  return result;
 }
 
 // The query went through relationTokens with the same names and stop words.

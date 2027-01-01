@@ -1507,18 +1507,27 @@ export function createVectorIndex({ client, api, ttTiming, configProvider, sourc
       queryTrace?.('score');
       step('scoring');
       const scored = [];
-      // Keep every 256-row checkpoint and a regular timer turn between scheduler continuations.
-      const turn = ttDaily() && rows.length >= 1024 ? scanTurn() : null;
+      // Keep every 256-row cancellation check. Fast foreground blocks can
+      // share a turn, bounded by elapsed work and by row count even if the
+      // WebView clock is coarse. Never charge a scheduler wait to the slice.
+      const turn = ttDaily() && rows.length >= 1024 ? scanTurn({ ordinaryTasks: true }) : null;
+      const paced = turn && rows.length >= 4096;
+      let resumedAt = 0, nextTurn = 255;
       for (let index = 0; index < rows.length; index += 1) {
         const row = rows[index];
         let score = 0;
         for (let dimension = 0; dimension < vector.length; dimension += 1) score += vector[dimension] * row.vector[dimension];
-        scored.push({ ...row, score });
+        scored.push({ witness: row.witness, score });
         if (index % 256 === 255) {
-          const pauseStart = reportTiming && Date.now();
-          if (turn) await turn();
-          else await new Promise(resolve => setTimeout(resolve, 0));
-          if (reportTiming) operation.timings.scoringYieldMs = (operation.timings.scoringYieldMs ?? 0) + Math.max(0, Date.now() - pauseStart);
+          const now = Date.now();
+          if (!paced || globalThis.document?.hidden !== false || index >= nextTurn
+            || now - resumedAt >= 4 || index + 256 >= rows.length) {
+            if (turn) await turn();
+            else await new Promise(resolve => setTimeout(resolve, 0));
+            resumedAt = Date.now();
+            nextTurn = index + 2048;
+            if (reportTiming) operation.timings.scoringYieldMs = (operation.timings.scoringYieldMs ?? 0) + Math.max(0, resumedAt - now);
+          }
           if (changed(signature)) return complete('changed');
         }
       }

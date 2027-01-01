@@ -1,4 +1,5 @@
 import { isUuid, sha256 } from '../identity.js';
+import { openingBodyFingerprint } from '../tt-daily.js';
 import { deterministicUuid, reverseRefShardPrefix } from './foundation-domain.js';
 import { validateRecordBatches } from './record-batches.js';
 
@@ -135,11 +136,7 @@ export function validateFoundationRoot(input, { expectedChatId } = {}) {
   return Object.freeze(value);
 }
 
-export function validateFoundationFloor(input, { expectedChatId } = {}) {
-  const value = jsonClone(input);
-  exact(value, ['schemaVersion', 'recordType', 'id', 'chatId', 'narrativeGeneration', 'assistantSeq', 'predecessorFloorId', 'hostLocator', 'content', 'stability', 'processing', 'createdAt', 'updatedAt', 'recordStatus', 'supersedes'], 'V3_FLOOR_INVALID');
-  validateCommon(value, 'floor');
-  uuid(value.id, 'V3_FLOOR_INVALID');
+function validateFloorPosition(value, expectedChatId) {
   if (expectedChatId && value.chatId !== expectedChatId) fail('V3_FLOOR_INVALID');
   integer(value.assistantSeq, 'V3_FLOOR_INVALID', 1);
   uuid(value.predecessorFloorId, 'V3_FLOOR_INVALID', { nullable: true });
@@ -147,6 +144,14 @@ export function validateFoundationFloor(input, { expectedChatId } = {}) {
   integer(value.hostLocator.messageIndex, 'V3_FLOOR_INVALID');
   if (value.hostLocator.swipeId !== null && !['string', 'number'].includes(typeof value.hostLocator.swipeId)) fail('V3_FLOOR_INVALID');
   if (value.hostLocator.selectedSwipeIndex !== null) integer(value.hostLocator.selectedSwipeIndex, 'V3_FLOOR_INVALID');
+}
+
+export function validateFoundationFloor(input, { expectedChatId } = {}) {
+  const value = jsonClone(input);
+  exact(value, ['schemaVersion', 'recordType', 'id', 'chatId', 'narrativeGeneration', 'assistantSeq', 'predecessorFloorId', 'hostLocator', 'content', 'stability', 'processing', 'createdAt', 'updatedAt', 'recordStatus', 'supersedes'], 'V3_FLOOR_INVALID');
+  validateCommon(value, 'floor');
+  uuid(value.id, 'V3_FLOOR_INVALID');
+  validateFloorPosition(value, expectedChatId);
   exact(value.content, ['canonicalContent', 'rawFingerprint', 'canonicalFingerprint', 'sanitizerFingerprint', 'formatVersion'], 'V3_FLOOR_INVALID');
   if (typeof value.content.canonicalContent !== 'string' || !value.content.canonicalContent) fail('V3_FLOOR_INVALID');
   fingerprint(value.content.rawFingerprint, 'V3_FLOOR_INVALID');
@@ -171,18 +176,57 @@ export function validateFoundationFloor(input, { expectedChatId } = {}) {
   return Object.freeze(value);
 }
 
+// Only detached, schema-checked TT cache records can supply immutable fields
+// to the graph. A frozen caller object or a spread copy has no such provenance.
+const openingFloors = new WeakSet();
+export function validateOpeningFloor(input, options) {
+  const floor = validateFoundationFloor(input, options);
+  for (const part of [floor, floor.hostLocator, floor.content, floor.stability, floor.processing]) {
+    if (Object.getPrototypeOf(part) !== Object.prototype) fail('V3_JSON_INVALID');
+  }
+  if (Object.hasOwn(floor.stability, 'proof')) {
+    if (Object.getPrototypeOf(floor.stability.proof) !== Object.prototype) fail('V3_JSON_INVALID');
+    Object.freeze(floor.stability.proof);
+  }
+  Object.freeze(floor.hostLocator);
+  Object.freeze(floor.content);
+  Object.freeze(floor.stability);
+  Object.freeze(floor.processing);
+  openingFloors.add(floor);
+  return floor;
+}
+
+export function projectFloorPosition(floor, assistantSeq, predecessorFloorId, hostLocator) {
+  const view = { ...floor, assistantSeq, predecessorFloorId, hostLocator };
+  if (openingFloors.has(floor)) {
+    Object.freeze(view);
+    openingFloors.add(view);
+  }
+  return view;
+}
+
+function validateProjectedFloor(input, expectedChatId) {
+  if (!openingFloors.has(input)) return validateFoundationFloor(input, { expectedChatId });
+  // The index may replace all three position fields. Clone its locator
+  // through the ordinary JSON checks before trusting any part of the overlay.
+  const floor = { ...input, hostLocator: jsonClone(input.hostLocator) };
+  validateFloorPosition(floor, expectedChatId);
+  return Object.freeze(floor);
+}
+
 // The store has already validated the envelope and shape. Only the exact
 // content object can carry its digest into the following graph check.
 const checkedFrozenContent = new WeakMap();
-export async function verifyFrozenFloorContent(floor) {
+export async function verifyFrozenFloorContent(floor, openingCoverage = null) {
   const { content } = floor;
   const { canonicalContent, canonicalFingerprint } = content;
-  if (canonicalFingerprint !== 'sha256:' + await sha256(canonicalContent)) fail('V3_GRAPH_FLOOR_CANONICAL_FINGERPRINT_INVALID');
+  const computed = openingBodyFingerprint(openingCoverage, floor) ?? 'sha256:' + await sha256(canonicalContent);
+  if (canonicalFingerprint !== computed) fail('V3_GRAPH_FLOOR_CANONICAL_FINGERPRINT_INVALID');
   checkedFrozenContent.set(content, { canonicalContent, canonicalFingerprint });
 }
 
 export async function validateFoundationFloorContent(input, { expectedChatId } = {}) {
-  const floor = validateFoundationFloor(input, { expectedChatId });
+  const floor = validateProjectedFloor(input, expectedChatId);
   const checked = checkedFrozenContent.get(input.content);
   if (checked) {
     checkedFrozenContent.delete(input.content);

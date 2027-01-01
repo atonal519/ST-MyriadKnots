@@ -2196,7 +2196,7 @@ export function createV3MemoryRuntime({ foundationRuntime, getRecallRuntime = nu
     try {
       next = source
         ? await assessMemoryCoverageFromHost({ reachable: source, snapshot: hostAdapter.snapshot(), sanitizerOptions: sanitizerOptions(), realtimeOrigin,
-          yieldControl: ttOpen && ttDaily() && source.floors?.length >= 512 ? scanTurn() : undefined })
+          yieldControl: ttOpen && ttDaily() && source.floors?.length >= 512 ? scanTurn({ ordinaryTasks: true }) : undefined })
         : unknownCoverage(0);
     } finally { coverageReads -= 1; }
     if (expectedEpoch === epoch && reachable === source) {

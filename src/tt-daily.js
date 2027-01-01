@@ -6,14 +6,14 @@ export const ttDaily = () => Boolean(globalThis.__TAURITAVERN__?.api?.extension?
 export function recallTurn(report, ordinaryTasks = false) {
   const now = () => globalThis.performance?.now?.() ?? Date.now();
   let boosted = 0, lastOrdinary = now(), delayed = false, failed = false;
-  // A slow timer opts this foreground pass into ordinary queued tasks.
-  // Keep the selection cadence independent of the opening boost policy.
-  let postFailed = false, slowTimer = false;
+  // Several short foreground timers can cost as much as one slow timer.
+  // Only this pass changes queues. Selection keeps its own boost limit.
+  let postFailed = false, timerWait = 0;
   return async () => {
     const start = now(), scheduler = globalThis.scheduler;
     const visible = globalThis.document?.hidden === false;
     const opening = ordinaryTasks === true;
-    const post = (opening || (ordinaryTasks === 'adaptive' && slowTimer)) && visible && !postFailed
+    const post = (opening || (ordinaryTasks === 'adaptive' && timerWait >= 8)) && visible && !postFailed
       && typeof scheduler?.postTask === 'function';
     const allowance = (opening && post) || (delayed && visible) ? 2 : 1;
     // A slow first step must not bypass every scheduler checkpoint.
@@ -40,7 +40,7 @@ export function recallTurn(report, ordinaryTasks = false) {
     lastOrdinary = now();
     boosted = 0;
     delayed = visible && lastOrdinary - start >= 16;
-    if (visible && method === 'timer' && lastOrdinary - start >= 8) slowTimer = true;
+    if (visible && method === 'timer') timerWait += lastOrdinary - start;
     report?.(lastOrdinary - start);
     return method;
   };
@@ -48,13 +48,19 @@ export function recallTurn(report, ordinaryTasks = false) {
 
 // Alternate an immediate continuation with a normal task. Never turn a
 // background WebView's timer floor into a busy loop.
-export function scanTurn() {
-  let turns = 0;
+export function scanTurn({ ordinaryTasks = false } = {}) {
+  let turns = 0, rejected = false;
   const timer = () => new Promise(resolve => setTimeout(resolve, 0));
   return async () => {
     if (++turns % 2 && globalThis.document?.hidden === false && typeof globalThis.scheduler?.yield === 'function') {
       try { await globalThis.scheduler.yield(); }
       catch { await timer(); }
+    } else if (ordinaryTasks && !rejected && globalThis.document?.hidden === false
+      && typeof globalThis.scheduler?.postTask === 'function') {
+      // Keep an ordinary task between continuations. A foreground timer
+      // can be clamped even when the previous slice took less than 1 ms.
+      try { await globalThis.scheduler.postTask(() => {}, { priority: 'user-visible' }); }
+      catch { rejected = true; await timer(); }
     } else await timer();
   };
 }
@@ -85,6 +91,14 @@ export function clockPass(previous, scope, force) {
 // snapshot and its strings go together on invalidation. Never cache bindings,
 // exclusion decisions, the chosen swipe, or the final coverage result.
 const coverageRows = new WeakMap();
+
+// The scan has already hashed this exact string. The position is only a
+// lookup hint, never evidence of floor identity, binding or visibility.
+export function openingBodyFingerprint(scan, floor) {
+  if (!scan || scan.chatId !== floor.chatId) return;
+  const row = coverageRows.get(scan)?.rows.get(floor.hostLocator.messageIndex);
+  if (row && row.canonical === floor.content.canonicalContent) return row.canonicalFingerprint;
+}
 
 // The opening scan runs before the verified root exists. Move only the
 // bounded per-message computation memo into this load's empty root slot.

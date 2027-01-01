@@ -55,9 +55,8 @@ export function* orderRecallRows(rows, compare) {
   return from;
 }
 
-export async function scheduleRecallWork(steps, signal, work, onYield) {
+export async function scheduleRecallWork(steps, signal, work, onYield, turn = recallTurn(undefined, ttDaily() && 'adaptive')) {
   const clock = () => globalThis.performance?.now?.() ?? Date.now();
-  const turn = recallTurn(undefined, ttDaily() && 'adaptive');
   let start = clock();
   while (true) {
     if (signal?.aborted) throw signal.reason ?? new DOMException('Aborted', 'AbortError');

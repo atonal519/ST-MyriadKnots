@@ -4,7 +4,7 @@ import { commitmentSpeakers } from './memory-schema.js';
 export { estimateRecallTokens } from './recall-text.js';
 export { relationTokens } from './recall-ranking.js';
 import { manualRawCopy } from './exact-anchor.js';
-import { estimateRecallTokens, recallLower, MAX_RECEIPT_FLOORS, MAX_RAW_WITNESSES_PER_FLOOR } from './recall-text.js';
+import { cleanRecallLiteral as cleanLiteral, estimateRecallTokens, recallLower, MAX_RECEIPT_FLOORS, MAX_RAW_WITNESSES_PER_FLOOR } from './recall-text.js';
 import { matchesRelationTerms, relationTokens } from './recall-ranking.js';
 import { personLabels, recallPeopleDirectory } from './recall-people.js';
 import { projectEffectiveText } from './effective-memory.js';
@@ -27,8 +27,7 @@ import { rawSourceChunks, summaryCandidateText } from './vector-source.js';
 import { isMemoryExcludedMessage } from './memory-exclusion.js';
 import { finishRecallWork, scheduleRecallWork, sliceRecall, orderRecallRows } from './recall-work.js';
 
-const clean = (value, maximum = 4000) => String(value ?? '').normalize('NFKC').replace(/<[^>]*>/g, ' ').replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, maximum);
-const cleanLiteral = (value, maximum = 4000) => String(value ?? '').replace(/<[^>]*>/g, ' ').replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, maximum);
+const clean = (value, maximum) => cleanLiteral(String(value ?? '').normalize('NFKC'), maximum);
 const compact = value => recallLower(clean(value, 12000)).replace(/[^\p{L}\p{N}]+/gu, '');
 const playable = message => {
   if (!message || message.is_system === true || message.is_hidden === true || message.hidden === true || (message.is_user !== true && message.is_user !== false)) return false;
@@ -863,6 +862,7 @@ export function buildRecallDeadlineCandidates({ source, queryContext, historyCon
 }
 
 const stateSourceKey = value => {
+  if (value?.stateId == null && value?.sourceFloorId == null && value?.sourceDeltaId == null) return '';
   const stateId = cleanLiteral(value?.stateId, 500);
   if (stateId) return `id:${stateId}`;
   const floorId = cleanLiteral(value?.sourceFloorId, 500), deltaId = cleanLiteral(value?.sourceDeltaId, 500);
@@ -1967,7 +1967,8 @@ function* diverseHistorySummaries(ranked, candidates, firstByFloor, limit) {
     if (index % 32 === 0) yield;
     if (firstByFloor.has(value.floorId)) continue;
     const terms = new Set(tokenizeRecallText(value._rankText));
-    const novel = [...terms].filter(term => !covered.has(term)).length;
+    let novel = 0;
+    for (const term of terms) if (!covered.has(term)) novel++;
     if (!novel) continue;
     const score = value.branchScores.latestUser * novel / terms.size;
     const period = Math.floor((value.assistantSeq - first) * limit / (last - first + 1));
@@ -2404,9 +2405,16 @@ export function* selectionSteps(options = {}) {
   const explicitCseSelection = Array.isArray(selectedCseCandidates);
   const cseByStableKey = new Map();
   if (explicitCseSelection && selectedCseCandidates.length) {
+    // Only selected keys can be read back. Use the first ID as a negative
+    // filter, then compare the complete key. Keep the last match, even for
+    // ambiguous IDs containing a separator.
+    const wanted = new Set(selectedCseCandidates.map(row =>
+      String(row?.stableKey ?? cseStableKey(row?.value ?? row)).split('|', 2)[1]));
     for (const group of [cseContext?.states ?? [], cseContext?.changes ?? []]) {
       for (const [index, value] of group.entries()) {
         if (index % 64 === 0) yield;
+        const id = String((value._recallCseKind === 'change' ? value.deltaId : value.subjectEntityId) ?? '');
+        if (!wanted.has(id.includes('|') ? id.split('|', 1)[0] : id)) continue;
         cseByStableKey.set(cseStableKey(value), value);
       }
     }

@@ -1,4 +1,5 @@
-import { recallTurn } from '../src/tt-daily.js';
+import { recallTurn, scanTurn } from '../src/tt-daily.js';
+import { runDisplaySlices } from '../src/v3/tt-display-pass.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { finishRecallWork, orderRecallRows, scheduleRecallWork } from '../src/v3/recall-work.js';
@@ -21,6 +22,95 @@ function host(t, platform) {
   replace(t, 'navigator', { userAgentData: { platform } });
   replace(t, 'document', {hidden:false,visibilityState:'visible'});
 }
+for (const platform of ['Windows','Android']) test(platform+' TT perf43 长档短批合并仍保留每 128 楼失效检查', async t => {
+  host(t,platform);
+  let now=0, waits=0;
+  replace(t,'performance',{now:()=>now});
+  replace(t,'setTimeout',fn=>{waits++;fn();});
+  replace(t,'scheduler',{yield:async()=>{waits++;},postTask:async fn=>{waits++;fn();}});
+  const rows=Array.from({length:1024},(_,i)=>i);
+  for (const mode of ['fast','slow','hidden','cancel','legacy']) {
+    document.hidden=mode==='hidden';
+    if(mode==='legacy')delete scheduler.postTask;
+    waits=0;
+    let checked=0;
+    const seen=[];
+    const ok=await runDisplaySlices(rows,row=>{
+      seen.push(row);
+      if(mode==='slow' && row%128===0)now+=4;
+    },()=>++checked!==2 || mode!=='cancel');
+    assert.equal(ok,mode!=='cancel');
+    assert.equal(checked,ok?8:2);
+    assert.deepEqual(seen,ok?rows:rows.slice(0,128));
+    assert.equal(waits,!ok?1:['slow','hidden'].includes(mode)?8:4);
+  }
+});
+
+for (const platform of ['Windows','Android']) test(platform+' TT perf42 前台逐次让行，退后台和拒绝任务恢复定时器', async t => {
+  host(t,platform);
+  const events = [];
+  let reject = false;
+  replace(t,'setTimeout',fn=>{events.push('timer');queueMicrotask(fn);});
+  replace(t,'scheduler',{yield:async()=>{ events.push('yield'); },postTask:async(fn,options)=>{
+    events.push('post');assert.equal(options.priority,'user-visible');
+    if(reject)throw Error('unavailable');
+    fn();
+  }});
+  const turn=scanTurn({ordinaryTasks:true});
+  await turn();await turn();
+  document.hidden=true;
+  await turn();await turn();
+  document.hidden=false;
+  reject=true;
+  await turn();await turn();
+  reject=false;
+  await turn();await turn();
+  assert.deepEqual(events,['yield','post','timer','timer','yield','post','timer','yield','timer']);
+  events.length=0;
+  const standard=scanTurn();
+  await standard();await standard();
+  assert.deepEqual(events,['yield','timer']);
+});
+
+for (const platform of ['Windows','Android']) test(platform+' TT perf43 同次长档选材跨阶段让行，下一次独立，后台与取消仍生效',async t=>{
+  host(t,platform);
+  let now=0, cancel;
+  replace(t,'performance',{now:()=>now});
+  replace(t,'setTimeout',fn=>{now+=4;fn();});
+  replace(t,'scheduler',{yield:async()=>{},postTask:async fn=>{cancel?.abort();fn();}});
+  const methods=[],turn=recallTurn(undefined,'adaptive');
+  function* steps(){now+=6;yield;now+=6;yield;}
+  const run=shared=>scheduleRecallWork(steps(),cancel?.signal,null,(_,kind)=>methods.push(kind),shared);
+  await run(turn);await run(turn);await run(turn);
+  assert.deepEqual(methods,['scheduler','timer','scheduler','timer','scheduler','postTask']);
+  await run();
+  assert.equal(methods.at(-1),'timer');
+  document.hidden=true;
+  await run(turn);
+  assert.ok(!methods.slice(-2).includes('postTask'));
+  document.hidden=false;
+  cancel=new AbortController();
+  await assert.rejects(run(turn),{name:'AbortError'});
+});
+
+for (const platform of ['Windows','Android']) test(platform+' TT perf42 短定时器累计等待限于本段，保留轮换和中止检查', async t => {
+  host(t,platform);
+  let now = 0, cancel;
+  const turns = [];
+  replace(t,'performance',{now:()=>now});
+  replace(t,'setTimeout',fn=>{now+=2;fn();});
+  replace(t,'scheduler',{yield:async()=>{},postTask:async fn=>{cancel?.abort();fn();}});
+  function* work(){for(let i=0;i<12;i++){now+=6;yield;}}
+  const run=()=>scheduleRecallWork(work(),cancel?.signal,null,(_,kind)=>turns.push(kind));
+  const expected=Array(4).fill(['scheduler','timer']).flat();
+  await run();
+  assert.deepEqual(turns,[...expected,'scheduler','postTask','scheduler','postTask']);
+  turns.length=0;
+  cancel=new AbortController();
+  await assert.rejects(run(),{name:'AbortError'});
+  assert.deepEqual(turns,[...expected,'scheduler','postTask']);
+});
+
 for(const platform of ['Windows','Android'])test(platform+' TT .36 slow selection timers switch to ordinary tasks without opening boosts',async t=>{
   host(t,platform);
   const events=[];

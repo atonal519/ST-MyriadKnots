@@ -1,4 +1,5 @@
 import { sliceRecall, finishRecallWork, scheduleRecallWork } from './recall-work.js';
+import { recallTurn } from '../tt-daily.js';
 import { createRecallRanker } from './recall-ranking.js';
 import { backgroundSteps, backgroundCandidateSteps } from './recall-background.js';
 import { applyRecallSceneChecks, prepareRecallSceneChecks, RECALL_SCENE_CHECKS_GUIDANCE } from './recall-knowledge.js';
@@ -291,7 +292,10 @@ async function selectWithTrace({
     work?.resume();
     if (signal?.aborted) throw abortError(signal.reason);
   };
-  const run = steps => scheduleRecallWork(steps, signal, work, onWorkYield);
+  // Keep the measured foreground timer delay for this long selection only.
+  // Each phase still gets its own 6 ms slice and checks the same signal.
+  const longTurn = cooperative && source.floorMemories?.length >= 4096 ? recallTurn(undefined, 'adaptive') : undefined;
+  const run = steps => scheduleRecallWork(steps, signal, work, onWorkYield, longTurn);
   onWorkPhase?.('history');
   if (cooperative) await yieldForInput();
   let normalizeHistory = cooperative ? historyTextCache() : undefined;

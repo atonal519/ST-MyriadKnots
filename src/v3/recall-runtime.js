@@ -1471,7 +1471,7 @@ export function createV3RecallRuntime({ store, hostAdapter, ttTiming = null, rec
       const userIndex=operation.user?.index;
       if(operation.checkingReply && !operation.readOnly && basis?.turn && cert?.reason==='model'
         && (!manualSnapshot || manualSnapshot.status==='ready') && candidate.userMessageIndex===userIndex
-        && sameTurnTarget(operation, before, candidate, pairIdentity)){
+        && sameTurnTarget(operation, before, candidate, pairIdentity, manualSnapshot)){
         const source=manualSnapshot ? {status:'ready',chatId:candidate.chatId,narrativeGeneration:candidate.narrativeGeneration,
           headCheckpointId:manualSnapshot.root.headCheckpointId,rootRevision:manualSnapshot.rootRevision}
           : await basePreparedSource(before,operation.sanitizerOptions,{operation});
@@ -2208,15 +2208,22 @@ export function createV3RecallRuntime({ store, hostAdapter, ttTiming = null, rec
       if (chat?.[userMessageIndex] === message && !noBody(chat, userMessageIndex)) answeredUsers.add(message);
     } catch { /* No new evidence. */ }
   }
-  function replyAtEnd(chat, index) {
+  function replyAtEnd(chat, index, pendingSwipe = false) {
+    // TT can remove the stopped reply or advance the page before it has
+    // text. The signed user turn still owns the original selection.
+    if (pendingSwipe && chat.length === index + 1) return true;
     const target = chat?.[index + 1];
     return chat?.length === index + 2 && target && !target.is_system && !target.is_hidden && !target.hidden
-      && !isMemoryExcludedMessage(target) && isAssistantMessage(target);
+      && !isMemoryExcludedMessage(target) && (isAssistantMessage(target)
+        || (pendingSwipe && target.is_user === false && !target.extra?.type
+          && typeof target.mes === 'string' && !target.mes.trim() && Array.isArray(target.swipes)
+          && ((target.swipe_id ?? 0) === target.swipes.length || target.swipes[target.swipe_id ?? 0] === null)));
   }
   // Reuse belongs to the signed user turn. Only permission to make a new
   // selection depends on whether the host already produced an answer.
-  function sameTurnTarget(operation, snapshot, candidate, identity) {
-    if (operation.type === 'swipe') return replyAtEnd(snapshot.chat, operation.user.index);
+  function sameTurnTarget(operation, snapshot, candidate, identity, manualSnapshot) {
+    // External reminder-only providers have no local turn snapshot.
+    if (operation.type === 'swipe') return replyAtEnd(snapshot.chat, operation.user.index, manualSnapshot && ttDaily());
     const turn = operation.regeneration;
     const deps = candidate.timeDependencies;
     // Older certificates only identify selected slots. Keep the full ranking
