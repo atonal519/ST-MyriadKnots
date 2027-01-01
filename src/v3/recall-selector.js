@@ -183,7 +183,22 @@ const entityNameText = (ids, entityById, includePlaceAliases = true) => [...new 
     return !includePlaceAliases && entity.entityType === 'place' ? [entity.displayName] : entityLabels(entity).filter(label => !genericAlias(label));
   }).join(' ');
 
-function historyFacts(memory, entityById) {
+// Repeated participants are common within a slice. Keep only the last
+// nonempty tuple, in name order. Never carry labels across a yield.
+function historySubjects(entityById) {
+  let previous;
+  const empty = { _entityText: '', _subjectKey: '' };
+  return input => {
+    const ids = input?.filter(Boolean);
+    if (!ids?.length) return empty;
+    if (previous && ids.length === previous.ids.length && ids.every((id,i) => id === previous.ids[i])) return previous.fields;
+    const fields = { _entityText: entityNameText(ids, entityById), _subjectKey: [...new Set(ids)].sort().join(',') };
+    if (ids.length <= 8) previous = { ids, fields };
+    return fields;
+  };
+}
+
+function historyFacts(memory, entityById, subjects) {
   const result = [], anchorAssignments = new Map(), standaloneAnchors = [];
   const isManualRawCopy = (text, owner, fact) => manualRawCopy(memory.exactAnchors, text, owner, fact);
   const copyRef = (fact, text, owner) => {
@@ -194,7 +209,8 @@ function historyFacts(memory, entityById) {
   const add = (value, rankText, involvedEntityIds, statusKey = '') => {
     if (!value) return;
     const visibilityKey = value.category === 'private' ? 'private' : ['shared', 'transfer'].includes(value.category) ? 'shared' : 'observable';
-    result.push({ ...value, _rankText: rankText, _entityText: entityNameText(involvedEntityIds, entityById), _coreText: rankText, _summary: memory.summary, _subjectKey: [...new Set((involvedEntityIds ?? []).filter(Boolean))].sort().join(','), _visibilityKey: visibilityKey, _statusKey: statusKey, _sourceOrder: result.length });
+    const { _entityText, _subjectKey } = subjects(involvedEntityIds);
+    result.push({ ...value, _rankText: rankText, _entityText, _coreText: rankText, _summary: memory.summary, _subjectKey, _visibilityKey: visibilityKey, _statusKey: statusKey, _sourceOrder: result.length });
   };
   const assignAnchor = (fact, anchor) => anchorAssignments.set(fact, [...(anchorAssignments.get(fact) ?? []), anchor]);
   for (const anchor of memory.exactAnchors) {
@@ -1374,7 +1390,10 @@ function* historySelectionSteps(source, queryContext, placesOnly = false, normal
     // 聚合摘要不能按成员拆开，部分重合时仍保留整份。
     if (coveredCount) partialAggregateBodyOverlap = true;
     visible.push(memory);
-    if (!placesOnly && memory.assistantSeq <= source.coverage.stableThroughAssistantSeq && clean(memory.summary, 12000)) eligible.push(memory);
+    // A leading ordinary letter, digit or Han character survives cleanup.
+    // Defer cleaning the rest to historySummary, which needs the actual text.
+    if (!placesOnly && memory.assistantSeq <= source.coverage.stableThroughAssistantSeq
+      && (typeof memory.summary === 'string' && /^[a-zA-Z0-9\u4e00-\u9fff]/.test(memory.summary) || clean(memory.summary, 12000))) eligible.push(memory);
   }
   const fullyCoveredMemoryCount = floorMemories.length - visible.length;
   const entityById = new Map(source.entities.map(entity => [entity.entityId, entity]));
@@ -1405,9 +1424,13 @@ function* historySelectionSteps(source, queryContext, placesOnly = false, normal
   const oldMemories = visible.filter(memory => !recentWindowFloorIds.has(memory.floorId));
   const historyMemories = placesUnavailable ? oldMemories.map(memory => ({ ...memory, locations: [], spatialFacts: null })) : oldMemories;
   const rawFacts = [];
+  let subjects;
   for (const [index, memory] of historyMemories.entries()) {
-    if (index % 32 === 0) yield;
-    for (const fact of historyFacts(memory, entityById)) rawFacts.push(fact);
+    if (index % 32 === 0) {
+      yield;
+      subjects = historySubjects(entityById);
+    }
+    for (const fact of historyFacts(memory, entityById, subjects)) rawFacts.push(fact);
   }
   const rankedFacts = yield* scoreSteps(rawFacts, queries, scoring);
   const facts = [...rankedFacts, ...placeCandidates];

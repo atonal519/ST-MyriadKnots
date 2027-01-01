@@ -86,9 +86,11 @@ function automatic(batch,run,head){
   return null;
 }
 
-export async function checkTurn(store, chatId, turn, host, settings, annual, check){
+export async function checkTurn(store, chatId, turn, host, settings, annual, check, previous){
   const {saved,context,limit,index,revision}=turn;
-  const head=await store.readFailureHead(chatId,turn.signal);
+  // A previous match can predict addresses only. Resolve actual slots and
+  // the entire tail from the fresh directory below, even at equal revisions.
+  const head=await store.readFailureHead(chatId,turn.signal,previous?.referenceIds);
   if(!head || check.cancelled() || head.revision<revision)return null;
   const {batchIds:ids,lastRun}=head.head;
   const finish=(matched,why)=>({matched,why,revision:head.revision,ids});
@@ -119,5 +121,7 @@ export async function checkTurn(store, chatId, turn, host, settings, annual, che
     return inputAt(m,i,autoHidden);
   });
   const digest=await material(rows.slice(0,saved.slots.length),inputs,settings,annual,context,limit);
-  return finish(digest===saved.digest,digest!==saved.digest?'material':!added?'exact':lastRun.status==='completed'?'automatic':'append');
+  const result=finish(digest===saved.digest,digest!==saved.digest?'material':!added?'exact':lastRun.status==='completed'?'automatic':'append');
+  if(result.matched && keys.length<8)result.referenceIds=keys.map(row=>row.id);
+  return result;
 }

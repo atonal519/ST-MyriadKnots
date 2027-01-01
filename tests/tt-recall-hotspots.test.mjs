@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { hotspotCase } from './tt-recall-hotspots-fixture.js';
 import { appendRecallBackground, backgroundSteps, buildRecallBackgroundCandidates, backgroundCandidateSteps } from '../src/v3/recall-background.js';
-import { historySelectionContext, recallPlaceFacts, estimateRecallTokens } from '../src/v3/recall-selector.js';
+import { historySelectionContext, scheduledHistorySelection, recallPlaceFacts, estimateRecallTokens } from '../src/v3/recall-selector.js';
 import { scheduleRecallWork } from '../src/v3/recall-work.js';
 import { cleanRecallLiteral, recallLower } from '../src/v3/recall-text.js';
 import { tokenizeRecallText } from '../src/v3/recall-ranking.js';
@@ -50,6 +50,43 @@ function mock(t, key, value) {
   t.after(() => old ? Object.defineProperty(globalThis, key, old) : delete globalThis[key]);
 }
 const fixture = (n = 144) => hotspotCase(['测试档登记。借阅者核实了当时的签名。'], n, true);
+
+test('perf44 相邻行动主体与对象互换时，名称顺序变化，去重键保持一致', () => {
+  const {source, queryContext} = fixture(76);
+  const action = source.floorMemories[1].actions[0];
+  [action.actorEntityId, action.targetEntityIds[0]] = [action.targetEntityIds[0], action.actorEntityId];
+  const [a,b,c] = historySelectionContext(source, queryContext).facts.filter(f => f.kind === 'action');
+  assert.equal(a._entityText, '月湾档案员 阿月 访客 客人');
+  assert.equal(b._entityText, '访客 客人 月湾档案员 阿月');
+  assert.equal(c._entityText, a._entityText);
+  assert.equal(b._subjectKey, a._subjectKey);
+});
+
+test('perf44 选材让行时更正别名，下批同名单重新读取', async t => {
+  mock(t, '__TAURITAVERN__', { api: { extension: { store: {} } } });
+  let now = 0, seen = false;
+  mock(t, 'performance', { now: () => now += 8 });
+  mock(t, 'scheduler', { async yield() {} });
+  const {source, queryContext} = fixture(76);
+  const person = source.entities[0];
+  const {displayName} = person;
+  Object.defineProperty(person, 'displayName', { get() { seen = true; return displayName; } });
+  const result = await scheduledHistorySelection(source, queryContext, undefined, undefined, () => {
+    if (seen) person.aliases = ['新别名'];
+  });
+  const actions = result.facts.filter(f => f.kind === 'action');
+  assert.match(actions[31]._entityText, /阿月/);
+  assert.match(actions[32]._entityText, /新别名/);
+});
+
+test('perf44 摘要仍剔除纯标签和空白，保留汉字、数字、英文与扩展字开头项', () => {
+  const {source, queryContext} = fixture(76);
+  ['甲<b>乙</b>', '2  三', 'A', '𠀀', '<b> </b>', '　\n'].forEach((s,i) => {
+    source.floorMemories[70+i].summary = s;
+  });
+  const recent = historySelectionContext(source, queryContext).recentSummaries;
+  assert.deepEqual(recent.map(row => row._summary), ['甲 乙', '2 三', 'A', '𠀀']);
+});
 
 test('perf43 近期四条按原顺序取非空项，跳过已覆盖楼、连续空白和未稳定项', () => {
   const {source,queryContext}=fixture();

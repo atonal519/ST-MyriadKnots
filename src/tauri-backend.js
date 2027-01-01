@@ -494,7 +494,7 @@ export function createTauriBackendFetch({ globalRef = globalThis, writePages = t
               const key = hashes?.[index] ?? await keyFor(recordId);
               abort(signal);
               const trace = mixed ? { issue: page => meter.issue(page, mixed[index]), returned: meter.returned } : meter;
-              const slot = await read(store, table, key, namespace, collection, recordId, readWindow, null, trace, signal);
+              const slot = await read(store, table, key, namespace, collection, recordId, readWindow, index === 0 ? init.ttTimeMark : null, trace, signal);
               abort(signal);
               results[index] = slot?.current ? { recordId, status: 200, envelope: slot.current }
                 : { recordId, status: 404, error: 'not_found', message: 'Record not found' };
@@ -507,7 +507,7 @@ export function createTauriBackendFetch({ globalRef = globalThis, writePages = t
           abort(signal);
           const failed = workers.find(worker => worker.status === 'rejected');
           if (failed) throw failed.reason;
-        }, 'batchRead', meter?.mark, signal, null, { source: init.ttBatchSource, type: init.ttBatchType, size: Math.min(8, ids.length - start) });
+        }, 'batchRead', meter?.mark ?? init.ttTimeMark, signal, null, { source: init.ttBatchSource, type: init.ttBatchType, size: Math.min(8, ids.length - start) });
       }
       return results;
     }

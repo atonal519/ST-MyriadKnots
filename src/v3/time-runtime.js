@@ -44,21 +44,26 @@ export function createTimeStore({ client }) {
   };
   // Failure receipts only use the current directory. Never publish this read
   // as a snapshot or enqueue all immutable historical batches behind it.
-  async function readFailureHead(chatId, signal) {
+  async function readFailureHead(chatId, signal, referenceIds) {
     const token = readEpoch;
     if (signal?.aborted || publishing.has(chatId)) return null;
     const timeRead = createTimeReadTrace(++readSequence, 'time', token, invalidatedAt);
-    const saved = await client.get(collection(chatId), TIME_HEAD_ID, { signal, timeRead });
+    const local = cachedSnapshot?.chatId === chatId ? cachedSnapshot.value : null;
+    const ttTimeIds = referenceIds && ttDaily() && (!local || local.batchRecords.length < local.head.batchIds.length)
+      ? referenceIds : undefined;
+    const saved = await client.get(collection(chatId), TIME_HEAD_ID, { signal, timeRead, ttTimeIds });
     if (signal?.aborted || token !== readEpoch || publishing.has(chatId)
       || saved?.data?.schemaVersion !== 1 || saved.data.chatId !== chatId
       || !Array.isArray(saved.data.batchIds) || !Number.isSafeInteger(saved.revision) || saved.revision < 1) return null;
-    return { head: saved.data, revision: saved.revision, generationId: saved.generationId };
+    return { head: saved.data, revision: saved.revision, generationId: saved.generationId,
+      ...(ttTimeIds && saved.references && { references: saved.references }) };
   }
   // Confirm the current directory, then read just the signed references
   // and any later writes. Never populate the full snapshot with a subset.
   async function readReferences(chatId, head, keys, check) {
     const rows=[], cache=cachedSnapshot;
-    const local=cache?.chatId===chatId && cache.generationId===head.generationId
+    const fresh=head.references && new Map(head.references.map(row=>[row.recordId,row]));
+    const local=!fresh && cache?.chatId===chatId && cache.generationId===head.generationId
       && cache.value.revision===head.revision ? cache.value.batchRecords : null;
     const size=typeof client.getMany==='function'?64:8;
     for(let offset=0;offset<keys.length;offset+=size){
@@ -68,13 +73,18 @@ export function createTimeStore({ client }) {
       if(group?.every((row,i)=>row?.id===ids[i].id && row.data?.id===row.id)){
         rows.push(...group.map(row=>row.data));continue;
       }
-      const loaded=typeof client.getMany==='function'
-        ? await client.getMany(collection(chatId),ids.map(row=>row.id))
-        : await Promise.all(ids.map(async ({id})=>({recordId:id,status:200,envelope:await readRecord(chatId,id)})));
-      if(!Array.isArray(loaded)||loaded.length!==ids.length)return null;
-      for(const [i,row] of loaded.entries()){
+      // Only consume rows from this head read. A replacement or append can
+      // change the requested IDs. Read just the missing addresses, in order.
+      const needed=fresh ? ids.filter(row=>!fresh.has(row.id)) : ids;
+      const fetched=!needed.length ? [] : typeof client.getMany==='function'
+        ? await client.getMany(collection(chatId),needed.map(row=>row.id))
+        : await Promise.all(needed.map(async ({id})=>({recordId:id,status:200,envelope:await readRecord(chatId,id)})));
+      if(!Array.isArray(fetched)||fetched.length!==needed.length)return null;
+      let next=0;
+      for(const {id} of ids){
+        const row=fresh?.get(id)??fetched[next++];
         const batch=row?.envelope?.data;
-        if(row?.status!==200||row.recordId!==ids[i].id||batch?.id!==row.recordId
+        if(row?.status!==200||row.recordId!==id||batch?.id!==row.recordId
           ||batch.chatId!==chatId||batch.schemaVersion!==1)return null;
         rows.push(batch);
       }
@@ -1723,12 +1733,14 @@ export function createTimeRuntime({ store, foundationStore, hostAdapter, session
     const key=input();
     check.step('read');
     let result;
-    if(lastSwipe?.saved && lastSwipe.saved===JSON.stringify(turn.saved) && lastSwipe.key===key
-      && lastSwipe.context===turn.context && lastSwipe.limit===turn.limit && lastSwipe.annual===annual.fingerprint
-      && lastSwipe.inspect(check.started).matched){
+    const sameTurn=lastSwipe?.saved && lastSwipe.saved===JSON.stringify(turn.saved) && lastSwipe.key===key
+      && lastSwipe.context===turn.context && lastSwipe.limit===turn.limit && lastSwipe.annual===annual.fingerprint;
+    if(sameTurn && lastSwipe.inspect(check.started).matched){
       result=lastSwipe.result;check.hit();check.swipeCheck('cached');
     }else{
-      result=await checkTurn(store,chatId,turn,host,settings,annual.fingerprint,check);
+      const previous=sameTurn && directory?.chatId===chatId && directory.version===version
+        && lastSwipe.result.ids===directory.ids ? lastSwipe.result : null;
+      result=await checkTurn(store,chatId,turn,host,settings,annual.fingerprint,check,previous);
       if(!result)return null;
       check.swipeCheck(result.why);
     }
