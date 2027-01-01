@@ -848,7 +848,7 @@ export function createFoundationStore({ client, contextProvider, isEnabled = tru
       throw error;
     }
   }
-  async function readReachable({ mode = V3_READ_MODES.full, ttOpen, ttCommit, traceRoot, openingScan, deferProjectionCache = null, allowRecallCseFallback = false, identity: identityOverride = null, bypassCache = false, signal = null } = {}, repair = null) {
+  async function readReachable({ mode = V3_READ_MODES.full, ttOpen, ttCommit, traceRoot, openingScan, onCachedRestore, deferProjectionCache = null, allowRecallCseFallback = false, identity: identityOverride = null, bypassCache = false, signal = null } = {}, repair = null) {
     if (!Object.values(V3_READ_MODES).includes(mode)) fail('V3_STORE_READ_MODE_INVALID');
     return execute(async (current, operation) => {
     operation.ttOpen = ttOpen;
@@ -947,6 +947,12 @@ export function createFoundationStore({ client, contextProvider, isEnabled = tru
     const reuse = ttOpen?.data && ttDaily() ? ttOpen.data.reuse ??= {
       status: bypassCache ? 'bypass' : operation.cacheManifest ? 'exact' : canCheck ? 'cold' : 'noProof',
     } : null;
+    // Only a long, exact local restore has a useful window without competing
+    // for native pages. Leave cold reads, repairs and background tasks alone.
+    if (onCachedRestore && reuse?.status === 'exact' && !repair && !signal?.aborted
+      && mode === V3_READ_MODES.projection && checkpoint.producedRefs.floors.length >= 512) {
+      onCachedRestore(current.chatId);
+    }
     if (canCheck && !operation.cacheManifest) {
       const cachePriorStart = ttOpen && monotonic();
       try { operation.cacheManifest = await coreRecordCache?.priorCandidates?.(operation.cacheScope, operation.cacheWitness); }

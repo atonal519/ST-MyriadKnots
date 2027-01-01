@@ -531,6 +531,9 @@ export function createV3FoundationView({ runtime, recallRuntime = null, vectorRu
       return '异常楼已跳过，原记录保留。其余已确认楼可继续摘要。可在本页查看对应楼，或复制状态诊断。';
     }
     if (reviewingRewrite(state)) return '推敲正在改写正文，记忆对应关系待核对。请等待回写完成。';
+    if (state.syncReviewOrigin === 'displayDiscarded' && !managementBusy(state) && !pluginActivity.busy) {
+      return '读取期间聊天或人物资料发生变化，已停止显示旧结果。请点击“刷新状态”重新核对。';
+    }
     const copy = ({ stableCountMismatch: '当前消息楼与已存记忆尚未同步。', markerMismatch: '有消息的记忆标记无法对应。', candidateCountMismatch: '有已存记忆楼尚未对应当前消息。', locatorMismatch: '有已存记忆楼的位置尚未对应。', fingerprintMismatch: '有消息与已存记录的正文版本依据不一致。', memoryExclusionChanged: '无需记录的楼标记尚未同步。', indexNeedsReseal: '记忆索引尚待同步。', missingRoot: '当前记忆记录尚未就绪。' })[reason?.code] || '当前记忆的对应关系尚未确认。';
     return copy + (managementBusy(state) || pluginActivity.busy ? '当前任务仍在进行，请等待结束后再刷新状态。'
       : '请点击“刷新状态”。');

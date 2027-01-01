@@ -7,8 +7,14 @@ export function bindTimeProof(projection, inspect, headRevision, discard, exclud
   // A new replay may produce the same digest as a retired projection.
   // Keep identity only, without retaining the old cache or its body text.
   const token = Object.freeze({});
+  const head = replay?.stored?.head, latest = replay?.stored?.batches?.at(-1);
+  const run = head?.lastRun;
+  const latestBatch = latest?.manualEdit ? 'manual'
+    : latest?.signature && latest.signature === head?.lastAttemptSignature && run?.cutoffFloorId && run.cutoffFloorId === latest.cutoffFloorId
+      && run?.cutoffAssistantSeq === latest.cutoffAssistantSeq && ['completed','empty'].includes(run?.status)
+      ? run.manual || latest.currentReview ? 'review' : 'automatic' : undefined;
   proofs.set(projection, { inspect, headRevision, discard, excludedScope, token, recordTurn:replay?.recordTurn, pair:replay?.pair, parts:replay?.parts,
-    batchCount:replay?.covered ? replay.stored.batches.length : null });
+    latestBatch, batchCount:replay?.covered ? replay.stored.batches.length : null });
   indexBatches(token,replay,projection);
 }
 export const projectionWitness = projection => proofs.get(projection);

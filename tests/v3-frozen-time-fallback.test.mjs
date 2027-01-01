@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createTtTiming } from '../src/tt-timing.js';
+import { describeTiming } from '../src/tt-first-send.js';
 import { createHostAdapter } from '../src/v3/host-adapter.js';
 import { createV3MemoryRuntime } from '../src/v3/memory-runtime.js';
 import { createMigrationDescriptor, MIGRATION_ALIAS_KEY } from '../src/v3/migration-prefix.js';
@@ -377,9 +378,9 @@ for (const platform of ['Android','Win32']) test(platform+' TT 04 刷新重验�
   assert.deepEqual(h.calls,{putRecord:0,commitRoot:0,generateAnalysisTask:0,generateUtilityTask:0});
 });
 
-function expandDisplayChat(reachable, context) {
+function expandDisplayChat(reachable, context, count = 513) {
   const asset = reachable.floors[1];
-  for (let i = 2; i < 513; i++) {
+  for (let i = 2; i < count; i++) {
     const id = 'bbbbbbbb-1111-4222-8333-' + String(i).padStart(12, '0');
     context.chat.push(user('继续'), assistant(context.chat[3].mes));
     reachable.floors.push({ ...asset, id, assistantSeq: i+1, predecessorFloorId: reachable.floors.at(-1).id,
@@ -866,6 +867,110 @@ for (const platform of ['Windows', 'Android']) {
       }
       assert.equal(runtime.getState().memorySyncStatus, 'idle');
       assert.deepEqual(h.calls, { putRecord: 0, commitRoot: 0, generateAnalysisTask: 0, generateUtilityTask: 0 });
+    });
+  }
+}
+
+for (const platform of ['Windows', 'Android']) {
+  test(platform + ' TT 基础读取期间宿主标识变化也解除同步，不接管另一次开档', async t => {
+    mockWindowsTt(t).navigator.userAgentData = { platform };
+    const ttTiming = createTtTiming();
+    const { runtime, context, foundationRuntime, foundationState, reachable } = fixture({ migration: false, ttTiming });
+    expandDisplayChat(reachable, context);
+    let changed;
+    runtime.bind({ eventTypes: { CHAT_CHANGED: 'open' }, eventSource: { on(name, fn) { if (name === 'open') changed = fn; } } });
+    t.after(() => runtime.invalidate());
+    foundationRuntime.inspect = async () => {
+      context.userAvatar = 'changed-before-display.png';
+      return { ...foundationState };
+    };
+    changed();
+    await runtime.start();
+    assert.equal(ttTiming.snapshot().open.display.invalidatedBy, 'persona');
+    assert.equal(runtime.getState().memorySnapshotStatus, 'unavailable');
+    assert.equal(runtime.getActivityState().busy, false);
+    changed();
+    assert.equal((await runtime.start()).memorySnapshotStatus, 'ready');
+  });
+}
+
+// Release the independent identity read after the last yield, as on a cold TT open.
+for (const platform of ['Windows', 'Android']) {
+  for (const mode of ['identity', 'twice', 'avatar', 'binding', 'body', 'combined', 'revisionOnly', 'cold']) {
+    test(platform + ' TT 开档末批后失效 ' + mode, async t => {
+      mockWindowsTt(t).navigator.userAgentData = { platform };
+      const timing = createTtTiming();
+      const id = '76767676-1111-4111-8111-767676767676';
+      const names = name => ({ currentNamesByEntityId: { [id]: name } });
+      let finish, changed, report, reads = 0, inspections = 0;
+      const ttTiming = { ...timing, begin() {
+        const trace = timing.begin();
+        return { ...trace, stage(key, ...args) {
+          trace.stage(key, ...args);
+          if (key === 'displayFloorsMs' && finish) {
+            const release = finish;
+            finish = null;
+            if (['identity', 'twice', 'combined'].includes(mode)) runtime.setIdentityProjection(names('中途更新'));
+            if (mode === 'avatar') context.userAvatar = 'other-avatar.png';
+            if (mode === 'binding') context.chatMetadata.qianqianjie.chatId = 'changed';
+            if (mode === 'revisionOnly') reachable.rootRevision++;
+            if (['body','combined'].includes(mode)) context.chat[3].mes += '已变更';
+            release(names('旧显示名'));
+          }
+        }};
+      }};
+      const { runtime, reachable, context, foundationRuntime, foundationState, calls } = fixture({
+        migration: false, ttTiming, identityProjectionProvider: async () => {
+          if (++reads === 1) return new Promise(resolve => { finish = resolve; });
+          if (mode === 'twice' && reads === 2) runtime.setIdentityProjection(names('再次变化'));
+          return names('新显示名');
+        },
+      });
+      expandDisplayChat(reachable, context, mode === 'identity' ? 4702 : 513);
+      reachable.entities.push({ id, entityType: 'person', displayName: '原名', aliases: [], recordStatus: 'active', specialRole: 'none' });
+      reachable.checkpoint.id = reachable.root.headCheckpointId;
+      foundationRuntime.subscribe = fn => { report = fn; };
+      foundationRuntime.inspect = async () => { inspections++; report({ ...foundationState }); return { ...foundationState }; };
+      runtime.bind({ eventTypes: { CHAT_CHANGED: 'open' }, eventSource: { on(name, fn) { if (name === 'open') changed = fn; } } });
+      const states = [];
+      const off = runtime.subscribe(state => states.push(state.memorySnapshotStatus));
+      t.after(() => { off(); runtime.invalidate(); });
+      changed();
+      const starting = runtime.start();
+      const firstSend = runtime.prepareCurrent({ allowRefresh: false, reuseInFlight: true,
+        rootResult: { status: 'ready', revision: 1, data: { ...reachable.root } } });
+      await starting;
+      const send = await firstSend;
+      const state = runtime.getState(), d = timing.snapshot().open.display;
+      assert.equal(inspections, 1);
+      const summary = describeTiming(timing.snapshot().open);
+      if (mode === 'identity') assert.match(summary.显示校验, /重读一次.*已确认显示/);
+      if (mode === 'avatar') assert.match(summary.显示校验, /未提交.*用户头像标识/);
+      if (mode === 'cold') assert.equal(summary.显示校验, undefined);
+      assert.equal(d.slices, mode === 'identity' ? 37 : 5);
+      assert.equal(d.slicedFloors, reachable.floors.length);
+      assert.notEqual(state.memorySnapshotStatus, 'syncing', JSON.stringify(d));
+      assert.notEqual(state.memorySyncStatus, 'syncing');
+      assert.equal(runtime.getActivityState().busy, false);
+      if (mode === 'cold' || mode === 'identity') {
+        assert.equal(d.commits, 1);
+        assert.equal(d.retries, mode === 'cold' ? 0 : 1);
+        assert.equal(reads, 1 + d.retries);
+        assert.equal(state.memorySnapshotStatus, 'ready');
+        assert.equal(state.memoryEntities[0].displayName, mode === 'cold' ? '旧显示名' : '新显示名');
+        assert.equal(send.status, 'ready');
+      } else {
+        assert.equal(d.commits, 0);
+        assert.ok(!states.includes('ready'));
+        assert.notEqual(send.status, 'ready');
+        assert.equal(state.memorySyncStatus, 'needsReview');
+        assert.equal(state.memorySnapshotStatus, 'unavailable');
+        assert.equal(reads, mode === 'twice' ? 2 : 1);
+        assert.equal(d.invalidatedBy, ({ twice:'identity', avatar:'persona', binding:'binding', body:'hostView', combined:'hostView', revisionOnly:'graphVersion' })[mode]);
+        context.chatMetadata.qianqianjie.chatId = CHAT;
+        assert.equal((await runtime.refreshStatus({ preferCached: false })).memorySnapshotStatus, 'ready');
+      }
+      assert.deepEqual(calls, { putRecord: 0, commitRoot: 0, generateAnalysisTask: 0, generateUtilityTask: 0 });
     });
   }
 }

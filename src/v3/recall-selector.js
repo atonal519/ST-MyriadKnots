@@ -889,14 +889,26 @@ function* distinctCseChanges(values) {
   const previous = new Map(), dropped = new Set();
   const side = (value, layer) => value ? [value.text, value.reason, value.visibility, value.towardEntityId ?? null,
     value.origin ?? null, cseQuantificationFields(value, layer)] : null;
+  // Most adjacent changes have different text. Serialize the full evidence
+  // only for plausible duplicates, keeping the original equality rule.
+  const key = entry => {
+    const v = entry.value;
+    return entry.key ??= JSON.stringify([v.action, v.origin ?? null, side(v.before, v.layer), side(v.after, v.layer)]);
+  };
+  const differs = (a,b) => typeof a === 'string' && typeof b === 'string' && a !== b;
   for (const [index, value] of [...values].sort((a, b) => a.assistantSeq - b.assistantSeq).entries()) {
     if (index % 64 === 0) yield;
-    const lane = JSON.stringify([value.subjectEntityId, value.layer]);
-    const manual = [value, value.before, value.after].some(item => item?.origin === 'manual');
-    const key = manual ? null : JSON.stringify([value.action, value.origin ?? null, side(value.before, value.layer), side(value.after, value.layer)]);
-    const prior = previous.get(lane);
-    if (key && prior?.key === key && prior.value.floorId !== value.floorId && prior.value.assistantSeq < value.assistantSeq) dropped.add(prior.value);
-    previous.set(lane, { key, value });
+    let lanes = previous.get(value.subjectEntityId);
+    if (!lanes) previous.set(value.subjectEntityId, lanes = new Map());
+    if (value.origin === 'manual' || value.before?.origin === 'manual' || value.after?.origin === 'manual') {
+      lanes.delete(value.layer);
+      continue;
+    }
+    const prior = lanes.get(value.layer), priorValue = prior?.value, next = {value};
+    if (priorValue && priorValue.floorId !== value.floorId && priorValue.assistantSeq < value.assistantSeq
+      && priorValue.action === value.action && !differs(priorValue.before?.text, value.before?.text)
+      && !differs(priorValue.after?.text, value.after?.text) && key(prior) === key(next)) dropped.add(priorValue);
+    lanes.set(value.layer, next);
   }
   return values.filter(value => !dropped.has(value));
 }

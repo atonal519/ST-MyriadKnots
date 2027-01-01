@@ -15,7 +15,7 @@ export const swipeChecks = Object.freeze({
   automatic:'自动提取完成，已核对原选时间记录', completed:'末批变更记录不完整', partial:'末批任务仅部分完成', unfinished:'末批未确认完成',
   signature:'末批签名与任务不符', range:'末批截止楼与任务不符',
   material:'末批含事项变化或人工修订', body:'末批阅读来源未通过核验',
-  cached:'复用已核验的同一翻页快照', exact:'按原目录核验', append:'已核对新增阅读记录',
+  cached:'复用已核验的同一轮快照', exact:'按原目录核验', append:'已核对新增阅读记录',
 });
 export function describeSwipe(row) {
   return [Object.hasOwn(swipeGates,row.swipeGate) && swipeGates[row.swipeGate],
@@ -85,7 +85,10 @@ function trackRoot(send, info, closed, clock) {
       if (info.phase === 'open' && detail?.first) row.queueAtStart = openingQueue(detail);
     }
     if (step === 'dequeued' && queued != null) { row.queueMs = since(queued); row.pending = 'dispatch'; }
-    if (step === 'pairedPeople') row.pairedPeople = true;
+    if (step === 'pairedPeople') {
+      row.pairedPeople = true;
+      row.peopleJoin = lock != null ? 'waiting' : 'active';
+    }
     if (step === 'webLock') { lock = ms; row.pending = 'lock'; }
     if (step === 'entered') {
       if (lock != null) row.lockMs = since(lock);
@@ -186,6 +189,12 @@ export function describeTiming(open, commits, projection) {
   };
   if (open.priorVector) summary.上轮向量结束 = open.priorVector.endMs == null ? '仍在运行' : '自计时起点 ' + duration(open.priorVector.endMs);
   const stages = open.stages;
+  if (Number.isFinite(open.eventMs) && Number.isFinite(open.startMs)) {
+    const detail = fields(open.preload ?? {}, { beforeMs: '身份准备前', identityMs: '聊天身份准备', callbackMs: '身份确认后回调' });
+    summary.开档准备 = '聊天事件到记忆加载开始 ' + duration(open.startMs - open.eventMs)
+      + (detail ? '，其中' + detail : '');
+  }
+  if (open.idbEarlyReads) summary.本机提前读取 = '在前一批收齐后提前发起 ' + open.idbEarlyReads + ' 批，仍逐批等待事务完成并核验';
   if (stages?.scanRootOverlapMs > 0) summary.开档并行='扫描与根读取重叠 '+duration(stages.scanRootOverlapMs)+'，已计入开档总耗时';
   if (open.idbWait?.batches) {
     const parts = { waitMs: '扣除预读重叠后等待', beforeMs: '等首个结果回调',
@@ -198,12 +207,27 @@ export function describeTiming(open, commits, projection) {
     if (peak) summary.本机等待最久批次 = (types[peak.type] ?? '记录') + ' ' + peak.rows + ' 条，'
       + fields(peak, { atMs: '起始于', totalMs: '整批', overlapMs: '其中预读重叠', ...parts });
   }
+  if (open.peopleReads?.length) {
+    const sources = { projection: '身份投影', recall: '召回', history: '历史整理', bridge: '公共接口',
+      refresh: '人物刷新', operation: '人物操作', direct: '其他入口' };
+    summary.开档人物读取 = open.peopleReads.map(row => [
+      Object.hasOwn(sources, row.source) ? sources[row.source] : '其他入口',
+      row.sameChat ? '同档' : '归属未确认',
+      row.shared ? '合并等锁请求' : row.submitted ? '独立读取' : '未观测到读取',
+      row.sameRevision === true ? '与上次成功读取的版本号相同' : row.sameRevision === false ? '版本号已变化' : null,
+      fields(row, { atMs: '开始于', queueMs: '排队', lockMs: '浏览器锁', nativeMs: '存储调用', totalMs: '总计' }),
+      row.outcome === 'failed' ? '未成功' : row.outcome === 'absent' ? '无记录' : null,
+    ].filter(Boolean).join('，'));
+    if (open.omittedPeopleReads) summary.开档人物读取.push('另有 ' + open.omittedPeopleReads + ' 笔未展开');
+  }
   if (open.rootReads?.length) {
     summary.开档根读取 = open.rootReads.map(row => {
       const step = row.timeoutAt ?? row.pending;
       const ahead = row.queueAtStart;
       const queueLabel = { read: '读取', rootRead: '根读取', batchRead: '批读', put: '写入', batchPut: '批写', maintenance: '维护' };
-      return ['请求 #' + (row.requestId ?? '未发起'), row.pairedPeople && '与本档人物资料共用读锁', fields(row, { storageMs: '存储总计', queueMs: '排队',
+      return ['请求 #' + (row.requestId ?? '未发起'), row.pairedPeople && '与本档人物资料共用读锁',
+        row.peopleJoin === 'waiting' ? '等锁时加入' : row.peopleJoin === 'active' ? '读取中加入' : null,
+        fields(row, { storageMs: '存储总计', queueMs: '排队',
         lockMs: '浏览器锁', nativeMs: '原生读取', returnMs: '返回处理', validateMs: '记录校验' }),
         ahead && '排队时前方' + Object.entries(ahead.counts).map(([kind, count]) => queueLabel[kind] + ' ' + count + ' 笔').join('、'),
         step && (row.timeoutAt ? '超时于' : '观测至') + storageSteps[step]].filter(Boolean).join('，');
@@ -216,10 +240,22 @@ export function describeTiming(open, commits, projection) {
     记录恢复分项: { idbBatchMs: '本机读取', cacheDigestBatchMs: '内容摘要比对', cacheCheckBatchMs: '批量校验与复制',
       baselineReadMs: '人物基线', currentStateReadMs: '当前状态', recordYieldMs: '批间让行', cacheOverlapMs: '其中重叠' },
     建图分项: { graphPrepareMs: '楼序与实体范围', graphCheckMs: '关系核验', graphBuildMs: '组装', graphPauseMs: '其中让行' },
-    显示分项: { identityMs: '身份读取', displayFloorsMs: '分段整理', displayYieldMs: '其中让行', identityOverlapMs: '身份读取与整理重叠', snapshotBuildMs: '快照' },
+    显示分项: { identityMs: '身份读取', identityRetryMs: '身份重读', displayFloorsMs: '分段整理', displayYieldMs: '其中让行', identityOverlapMs: '身份读取与整理重叠', snapshotBuildMs: '快照' },
+    开档身份分项: { placeAheadMs: '地点提前读取（可与恢复重叠）', placeAheadFailedMs:'地点提前读取失败', identityPeopleMs:'人物', identityPlaceMs:'地点等候与过滤', identityDeriveMs:'身份推导' },
   })) {
     const value = fields(stages, labels);
     if (value) summary[key] = value;
+  }
+  const display = open.display;
+  if (display?.invalidatedBy || display?.retryReason) {
+    const reason = { hostChat: '宿主聊天', character: '角色头像标识', persona: '用户头像标识', group: '群组',
+      binding: '记忆绑定', hostUnavailable: '宿主不可读', hostView: '消息或显示配置', graph: '基础资料',
+      graphVersion: '资料版本', memoryVersion: '记忆状态', identity: '人物或地点资料', send: '发送状态',
+      cse: '人物状态', snapshot: '显示快照', replaced: '接替任务', disabled: '插件开关' };
+    const retry = display.retryReason === 'identity' ? '已重读一次人物与地点资料' : display.retryReason === 'graph' ? '已按新资料重试一次' : '';
+    const result = display.exit === 'committed' ? '已确认显示' : display.exit === 'staleView'
+      ? '未提交，校验失效项为' + (Object.hasOwn(reason, display.invalidatedBy) ? reason[display.invalidatedBy] : '未知') : '';
+    summary.显示校验 = [retry, result].filter(Boolean).join('，');
   }
   if (stages?.recordLoadMs != null) summary.开档说明 = '各分项包含在对应总计内，重叠与让行时间不重复相加。';
   if (!s) return summary;
@@ -284,6 +320,17 @@ export function describeTiming(open, commits, projection) {
       + (Object.hasOwn(recheck,row.headRecheck)?'，后台登记重叠，'+recheck[row.headRecheck]+(row.headRecheckMs!=null?'（含等待 '+row.headRecheckMs+'ms）':''):'')
       + (row.bodyRows == null || row.reusedRows == null ? '' : '，正文计算复用 ' + row.reusedRows + '/' + row.bodyRows);
   });
+  if (projection?.reselectionReason && Object.hasOwn(exits, projection.reselectionReason))
+    summary.正文重试 = '上次未生成正文，旧回执未通过。' + exits[projection.reselectionReason] + '，转入一次重新选材流程';
+  const comparison=projection?.retryComparison;
+  if (comparison) {
+    const causes={duplicate:'提醒标识重复',absent:'原提醒不在当前候选中',text:'提醒文字不同',source:'提醒来源不同',
+      correction:'时间修订项不同',missingProof:'原输入凭据不全',count:'候选数量不同',inputs:'候选内容或顺序未通过核对'};
+    const latest={automatic:'自动处理',manual:'人工编辑',review:'补查或评估'};
+    summary.旧回执核对 = [causes[comparison.cause], '时间批次 '+(comparison.previous??'未知')+' → '+(comparison.current??'未知'),
+      '提醒候选 '+(comparison.oldInputs??'未知')+' → '+(comparison.newInputs??'未知'),
+      comparison.latest && '最近一批为'+latest[comparison.latest]].filter(Boolean).join('，');
+  }
   const outcome = projection?.timeOutcome;
   if (outcome) summary.最终时间项 = (outcome.accepted ? '通过' : '未提交') + '，选中 ' + outcome.selected
     + '，保留 ' + outcome.retained + '，移除 ' + outcome.removed

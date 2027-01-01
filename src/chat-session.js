@@ -16,7 +16,7 @@ const sameHost = (left, right) => left.hostChatId === right.hostChatId
   && left.characterAvatar === right.characterAvatar
   && left.personaAvatar === right.personaAvatar;
 
-export function createChatSession({ contextProvider, isEnabled = true, ensureChatId = ensureChatUuid, identityCoordinator = null, captureTaskInputs = null, onPrepared = null } = {}) {
+export function createChatSession({ contextProvider, isEnabled = true, ensureChatId = ensureChatUuid, identityCoordinator = null, captureTaskInputs = null, onPrepared = null, ttTiming = null } = {}) {
   if (typeof contextProvider !== 'function') throw new TypeError('session contextProvider 必须是函数');
   if (typeof isEnabled !== 'boolean' && typeof isEnabled !== 'function') throw new TypeError('session isEnabled 无效');
   if (typeof ensureChatId !== 'function') throw new TypeError('session ensureChatId 必须是函数');
@@ -113,6 +113,7 @@ export function createChatSession({ contextProvider, isEnabled = true, ensureCha
       catch (error) { throw failPreparation(error, 'snapshotClone', entryPoint); }
     };
     const operation = { host: context.host, controller: new AbortController() };
+    const opening = ttTiming?.beforeMemory?.();
     const preparing = Object.freeze({ status: 'preparing' });
     state = preparing;
     operation.promise = (async () => {
@@ -127,6 +128,7 @@ export function createChatSession({ contextProvider, isEnabled = true, ensureCha
         if (operation.controller.signal.aborted) return Object.freeze({ status: enabled() ? 'cancelled' : 'disabled' });
         if (!isUuid(chatId)) throw new ChatSessionError('聊天身份保存后无法确认。请到“记忆管理”页点击“复制状态诊断”反馈。', 'CHAT_SESSION_PERSIST_FAILED');
         const readyIdentity = Object.freeze({ ...publicIdentity(operation.host), chatId });
+        opening?.identityReady();
         const result = Object.freeze({ status: 'ready', identity: readyIdentity });
         try {
           const refreshed = capture().host;
@@ -136,6 +138,7 @@ export function createChatSession({ contextProvider, isEnabled = true, ensureCha
         // Cached ready state remains an ordinary read on later opens.
         const prepared = branchPrepared ? Object.freeze({ ...result, branchPrepared: true }) : result;
         try { onPrepared?.({ result: prepared, taskInputs }); } catch { /* 身份已保存，后续加载错误不能撤销该结果。 */ }
+        opening?.prepared();
         return prepared;
       } catch (error) {
         if (operation.controller.signal.aborted) return Object.freeze({ status: enabled() ? 'cancelled' : 'disabled' });

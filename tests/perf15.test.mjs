@@ -21,7 +21,7 @@ function host(t, platform) {
   replace(t, 'navigator', { userAgentData: { platform } });
   replace(t, 'document', {hidden:false,visibilityState:'visible'});
 }
-for(const platform of ['Windows','Android'])test(platform+' TT .32 opening yields to ordinary tasks and selection keeps .26 pacing',async t=>{
+for(const platform of ['Windows','Android'])test(platform+' TT .36 slow selection timers switch to ordinary tasks without opening boosts',async t=>{
   host(t,platform);
   const events=[];
   let now=0,broken=false,posted=0,stop;
@@ -40,8 +40,13 @@ for(const platform of ['Windows','Android'])test(platform+' TT .32 opening yield
     return 42;
   };
   await scheduleRecallWork(work(),null,null,(_,kind)=>events.push(kind));
+  assert.deepEqual(events,['scheduler','timer','scheduler','scheduler','postTask','scheduler','postTask']);
+  assert.equal(posted,2);
+  events.length=0;posted=0;broken=true;
+  await scheduleRecallWork(work(),null,null,(_,kind)=>events.push(kind));
   assert.deepEqual(events,['scheduler','timer','scheduler','scheduler','timer','scheduler','scheduler']);
-  assert.equal(posted,0);
+  assert.equal(posted,1);
+  broken=false;posted=0;
   events.length=0;
   assert.equal(await run(),42);
   assert.deepEqual(events,['scheduler','scheduler','postTask','scheduler','scheduler','postTask','scheduler']);
@@ -155,6 +160,41 @@ for(const platform of ['Windows','Android','ST']) test(platform+' time projectio
   assert.equal((await run({sanitizerOptions:{extraTags:'foo'}})).data.reusedRows,platform==='ST'?undefined:0);
   assert.equal((await run({}, {...base,root:{...root}})).data.reusedRows,platform==='ST'?undefined:0);
 });
+for (const platform of ['Windows','Android']) test(platform+' perf36 大索引普通任务让行保留读页顺序、切后台降级',async t=>{
+  host(t,platform);
+  let now=0, posts=0, timers=0, seen=0, stats;
+  const timer=globalThis.setTimeout, pages=new Set(), table=new Map();
+  t.mock.method(Date,'now',()=>now);
+  replace(t,'performance',{now:()=>now});
+  replace(t,'setTimeout',(fn,ms,...rest)=>{
+    if(ms!==0)return timer(fn,ms,...rest);
+    timers++;now+=16;queueMicrotask(fn);
+  });
+  replace(t,'scheduler',{yield:async()=>{},postTask:async fn=>{assert.equal(document.hidden,false);posts++;now++;fn();}});
+  const db={ready:async()=>{},driver:()=>1,setItem:async(k,v)=>table.set(k,v),getItem:async k=>{
+    if(k.startsWith('tt-page-')){assert.ok(!pages.has(k));pages.add(k);}
+    return table.get(k);
+  }};
+  const cache=createIndexedDbVectorCache({localForage:{INDEXEDDB:1,createInstance:()=>db},
+    originProvider:()=> 'https://tt.invalid',accountHandleProvider:()=> 'qa'});
+  const rows=Array.from({length:1037},(_,i)=>['key'+i,{i}]);
+  const ctx={chatId:'QA',account:'qa',configSignature:'model'};
+  const manifest={revision:1,generationId:'G',data:{modelKey:'X',dimensions:1024,shardIds:rows.map(r=>r[0]),chunkCount:16592,narrativeGeneration:'g'}};
+  await cache.write(ctx,manifest,rows);
+  timers=0;
+  await cache.read(ctx,manifest,{current:()=>true,foreground:()=>true,recoverTail:true,report:r=>{stats=r},
+    async consume(offset,ids,batch){
+      now+=4;
+      for(const id of ids)assert.equal(batch.get(id).i,seen++);
+      if(seen===750)document.hidden=true;
+      if(seen===850)document.hidden=false;
+      return true;
+    }});
+  assert.deepEqual([seen,pages.size,stats.hits,stats.timeouts,stats.stop],[1037,208,1037,0,'complete']);
+  assert.equal(timers,1);
+  assert.ok(posts>1);
+});
+
 test('filtered query intersections retain the same terms with names, markup and Unicode',()=>{
   const names=new Set(['月湾','访客','abc']);
   const values=['','月湾 访客 abc','<b>归还</b>\n钥匙','他们现在继续','ＡＢＣ：档案００７','归还<story>自己的钥匙','𠀀𠀁归还', '灯'.repeat(12000)+'归还'];

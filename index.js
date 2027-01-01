@@ -20,7 +20,7 @@ import { localforage, showdown, DOMPurify } from '/lib.js';
 import { getCurrentUserHandle } from '/scripts/user.js';
 import { download as hostDownload } from '/scripts/utils.js';
 import { version as pluginVersion, update_notice as updateNoticePath } from './manifest.json';
-import { createTtTiming } from './src/tt-timing.js';
+import { createTtTiming, monotonic } from './src/tt-timing.js';
 import { createBackendClient } from './src/backend-client.js';
 import { createPrivateRecallDiagnostics } from './src/private-recall-diagnostics.js';
 import { createPluginUpdates } from './src/plugin-updates.js';
@@ -184,7 +184,7 @@ const identityCoordinator = createChatIdentityCoordinator({ client: backendClien
     return persistTargetChatIdentity({ coordinates: taskInputs.target, raw, snapshot: taskInputs, chatId, listHostChats, signal });
   },
 });
-const session = createChatSession({ contextProvider, isEnabled: settings.isEnabled, identityCoordinator, onPrepared: ({ result }) => {
+const session = createChatSession({ contextProvider, isEnabled: settings.isEnabled, identityCoordinator, ttTiming, onPrepared: ({ result }) => {
   const revision = pluginLifecycleFailureRevision;
   observeCalendarYear({prepared:result.identity,history:true});
   void v3MemoryRuntime.start({ preparedIdentity: result.identity }).then(() => {
@@ -288,11 +288,11 @@ const foundationRuntime = createFoundationRuntime({
   newUuid,
   hasTimeFloorReference: (chatId, floorId) => timeStore.hasFloorReference(chatId, floorId),
 });
-const peopleWorkspaceStore = createPeopleWorkspaceStore({ client: backendClient });
+const peopleWorkspaceStore = createPeopleWorkspaceStore({ client: backendClient, ttTiming });
 const placeWorkspaceStore = createPlaceWorkspaceStore({ client: backendClient });
 const echoWorkspaceStore = createEchoWorkspaceStore({client:backendClient});
 let peopleWorkspaceRuntime;
-const identityProjectionProvider = async (identityValue, { includePlaces = true, allowUnavailable = false, allowUnavailablePlaces = false, onPartial = null } = {}) => {
+const identityProjectionProvider = async (identityValue, { includePlaces = true, allowUnavailable = false, allowUnavailablePlaces = false, onPartial = null, openingTrace = null } = {}, source = 'projection') => {
   const identity = identityValue ?? session.identity();
   const state = peopleWorkspaceRuntime?.getState?.();
   const settled = {};
@@ -301,15 +301,17 @@ const identityProjectionProvider = async (identityValue, { includePlaces = true,
     unavailableSources: ['people', ...(includePlaces ? ['places'] : [])].filter(kind => settled[kind]?.status !== 'fulfilled'),
   });
   const read = async (kind, task) => {
+    const start = openingTrace && monotonic();
     try {
       const value = await task(); settled[kind] = { status: 'fulfilled', value };
       if (allowUnavailable) onPartial?.(project());
       return value;
     } catch (error) { settled[kind] = { status: 'rejected' }; throw error; }
+    finally { openingTrace?.stage(kind === 'places' ? 'identityPlaceMs' : 'identityPeopleMs', start); }
   };
   const [people, places] = await Promise.allSettled([
     read('people', async () => state?.chatId === identity.chatId && state.status === 'ready' && !state.lastError
-      ? peopleWorkspaceRuntime.getIdentityProjection() : (await peopleWorkspaceStore.read(identity)).data),
+      ? peopleWorkspaceRuntime.getIdentityProjection() : (await peopleWorkspaceStore.read(identity, source)).data),
     includePlaces ? read('places', async () => {
       const value = await placeWorkspaceStore.read(identity);
       return { placeWorkspace: filterPlaceFoundationSources(value.data, { filterWorldInfoSources: sourcePermissions.filterWorldInfoSources }), placeWorkspaceRevision: value.revision };
@@ -473,7 +475,7 @@ v3RecallRuntime = createV3RecallRuntime({
   recallTokenLimit: () => settings.get().recallTokenLimit,
   notifyUser: notification => globalThis.toastr?.[notification?.kind]?.(notification?.text),
   sanitizerOptions,
-  identityProjectionProvider,
+  identityProjectionProvider: (identity, options) => identityProjectionProvider(identity, options, 'recall'),
   timeProjectionProvider: (source, options) => timeRuntime.recallProjection(source, options),
   qianshiProgressProvider: async (source, context) => {
     // Selected Qianshi receipts replay saved IDs and do not consume current story time.
@@ -573,7 +575,7 @@ const createHistoricalRebuild = options => runHistoricalRebuildTask({
   generateTimeTask: taskRouter.generateRecallTask,
   isTimeEvolutionEnabled: () => settings.isEnabled() && settings.get().timeEvolutionEnabled === true,
   filterWorldInfoSources: sourcePermissions.filterWorldInfoSources,
-  identityProjectionProvider,
+  identityProjectionProvider: (identity, options) => identityProjectionProvider(identity, options, 'history'),
   qianshiExternalReferenceProvider: (chatId, reachable) => settings.get().timeEvolutionEnabled ? timeRuntime.getQianshiReferencesForChat(chatId, reachable) : [],
   persistAnchors: persistMessageFloorAnchors,
   fetchImpl: globalThis.fetch,
@@ -721,7 +723,7 @@ const publicMemoryBridgeMount = installPublicMemoryBridge({
   },
   isEnabled: settings.isEnabled,
   sanitizerOptions,
-  identityProjectionProvider,
+  identityProjectionProvider: (identity, options) => identityProjectionProvider(identity, options, 'bridge'),
   readWorldInfoProvider: async () => {
     const catalog = await scanWorldInfo(contextProvider(), {
       bindings: hostAdapter.getWorldInfoBindings(),

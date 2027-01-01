@@ -200,7 +200,9 @@ export function createPlaceWorkspaceStore({ client } = {}) {
     const data=rehomePlaceWorkspace(library,targetIdentity.chatId,narrativeGeneration);
     return put(targetIdentity,data,target.revision);
   }
-  return Object.freeze({ read, put, copy:copyFrom, invalidate(chatId) { if (chatId) cache.delete(chatId); else cache.clear(); } });
+  // Share the ordinary read. Never reinsert an early result after a write or invalidation.
+  const startOpeningRead = identity => cache.has(identity.chatId) ? null : read(identity);
+  return Object.freeze({ read, put, startOpeningRead, copy:copyFrom, invalidate(chatId) { if (chatId) cache.delete(chatId); else cache.clear(); } });
 }
 
 // The boundary records which knowledge the user edited; null belongs to the library before story floors.

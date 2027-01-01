@@ -269,7 +269,10 @@ test('生产入口行为接线：V3 memory 区分分析与摘要 API，session/l
   define('./src/plugin-updates.js', { createPluginUpdates });
   const backendSnapshot = { sinceClientCreatedRequestCounts: { get: 3, put: 1, delete: 0 }, latestRead: null, latestWrite: null, lastFailure: null };
   const backendClient = { getDiagnosticSnapshot: () => backendSnapshot };
-  define('./src/tt-timing.js', { createTtTiming: () => assert.fail('非 TT 不应启用计时') });
+  define('./src/tt-timing.js', {
+    createTtTiming: () => assert.fail('非 TT 不应启用计时'),
+    monotonic: () => assert.fail('非 TT 不应采集开档身份计时'),
+  });
   define('./src/backend-client.js', { createBackendClient: () => backendClient });
   define('./src/v3/place-workspace.js', { createPlaceWorkspaceStore: options => { placeStoreOptions = options; return placeStore; } });
   define('./src/v3/thread-echo/workspace.js', { createEchoWorkspaceStore: options => { echoStoreOptions = options; return echoStore; } });

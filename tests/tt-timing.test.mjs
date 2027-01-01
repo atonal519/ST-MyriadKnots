@@ -11,6 +11,124 @@ import { createTimeStore } from '../src/v3/time-runtime.js';
 import { createFoundationStore } from '../src/v3/foundation-store.js';
 import { persistRunCheckpoint } from '../src/v3/foundation-runtime.js';
 import { sha256 } from '../src/identity.js';
+import { createPeopleWorkspaceStore } from '../src/v3/people-workspace.js';
+
+test('开档身份准备只计当前聊天，迟到回调不覆盖下一次开档', t=>{
+  let now=0;
+  install(t,'performance',{now:()=>now});
+  const timing=createTtTiming();
+  t.after(()=>timing.cancel());
+  timing.change('private-old');
+  const old=timing.beforeMemory();
+  timing.change('private-new');
+  now=11;
+  const current=timing.beforeMemory();
+  now=38;
+  current.identityReady();
+  now=50;
+  current.prepared();
+  now=60;
+  old.identityReady();
+  old.prepared();
+  timing.begin();
+  const open=timing.snapshot().open;
+  assert.deepEqual(open.preload,{beforeMs:11,identityMs:27,callbackMs:12});
+  assert.match(describeTiming(open).开档准备,/60ms.*11ms.*27ms.*12ms/);
+  assert.doesNotMatch(JSON.stringify(open),/private-/);
+});
+
+for (const platform of ['Windows', 'Android']) {
+  test(platform+' TT 等锁人物读取与根读取同档串联计时，不保存内容与标识', async t => {
+    const chatId='12121212-1111-4111-8111-121212121212';
+    let now=0;
+    install(t,'performance',{now:()=>now});
+    const timing=createTtTiming(), open=timing.begin();
+    open.target=chatId;
+    const gate=Promise.withResolvers(), requested=Promise.withResolvers();
+    const nativeGate=Promise.withResolvers();
+    t.after(()=>{gate.resolve();nativeGate.resolve();timing.cancel();});
+    let locks=0,reads=0;
+    fakeTT(t,platform,async ()=>{
+      reads++;
+      await nativeGate.promise;
+      return {found:false};
+    },{async request(name,run){locks++;requested.resolve();await gate.promise;return run();}});
+    const client=createBackendClient(), people=createPeopleWorkspaceStore({client,ttTiming:timing});
+    const first=people.read({chatId},'bridge');
+    await requested.promise;
+    const second=people.read({chatId},'projection');
+    const root=client.get('chat-'+chatId,'v3-root',{ttOpeningRoot:true,ttRecallRoot:open.rootRead()}).catch(e=>e);
+    await new Promise(r=>setImmediate(r));
+    assert.equal(reads,0);
+    now=1110;gate.resolve();
+    for(let i=0;i<80&&reads<2;i++)await new Promise(r=>setImmediate(r));
+    const started=reads;
+    now=2000;nativeGate.resolve();
+    const [a,b,result]=await Promise.all([first,second,root]);
+    assert.equal(started,2);
+    assert.equal(result.status,404);
+    assert.equal(a.data,null);assert.equal(b.data,null);
+    assert.equal(locks,1);
+    const trace=timing.snapshot().open;
+    assert.equal(trace.rootReads[0].pairedPeople,true);
+    assert.equal(trace.rootReads[0].peopleJoin,'waiting');
+    assert.equal(trace.rootReads[0].lockMs,1110);
+    assert.equal(trace.peopleReads[0].lockMs,1110);
+    assert.equal(trace.peopleReads[0].nativeMs,890);
+    assert.equal(trace.peopleReads[1].shared,true);
+    assert.equal(trace.peopleReads.filter(row=>row.submitted).length,1);
+    const summary=describeTiming(trace);
+    assert.match(summary.开档人物读取[0],/公共接口.*同档.*独立读取/);
+    assert.match(summary.开档人物读取[1],/身份投影.*合并等锁请求/);
+    assert.doesNotMatch(JSON.stringify(trace),/12121212|v3-people-workspace|v3-root/);
+    open.finish('idle');
+    await people.read({chatId},'refresh');
+    assert.equal(timing.snapshot().open.peopleReads[2].source,'refresh');
+    assert.equal(reads,3,'结束后需重新读取，不复用过期结果');
+  });
+}
+
+test('TT 人物独立读取核对版本号，变更后不沿用前一次结果',async()=>{
+  const timing=createTtTiming(), open=timing.begin();
+  const chatId='45454545-1111-4111-8111-121212121212';
+  open.target=chatId;
+  const data={schemaVersion:3,kind:'qqj-v3-people-workspace',chatId,profilesByEntityId:{},selectedEntityIds:[],
+    avatarsByEntityId:{},identityRedirectsByEntityId:{},deletedEntityIds:[],profileMaterialProgressByEntityId:{},
+    personOrderEntityIds:[],createdAt:'2026-12-01T00:00:00Z',updatedAt:'2026-12-01T00:00:00Z'};
+  let revision=807721, calls=0;
+  const client={put:assert.fail,async get(collection,key,{ttShardMark}){
+    calls++;ttShardMark('nativeStart');ttShardMark('nativeEnd');return {data,revision};
+  }};
+  try {
+    const store=createPeopleWorkspaceStore({client,ttTiming:timing});
+    await store.read({chatId},'bridge');
+    await store.read({chatId},'projection');
+    revision++;
+    open.finish('idle');
+    assert.equal((await store.read({chatId},'refresh')).revision,revision);
+    assert.equal(calls,3);
+    const trace=timing.snapshot().open;
+    assert.deepEqual(trace.peopleReads.map(r=>r.sameRevision),[undefined,true,false]);
+    assert.doesNotMatch(JSON.stringify(trace),/807721|807722|45454545/);
+    assert.match(describeTiming(trace).开档人物读取[1],/版本号相同/);
+  }finally{timing.cancel();}
+});
+
+test('TT 人物开档诊断只保留八项，切档、身份不符和未知字段不泄露',()=>{
+  const timing=createTtTiming(), open=timing.begin();
+  open.target='private-id';
+  assert.equal(timing.peopleRead('foreign','bridge'),undefined);
+  for(let i=0;i<10;i++)timing.peopleRead('private-id','secret-label')?.finish('secret-outcome');
+  const trace=timing.snapshot().open;
+  assert.equal(trace.peopleReads.length,8);
+  assert.equal(trace.omittedPeopleReads,2);
+  assert.doesNotMatch(JSON.stringify(trace),/secret|private|foreign/);
+  timing.change('next');
+  const next=timing.begin();
+  next.target='other';
+  assert.equal(timing.snapshot().open.peopleReads,undefined);
+  timing.cancel();
+});
 
 test('本机慢批只累计预读后仍需等待的区间，记录净等待最长的批次', () => {
   const timing = createTtTiming();

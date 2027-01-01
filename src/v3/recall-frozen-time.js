@@ -44,23 +44,39 @@ export function multiBatch(deps, projection) {
 export async function verifyBatchInputs(saved, refreshed, projection, operation) {
   const deps = saved.timeDependencies;
   const cert = deps.selectionCertificate;
-  const stop = () => blockFrozenTime(operation,'batchInputsChanged','source');
+  // Keep only the failed comparison category. A successful reselection
+  // replaces timeOutcome, so its final counts cannot describe the old choice.
+  const stop = (cause='inputs') => {
+    if (operation.regeneration && operation.timings) {
+      const proof=projectionWitness(projection);
+      operation.timings.retryComparison = {cause, previous:deps.renderPlan?.timeBasis?.turn?.count,
+        current:proof?.batchCount, oldInputs:cert?.inputCount, newInputs:projection.reminders?.length,
+        latest:proof?.latestBatch};
+    }
+    return blockFrozenTime(operation,'batchInputsChanged','source');
+  };
   // Compare every retained occurrence. Sharing a body never merges bindings.
   const current = new Map();
   for (const row of projection.reminders ?? []) {
-    if (current.has(row.itemId)) return stop();
+    if (current.has(row.itemId)) return stop('duplicate');
     current.set(row.itemId,row);
   }
   const same = (a,b) => b && a.itemId === b.itemId && a.text === b.text
     && a.sourceSignature === (b.sourceSignature ?? null);
   const live = refreshed.timeDependencies;
-  if (live.reminders.some(row=>ordinary(row) && !same(row,current.get(row.itemId)))
-    || live.corrections.some(row=>ordinary(row) && !same(row,projection.corrections?.[row.key]))) return stop();
+  for (const row of live.reminders) {
+    if (!ordinary(row)) continue;
+    const actual=current.get(row.itemId);
+    if (!actual) return stop('absent');
+    if (row.text !== actual.text) return stop('text');
+    if (!same(row,actual)) return stop('source');
+  }
+  if (live.corrections.some(row=>ordinary(row) && !same(row,projection.corrections?.[row.key]))) return stop('correction');
   if (!cert?.projection || await sameReminderInputs(cert,projection)) return true;
   // Existing explicit manual refresh may replace selected rows, never an
   // automatic change or a new competing input. Check the actual revised rows.
   if (saved === refreshed || !live.reminders.length || current.size !== live.reminders.length
-    || deps.reminders.length !== live.reminders.length) return stop();
+    || deps.reminders.length !== live.reminders.length) return stop(!cert.inputs?'missingProof':current.size!==cert.inputCount?'count':'inputs');
   const updates = new Map(live.renderPlan?.manualTimeItems?.map(row=>[row.itemId,row.revision]));
   const old = new Map(deps.renderPlan?.manualTimeItems?.map(row=>[row.itemId,row.revision]));
   let manual = false;

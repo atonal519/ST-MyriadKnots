@@ -11132,6 +11132,16 @@ test('地点整包v28旧回执只读保签名，正常生成到当前策略只�
 });
 
 
+test('perf36 正文重试的重选预算不被接口重试设置覆盖', async () => {
+  let calls = 0;
+  const route = { kind:'independent', config:{url:'https://fixture.invalid',key:'fixture',model:'fixture',qqjRetryCount:4} };
+  const client = createCompactApiClient({retryWait:async()=>{}, fetchImpl:async()=>{calls++;throw new TypeError('offline');}});
+  const router = createTaskRouter({resolver:{resolve:()=>route,resolveUtility:()=>route},compactClient:client});
+  const budget = {singleSelection:true,remaining:1,used:0};
+  await assert.rejects(router.generateUtilityTask({systemPrompt:'test',taskMessages:[{role:'user',content:'test'}],transportBudget:budget}));
+  assert.deepEqual([calls,budget.used,budget.remaining],[1,1,0]);
+});
+
 test('召回传输与选材格式共用连接重试次数，零次不再上层补发且高次不封死', async () => {
   for (const retryCount of [0, 1, 4]) for (const kind of ['network', 'format']) {
     let calls = 0;

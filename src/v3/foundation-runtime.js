@@ -723,7 +723,7 @@ export function createFoundationRuntime({
     return graphMatchesCandidates(cache, candidates);
   }
 
-  async function performInspect(reason = 'inspect', { allowCached = false, deferProjectionCache, ttOpen } = {}) {
+  async function performInspect(reason = 'inspect', { allowCached = false, deferProjectionCache, ttOpen, onCachedRestore } = {}) {
     if (!enabled()) return publish('disabled');
     const inspectEpoch = sessionEpoch;
     const controller = new AbortController();
@@ -743,6 +743,7 @@ export function createFoundationRuntime({
       }
       const scanning = scanHostCandidates(captured.host.chat, captured.identity.chatId, scanOptions);
       const readProjection = openingScan => store.readReachable({ mode: 'projection', signal: controller.signal,
+        ...(onCachedRestore && { onCachedRestore }),
         ...(openingScan && { openingScan }), ...(ttOpen && { ttOpen }),
         ...(deferProjectionCache ? { deferProjectionCache } : {}) });
       // Only a foreground cold open with deferred cache publication always

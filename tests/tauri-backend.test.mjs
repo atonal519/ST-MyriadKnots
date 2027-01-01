@@ -1610,3 +1610,114 @@ for (const mode of ['paired','writer','foreign','normal','abort','failed','drain
     } finally {for(const gate of gates)gate.resolve();}
   });
 }
+// The leading people read is waiting on the browser, not inside the lock.
+// Deliberately keep native reads pending until the admission order is checked.
+for (const mode of ['same','writer','foreign','ordinary','abortRoot','abortPeople','lockFailure','duplicate','duplicateAbort','leaderAbort','duplicateWriter','afterGrant']) {
+  test('TT 等锁期间开档 '+mode, { timeout: 4000 }, async () => {
+    const chat='chat-aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    const other='chat-bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+    const gate=Promise.withResolvers(), requested=Promise.withResolvers(), release=Promise.withResolvers();
+    const leader=new AbortController(), follower=new AbortController();
+    const path=(id,collection=chat)=>API_BASE+'/v1/records/qianqianjie/'+collection+'/'+id;
+    let locks=0,held=false,reads=0;
+    const store={
+      async listTables(){return [];},async listKeys(){return [];},
+      async tryGetJson(){
+        assert.equal(held,true);
+        reads++;
+        await release.promise;
+        assert.equal(held,true);
+        return {found:false};
+      },
+      async setJson(){},async deleteJson(){},
+    };
+    const host={__TAURITAVERN__:{api:{extension:{store}}},navigator:{locks:{request:async(name,fn)=>{
+      if (++locks===1) {
+        requested.resolve();
+        await gate.promise;
+        if(mode==='lockFailure') throw Error('lock denied');
+      }
+      assert.equal(held,false);held=true;
+      try{return await fn();}finally{held=false;}
+    }}}};
+    const fetch=createTauriBackendFetch({globalRef:host});
+    const tick=()=>new Promise(resolve=>setImmediate(resolve));
+    const people=path('v3-people-workspace');
+    const first=fetch(people,{signal:leader.signal}).catch(e=>e);
+    const duplicate=mode.startsWith('duplicate')||mode==='leaderAbort'||mode==='afterGrant';
+    const barrier=mode==='writer'||mode==='duplicateWriter';
+    const phases=[];
+    await requested.promise;
+    const writer=()=>fetch(path('v3-root'),{method:'DELETE',body:JSON.stringify({expectedRevision:1})});
+    const before=barrier?writer():null;
+    if(before)await tick();
+    if(mode==='afterGrant'){gate.resolve();await tick();}
+    const second=fetch(duplicate?people:path('v3-root',mode==='foreign'?other:chat),{
+      ttOpeningRoot:!duplicate&&mode!=='ordinary',signal:follower.signal,
+      [duplicate?'ttShardMark':'ttRootMark']:name=>phases.push(name),
+    }).catch(e=>e);
+    try {
+      await tick();
+      if(mode!=='afterGrant')assert.equal(reads,0,'不能提前调用原生读取');
+      if(mode==='abortRoot'||mode==='duplicateAbort')follower.abort();
+      if(mode==='abortPeople'||mode==='leaderAbort')leader.abort();
+      const tail=mode==='same'?writer():null;
+      if(tail)await tick();
+      gate.resolve();
+      for(let n=0;n<40&&reads<(mode==='same'?2:1)&&mode!=='lockFailure';n++)await tick();
+      if(mode==='same'){
+        assert.equal(reads,2,'同档根读取应在人物读取结束前开始');
+        assert.equal(locks,1);
+        assert.ok(phases.includes('pairedPeople'));
+        assert.ok(phases.includes('webLock'));
+      }
+      if(mode==='lockFailure'){
+        release.resolve();
+        assert.match((await first).message,/lock denied/);
+        assert.match((await second).message,/lock denied/);
+        assert.equal(reads,0);
+        return;
+      }
+      release.resolve();
+      const [a,b]=await Promise.all([first,second,before,tail]);
+      assert.equal(a.name??a.status,leader.signal.aborted?'AbortError':404);
+      assert.equal(b.name??b.status,follower.signal.aborted?'AbortError':404);
+      const separate=barrier||['foreign','ordinary','afterGrant'].includes(mode);
+      assert.equal(locks,separate?2+Number(barrier):1+Number(Boolean(tail)));
+      assert.equal(reads,separate?2+Number(barrier):mode==='same'?3:1);
+      assert.equal(held,false);
+      if(duplicate&&!separate)assert.ok(phases.includes('sharedPeople'));
+    }finally{gate.resolve();release.resolve();await Promise.allSettled([first,second,before]);}
+  });
+}
+
+test('TT 等锁合并返回独立对象，下一次读取仍向存储核实版本', {timeout:4000}, async () => {
+  const collection='chat-aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', recordId='v3-people-workspace';
+  const gate=Promise.withResolvers(), waiting=Promise.withResolvers();
+  let reads=0;
+  const store={
+    async listTables(){return [];},async listKeys(){return [];},
+    async tryGetJson(){
+      reads++;
+      return {found:true,value:{format:'qqj-tt-record-v1',namespace:'qianqianjie',collection,recordId,trash:[],
+        current:{schemaVersion:1,revision:reads,generationId:'qa',createdAt:'',updatedAt:'',data:{names:['原名']}}}};
+    },
+    async setJson(){assert.fail();},async deleteJson(){assert.fail();},
+  };
+  const host={__TAURITAVERN__:{api:{extension:{store}}},navigator:{locks:{async request(name,run){waiting.resolve();await gate.promise;return run();}}}};
+  const get=async fetch=>{
+    const result=await fetch(API_BASE+'/v1/records/qianqianjie/'+collection+'/'+recordId);
+    assert.equal(result.status,200);
+    return result.json();
+  };
+  const first=get(createTauriBackendFetch({globalRef:host}));
+  await waiting.promise;
+  const second=get(createTauriBackendFetch({globalRef:host}));
+  await new Promise(resolve=>setImmediate(resolve));
+  gate.resolve();
+  const [a,b]=await Promise.all([first,second]);
+  assert.equal(reads,1);
+  a.data.names[0]='修改';
+  assert.equal(b.data.names[0],'原名');
+  assert.equal((await get(createTauriBackendFetch({globalRef:host}))).revision,2);
+});

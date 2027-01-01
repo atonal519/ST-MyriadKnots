@@ -12,6 +12,7 @@ import { createBackendClient } from '../src/backend-client.js';
 import { createFoundationStore } from '../src/v3/foundation-store.js';
 import { createFoundationRuntime } from '../src/v3/foundation-runtime.js';
 import { createV3MemoryRuntime } from '../src/v3/memory-runtime.js';
+import { createPlaceWorkspaceStore, emptyPlaceWorkspace } from '../src/v3/place-workspace.js';
 import { createHostAdapter } from '../src/v3/host-adapter.js';
 import { createIndexedDbCoreRecordCache } from '../src/v3/indexeddb-core-cache.js';
 import { createChatSession } from '../src/chat-session.js';
@@ -95,6 +96,74 @@ async function fixture(writePages = true, size = 24) {
   }) }));
   return { native, client, idb, nativeReads, context, identity, host, memory, makeCache, makeRuntime, cache, settleCache, reopen, slots };
 }
+
+for (const platform of ['Windows','Android']) for(const mode of ['exact','short','cold','hidden'])
+test('perf38 '+platform+' TT 开档地点与本机恢复并行 '+mode,async t=>{
+  const host=mockWindowsTt(t);
+  const previous=Object.getOwnPropertyDescriptor(globalThis,'document');
+  Object.defineProperty(globalThis,'document',{configurable:true,value:{hidden:mode==='hidden'}});
+  t.after(()=>{ if(previous)Object.defineProperty(globalThis,'document',previous);else delete globalThis.document; });
+  host.navigator.userAgentData={platform};
+  const size=mode==='short'?360:512;
+  const f=await fixture(true,size), seed=f.makeRuntime(f.cache);
+  await seed.foundation.inspect('seed');
+  const graph=seed.foundation.getReachable();
+  await f.settleCache(graph);
+  const trace=createTtTiming();
+  const calls=[];
+  const places=createPlaceWorkspaceStore({client:{async get(){
+    calls.push('places');
+    throw Object.assign(new Error('no workspace'),{status:404});
+  }}});
+  const {foundation,store}=f.makeRuntime(mode==='cold'?f.makeCache(localForageHarness()):f.cache);
+  const measured={...foundation,inspect:async(...args)=>{
+    const state=await foundation.inspect(...args);
+    calls.push('graph');
+    return state;
+  }};
+  const memory=createV3MemoryRuntime({foundationRuntime:measured,store,hostAdapter:f.host,ttTiming:trace,
+    placeWorkspaceStore:places,identityProjectionProvider:async identity=>{
+      calls.push('identity');
+      const x=await places.read(identity);
+      return {placeWorkspace:x.data,placeWorkspaceRevision:x.revision};
+    },automationSettings:()=>({enabled:false}),generateUtilityTask:assert.fail,generateAnalysisTask:assert.fail});
+  t.after(()=>memory.invalidate());
+  await memory.start();
+  const open=trace.snapshot().open;
+  // An entirely new local store has no prior manifest to verify.
+  if(mode!=='hidden')assert.equal(open.reuse.status,mode==='cold'?'noProof':'exact');
+  if(mode==='exact') assert.deepEqual(calls.slice(0,3),['places','graph','identity']);
+  else assert.ok(calls.includes('identity')&&calls.indexOf('places')>calls.indexOf('identity'),calls.join(','));
+  assert.equal(calls.filter(name=>name==='places').length,1);
+  assert.equal(open.display.commits,1);
+  assert.equal(open.display.retries,0);
+  if(mode==='exact'||mode==='short')assert.equal(open.cache.floor.hit,size);
+  if(mode==='exact')assert.ok(open.stages.placeAheadMs>=0);
+  else assert.equal(open.stages.placeAheadMs,undefined);
+  assert.equal(places.startOpeningRead({chatId:CHAT}),null);
+  assert.deepEqual(foundation.getReachable().floors,graph.floors);
+});
+
+test('perf38 切档、写入和失败不得让迟到地点覆盖新资料',async()=>{
+  const key={chatId:CHAT}, data=emptyPlaceWorkspace(CHAT);
+  for(const mode of ['invalidate','write','failure']) {
+    let release,reads=0;
+    const places=createPlaceWorkspaceStore({client:{
+      get:async()=>++reads===1 ? new Promise((resolve,reject)=>{release=()=>mode==='failure'?reject(new Error('offline')):resolve({revision:1,data});}) : {revision:2,data},
+      put:async()=>({revision:2,data})
+    }});
+    const first=places.startOpeningRead(key);
+    assert.equal(places.startOpeningRead(key),null);
+    if(mode==='invalidate')places.invalidate(CHAT);
+    if(mode==='write')await places.put(key,data,1);
+    if(mode!=='failure')assert.equal((await places.read(key)).revision,2);
+    release();
+    if(mode==='failure')await assert.rejects(first,/offline/);
+    else await first;
+    assert.equal((await places.read(key)).revision,2);
+    assert.equal(reads,mode==='write'?1:2);
+  }
+});
 
 for (const platform of ['Windows','Android']) test(platform+' TT .31 migrated opening metadata is ordered, checked and cancellable',async t=>{
   const host=mockWindowsTt(t);

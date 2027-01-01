@@ -6,14 +6,18 @@ export const ttDaily = () => Boolean(globalThis.__TAURITAVERN__?.api?.extension?
 export function recallTurn(report, ordinaryTasks = false) {
   const now = () => globalThis.performance?.now?.() ?? Date.now();
   let boosted = 0, lastOrdinary = now(), delayed = false, failed = false;
-  let postFailed = false;
+  // A slow timer opts this foreground pass into ordinary queued tasks.
+  // Keep the selection cadence independent of the opening boost policy.
+  let postFailed = false, slowTimer = false;
   return async () => {
     const start = now(), scheduler = globalThis.scheduler;
     const visible = globalThis.document?.hidden === false;
-    const post = ordinaryTasks && visible && !postFailed && typeof scheduler?.postTask === 'function';
-    const allowance = post || (delayed && visible) ? 2 : 1;
+    const opening = ordinaryTasks === true;
+    const post = (opening || (ordinaryTasks === 'adaptive' && slowTimer)) && visible && !postFailed
+      && typeof scheduler?.postTask === 'function';
+    const allowance = (opening && post) || (delayed && visible) ? 2 : 1;
     // A slow first step must not bypass every scheduler checkpoint.
-    const normalDue = boosted >= allowance || (boosted > 0 && start - lastOrdinary >= (post ? 16 : 18));
+    const normalDue = boosted >= allowance || (boosted > 0 && start - lastOrdinary >= (opening && post ? 16 : 18));
     if (!failed && typeof scheduler?.yield === 'function' && (globalThis.document?.hidden || !normalDue)) {
       try { await scheduler.yield(); } catch { failed = true; }
       if (!failed) {
@@ -36,6 +40,7 @@ export function recallTurn(report, ordinaryTasks = false) {
     lastOrdinary = now();
     boosted = 0;
     delayed = visible && lastOrdinary - start >= 16;
+    if (visible && method === 'timer' && lastOrdinary - start >= 8) slowTimer = true;
     report?.(lastOrdinary - start);
     return method;
   };

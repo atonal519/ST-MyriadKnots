@@ -15,7 +15,7 @@ import { projectRecallSource, readRecallSource, recallBodyFloorIds, stateSourceP
 import { placeWorkspaceDependency } from './place-foundation.js';
 import { buildRecallQueryContext, buildRecallQueryFrame, estimateRecallTokens, recallBudget, CSE_RECALL_KNOWLEDGE_BOUNDARY, LEGACY_CSE_RECALL_KNOWLEDGE_BOUNDARY } from './recall-selector.js';
 import { selectRecallWithLlm } from './recall-llm-selector.js';
-import { isConfirmedGenerationPlaceholder, selectAssistantMessage } from './foundation-domain.js';
+import { isAssistantMessage, isConfirmedGenerationPlaceholder, selectAssistantMessage } from './foundation-domain.js';
 import { memoryCoverageHostBindings } from './memory-coverage.js';
 import { inspectMessageFloorAnchor } from './message-floor-anchor.js';
 import { sanitizeMemoryContent } from '../memory-content-sanitizer.js';
@@ -1411,6 +1411,13 @@ export function createV3RecallRuntime({ store, hostAdapter, ttTiming = null, rec
     return [session, stored].filter((value, index, values) => value && typeof value === 'object' && values.indexOf(value) === index);
   }
 
+  function sameTurnIdentities(plan, identity) {
+    if (typeof identityProjectionProvider !== 'function') return true;
+    if (!identity || identity.unavailableSources?.length || !plan?.entityNames) return false;
+    const deleted = new Set(identity.deletedEntityIds);
+    return plan.entityNames.every(([id, name]) => !deleted.has(id)
+      && resolveIdentityEntityId(id, identity) === id && (identity.currentNamesByEntityId?.[id] ?? name) === name);
+  }
   async function projectFrozenReceipt(candidate, before, operation, queryContext, timings = null) {
     const original = candidate;
     operation.frozenCheck = true;
@@ -1461,13 +1468,10 @@ export function createV3RecallRuntime({ store, hostAdapter, ttTiming = null, rec
       && (activeTime || (deps?.renderPlan && selectedManualTimeScope(deps, null).length > 0))) {
       operation.monitor?.mark('receiptTime');
       const cert=deps.selectionCertificate, basis=deps.renderPlan?.timeBasis;
-      const userIndex=operation.user?.index, target=before.chat?.[userIndex+1];
-      const turn = operation.checkingReply && operation.type === 'swipe' && !operation.readOnly
-        && basis?.turn && cert?.reason==='model' && (!manualSnapshot || manualSnapshot.status==='ready')
-        && candidate.userMessageIndex===userIndex && userIndex+2===before.chat?.length && target
-        && !target.is_user && !target.is_system && !target.is_hidden && !target.hidden
-        && !isMemoryExcludedMessage(target) && selectAssistantMessage(target);
-      if(turn){
+      const userIndex=operation.user?.index;
+      if(operation.checkingReply && !operation.readOnly && basis?.turn && cert?.reason==='model'
+        && (!manualSnapshot || manualSnapshot.status==='ready') && candidate.userMessageIndex===userIndex
+        && sameTurnTarget(operation, before, candidate, pairIdentity)){
         const source=manualSnapshot ? {status:'ready',chatId:candidate.chatId,narrativeGeneration:candidate.narrativeGeneration,
           headCheckpointId:manualSnapshot.root.headCheckpointId,rootRevision:manualSnapshot.rootRevision}
           : await basePreparedSource(before,operation.sanitizerOptions,{operation});
@@ -1477,13 +1481,31 @@ export function createV3RecallRuntime({ store, hostAdapter, ttTiming = null, rec
         const verified=await projectTimeForRecall(source,operation,'receipt',{turn:{
           index:userIndex,revision:basis.revision,saved:basis.turn,signal:operation.controller.signal,
           context:operation.contextSize,limit:operation.recallTokenLimit}});
-        if(!projectionWitness(verified))return blockFrozenTime(operation,'incompleteRead','directory');
-        beginTimeCommit(operation,deps,verified);
-        if(!verified.turnMatched || operation.batchBudgetChanged)return blockFrozenTime(operation,'selectionContextChanged','source');
-        batchGuard=true;
-      } else {
+        if(projectionWitness(verified)){
+          beginTimeCommit(operation,deps,verified);
+          batchGuard=verified.turnMatched && !operation.batchBudgetChanged;
+          if(!batchGuard && operation.type === 'swipe')return blockFrozenTime(operation,'selectionContextChanged','source');
+          if(!batchGuard && !operation.timeProof(operation.projectionStart).matched)
+            return blockFrozenTime(operation,'sourceChanged','source');
+        } else if(operation.type === 'swipe')return blockFrozenTime(operation,'incompleteRead','directory');
+      }
+      // A missing or changed turn proof alone cannot veto a manual retry.
+      // The full check below can still refresh it or allow one fresh selection.
+      if(!batchGuard) {
         let source;
-        if (manualSnapshot?.root?.chatId === candidate.chatId) {
+        // Regenerations must see the same names, redirects, eligible memories
+        // and state as the selector. Raw entities can disagree even on an unchanged
+        // checkpoint. Use the current snapshot and the identity already read above.
+        if (operation.regeneration && operation.checkingReply && !operation.readOnly
+          && manualSnapshot?.status === 'ready' && pairIdentity && !pairIdentity.unavailableSources?.length
+          && cert?.reason === 'model' && !operation.pairSeed) {
+          const full = await projectRecallSource(manualSnapshot, now, null, before, operation.sanitizerOptions,
+            hasRealtimeOrigin(), pairIdentity);
+          if (full?.status !== 'ready' || full.readiness?.status === 'unknown'
+            || !regenerationCurrent(operation.regeneration, hostAdapter.snapshot()))
+            return blockFrozenTime(operation, 'incompleteRead', 'source');
+          source = applyAuxiliaryProjection(full, pairIdentity);
+        } else if (manualSnapshot?.root?.chatId === candidate.chatId) {
           const subjects = new Map();
           for (const state of candidate.selectedStates) {
             const subject = subjects.get(state.subjectEntityId) ?? { subjectEntityId: state.subjectEntityId, core: [], adaptive: [], situational: [] };
@@ -1829,6 +1851,7 @@ export function createV3RecallRuntime({ store, hostAdapter, ttTiming = null, rec
       && user?.index === userIndex
       && user.message === hostGuard.userMessage
       && user.message.mes === hostGuard.userText
+      && (!operation.regeneration || regenerationCurrent(operation.regeneration, snapshot))
       && liveRecallFrameKey(snapshot, operation.sanitizerOptions) === operation.liveFrameKey;
     if (!current) {
       if (operation.token !== epoch || operation.controller.signal.aborted) return { ok: false, reason: abortReason(operation) };
@@ -2021,6 +2044,7 @@ export function createV3RecallRuntime({ store, hostAdapter, ttTiming = null, rec
       && afterUser.message === hostGuard.userMessage
       && afterUser.message === beforeUser.message
       && afterUser.message.mes === hostGuard.userText
+      && (!operation.reselecting || regenerationCurrent(operation.regeneration, after))
       && liveRecallFrameKey(after, operation.sanitizerOptions) === operation.liveFrameKey
       && selectedSourcesCurrent
       && coveredBodyGuardsCurrent(coveredBodyGuards, after, bodyGuardSanitizer);
@@ -2164,6 +2188,86 @@ export function createV3RecallRuntime({ store, hostAdapter, ttTiming = null, rec
     else report(operation.hostStop === 'requested');
   }
 
+  // TT announces regeneration before it removes the reply. The interceptor
+  // alone cannot distinguish an empty turn from a just-deleted answer.
+  const answeredUsers = new WeakSet();
+  function noBody(chat, index) {
+    if (chat?.length === index + 1) return true;
+    const tail = chat?.[index + 1];
+    return chat?.length === index + 2 && tail?.is_user === false && !tail.is_system
+      && typeof tail.mes === 'string' && !tail.mes.trim()
+      && (tail.swipes == null || (Array.isArray(tail.swipes) && tail.swipes.every(text => typeof text === 'string' && !text.trim())));
+  }
+  function rememberReply(generation) {
+    if (!generation || generation.token !== epoch || !ttDaily() || !lastRecallBinding
+      || !['normal','regenerate'].includes(generation.type)) return;
+    const { message, userMessageIndex } = lastRecallBinding;
+    if (generation.hasText) { answeredUsers.add(message); return; }
+    try {
+      const { chat } = hostAdapter.snapshot();
+      if (chat?.[userMessageIndex] === message && !noBody(chat, userMessageIndex)) answeredUsers.add(message);
+    } catch { /* No new evidence. */ }
+  }
+  function replyAtEnd(chat, index) {
+    const target = chat?.[index + 1];
+    return chat?.length === index + 2 && target && !target.is_system && !target.is_hidden && !target.hidden
+      && !isMemoryExcludedMessage(target) && isAssistantMessage(target);
+  }
+  // Reuse belongs to the signed user turn. Only permission to make a new
+  // selection depends on whether the host already produced an answer.
+  function sameTurnTarget(operation, snapshot, candidate, identity) {
+    if (operation.type === 'swipe') return replyAtEnd(snapshot.chat, operation.user.index);
+    const turn = operation.regeneration;
+    const deps = candidate.timeDependencies;
+    // Older certificates only identify selected slots. Keep the full ranking
+    // and correction checks when those slots alone cannot cover all inputs.
+    return turn && turn.index === operation.user.index && regenerationCurrent(turn, snapshot)
+      && ['normal','swipe','regenerate'].includes(candidate.generationType)
+      && !deps.selectionCertificate.unselectedCount && !deps.corrections.length
+      && sameTurnIdentities(deps.renderPlan, identity);
+  }
+  function captureRegeneration(snapshot) {
+    // Capture the user before TT removes the reply. Validate the receipt in intercept.
+    const chat = snapshot.chat;
+    const index = chat.length - (isPlayableUser(chat.at(-1)) ? 1 : 2);
+    const message = chat[index];
+    if (!isPlayableUser(message) || isStudioFeedbackMessage(chat, index)) return null;
+    if (!noBody(chat, index)) {
+      answeredUsers.add(message);
+      if (!replyAtEnd(chat, index)) return null;
+    }
+    const stored = message.extra?.[RECALL_RECEIPT_KEY];
+    const owner = sessionReceipt?.userMessage === message ? sessionReceipt.owner : null;
+    if (!owner && !stored) return null;
+    return { chatId:currentChatId(snapshot), hostChatId:currentHostChatId(snapshot),
+      index, message, text:message.mes, unanswered:!answeredUsers.has(message), owner, stored, fingerprint:stored?.receiptFingerprint };
+  }
+  function regenerationCurrent(turn, snapshot) {
+    if (!turn || currentChatId(snapshot) !== turn.chatId
+      || currentHostChatId(snapshot) !== turn.hostChatId || snapshot.chat?.[turn.index] !== turn.message
+      || turn.message.mes !== turn.text) return false;
+    if (turn.unanswered && answeredUsers.has(turn.message)) return false;
+    if (!noBody(snapshot.chat, turn.index) && (turn.unanswered || !replyAtEnd(snapshot.chat, turn.index))) return false;
+    if (turn.owner) return sessionReceipt?.owner === turn.owner && turn.owner.chatId === turn.chatId
+      && turn.owner.hostChatId === turn.hostChatId && turn.owner.userText === turn.text;
+    return turn.message.extra?.[RECALL_RECEIPT_KEY] === turn.stored && turn.stored.receiptFingerprint === turn.fingerprint;
+  }
+  function canReselect(operation, owner, candidate, reason) {
+    const turn = operation.regeneration;
+    if (!turn?.unanswered || turn.owner !== owner || candidate.userMessageIndex !== turn.index || candidate.chatId !== turn.chatId
+      || (!owner && candidate.receiptFingerprint !== turn.fingerprint) || !operation.checkingReply
+      || !['normal','regenerate'].includes(candidate.generationType)
+      || !operation.queryContext.latestUserText || !enabled() || active !== operation || operation.token !== epoch
+      || operation.controller.signal.aborted || operation.hostStop) return false;
+    const timeChanged = ['batchInputsChanged','selectionInputChanged','budgetExceeded','selectionContextChanged'].includes(reason)
+      || (reason === 'dependencyUnknown' && operation.timePresence && [...operation.timePresence.values()].includes(false));
+    if (!(timeChanged || (reason === 'sourceChanged' && operation.receiptSourcesReady))) return false;
+    if ((timeChanged || operation.timeProof) && !operation.timeProof?.(operation.projectionStart)?.matched) return false;
+    const now = hostAdapter.snapshot();
+    return regenerationCurrent(turn, now)
+      && liveRecallFrameKey(now, operation.sanitizerOptions) === operation.liveFrameKey;
+  }
+
   async function intercept(coreChat, contextSize, abort, rawType) {
     const type = SUPPORTED_TYPES.has(rawType) ? rawType : rawType === undefined ? 'normal' : String(rawType ?? 'normal');
     const lifecycle = generationQueue.find(value => value.token === null && value.type === type);
@@ -2196,6 +2300,9 @@ export function createV3RecallRuntime({ store, hostAdapter, ttTiming = null, rec
       transportBudget: { remaining: 3, used: 0 },
       recallTokenLimit: normalizeRecallTokenLimit(typeof recallTokenLimit === 'function' ? recallTokenLimit() : recallTokenLimit) };
     lastRecall = null; lastPrequel = null; lastRecallBinding = null; lastRecallReceiptOwner = null;
+    if (lifecycle?.regeneration && !lifecycle.stopped && !lifecycle.hasText && firstSnapshot
+      && regenerationCurrent(lifecycle.regeneration, firstSnapshot)) operation.regeneration = lifecycle.regeneration;
+    if (lifecycle) lifecycle.regeneration = null;
     if (recallHistory && firstSnapshot) {
       try { operation.finishHistory = recallHistory.start(currentChatId(firstSnapshot)); } catch { /* optional session diagnostics */ }
     }
@@ -2341,7 +2448,25 @@ export function createV3RecallRuntime({ store, hostAdapter, ttTiming = null, rec
         operation.batchBudgetChanged = !!operation.batchSelection && (operation.contextSize !== operation.batchSelection.contextSize
           || operation.recallTokenLimit !== operation.batchSelection.tokenLimit);
         projected = await projectFrozenReceipt(candidate, before, operation, queryContext, timings);
-        if (!projected) return stopForFinalSafety('selectedRefsChanged', candidate);
+        if (!projected) {
+          const reason = timings.timeOutcome?.reason;
+          if (attempt || !canReselect(operation, candidateOwner, candidate, reason))
+            return stopForFinalSafety('selectedRefsChanged', candidate);
+          // Re-enter the ordinary selector once, with fresh sources and the same host guard.
+          operation.reselecting = true;
+          timings.reselectionReason = reason;
+          // Only fresh preparation and commit belong to the new signed receipt (max two).
+          delete timings.preparationAttempts;
+          delete timings.sourceReadAttempts;
+          delete timings.timeOutcome;
+          Object.assign(operation.transportBudget, { singleSelection: true, remaining: 1, totalAttempts: 1 });
+          Object.assign(operation, { frozenCheck:false, liveReceipt:false, verifyExcluded:false, sourcesOnly:false,
+            originalProjection:null, projectionExit:null, timePresence:null, confirmedTimeRemoval:null,
+            batchSelection:null, batchBudgetChanged:false, pairSeed:null, pairBody:null, pairVerified:false,
+            pairAttempted:false, pairRuns:0, pairMs:0, selectionGate:null, receiptSourcesReady:false });
+          beginTimeCommit(operation, null, null);
+          earlyPreparedSource = null;
+        }
       }
       if (projected) {
         const { manualReceipt, commitStarted } = projected;
@@ -2406,7 +2531,12 @@ export function createV3RecallRuntime({ store, hostAdapter, ttTiming = null, rec
       operation.phase = diagnostic.phase = 'source'; notify();
       advanceOperation(operation, 'source');
       const sourceStarted = Date.now();
-      const readSource = await preparedSource(before, sanitizerSnapshot, { fresh: attempt > 0, operation, preparedSource: earlyPreparedSource });
+      const readSource = await preparedSource(before, sanitizerSnapshot, { fresh: attempt > 0 || !!timings.reselectionReason, operation, preparedSource: earlyPreparedSource });
+      if (timings.reselectionReason && (readSource?.status !== 'ready'
+        || readSource.chatId !== candidate.chatId || readSource.narrativeGeneration !== candidate.narrativeGeneration
+        || readSource.rootRevision < candidate.rootRevision || readSource.readiness?.status === 'unknown'
+        || !projectionWitness(readSource.timeProjection)?.inspect?.(operation.projectionStart)?.matched))
+        return stopForFinalSafety('selectedRefsChanged', candidate);
       let source = readSource;
       if (readSource?.status === 'ready') {
         advanceOperation(operation, 'bodyWitness');
@@ -2462,6 +2592,8 @@ export function createV3RecallRuntime({ store, hostAdapter, ttTiming = null, rec
       if (token !== epoch || operation.controller.signal.aborted) return finishStale(operation, timings);
       if (currentChatId(afterSource) !== source.chatId) return finishStale(operation, timings, 'chatChanged');
       if (afterUser?.index !== user.index || afterUser?.message !== hostGuard.userMessage || await fingerprint(afterUser?.message?.mes) !== userFingerprint) return finishStale(operation, timings, 'userChanged');
+      if (operation.reselecting && !regenerationCurrent(operation.regeneration, hostAdapter.snapshot()))
+        return stopForFinalSafety('narrativeChanged', candidate);
       operation.phase = diagnostic.phase = 'selecting'; diagnostic.selectionStatus = 'incomplete'; advanceOperation(operation, 'semanticQuery'); notify();
       const selectorStarted = Date.now();
       let selection;
@@ -2622,7 +2754,8 @@ export function createV3RecallRuntime({ store, hostAdapter, ttTiming = null, rec
       }
       if (token !== epoch || operation.controller.signal.aborted) return finishStale(operation, timings);
       // 核验包括来源复核、删除见证和封签。准备完成立即放行，宿主原 saveChat 在后台完成。
-      if (!timeCommitCurrent(operation, sealedReceipt, 'sealed')) return stopForFinalSafety('selectedRefsChanged', sealedReceipt);
+      if ((operation.reselecting && !regenerationCurrent(operation.regeneration, hostAdapter.snapshot()))
+        || !timeCommitCurrent(operation, sealedReceipt, 'sealed')) return stopForFinalSafety('selectedRefsChanged', sealedReceipt);
       trace?.stamp('commitPassMs');
       timings.commitMs = Date.now() - commitStarted;
       monitor?.end();
@@ -2780,8 +2913,9 @@ export function createV3RecallRuntime({ store, hostAdapter, ttTiming = null, rec
     const feedback = sentStudioFeedback;
     sentStudioFeedback = null;
     legacyStudioGeneration = null;
+    let regeneration = null;
     try {
-      const { chat } = hostAdapter.snapshot();
+      const snapshot = hostAdapter.snapshot(), { chat } = snapshot;
       // Studio 5.2.3 emits MESSAGE_SENT for its temporary user before triggering this generation.
       if (type === 'normal' && params?.automatic_trigger === true && feedback && feedback.chat === chat
         && feedback.index === chat.length - 1 && feedback.message === chat[feedback.index]
@@ -2789,11 +2923,13 @@ export function createV3RecallRuntime({ store, hostAdapter, ttTiming = null, rec
         legacyStudioGeneration = feedback;
       }
       if (studioRecallBypassed(chat, type)) return;
+      if (type === 'regenerate' && params?.automatic_trigger !== true && enabled() && ttDaily() && !active)
+        regeneration = captureRegeneration(snapshot);
     } catch { /* Host snapshots are validated inside the interceptor. */ }
     const generationType = String(type ?? 'normal');
     const previous = generationQueue.at(-1);
     const chainId = generationType === 'continue' && previous && !previous.stopped ? previous.chainId : ++generationSerial;
-    generationQueue.push({ token: null, type: generationType, chainId, stopped: false,
+    generationQueue.push({ token: null, type: generationType, chainId, stopped: false, regeneration,
       trace: enabled() && SUPPORTED_TYPES.has(generationType) ? timeline.start(generationType) : undefined,
       startTiming: SUPPORTED_TYPES.has(generationType) ? ttTiming?.generationStart?.() : undefined,
       requestDiagnosticId: enabled() && SUPPORTED_TYPES.has(generationType) ? requestDiagnostic.start() : null });
@@ -2827,6 +2963,7 @@ export function createV3RecallRuntime({ store, hostAdapter, ttTiming = null, rec
     if (!generation || generation.startTiming) ttTiming?.endGeneration?.(true, generation?.startTiming);
     if (!generation) { if (slotOwner !== null) clearSlot(slotOwner); return; }
     requestDiagnostic.finish(generation.requestDiagnosticId);
+    rememberReply(generation);
     timeline.end(generation.trace, true);
     if (!cancelGenerationOperation(generation ? { ...generation, sourceEvent: 'GENERATION_STOPPED' } : generation) && slotOwner === generation.token) clearSlot(generation.token);
     for (const value of generationQueue) if (value.chainId === generation.chainId) value.stopped = true;
@@ -2852,6 +2989,7 @@ export function createV3RecallRuntime({ store, hostAdapter, ttTiming = null, rec
       () => requestDiagnostic.snapshot(generation?.requestDiagnosticId));
     if (first) for (let index = generationQueue.length - 1; index >= 0; index -= 1) if (generationQueue[index].chainId === first.chainId) generationQueue.splice(index, 1);
     if (generation?.stopped) return;
+    rememberReply(generation);
     if (cancelGenerationOperation(generation ? { ...generation, sourceEvent: 'GENERATION_ENDED' } : generation)) return;
     if (generation && slotOwner === generation.token) clearSlot(generation.token, { preserveSnapshot: true });
     else if (!generation && slotOwner !== null && !active) clearSlot(slotOwner, { preserveSnapshot: true });
@@ -2866,6 +3004,11 @@ export function createV3RecallRuntime({ store, hostAdapter, ttTiming = null, rec
     on('GENERATION_ENDED', onGenerationEnded);
     const hostMark = event => {
       const generation = generationQueue.at(-1);
+      if (generation && event === 'text' && !generation.hasText) {
+        generation.hasText = true;
+        const turn = generation.regeneration ?? (generation.token === active?.token ? active?.regeneration : null);
+        if (turn) answeredUsers.add(turn.message);
+      }
       if (generation?.trace && !generation.stopped) timeline.host(generation.trace, event);
     };
     on('GENERATE_AFTER_DATA', (_, dryRun) => { if (dryRun !== true) hostMark('data'); });

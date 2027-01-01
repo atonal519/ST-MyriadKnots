@@ -92,7 +92,7 @@ export function createTaskRouter({ resolver, compactClient, isEnabled = () => tr
         ? { ...resolved, config: Object.freeze({ ...resolved.config, excludeParams: Object.freeze([...(resolved.config.excludeParams || [])]) }) }
         : resolved;
       if (route?.kind === 'independent') {
-        transportBudget.totalAttempts = 1 + (normalizeRetryCount(route.config?.qqjRetryCount) ?? 2);
+        transportBudget.totalAttempts = transportBudget.singleSelection ? 1 : 1 + (normalizeRetryCount(route.config?.qqjRetryCount) ?? 2);
         transportBudget.remaining = Math.max(0, transportBudget.totalAttempts - transportBudget.used);
         budgetRoutes.set(transportBudget, route);
       }

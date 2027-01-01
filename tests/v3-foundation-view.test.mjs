@@ -4858,6 +4858,26 @@ test('双丝网保用户锚和人物条浏览，用户与NPC编辑分别保存�
   view.deactivate();
 });
 
+test('开档校验失效后，管理页原地解除同步遮罩并允许重新核对', () => {
+  let report;
+  const state = { status: 'ready', foundationStatus: 'ready', pluginEnabled: true, chatId: CHAT, floors: [],
+    memorySnapshotStatus: 'syncing', memorySyncStatus: 'syncing', cseSubjects: [], rebuildStatus: 'notReady' };
+  const runtime = { getState: () => state, subscribe(listener) { report = listener; return () => {}; },
+    refreshStatus: async () => state, confirmLatest: async () => state };
+  const container = new Node('main'), view = createV3FoundationView({ runtime, documentRef });
+  view.mount(container, { page: 'management' });
+  const refresh = () => flatten(container).find(node => node.textContent === '刷新状态');
+  view.setActivity({ busy: true, phase: 'syncing', copy: '正在读取当前聊天记忆' });
+  report(state);
+  assert.equal(refresh().disabled, true);
+  const done = { ...state, memorySnapshotStatus: 'unavailable', memorySyncStatus: 'needsReview', syncReviewOrigin: 'displayDiscarded' };
+  report(done);
+  view.setActivity({ busy: false, phase: null, copy: '' });
+  assert.equal(refresh().disabled, false);
+  assert.match(flatten(container).map(node => node.textContent).join('|'), /请点击“刷新状态”重新核对/);
+  view.deactivate();
+});
+
 test('管理页真实忙时不给禁用刷新指令，空闲后才提示同步', () => {
   for (const busy of [true, false]) {
     const state = { status: 'needsReview', pluginEnabled: true, chatId: CHAT, foundationStatus: 'needsReview', memorySyncStatus: 'needsReview',
