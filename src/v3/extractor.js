@@ -2219,9 +2219,30 @@ export async function normalizeExtractorResponse(options) {
   return Object.freeze({ ...withQianshi, memory, storyClockSource: clock?.namespace ?? null });
 }
 
+// The grammar is fixed across floors. Calendar decisions still use this call's settings.
+const relativePattern = '(?:次日|翌日|第二天|当天|当晚|翌晨|随后|片刻后|不久后|[一二三四五六七八九十百两\\d]+(?:分钟|小时|天|周|个月|年)(?:前|后))';
+const relativeOpening = new RegExp(`^\\s*(?:【[^】]{0,40}】\\s*)?(${relativePattern})`, 'u');
+let timePatterns;
+function canonicalTimePatterns() {
+  if (timePatterns) return timePatterns;
+  const numericDatePattern = '(?:\\d{4}[-/.]\\d{1,2}[-/.]\\d{1,2}|(?:(?<![\\p{L}\\p{N}])|(?<=[至到]))(?:\\d{2,4}年\\s*)?\\d{1,2}月\\s*\\d{1,2}日|(?:(?<![\\p{L}\\p{N}])|(?<=[至到]))(?:[\\p{L}]{1,12})?\\d{1,4}年\\s*(?:(?![0-9零〇一二两兩三四五六七八九壹贰貳叁參叄肆伍陆陸柒捌玖十拾百佰千仟廿卄卅卌初月日号號])\\p{L}){1,12}?\\s*(?:初)?[0-9零〇一二两兩三四五六七八九十拾廿卄卅卌]+日)';
+  const chineseNumber = '[0-9零〇一二两兩三四五六七八九十拾百佰千仟廿卄卅卌]+';
+  const datePattern = `(?:(?:[\\p{L}]{0,12}?${chineseNumber}年\\s*)?(?:闰|閏)?(?:${chineseNumber}|正|冬|腊|臘|[\\p{L}]{1,12}?)月\\s*(?:初)?${chineseNumber}(?:日|号|號)?|${numericDatePattern})`;
+  const numericClockPattern = '(?:(?:上午|下午|中午|正午|晚上|凌晨|清晨|早晨|早上|夜里|夜间|夜間|午夜|AM|PM)?\\s*\\d{1,2}[：:]\\d{2}\\s*(?:AM|PM)?)';
+  const traditionalClockPattern = `(?:[（(]\\s*)?(?:(?:大约|大約|大概|约莫|约|約)\\s*)?${TRADITIONAL_CLOCK_PATTERN}(?:\\s*(?:左右|前后|前後|上下|[（(]\\s*(?:左右|前后|前後|上下|约|約)\\s*[）)]))?(?:[）)])?`;
+  const clockPattern = `(?:${numericClockPattern}|${traditionalClockPattern}|(?<![\\p{L}\\p{N}])[子丑寅卯辰巳午未申酉戌亥](?![\\p{L}\\p{N}]))`;
+  const rangeSeparator = '(?:→|->|⟶|至|到|[~～—–－]|\\s-\\s|(?<=\\d)-(?=\\d))';
+  const explicitDate = `(?:${datePattern})(?:\\s*(?:周|星期)[一二三四五六日天])?`;
+  const explicitPattern = `(?:${explicitDate})(?:\\s*${clockPattern})?(?:\\s*${rangeSeparator}\\s*(?:${explicitDate}|${clockPattern}))?|${clockPattern}(?:\\s*${rangeSeparator}\\s*${clockPattern})?`;
+  const timeValue = new RegExp(explicitPattern, 'u');
+  const dateValue = new RegExp(datePattern, 'iu');
+  timePatterns = { timeValue, dateValue, dates: new RegExp(datePattern, 'giu'), clocks: new RegExp(clockPattern, 'giu'),
+    values: new RegExp(explicitPattern, 'gu'), opening: new RegExp(`^\\s*(?:【[^】]{0,40}】\\s*)?(?:日期\\s*[：:]\\s*)?(${explicitPattern})`, 'iu') };
+  return timePatterns;
+}
+
 function openingRelativeTime(openingFallback) {
-  const relativePattern = '(?:次日|翌日|第二天|当天|当晚|翌晨|随后|片刻后|不久后|[一二三四五六七八九十百两\\d]+(?:分钟|小时|天|周|个月|年)(?:前|后))';
-  const relative = new RegExp(`^\\s*(?:【[^】]{0,40}】\\s*)?(${relativePattern})`, 'u').exec(openingFallback)?.[1] ?? '';
+  const relative = relativeOpening.exec(openingFallback)?.[1] ?? '';
   return relative ? Object.freeze({ text: relative, kind: 'relative' }) : null;
 }
 
@@ -2234,17 +2255,8 @@ export function inferCanonicalCurrentTime(canonicalContent, { allowOpeningFallba
     const opening = safeSource.slice(0, 400);
     if (!/[年月]|\d{4}[-/.]/u.test(opening)) return allowOpeningFallback ? openingRelativeTime(opening) : null;
   }
-  const numericDatePattern = '(?:\\d{4}[-/.]\\d{1,2}[-/.]\\d{1,2}|(?:(?<![\\p{L}\\p{N}])|(?<=[至到]))(?:\\d{2,4}年\\s*)?\\d{1,2}月\\s*\\d{1,2}日|(?:(?<![\\p{L}\\p{N}])|(?<=[至到]))(?:[\\p{L}]{1,12})?\\d{1,4}年\\s*(?:(?![0-9零〇一二两兩三四五六七八九壹贰貳叁參叄肆伍陆陸柒捌玖十拾百佰千仟廿卄卅卌初月日号號])\\p{L}){1,12}?\\s*(?:初)?[0-9零〇一二两兩三四五六七八九十拾廿卄卅卌]+日)';
-  const chineseNumber = '[0-9零〇一二两兩三四五六七八九十拾百佰千仟廿卄卅卌]+';
-  const datePattern = `(?:(?:[\\p{L}]{0,12}?${chineseNumber}年\\s*)?(?:闰|閏)?(?:${chineseNumber}|正|冬|腊|臘|[\\p{L}]{1,12}?)月\\s*(?:初)?${chineseNumber}(?:日|号|號)?|${numericDatePattern})`;
-  const numericClockPattern = '(?:(?:上午|下午|中午|正午|晚上|凌晨|清晨|早晨|早上|夜里|夜间|夜間|午夜|AM|PM)?\\s*\\d{1,2}[：:]\\d{2}\\s*(?:AM|PM)?)';
-  const traditionalClockPattern = `(?:[（(]\\s*)?(?:(?:大约|大約|大概|约莫|约|約)\\s*)?${TRADITIONAL_CLOCK_PATTERN}(?:\\s*(?:左右|前后|前後|上下|[（(]\\s*(?:左右|前后|前後|上下|约|約)\\s*[）)]))?(?:[）)])?`;
-  const clockPattern = `(?:${numericClockPattern}|${traditionalClockPattern}|(?<![\\p{L}\\p{N}])[子丑寅卯辰巳午未申酉戌亥](?![\\p{L}\\p{N}]))`;
-  const rangeSeparator = '(?:→|->|⟶|至|到|[~～—–－]|\\s-\\s|(?<=\\d)-(?=\\d))';
-  const explicitDate = `(?:${datePattern})(?:\\s*(?:周|星期)[一二三四五六日天])?`;
-  const explicitPattern = `(?:${explicitDate})(?:\\s*${clockPattern})?(?:\\s*${rangeSeparator}\\s*(?:${explicitDate}|${clockPattern}))?|${clockPattern}(?:\\s*${rangeSeparator}\\s*${clockPattern})?`;
-  const timeValue = new RegExp(explicitPattern, 'u');
-  const dateValue = new RegExp(datePattern, 'iu');
+  const patterns = canonicalTimePatterns();
+  const { timeValue, dateValue } = patterns;
   const hasDate = value => {
     const date = dateValue.exec(String(value ?? ''))?.[0];
     // 未配置历法时保留以往可识别的原文字面，实际时间计算再按月表。
@@ -2252,8 +2264,8 @@ export function inferCanonicalCurrentTime(canonicalContent, { allowOpeningFallba
   };
   const isClock = isStoryClockOnly;
   const parts = value => {
-    const dates = [...String(value).matchAll(new RegExp(datePattern, 'giu'))].map(match => match[0].trim());
-    const rawClocks = [...String(value).matchAll(new RegExp(clockPattern, 'giu'))].map(match => match[0].trim());
+    const dates = [...String(value).matchAll(patterns.dates)].map(match => match[0].trim());
+    const rawClocks = [...String(value).matchAll(patterns.clocks)].map(match => match[0].trim());
     const clocks = rawClocks.filter(isClock);
     const weekdays = [...String(value).matchAll(/(?:周|星期)[一二三四五六日天]/gu)].map(match => match[0]);
     if (dates.length === 1 && !hasDate(dates[0])) return null;
@@ -2310,7 +2322,7 @@ export function inferCanonicalCurrentTime(canonicalContent, { allowOpeningFallba
     const sceneCluster = /(?:当前场景|本楼场景|场景|地点|在场人物)/u.test(plain);
     const containsHistory = /历史|回忆|过去|此前|之前|旧记录|截止|到期|deadline|due|event|事件|Date\s*\/\s*Event/iu.test(plain);
     if ((!semanticContainer && !sceneCluster) || containsHistory) continue;
-    const values = [...plain.matchAll(new RegExp(explicitPattern, 'gu'))].map(match => match[0]);
+    const values = [...plain.matchAll(patterns.values)].map(match => match[0]);
     const uniqueValue = values.length === 1 ? parts(values[0]) : null;
     const uniqueValueHasDate = uniqueValue?.ambiguous ? hasDate(values[0]) : hasDate(uniqueValue?.text);
     if (uniqueValue && uniqueValueHasDate) add(uniqueValue, 2, block.depth);
@@ -2335,7 +2347,7 @@ export function inferCanonicalCurrentTime(canonicalContent, { allowOpeningFallba
   }
   if (!allowOpeningFallback) return null;
   const openingFallback = safeSource.slice(0, 400);
-  const explicit = new RegExp(`^\\s*(?:【[^】]{0,40}】\\s*)?(?:日期\\s*[：:]\\s*)?(${explicitPattern})`, 'iu').exec(openingFallback)?.[1] ?? '';
+  const explicit = patterns.opening.exec(openingFallback)?.[1] ?? '';
   if (explicit && hasDate(explicit)) return Object.freeze({ text: explicit, kind: 'explicit' });
   return openingRelativeTime(openingFallback);
 }

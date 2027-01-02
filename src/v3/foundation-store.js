@@ -8,6 +8,8 @@ import { recordWriteBatches } from '../backend-client.js';
 import {
   validateFoundationCheckpoint,
   validateFoundationFloor,
+  validateOpeningFloor,
+  projectFloorPosition,
   validateFoundationFloorContent,
   verifyFrozenFloorContent,
   validateFoundationIndex,
@@ -59,6 +61,7 @@ function validateEnvelope(envelope, validator, chatId, orderedBatch = false) {
   if (!envelope || typeof envelope !== 'object' || Array.isArray(envelope)
     || !Number.isSafeInteger(envelope.revision) || envelope.revision < 1) fail('V3_STORE_ENVELOPE_INVALID');
   const options = { expectedChatId: chatId };
+  if (orderedBatch && validator === validateFoundationFloor) validator = validateOpeningFloor;
   const record = orderedBatch && validator === validateFloorMemory
     ? validateOpeningFloorMemory(envelope.data, options)
     : { data: validator(envelope.data, options) };
@@ -130,12 +133,18 @@ function activeFloorViews(floors, indexes) {
     }
   }
   const ordered = [...floors].sort((left, right) => (sequences.get(left.id) ?? left.assistantSeq) - (sequences.get(right.id) ?? right.assistantSeq));
-  return ordered.map((floor, index) => ({
-    ...floor,
-    assistantSeq: sequences.get(floor.id) ?? index + 1,
-    predecessorFloorId: ordered[index - 1]?.id ?? null,
-    hostLocator: locators.has(floor.id) ? { ...locators.get(floor.id) } : floor.hostLocator,
-  }));
+  return ordered.map((floor, index) => projectFloorPosition(floor,
+    sequences.get(floor.id) ?? index + 1, ordered[index - 1]?.id ?? null,
+    locators.has(floor.id) ? { ...locators.get(floor.id) } : floor.hostLocator));
+}
+
+// The editor always receives its own writable view. All fields below these
+// objects are scalar in the floor schema.
+function editableFloor(floor) {
+  const stability = { ...floor.stability };
+  if (stability.proof) stability.proof = { ...stability.proof };
+  return { ...floor, hostLocator: { ...floor.hostLocator }, content: { ...floor.content },
+    stability, processing: { ...floor.processing } };
 }
 
 function buildReachableResult({
@@ -221,15 +230,9 @@ export function createFoundationStore({ client, contextProvider, isEnabled = tru
   // Only the detached, validated v3 floor can take this path. All remaining
   // fields are primitives. The graph and the commit cache must never share
   // mutable nested data, including a next-user stability proof.
-  const copyCheckedFloor = floor => {
-    const stability = { ...floor.stability };
-    if (stability.proof) stability.proof = { ...stability.proof };
-    return { ...floor, hostLocator: { ...floor.hostLocator }, content: { ...floor.content },
-      stability, processing: { ...floor.processing } };
-  };
-  const confirmedCopy = (value, checkedFloor = false) => ({ status: 'ready',
+  const confirmedCopy = (value, keepFrozenFloor = false) => ({ status: 'ready',
     data: value.openingCopy ? value.openingCopy.copy()
-      : checkedFloor ? copyCheckedFloor(value.data) : structuredClone(value.data),
+      : keepFrozenFloor ? value.data : structuredClone(value.data),
     revision: value.revision, generationId: value.generationId ?? null, recordId: value.recordId });
   const rememberConfirmed = (current, value, operation, checkedFloor = false) => {
     if (value?.status !== 'ready' || !CONFIRMED_CONTENT_TYPES.has(value.data?.recordType)) return value;
@@ -449,8 +452,9 @@ export function createFoundationStore({ client, contextProvider, isEnabled = tru
       // validateEnvelope already returned a private, shape-checked copy. On
       // exact-cache TT opens use the existing one-use digest for this same
       // content object only. The graph rechecks shape, owner, text and digest.
-      if (orderedBatch || operation?.frozenIds?.has(floor.id)) await verifyFrozenFloorContent(floor);
-      else await validateFoundationFloorContent(floor, { expectedChatId: chatId });
+      if (orderedBatch || operation?.frozenIds?.has(floor.id)) {
+        await verifyFrozenFloorContent(floor, orderedBatch ? operation.openingCoverage : null);
+      } else await validateFoundationFloorContent(floor, { expectedChatId: chatId });
     } finally { timing?.fingerprint(false); }
   }
   async function readCached(identityValue, key, validator, cacheRead) {
@@ -471,8 +475,9 @@ export function createFoundationStore({ client, contextProvider, isEnabled = tru
             const result = { status: 'ready', ...safe, recordId: key };
             Object.defineProperty(result, 'rawEnvelope', { value: cachedEnvelope, enumerable: false });
             const copyStart = ttOpen && monotonic();
-            const confirmed = rememberConfirmed(identityValue, result, cacheRead.operation,
-              cacheRead.orderedBatch && validator === validateFoundationFloor);
+            const keepFrozenFloor = cacheRead.orderedBatch && validator === validateFoundationFloor;
+            if (keepFrozenFloor) cacheRead.operation.hasOpeningFloors = true;
+            const confirmed = rememberConfirmed(identityValue, result, cacheRead.operation, keepFrozenFloor);
             ttOpen?.stage?.('cacheCopyMs', copyStart);
             return confirmed;
           } catch {
@@ -848,7 +853,7 @@ export function createFoundationStore({ client, contextProvider, isEnabled = tru
       throw error;
     }
   }
-  async function readReachable({ mode = V3_READ_MODES.full, ttOpen, ttCommit, traceRoot, openingScan, deferProjectionCache = null, allowRecallCseFallback = false, identity: identityOverride = null, bypassCache = false, signal = null } = {}, repair = null) {
+  async function readReachable({ mode = V3_READ_MODES.full, ttOpen, ttCommit, traceRoot, openingScan, openingCoverage, deferProjectionCache = null, allowRecallCseFallback = false, identity: identityOverride = null, bypassCache = false, signal = null } = {}, repair = null) {
     if (!Object.values(V3_READ_MODES).includes(mode)) fail('V3_STORE_READ_MODE_INVALID');
     return execute(async (current, operation) => {
     operation.ttOpen = ttOpen;
@@ -947,6 +952,9 @@ export function createFoundationStore({ client, contextProvider, isEnabled = tru
     const reuse = ttOpen?.data && ttDaily() ? ttOpen.data.reuse ??= {
       status: bypassCache ? 'bypass' : operation.cacheManifest ? 'exact' : canCheck ? 'cold' : 'noProof',
     } : null;
+    if (openingScan && reuse?.status === 'exact' && !repair && mode === V3_READ_MODES.projection) {
+      operation.openingCoverage = openingCoverage;
+    }
     if (canCheck && !operation.cacheManifest) {
       const cachePriorStart = ttOpen && monotonic();
       try { operation.cacheManifest = await coreRecordCache?.priorCandidates?.(operation.cacheScope, operation.cacheWitness); }
@@ -1107,6 +1115,20 @@ export function createFoundationStore({ client, contextProvider, isEnabled = tru
     }); } catch (error) {
       if (operation.cacheHits > 0 && !bypassCache) return retryFresh();
       throw error;
+    }
+    if (operation.hasOpeningFloors) {
+      // Only the private graph holds these views. Use the same slice budget
+      // as validation, and never hand off a partially detached graph.
+      const { floors } = reachable;
+      for (let offset = 0; offset < floors.length; offset += 64) {
+        if (operation.pause) await operation.pause();
+        const state = operationState(operation);
+        if (state !== 'current') return { status: state };
+        const end = Math.min(floors.length, offset + 64);
+        for (let i = offset; i < end; i++) {
+          if (Object.isFrozen(floors[i])) floors[i] = editableFloor(floors[i]);
+        }
+      }
     }
     if (operation.provisional) {
       // A write, reset, deletion or account switch while checking voids the

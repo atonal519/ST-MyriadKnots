@@ -369,9 +369,18 @@ export function createBackendClient({ fetchImpl, headers = () => ({}), baseUrl =
       if (!Array.isArray(ids) || ids.some(id => typeof id !== 'string')) throw new Error('后端没有返回有效的记录 ID 清单');
       return ids;
     },
-    async get(collection, recordId, { signal, ttCommit, timeRead, ttVector, summaryCheck, ttRecallRoot, ttShardMark, ttOpeningRoot } = {}) {
+    async get(collection, recordId, { signal, ttCommit, timeRead, ttTimeIds, ttVector, summaryCheck, ttRecallRoot, ttShardMark, ttOpeningRoot } = {}) {
       // Do not extend either recall projection deadline, even on a shared read.
       const timeOperation = recordId === 'v3-time-head' && timeRead?.owner === 'time' ? 'headRead' : null;
+      // Only the built-in TT adapter guarantees an eight-record read window.
+      // Keep the head's deadline, cancellation and queue accounting.
+      if (useTauri && timeOperation && ttTimeIds?.length && ttTimeIds.length < 8) {
+        const recordIds = [recordId, ...ttTimeIds];
+        const body = await request(recordBatchKey(collection), { method: 'POST', body: JSON.stringify({ recordIds }),
+          signal, ttBatchSource: 'time' }, { method: 'POST', recordType: 'collection', timeRead, timeOperation });
+        const [head, ...references] = batchResponse(body, recordIds);
+        return { ...recordEnvelope(head), references };
+      }
       return request(key(collection, recordId), { signal, ...(useTauri && ttShardMark && { ttShardMark }),
         ...(useTauri && ttOpeningRoot && recordId === 'v3-root' && { ttOpeningRoot: true }) }, { method: 'GET', ttCommit, timeRead, timeOperation, ttVector,
         summaryCheck, ttRecallRoot, recordType: recordTypeFromId(recordId) });

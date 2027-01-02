@@ -72,30 +72,40 @@ function* summaryLines(memories, entities) {
   for (const rows of groups) {
     if (rows.length <= 1) continue;
     yield;
-    const shared = new Map();
-    for (const [index, row] of rows.entries()) {
-      if (index && index % 64 === 0) yield;
-      for (const token of row.tokens) if (postings.has(token)) shared.set(token, (shared.get(token) ?? 0) + 1);
-    }
-    const terms = new Set([...shared].filter(([, count]) => count > 1).map(([token]) => token));
-    // 全组参与关联统计，候选和注入只取首尾两条的完整句。
-    const records = rows.map((row, position) => {
-      if ((position !== 0 && position !== rows.length - 1) || row.memory.summarySource === "user") return row;
+    // Only long, generated endpoints use shared terms. Group membership,
+    // including all interior rows, has already been decided above.
+    let terms;
+    const records = rows.slice();
+    for (const position of [0, rows.length - 1]) {
+      const row = rows[position];
+      if (row.memory.summarySource === "user") continue;
       const sentences = row.text.match(/[^。！？!?]+[。！？!?]*/gu) ?? [row.text];
-      if (sentences.length < 5) return row;
+      if (sentences.length < 5) continue;
+      if (!terms) {
+        const seen = new Set();
+        terms = new Set();
+        for (const [index, member] of rows.entries()) {
+          if (index && index % 64 === 0) yield;
+          for (const token of member.tokens) {
+            if (!postings.has(token)) continue;
+            if (seen.has(token)) terms.add(token);
+            else seen.add(token);
+          }
+        }
+      }
       const matching = sentences.flatMap((sentence, index) => [...relationTokens(sentence, names)].filter((token) => terms.has(token)).length >= 2 ? [index] : []);
-      if (!matching.length) return row;
+      if (!matching.length) continue;
       // 只取完整句并保留紧邻上下文，承接主体、否定和知情范围；不裁半句话。
       const selected = new Set(matching.flatMap((index) => [
         index - 1,
         index,
         index + 1
       ]));
-      return {
+      records[position] = {
         ...row,
         text: sentences.filter((_, index) => selected.has(index)).join("")
       };
-    });
+    }
     lines.push({
       lineId: `summary:${rows[0].floorId}`,
       title: "相关旧事记录",

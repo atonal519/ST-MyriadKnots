@@ -29,6 +29,56 @@ async function publishedBatch(count = 64, ioTimeoutMs = 50) {
 const recordWrites = transactions => transactions.filter(row => row.mode === 'readwrite' && row.gets.includes('b:core-cache') && row.gets.some(key => key.startsWith('r:')));
 const sidecarBytes = h => [...h.data].filter(([key]) => key.startsWith('s:')).reduce((total, [, value]) => total + value.bytes, 0);
 
+for(const platform of ['Windows','Android']) for(const mode of ['ok','hidden','abort','cancel','different']){
+  test('TT '+platform+' 开档只提前读取一批，事务完成前不交付 '+mode,async t=>{
+    mockWindowsTt(t).navigator.userAgentData={platform};
+    const prior=Object.getOwnPropertyDescriptor(globalThis,'document');
+    Object.defineProperty(globalThis,'document',{configurable:true,value:{hidden:mode==='hidden'}});
+    t.after(()=>{if(prior)Object.defineProperty(globalThis,'document',prior);else delete globalThis.document;});
+    const {h,cache,scope,records,manifest}=await publishedBatch(24,900);
+    const request=h.indexedDB.open();
+    const db=await new Promise(resolve=>{request.onsuccess=()=>resolve(request.result);});
+    const original=db.transaction, gate=Promise.withResolvers();
+    let started=0, delivered=false, early=0;
+    db.transaction=function(...args){
+      const tx=original.apply(this,args);
+      if(++started===1){
+        let complete;
+        Object.defineProperty(tx,'oncomplete',{
+          set(fn){complete=fn;},
+          get(){return event=>gate.resolve(()=>mode==='abort'?tx.onabort(event):complete(event));}
+        });
+      }
+      return tx;
+    };
+    const rows=new Map(records.map(row=>[row.recordId,row.envelope]));
+    const ids=[...rows.keys()].sort(), controller=new AbortController();
+    const plan={next:ids.slice(8,16),pending:null,signal:controller.signal};
+    const timing={count(k){if(k==='idbEarlyReads')early++;}};
+    const read=keys=>cache.readRecords(scope,witness,'floor',keys,manifest,timing,true,plan);
+    const first=read(ids.slice(0,8)).then(value=>{delivered=true;return value;});
+    const release=await gate.promise;
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.equal(started,mode==='hidden'?1:2);
+    assert.equal(delivered,false);
+    assert.equal(plan.pending,null);
+    if(mode==='cancel')controller.abort();
+    release();
+    const received=await first;
+    if(mode==='abort'||mode==='cancel'){
+      assert.equal(plan.pending,null);
+      if(mode==='abort')assert.ok(received.every(value=>value===null));
+      return;
+    }
+    assert.deepEqual(received,ids.slice(0,8).map(id=>rows.get(id)));
+    assert.equal(early,Number(mode!=='hidden'));
+    const keys=mode==='different'?ids.slice(16):plan.next;
+    plan.next=null;
+    assert.deepEqual(await read(keys),keys.map(id=>rows.get(id)));
+    assert.equal(started,mode==='different'?3:2);
+  });
+}
+
 test('1024条缓存发布仅用16个串行记录事务，回读及持久预算保持准确', async () => {
   const { h, cache, scope, records, manifest, publishTransactions } = await publishedBatch(1024);
   const transactions = recordWrites(publishTransactions);

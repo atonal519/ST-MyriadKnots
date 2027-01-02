@@ -1,6 +1,7 @@
 import test from 'node:test';
 import { createMigrationDescriptor } from '../src/v3/migration-prefix.js';
 import { createTtTiming } from '../src/tt-timing.js';
+import { scanAssistantCandidates } from '../src/v3/foundation-domain.js';
 import { sha256 } from '../src/identity.js';
 import { validateEvidenceRef, validateMemoryGraph, validateOpeningFloorMemory } from '../src/v3/memory-schema.js';
 import { mockWindowsTt } from './helpers/windows-tt-solo.mjs';
@@ -10,6 +11,7 @@ import assert from 'node:assert/strict';
 import { createTauriBackendFetch } from '../src/tauri-backend.js';
 import { createBackendClient } from '../src/backend-client.js';
 import { createFoundationStore } from '../src/v3/foundation-store.js';
+import { projectFloorPosition, validateFoundationFloorContent, validateOpeningFloor, verifyFrozenFloorContent } from '../src/v3/foundation-schema.js';
 import { createFoundationRuntime } from '../src/v3/foundation-runtime.js';
 import { createV3MemoryRuntime } from '../src/v3/memory-runtime.js';
 import { createHostAdapter } from '../src/v3/host-adapter.js';
@@ -668,6 +670,52 @@ test('TT 有序读取的记忆仍按正文、楼层引用和字段检查，错�
   assert.deepEqual(again.reachable.floorMemories, baseline.floorMemories);
 });
 
+test('perf42 同次开档的规范正文逐字相同才复用计算，改字、错位、异档与错误指纹仍会校验', async t => {
+  mockWindowsTt(t);
+  const f = await fixture();
+  const raw = (await f.reopen().store.readReachable()).floors[0];
+  const scan = { chatId: CHAT };
+  await scanAssistantCandidates(f.context.chat, { chatId: CHAT, coverageRoot: scan });
+  const original = crypto.subtle.digest.bind(crypto.subtle);
+  const spy = t.mock.method(crypto.subtle, 'digest', original);
+  const check = value => verifyFrozenFloorContent(validateOpeningFloor(value), scan);
+  await check(raw);
+  assert.equal(spy.mock.callCount(), 0);
+  const wrong = structuredClone(raw);
+  wrong.content.canonicalFingerprint = 'sha256:' + '0'.repeat(64);
+  await assert.rejects(check(wrong), { code: 'V3_GRAPH_FLOOR_CANONICAL_FINGERPRINT_INVALID' });
+  const changed = structuredClone(raw);
+  changed.content.canonicalContent += '修订';
+  await assert.rejects(check(changed), { code: 'V3_GRAPH_FLOOR_CANONICAL_FINGERPRINT_INVALID' });
+  await check({ ...raw, chatId: crypto.randomUUID() });
+  await check({ ...raw, hostLocator: { ...raw.hostLocator, messageIndex: raw.hostLocator.messageIndex + 2 } });
+  assert.equal(spy.mock.callCount(), 3);
+});
+
+test('perf41 开档只复用独立校验过的楼层，楼序、归属、翻页位置和正文仍核对', async () => {
+  const f = await fixture();
+  const raw = (await f.reopen().store.readReachable()).floors[0];
+  const floor = validateOpeningFloor(raw, { expectedChatId: CHAT });
+  await verifyFrozenFloorContent(floor);
+  const text = floor.content.canonicalContent;
+  raw.content.canonicalContent = '外部更改';
+  assert.equal(floor.content.canonicalContent, text);
+  for (const part of [floor, floor.content, floor.processing, floor.stability, floor.hostLocator, floor.stability.proof].filter(Boolean))
+    assert.ok(Object.isFrozen(part));
+  const check = (row, expectedChatId = CHAT) => validateFoundationFloorContent(row, { expectedChatId });
+  const locator = { ...floor.hostLocator, selectedSwipeIndex: 2 };
+  const view = projectFloorPosition(floor, 2, CHAT, locator);
+  assert.deepEqual(await check(view), { ...floor, assistantSeq: 2, predecessorFloorId: CHAT, hostLocator: locator });
+  await assert.rejects(check(view, crypto.randomUUID()), { code: 'V3_FLOOR_INVALID' });
+  locator.selectedSwipeIndex = -1;
+  await assert.rejects(check(view), { code: 'V3_FLOOR_INVALID' });
+  for (const [seq, prev] of [[0, null], [1, 'broken']])
+    await assert.rejects(check(projectFloorPosition(floor, seq, prev, floor.hostLocator)), { code: 'V3_FLOOR_INVALID' });
+  const forged = Object.freeze({ ...floor, processing: { ...floor.processing, sourceSaved: false } });
+  await assert.rejects(check(projectFloorPosition(forged, 1, null, floor.hostLocator)), { code: 'V3_FLOOR_INVALID' });
+  await assert.rejects(check(validateOpeningFloor(raw)), { code: 'V3_GRAPH_FLOOR_CANONICAL_FINGERPRINT_INVALID' });
+});
+
 test('TT 长档按实际键读满批次，跨设备还原检查点原序，漏项、错位和坏值回源', async t => {
   const f = await syncPair(t, 'Android', 1024);
   const baseline = (await f.read(0, null)).graph;
@@ -690,6 +738,12 @@ test('TT 长档按实际键读满批次，跨设备还原检查点原序，漏�
   assert.ok(exact.data.stages.graphBuildMs >= 0);
   assert.ok(exact.data.stages.recordLoadMs >= 0);
   assert.deepEqual(exact.graph, baseline);
+  const edited = exact.graph.floors[0];
+  edited.content.canonicalContent += '临时编辑';
+  edited.hostLocator.messageIndex++;
+  edited.stability.stabilizedBy = 'manual';
+  edited.processing.sourceSaved = false;
+  assert.deepEqual((await f.read(0)).graph, baseline);
   const data = f.devices[0].data;
   const keys = [...data.keys()].filter(k => k.startsWith('r:') && k.includes(':floor:')).sort();
   assert.equal(keys.length, 1024);

@@ -583,6 +583,7 @@ export function createIndexedDbCoreRecordCache({
         && recordType === pending.type && pending.ids.length === recordIds.length
         && pending.ids.every((key, i) => key === recordIds[i])) {
         pending.consumeAt = monotonic();
+        pending.consumer = pipeline;
         const next = await pending.task;
         if (pipeline.signal?.aborted || !next) return new Array(recordIds.length).fill(null);
         if (ioUnavailable || captureScopeVersion(scope) !== pending.version || !identityVersionIsCurrent(pipeline.version)) return new Array(recordIds.length).fill(null);
@@ -593,8 +594,8 @@ export function createIndexedDbCoreRecordCache({
     return readBatch(scope, witness, recordType, recordIds, recordRefs, ttOpen, useRange, pipeline);
   }
 
-  // Only overlap a single read-only IDB transaction with verification of the
-  // previous batch. No verification, repair or publication until consumed.
+  // At most one successor per consumed batch. Only release it after the
+  // current transaction completes. Never verify or repair speculative rows.
   async function readBatch(scope, witness, recordType, recordIds, recordRefs, ttOpen, useRange, pipeline, ticket = null) {
     if (!Array.isArray(recordIds) || recordIds.length > 64) throw new TypeError('缓存批次最多读取64条记录。');
     const results = new Array(recordIds.length).fill(null), db = await ensureReady();
@@ -609,7 +610,17 @@ export function createIndexedDbCoreRecordCache({
       selected.push({ index, id, key: batchPrefix + encoded(id) });
     }
     if (!selected.length) return results;
-    let values;
+    let values, ahead;
+    const prefetch = (plan, rows) => {
+      const ids = plan?.next;
+      if (!ids?.length || plan.signal?.aborted || ioUnavailable || globalThis.document?.hidden
+        || !identityVersionIsCurrent(plan.version) || selected.length !== recordIds.length || !rows.every(Boolean)) return;
+      const version = captureScopeVersion(scope);
+      if (ticket && version !== ticket.version) return;
+      const next = { version, scope, witness, refs: recordRefs, type: recordType, ids, signal: plan.signal };
+      next.task = readBatch(scope, witness, recordType, ids, recordRefs, ttOpen, true, null, next).catch(() => null);
+      return next;
+    };
     try {
       const batchStart = ttOpen && monotonic();
       if (ticket && ticket.signal?.aborted) return results;
@@ -642,7 +653,15 @@ export function createIndexedDbCoreRecordCache({
           });
         };
         if (!useRange || selected.length !== recordIds.length || selected.length < 8) return points();
-        readRange(store, selected, ttOpen, collected, points);
+        readRange(store, selected, ttOpen, (rows, start) => {
+          collected(rows, start);
+          // All keys matched. Overlap the next read with the browser's
+          // oncomplete delay only if the caller is already waiting for us.
+          const plan = ticket ? ticket.consumer : pipeline;
+          if (plan && ttOpen && ttDaily() && globalThis.document?.hidden === false && !transaction.error) {
+            ahead = prefetch(plan, rows);
+          }
+        }, points);
       }, 'readonly');
       if (ttOpen) {
         const end = monotonic();
@@ -659,12 +678,9 @@ export function createIndexedDbCoreRecordCache({
       stats.misses += selected.length; recordIoFailure('record-read', error, 0, 0, 'rejected'); disableIo(); return results;
     }
     const finish = async plan => {
-      const ids = plan?.next;
-      if (ids?.length && !plan.signal?.aborted && !ioUnavailable && !globalThis.document?.hidden
-        && selected.length === recordIds.length && values.every(Boolean)) {
-        const ticket = { version: captureScopeVersion(scope), scope, witness, refs: recordRefs, type: recordType, ids, signal: plan.signal };
-        plan.pending = ticket;
-        ticket.task = readBatch(scope, witness, recordType, ids, recordRefs, ttOpen, true, null, ticket).catch(() => null);
+      if (plan && !plan.signal?.aborted && !ioUnavailable) {
+        plan.pending = ahead ?? prefetch(plan, values) ?? null;
+        if (ahead) ttOpen?.count?.('idbEarlyReads');
       }
       return checkRows(values, results, selected, scope, witness, recordType, ttOpen);
     };

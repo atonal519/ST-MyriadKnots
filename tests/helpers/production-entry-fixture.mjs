@@ -916,7 +916,14 @@ async function isolateBundle(hostGlobalName, { enabled = false, manualAliases = 
   }
   let legacyReceiptPrequelBudgetResult = null;
   if (legacyReceiptPrequelBudget && !legacyReceiptPrequelBudget.richCurrent) {
-    const intercept = await context.qqj_v3_recall_interceptor(hostChat, legacyReceiptPrequelBudget.contextSize, () => { abortCalls += 1; }, 'regenerate');
+    const message = documentRef.createElement('div');
+    if (legacyReceiptPrequelBudget.liveContextSize) {
+      context.toastr = { warning(text) {
+        message.textContent = text;
+        return [{ querySelector: selector => selector === '.toast-message' ? message : null }];
+      } };
+    }
+    const intercept = await context.qqj_v3_recall_interceptor(hostChat, legacyReceiptPrequelBudget.liveContextSize ?? legacyReceiptPrequelBudget.contextSize, () => { abortCalls += 1; }, 'regenerate');
     await new Promise(resolvePromise => setImmediate(resolvePromise));
     const lastSlot = name => promptCalls.filter(call => call[0] === name).at(-1)?.[1] ?? '';
     legacyReceiptPrequelBudgetResult = {
@@ -927,6 +934,7 @@ async function isolateBundle(hostGlobalName, { enabled = false, manualAliases = 
       receipt: hostChat[1]?.extra?.qqj_v3_recall_receipt ?? null,
       initialReceiptFingerprint: initialLegacyReceiptFingerprint,
       initialReceipt: initialBudgetReceipt,
+      warning: message,
     };
   }
   if (privateDiagnostics) {

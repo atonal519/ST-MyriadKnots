@@ -1,4 +1,5 @@
 import { sliceRecall, finishRecallWork, scheduleRecallWork } from './recall-work.js';
+import { recallTurn } from '../tt-daily.js';
 import { createRecallRanker } from './recall-ranking.js';
 import { backgroundSteps, backgroundCandidateSteps } from './recall-background.js';
 import { applyRecallSceneChecks, prepareRecallSceneChecks, RECALL_SCENE_CHECKS_GUIDANCE } from './recall-knowledge.js';
@@ -291,7 +292,10 @@ async function selectWithTrace({
     work?.resume();
     if (signal?.aborted) throw abortError(signal.reason);
   };
-  const run = steps => scheduleRecallWork(steps, signal, work, onWorkYield);
+  // Keep the measured foreground timer delay for this long selection only.
+  // Each phase still gets its own 6 ms slice and checks the same signal.
+  const longTurn = cooperative && source.floorMemories?.length >= 4096 ? recallTurn(undefined, 'adaptive') : undefined;
+  const run = steps => scheduleRecallWork(steps, signal, work, onWorkYield, longTurn);
   onWorkPhase?.('history');
   if (cooperative) await yieldForInput();
   let normalizeHistory = cooperative ? historyTextCache() : undefined;
@@ -336,7 +340,8 @@ async function selectWithTrace({
   const characters = cseSelectionSteps(source, queryContext, changeRank);
   const cseContext = cooperative ? await run(characters) : finishRecallWork(characters);
   work?.output((cseContext?.states.length ?? 0) + (cseContext?.changes.length ?? 0), textSize(cseContext?.states) + textSize(cseContext?.changes));
-  const baseInput = { source, queryContext, historyContext, cseContext, changeRank, contextSize, recallTokenLimit, maxFloors, maxItems, reservedTokens, reservedCharacters };
+  const timeScores = {};
+  const baseInput = { source, queryContext, historyContext, cseContext, changeRank, contextSize, recallTokenLimit, maxFloors, maxItems, reservedTokens, reservedCharacters, timeScores };
   // 向量定位原文。已人工校准的来源改送有效摘要，沿用同一候选预算。
   const hasSemantic = historyContext.semantic?.length > 0;
   onWorkPhase?.('candidates');
@@ -353,7 +358,7 @@ async function selectWithTrace({
   const csePool = cooperative ? await run(statePool) : finishRecallWork(statePool);
   work?.output(csePool.candidates.length, csePool.text.length);
   work?.enter('annual', source.timeProjection?.reminders?.length ?? 0, textSize(source.timeProjection?.reminders));
-  const annualCandidates = buildRecallAnnualCandidatePool({ source, queryContext, historyContext });
+  const annualCandidates = buildRecallAnnualCandidatePool({ source, queryContext, historyContext, timeScores });
   work?.output(annualCandidates.length, textSize(annualCandidates));
   const qianshiCandidates = Array.isArray(source?.qianshiCandidates) ? source.qianshiCandidates : [];
   work?.enter('qianshi', qianshiCandidates.length, textSize(qianshiCandidates));
@@ -426,7 +431,7 @@ async function selectWithTrace({
   const backgroundChars = work ? backgroundCandidates.reduce((total, row) => total + row.title.length + textSize(row.evidence), 0) : 0;
   work?.output(backgroundCandidates.length, backgroundChars);
   work?.enter('deadlines', source.timeProjection?.reminders?.length ?? 0, textSize(source.timeProjection?.reminders));
-  const { overdueCandidates, deadlineCandidates } = buildRecallDeadlineCandidates({ source, queryContext, historyContext, planned,
+  const { overdueCandidates, deadlineCandidates } = buildRecallDeadlineCandidates({ source, queryContext, historyContext, planned, timeScores,
     budget: recallBudget(contextSize, { reservedTokens: externalReservedTokens, reservedCharacters: externalReservedCharacters }, recallTokenLimit) });
   work?.output(overdueCandidates.length + deadlineCandidates.length, textSize(overdueCandidates) + textSize(deadlineCandidates));
   work?.enter('payload', allCandidates.length + annualCandidates.length + backgroundCandidates.length + deadlineCandidates.length

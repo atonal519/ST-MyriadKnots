@@ -189,9 +189,14 @@ export async function matchesReplay(cert, receipt) {
 
 // External providers need not use the native time engine's digest format.
 // Compare the complete bounded reminder inputs instead of trusting their label.
+export async function reminderDigest(rows) {
+  if (!Array.isArray(rows) || rows.length > MAX_ROWS) return null;
+  const current = encode(rows);
+  return current ? sha256(current) : null;
+}
+
 export async function sameReminderInputs(cert, projection) {
   const rows = projection?.reminders;
   if (!digest(cert?.inputs) || !Array.isArray(rows) || rows.length !== cert.inputCount || rows.length > MAX_ROWS) return false;
-  const current = encode(rows);
-  return !!current && cert.inputs === await sha256(current);
+  return cert.inputs === await reminderDigest(rows);
 }

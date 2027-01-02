@@ -2029,6 +2029,20 @@ function changingCseSource({ withHistory = false } = {}) {
   return source;
 }
 
+test('perf42 人物变化标识含分隔符时仍逐项匹配完整键，排除同前缀的其他变化', () => {
+  const source = changingCseSource();
+  source.cseChanges[1].deltaId = 'same|42';
+  source.cseChanges[2].deltaId = 'same|43';
+  const queryContext = { ...llmQuery, text: '院子短信', latestUserText: '院子短信' };
+  const pool = buildRecallCseCandidatePool({ source, queryContext });
+  const change = pool.candidates.find(row => row.value.deltaId === 'same|43');
+  assert.ok(change);
+  const select = stableKey => selectRecall({ source, queryContext, contextSize: 12000,
+    selectedHistoryCandidates: [], selectedCseCandidates: [{ stableKey }] });
+  assert.deepEqual(select(change.stableKey).cseChanges.map(row => row.deltaId), ['same|43']);
+  assert.deepEqual(select(change.stableKey + '|edited').cseChanges, []);
+});
+
 for (const platform of ['Android', 'Windows']) test(platform + ' TT 05 同次召回复用分词，跨轮重算，保留各分支打分、顺序和注入', t => {
   const source = changingCseSource({ withHistory: true });
   source.floorMemories = Array.from({ length: 48 }, (_, i) => recallMemory(i + 1, {
@@ -2040,11 +2054,11 @@ for (const platform of ['Android', 'Windows']) test(platform + ' TT 05 同次召
   const measure = () => {
     let calls = 0;
     const counts = { queries: 0, entities: 0, empty: 0 };
-    // Count Han passes with either whole-run or iterator-based matching.
+    // Count Han passes on both the basic CJK and the full Unicode path.
     const spies = ['match', 'matchAll'].map(method => {
       const original = String.prototype[method];
       return t.mock.method(String.prototype, method, function (pattern) {
-        if (pattern?.source?.includes('Script=Han')) {
+        if (pattern?.source?.includes('Script=Han') || pattern?.source === /[\u3400-\u4dbf\u4e00-\u9fff]+/g.source) {
           const text = String(this);
           if (text === '钟楼钥匙 abc123') calls++;
           if (text === '左佐去院子') counts.queries++;
@@ -7858,16 +7872,15 @@ test('来源准备途中停止会冻结在途阶段与计时，迟到准备不�
   assert.equal(receipt.timings.preparationAttempts.at(-1).status, 'inProgress');
 });
 
-test('TT 大索引冷查至普通拦截、回执和翻页完整保留向量来源', async t => {
-  mockWindowsTt(t);
-  const source = selectorSource({ memories: Array.from({length:513}, (_, i) => recallMemory(i + 1)) });
+async function offlineVectorFixture(length, onQuery) {
+  const source = selectorSource({ memories: Array.from({length}, (_, i) => recallMemory(i + 1)) });
   source.rawSources = await Promise.all(source.floorMemories.map(async m => {
     const canonicalContent = '合成馆藏钥匙第' + m.assistantSeq + '号已归还。';
     return { floorId:m.floorId, assistantSeq:m.assistantSeq, floorMemoryId:m.floorMemoryId,
       memoryFloorId:m.floorId, memoryAssistantSeq:m.assistantSeq, canonicalContent, fingerprint:await fingerprintText(canonicalContent) };
   }));
   const records = new Map();
-  const create = () => createVectorIndex({ client:{
+  const create = onEmbed => createVectorIndex({ client:{
     async get(_, id) {
       if (!records.has(id)) throw Object.assign(new Error('missing'), {status:404});
       return structuredClone(records.get(id));
@@ -7880,10 +7893,48 @@ test('TT 大索引冷查至普通拦截、回执和翻页完整保留向量来�
     }
   }, configProvider:()=>({url:'https://tt.invalid/v1',model:'offline',dimensions:3}),
     identityProvider:()=>({chatId:source.chatId}), sourceProvider:async()=>source,
-    api:{ embed: async (_, texts) => texts.map(text => [1, Number(/第(\d+)号/u.exec(text)?.[1] ?? 1)/100, 0.25]) } });
+    api:{ embed: async (_, texts) => {
+      onEmbed?.();
+      return texts.map(text => [1, Number(/第(\d+)号/u.exec(text)?.[1] ?? 1)/100, 0.25]);
+    } } });
   assert.equal((await create().build()).status,'ready');
   assert.ok(records.size > 33);
-  const index = create();
+  return { source, index: create(onQuery) };
+}
+
+for (const platform of ['Android','Windows']) test(platform+' TT perf42 普通发送向量评分让行时切档，旧轮不选材、不注入也不落回执', async t => {
+  mockWindowsTt(t).navigator.userAgentData = { platform };
+  let queries = 0, switches = 0, selections = 0, aborts = 0;
+  const { source, index } = await offlineVectorFixture(1041, () => queries++);
+  const h = createRuntimeHarness({ useDefaultSelector: true, sourceReader: async () => structuredClone(source),
+    semanticProvider: ({ source, queryContext, signal }) => index.query({ source, queryContext, signal }),
+    generateUtilityTask: async () => { selections++; return {jsonData:{}}; },
+  });
+  const scheduler = { yield: async () => {}, postTask: async fn => {
+    if (queries && !switches) {
+      switches++;
+      h.context.chatMetadata.qianqianjie.chatId = 'ffffffff-ffff-4fff-8fff-ffffffffffff';
+      h.handlers.get('chat-changed')();
+    }
+    fn();
+  } };
+  for (const [key, value] of Object.entries({scheduler, document:{hidden:false,visibilityState:'visible'}})) {
+    const prior = Object.getOwnPropertyDescriptor(globalThis,key);
+    Object.defineProperty(globalThis,key,{value,configurable:true});
+    t.after(() => prior ? Object.defineProperty(globalThis,key,prior) : delete globalThis[key]);
+  }
+  h.handlers.get('generation-started')('normal', null, false);
+  const result = await h.runtime.intercept(h.chat,32000,() => aborts++,'normal');
+  assert.equal(result.recallStatus,'idle');
+  assert.deepEqual([queries,switches,selections,aborts,h.saves],[1,1,0,1,0]);
+  assert.ok(h.prompts.every(call => call[1] === ''));
+  assert.equal(h.userMessage.extra?.[RECALL_RECEIPT_KEY],undefined);
+  assert.equal(h.runtime.getState().lastTerminated.sourceEvent,'CHAT_CHANGED');
+});
+
+test('TT 大索引冷查至普通拦截、回执和翻页完整保留向量来源', async t => {
+  mockWindowsTt(t);
+  const { source, index } = await offlineVectorFixture(513);
   let queries=0, selections=0, priority;
   const harness = createRuntimeHarness({useDefaultSelector:true,sourceReader:async()=>structuredClone(source),
     semanticProvider:async input => {

@@ -743,7 +743,8 @@ export function createFoundationRuntime({
       }
       const scanning = scanHostCandidates(captured.host.chat, captured.identity.chatId, scanOptions);
       const readProjection = openingScan => store.readReachable({ mode: 'projection', signal: controller.signal,
-        ...(openingScan && { openingScan }), ...(ttOpen && { ttOpen }),
+        ...(openingScan && { openingScan, openingCoverage: scanCandidates === scanAssistantCandidates ? scanOptions.coverageRoot : null }),
+        ...(ttOpen && { ttOpen }),
         ...(deferProjectionCache ? { deferProjectionCache } : {}) });
       // Only a foreground cold open with deferred cache publication always
       // needs the root. Enqueue that one read while the host scan yields.

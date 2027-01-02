@@ -471,7 +471,24 @@ v3RecallRuntime = createV3RecallRuntime({
   realtimeOrigin: () => v3MemoryRuntime.allowsRealtimeTailFromEmpty(),
   recentBodyFloorLimit: () => settings.get().autoHideKeepAiCount,
   recallTokenLimit: () => settings.get().recallTokenLimit,
-  notifyUser: notification => globalThis.toastr?.[notification?.kind]?.(notification?.text),
+  notifyUser: notification => {
+    const toast = globalThis.toastr;
+    if (!notification.reselect) return toast?.[notification.kind]?.(notification.text);
+    const notice = toast?.warning?.(notification.text, undefined, { timeOut: 20000, closeButton: true, tapToDismiss: false });
+    const message = notice?.[0]?.querySelector?.('.toast-message');
+    if (!message) return;
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'menu_button';
+    button.textContent = '下次重新召回一次';
+    button.addEventListener('click', event => {
+      event.stopPropagation();
+      button.disabled = true;
+      const allowed = notification.reselect();
+      message.textContent = allowed ? '请在酒馆点“重新生成”。只会为这条发言重新召回一次。' : '这次提示已过期，请重新核对当前楼。';
+    }, { once: true });
+    message.append(button);
+  },
   sanitizerOptions,
   identityProjectionProvider,
   timeProjectionProvider: (source, options) => timeRuntime.recallProjection(source, options),

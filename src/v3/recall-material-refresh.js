@@ -184,7 +184,7 @@ export function refreshFrozenManualTime(receipt, source, projection, deferRemind
     { corrections: Object.fromEntries(corrections), reminders: [...reminders.values()] }, null) ?? receipt;
 }
 
-export function refreshFrozenManualCse(receipt, snapshot) {
+export function refreshFrozenManualCse(receipt, snapshot, capacity) {
   if (snapshot?.root?.chatId !== receipt.chatId || snapshot.root.narrativeGeneration !== receipt.narrativeGeneration) return receipt;
   const selected = [...receipt.selectedStates, ...receipt.selectedCseChanges];
   const bindings = new Map(selected.map(value => [value.subjectEntityId, value]));
@@ -260,10 +260,10 @@ export function refreshFrozenManualCse(receipt, snapshot) {
   const corrections = Object.fromEntries((receipt.timeDependencies?.corrections ?? []).map(item => [item.key, item]));
   if (receipt.timeDependencies?.renderPlan) return withoutStaleTime(updated, { entities },
     { corrections, reminders: receipt.timeDependencies.reminders ?? [] }, null) ?? receipt;
-  return replaceLegacyCseSelection(receipt, updated);
+  return replaceLegacyCseSelection(receipt, updated, capacity);
 }
 
-function replaceLegacyCseSelection(receipt, updated) {
+function replaceLegacyCseSelection(receipt, updated, capacity = {}) {
   const states = updated.selectedStates, changes = updated.selectedCseChanges;
   const limits = recallReceiptSelectionLimits(receipt.strategyVersion);
   const corrections = Object.fromEntries((receipt.timeDependencies?.corrections ?? []).map(item => [item.key, item]));
@@ -281,8 +281,8 @@ function replaceLegacyCseSelection(receipt, updated) {
     return text;
   };
   let text = render();
-  const maxCharacters = limits.maxCharacters ?? (limits.expanded ? 32000 : 16000);
-  const tokenBudget = receipt.stages?.estimatedTokenBudget ?? maxCharacters;
+  const maxCharacters = Math.min(limits.maxCharacters ?? (limits.expanded ? 32000 : 16000), capacity.totalCharacters ?? Infinity);
+  const tokenBudget = Math.min(receipt.stages?.estimatedTokenBudget ?? maxCharacters, capacity.totalTokens ?? Infinity);
   while (text.length > maxCharacters || estimateRecallTokens(text) > tokenBudget) {
     if (changes.length) changes.pop();
     else if (states.length) states.pop();

@@ -251,6 +251,51 @@ test('TT 冷查拒绝原生解码会忽略的空白，也拒绝非法字母、�
   }
 });
 
+for (const platform of ['Windows','Android']) for (const length of [1041,4097]) test(platform+(length===1041
+  ?' TT perf42 向量评分每 256 行仍让行，手停或重置索引后不得交回结果'
+  :' TT perf43 大索引快速评分仍让行，手停或重置索引后不得交回结果'), async t => {
+  const source = await sourceFixture();
+  source.rawSources = await Promise.all(Array.from({length},(_,i)=>rawFloor(source,i+1)));
+  const h = harness(source);
+  assert.equal((await h.index.build()).status,'ready');
+  for (const [key,value] of Object.entries({
+    __TAURITAVERN__: {api:{extension:{store:{}}}}, navigator:{userAgentData:{platform}},
+    document:{hidden:false,visibilityState:'visible'}, scheduler:{},
+  })) {
+    const previous = Object.getOwnPropertyDescriptor(globalThis,key);
+    Object.defineProperty(globalThis,key,{value,configurable:true});
+    t.after(()=>previous ? Object.defineProperty(globalThis,key,previous) : delete globalThis[key]);
+  }
+  if(length===4097)t.mock.method(Date,'now',()=>1700000000000);
+  for (const mode of ['normal','reject','abort','reset']) {
+    let calls=0, posts=0, turns=0;
+    const controller=new AbortController();
+    const index=createVectorIndex({ client:h.client, api:{embed:async(_,texts)=>{calls++;return vectors(texts);}},
+      configProvider:()=>config,identityProvider:()=>({chatId:source.chatId}),sourceProvider:async()=>source });
+    scheduler.yield=async()=>{if(calls)turns++;};
+    scheduler.postTask=async fn=>{
+      if(calls) {
+        posts++;
+        if(mode==='reject')throw Error('unsupported');
+        if(mode==='abort')controller.abort();
+        if(mode==='reset')index.abortAll();
+      }
+      fn();
+    };
+    const result=await index.query({source,queryContext:{text:'苹果'},signal:controller.signal});
+    assert.equal(calls,1);
+    if (mode==='normal'||mode==='reject') {
+      assert.equal(turns,2);
+      assert.equal(posts,mode==='reject'||length===4097?1:2);
+      assert.deepEqual(result.candidates.map(row=>row.witness.assistantSeq),Array.from({length:12},(_,i)=>i+1));
+    } else {
+      assert.equal(posts,1);
+      assert.deepEqual(result.candidates,[]);
+      assert.notEqual(result.diagnostic.status,'ready');
+    }
+  }
+});
+
 test('TT 千条以上仍逐维评分，奇数维和同分边界与全排序的 12 条及相似度一致', async t => {
   const saved = globalThis.__TAURITAVERN__;
   t.after(() => { if (saved === undefined) delete globalThis.__TAURITAVERN__; else globalThis.__TAURITAVERN__ = saved; });

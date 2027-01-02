@@ -62,7 +62,8 @@ export function turnRecorder(stored, acceptedSlots, projection, reachable, setti
       return inputAt(m,i);
     });
     const digest=await material([...selected.values()],inputs,settings,annual,context,limit);
-    return {count,slots,messages,visible,digest};
+    const frame = await material([], inputs, settings, annual, context, limit);
+    return { count, slots, messages, visible, digest, context, limit, frame };
   };
 }
 
@@ -86,9 +87,11 @@ function automatic(batch,run,head){
   return null;
 }
 
-export async function checkTurn(store, chatId, turn, host, settings, annual, check){
+export async function checkTurn(store, chatId, turn, host, settings, annual, check, previous){
   const {saved,context,limit,index,revision}=turn;
-  const head=await store.readFailureHead(chatId,turn.signal);
+  // A previous match can predict addresses only. Resolve actual slots and
+  // the entire tail from the fresh directory below, even at equal revisions.
+  const head=await store.readFailureHead(chatId,turn.signal,previous?.referenceIds);
   if(!head || check.cancelled() || head.revision<revision)return null;
   const {batchIds:ids,lastRun}=head.head;
   const finish=(matched,why)=>({matched,why,revision:head.revision,ids});
@@ -99,13 +102,20 @@ export async function checkTurn(store, chatId, turn, host, settings, annual, che
     || !saved.slots.every(i=>Number.isSafeInteger(i)&&i>=0&&i<saved.count)
     || ids.length<saved.count || head.head.pendingDeletionRecords?.length)return finish(false,'directory');
   const added=ids.length-saved.count;
-  if(added && (!lastRun||head.revision===revision))return finish(false,'noRun');
+  if (added && head.revision === revision) return finish(false, 'noRun');
   const keys=saved.slots.map(slot=>({slot,id:ids[slot]})).concat(ids.slice(saved.count).map((id,i)=>({slot:saved.count+i,id})));
   const rows=await store.readReferences(chatId,head,keys,check);
   if(!rows||check.cancelled())return null;
+  let appendedManual = false;
   for(let i=saved.slots.length;i<rows.length;i++){
-    const issue=automatic(rows[i],i===rows.length-1?lastRun:null,head.head);
-    if(issue)return finish(false,issue);
+    const row = rows[i];
+    // 人工编辑和无关的空批可在首次后台提取之前落盘，此时目录没有最近运行记录。
+    if (!lastRun && !row.manualEdit && Array.isArray(row.changes) && !row.changes.length
+      && !row.currentReview && !row.status && !row.itemErrors && !row.resolvedItemIds?.length) continue;
+    if (!lastRun && !row.manualEdit) return finish(false, 'noRun');
+    const issue = automatic(row, i === rows.length - 1 ? lastRun : null, head.head);
+    if (issue && rows[i].manualEdit) appendedManual = true;
+    else if (issue) return finish(false,issue);
   }
   // Only undo our own visible -> hidden transition in this comparison.
   // Leave the host and the live commit guard untouched. Legacy receipts
@@ -119,5 +129,11 @@ export async function checkTurn(store, chatId, turn, host, settings, annual, che
     return inputAt(m,i,autoHidden);
   });
   const digest=await material(rows.slice(0,saved.slots.length),inputs,settings,annual,context,limit);
-  return finish(digest===saved.digest,digest!==saved.digest?'material':!added?'exact':lastRun.status==='completed'?'automatic':'append');
+  const matched = !appendedManual && digest === saved.digest;
+  const result = finish(matched, !matched ? 'material' : !added ? 'exact' : lastRun?.status === 'completed' ? 'automatic' : 'append');
+  if (!matched && (appendedManual || rows.some(row => row.manualEdit))) {
+    result.reviewManual = !saved.frame || saved.frame === await material([], inputs, settings, annual, context, limit);
+  }
+  if(result.matched && keys.length<8)result.referenceIds=keys.map(row=>row.id);
+  return result;
 }

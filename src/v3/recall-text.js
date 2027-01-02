@@ -27,11 +27,18 @@ export function manualCseChangePrefix(value) {
   return typeof action === 'string' ? `- [变化] 主体：${value.subject} / ${value.layer}：人工${action}。` : null;
 }
 
-// Only skip locale conversion if the entire normalized string is invariant.
-// Mixed text must be converted as a whole (e.g. contextual Greek sigma).
+// In these ranges only ASCII A-Z have lowercase mappings. Keep the original
+// whole-string locale conversion for other scripts (e.g. contextual sigma).
 export function recallLower(text) {
-  return /[^\x00-\x40\x5b-\x7f\u2000-\u206f\u3000-\u303f\u4e00-\u9fa5]/u.test(text)
-    ? text.toLocaleLowerCase('zh-CN') : text;
+  if (/[^\x00-\x7f\u2000-\u206f\u3000-\u303f\u3400-\u9fff\uff01-\uff20\uff3b-\uff40\uff5b-\uff65]/u.test(text))
+    return text.toLocaleLowerCase('zh-CN');
+  return /[A-Z]/.test(text) ? text.toLowerCase() : text;
+}
+
+export function cleanRecallLiteral(value, maximum = 4000) {
+  const text = String(value ?? '');
+  const plain = text.includes('<') ? text.replace(/<[^>]*>/g, ' ') : text;
+  return plain.replace(/[\s\u0000-\u001f\u007f]+/g, ' ').trim().slice(0, maximum);
 }
 
 // The host does not expose a local tokenizer here. This intentionally errs on

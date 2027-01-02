@@ -5,6 +5,27 @@ import { estimateRecallTokens, recallBudget } from '../src/v3/recall-selector.js
 import { selectPrequel } from '../src/v3/recall-prequel.js';
 import { isolateBundle } from './helpers/production-entry-fixture.mjs';
 
+test('生产入口在宿主缩窗时展示单次重选按钮，点按本身不请求选材', async t => {
+  for (const [host, tauri] of [['SillyTavern', false], ['Luker', false], ['SillyTavern', true]]) {
+    await t.test(tauri ? 'TT' : host, async () => {
+      const result = await isolateBundle(host, { enabled: true, tauri, legacyReceiptUi: true,
+        legacyReceiptPrequelBudget: { contextSize: 8192, liveContextSize: 2048, text: '先前一起归档旧账。' } });
+      const { intercept, warning, recallSlot, initialReceipt, receipt } = result.legacyReceiptPrequelBudgetResult;
+      assert.equal(intercept.lastRecall.status, 'stale', JSON.stringify([intercept.lastRecall.skipReasons, intercept.lastRecall.timings?.timeOutcome, initialReceipt.injectionText.length]));
+      assert.equal(recallSlot, '');
+      assert.equal(receipt.receiptFingerprint, initialReceipt.receiptFingerprint);
+      assert.match(warning.textContent, /可能产生选材和向量查询费用/);
+      const button = warning.children.find(node => node.tagName === 'BUTTON');
+      assert.equal(button?.textContent, '下次重新召回一次');
+      const before = result.fetchRequests.length;
+      button.emit('click', { stopPropagation() {} });
+      assert.match(warning.textContent, /重新生成/);
+      assert.equal(result.fetchRequests.length, before);
+      assert.equal(result.numericRecallCalls, 0);
+    });
+  }
+});
+
 test('候选 bundle 的 native/Luker 旧回执复用让前情与普通召回共享预算并同步公开快照', async () => {
   const contextSize = 8192;
   const prequelText = Array.from({ length: 160 }, (_, index) =>

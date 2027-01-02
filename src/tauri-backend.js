@@ -121,35 +121,69 @@ function trackQueue(queues, name, kind, mark, readType, batch) {
     },
   };
 }
-// An opening root may join one active people GET at the very end of the
-// namespace queue. Both reads drain inside its existing exclusive Web Lock.
-// A later queued operation (including any write) changes the tail immediately.
-const activePeopleReads = new WeakMap();
+// Only the last people GET can admit an opening root and one identical
+// pre-grant GET. Any intervening operation changes the queue tail. No values
+// survive this lock and no request may run before the browser grants it.
+const peopleReads = new WeakMap();
 async function locked(globalRef, name, action, kind = 'maintenance', mark, readSignal, readType, batch, pairing) {
   const queues = globalRef[LOCKS] ??= new Map();
   const trace = trackQueue(queues, name, kind, mark, readType, batch);
   const previous = queues.get(name) ?? Promise.resolve();
-  const partner = pairing?.root && activePeopleReads.get(previous);
+  const partner = pairing && peopleReads.get(previous);
   if (partner && partner.store === pairing.store && partner.collection === pairing.collection) {
-    activePeopleReads.delete(previous);
-    try {
-      trace.phase('dequeued');
-      abort(readSignal);
-      trace.phase('pairedPeople');
-      trace.phase('entered');
-      const joined = action();
-      partner.drain = joined.then(() => {}, () => {});
-      return await joined;
-    } finally { trace.phase('leaving'); trace.done(); }
+    if (pairing.root && !partner.joined) {
+      try {
+        trace.phase('dequeued');
+        abort(readSignal);
+        partner.joined = true;
+        const start = async () => {
+          abort(readSignal);
+          trace.phase('pairedPeople');
+          trace.phase('entered');
+          return action();
+        };
+        if (partner.waiting) {
+          trace.phase('webLock');
+          return await new Promise((resolve, reject) => {
+            partner.admit = () => { partner.drain = start().then(resolve, reject); };
+            // A rejected Web Lock never invokes its callback.
+            partner.pending.catch(reject);
+          });
+        }
+        const joined = start();
+        partner.drain = joined.then(() => {}, () => {});
+        return await joined;
+      } finally { trace.phase('leaving'); trace.done(); }
+    }
+    if (pairing.people && partner.waiting && !partner.follower && typeof structuredClone === 'function') {
+      try {
+        abort(readSignal);
+        partner.follower = { signal: readSignal };
+        trace.phase('sharedPeople');
+        const value = await partner.pending;
+        abort(readSignal);
+        return structuredClone(value);
+      } finally { trace.phase('leaving'); trace.done(); }
+    }
   }
   const run = async () => {
     trace.phase('entered');
-    if (pairing?.people) activePeopleReads.set(settled, pairing);
-    try { return await action(); } finally {
-      if (pairing?.people) {
-        activePeopleReads.delete(settled);
-        if (pairing.drain) await pairing.drain;
-      }
+    if (!pairing?.people) {
+      try { return await action(); } finally { trace.phase('leaving'); }
+    }
+    pairing.waiting = false;
+    peopleReads.set(settled, pairing);
+    try {
+      pairing.admit?.();
+      // Each caller still races its own abort in fetch(). Skip the underlying
+      // read only when neither participant needs it anymore.
+      const sharedSignal = pairing.follower && {
+        get aborted() { return readSignal?.aborted && pairing.follower.signal?.aborted; },
+      };
+      return await action(sharedSignal);
+    } finally {
+      peopleReads.delete(settled);
+      if (pairing.drain) await pairing.drain;
       trace.phase('leaving');
     }
   };
@@ -158,11 +192,17 @@ async function locked(globalRef, name, action, kind = 'maintenance', mark, readS
     if (readSignal) abort(readSignal);
     if (globalRef.navigator?.locks?.request) {
       trace.phase('webLock');
+      if (pairing?.people) {
+        pairing.waiting = true;
+        pairing.pending = pending;
+        peopleReads.set(settled, pairing);
+      }
       return globalRef.navigator.locks.request(name, run);
     }
     return run();
   });
   const settled = pending.then(() => {}, () => {}).finally(() => {
+    if (pairing?.people) peopleReads.delete(settled);
     trace.done();
     if (queues.get(name) === settled) queues.delete(name);
   });
@@ -454,7 +494,7 @@ export function createTauriBackendFetch({ globalRef = globalThis, writePages = t
               const key = hashes?.[index] ?? await keyFor(recordId);
               abort(signal);
               const trace = mixed ? { issue: page => meter.issue(page, mixed[index]), returned: meter.returned } : meter;
-              const slot = await read(store, table, key, namespace, collection, recordId, readWindow, null, trace, signal);
+              const slot = await read(store, table, key, namespace, collection, recordId, readWindow, index === 0 ? init.ttTimeMark : null, trace, signal);
               abort(signal);
               results[index] = slot?.current ? { recordId, status: 200, envelope: slot.current }
                 : { recordId, status: 404, error: 'not_found', message: 'Record not found' };
@@ -467,7 +507,7 @@ export function createTauriBackendFetch({ globalRef = globalThis, writePages = t
           abort(signal);
           const failed = workers.find(worker => worker.status === 'rejected');
           if (failed) throw failed.reason;
-        }, 'batchRead', meter?.mark, signal, null, { source: init.ttBatchSource, type: init.ttBatchType, size: Math.min(8, ids.length - start) });
+        }, 'batchRead', meter?.mark ?? init.ttTimeMark, signal, null, { source: init.ttBatchSource, type: init.ttBatchType, size: Math.min(8, ids.length - start) });
       }
       return results;
     }
@@ -647,18 +687,18 @@ export function createTauriBackendFetch({ globalRef = globalThis, writePages = t
     // or payload reads happen until admission. Do not retain failed lookups.
     const address = single ? Promise.all([tableFor(namespace, segment(parts[2])), keyFor(segment(parts[3]))]) : null;
     address?.catch(() => {});
-    return locked(globalRef, lockName, async () => {
-      abort(signal);
+    return locked(globalRef, lockName, async (readSignal = signal) => {
+      abort(readSignal);
       const permanent = parts.length === 5 && parts[4] === 'permanent';
       if (parts[0] === 'records' && ([3, 4].includes(parts.length) || permanent)) {
         if (permanent && method !== 'DELETE') throw error(405, 'Unsupported method');
         const collection = segment(parts[2]);
         const recordId = segment(parts[3]);
         const [table, key] = address ? await address : [await tableFor(namespace, collection), await keyFor(recordId)];
-        if (method === 'GET') abort(signal);
+        if (method === 'GET') abort(readSignal);
         const readWindow = method === 'PUT' && (init.ttSummaryWriteMark || (init.ttTimeMark && recordId.startsWith('v3-time-batch-')))
           && store.insert ? new Map() : null;
-        const slot = await read(store, table, key, namespace, collection, recordId, readWindow, mark, null, method === 'GET' ? signal : null);
+        const slot = await read(store, table, key, namespace, collection, recordId, readWindow, mark, null, method === 'GET' ? readSignal : null);
         if (method === 'GET') {
           if (!slot?.current) throw error(404, 'Record not found');
           return slot.current;

@@ -1,6 +1,6 @@
 import { projectionWitness, blockFrozenTime } from './recall-time-audit.js';
-import { validReplay, validExcludedReplay, sameReminderInputs } from './recall-selection-evidence.js';
-import { estimateRecallTokens, recallBudget } from './recall-selector.js';
+import { validReplay, validExcludedReplay, reminderDigest, sameReminderInputs } from './recall-selection-evidence.js';
+import { estimateRecallTokens } from './recall-selector.js';
 
 const ordinary = item => !item.itemId.startsWith('annual:');
 const hasTime = deps => deps?.reminders?.some(ordinary) || deps?.corrections?.some(ordinary);
@@ -44,7 +44,7 @@ export function multiBatch(deps, projection) {
 export async function verifyBatchInputs(saved, refreshed, projection, operation) {
   const deps = saved.timeDependencies;
   const cert = deps.selectionCertificate;
-  const stop = () => blockFrozenTime(operation,'batchInputsChanged','source');
+  const stop = () => blockFrozenTime(operation, 'batchInputsChanged', 'source');
   // Compare every retained occurrence. Sharing a body never merges bindings.
   const current = new Map();
   for (const row of projection.reminders ?? []) {
@@ -56,21 +56,45 @@ export async function verifyBatchInputs(saved, refreshed, projection, operation)
   const live = refreshed.timeDependencies;
   if (live.reminders.some(row=>ordinary(row) && !same(row,current.get(row.itemId)))
     || live.corrections.some(row=>ordinary(row) && !same(row,projection.corrections?.[row.key]))) return stop();
-  if (!cert?.projection || await sameReminderInputs(cert,projection)) return true;
-  // Existing explicit manual refresh may replace selected rows, never an
-  // automatic change or a new competing input. Check the actual revised rows.
-  if (saved === refreshed || !live.reminders.length || current.size !== live.reminders.length
-    || deps.reminders.length !== live.reminders.length) return stop();
-  const updates = new Map(live.renderPlan?.manualTimeItems?.map(row=>[row.itemId,row.revision]));
-  const old = new Map(deps.renderPlan?.manualTimeItems?.map(row=>[row.itemId,row.revision]));
+  const basis = deps.renderPlan?.timeBasis;
+  const approved = basis?.manualInputs ? { ...cert, inputs: basis.manualInputs } : cert;
+  if (!operation.reviewManual && (!cert?.projection || await sameReminderInputs(approved, projection))) return refreshed;
+
+  // 只承接已选事项本身的人工修订。原始选材证明始终保留，修订依据随回执一起签名。
+  if (!cert?.projection || !live.reminders.length || current.size !== live.reminders.length
+    || deps.reminders.length !== live.reminders.length || cert.inputCount !== current.size) return stop();
+  const updates = new Map(live.renderPlan?.manualTimeItems?.map(row => [row.itemId, row.revision]));
+  const old = new Map(deps.renderPlan?.manualTimeItems?.map(row => [row.itemId, row.revision]));
   let manual = false;
   for (const row of deps.reminders) {
-    if (same(row,current.get(row.itemId))) continue;
+    const input = current.get(row.itemId);
     const revision = updates.get(row.itemId);
-    if (!revision || old.get(row.itemId) === revision || projection.manualTimeItems?.[row.itemId]?.revision !== revision) return stop();
+    const adopted = revision && projection.manualTimeItems?.[row.itemId]?.revision === revision;
+    // cache531 可能已经保存过新标题和人工版本，但仍携带首次选材的旧输入摘要。
+    if (same(row, input)) {
+      if (!basis?.manualInputs && adopted && old.get(row.itemId) === revision) manual = true;
+      continue;
+    }
+    if (!adopted || old.get(row.itemId) === revision) return stop();
+    // 人工修订会换观察版本，事项的人物、证据楼和千事归属仍须一致。
+    if (row.sourceSignature && input.sourceSignature) {
+      try {
+        const [person, , refs, link] = JSON.parse(row.sourceSignature);
+        const [currentPerson, , currentRefs, currentLink] = JSON.parse(input.sourceSignature);
+        if (person !== currentPerson || JSON.stringify([refs, link]) !== JSON.stringify([currentRefs, currentLink])) return stop();
+      } catch { return stop(); }
+    }
     manual = true;
   }
-  return manual || stop();
+  const manualInputs = manual && await reminderDigest(projection.reminders);
+  if (!manualInputs || !basis) return stop();
+  const witness = projectionWitness(projection);
+  const revision = witness.headRevision;
+  const turn = basis.turn && await witness.recordTurn?.(refreshed, operation.snapshot,
+    basis.turn.context ?? operation.contextSize, basis.turn.limit ?? operation.recallTokenLimit);
+  if (basis.turn && !turn) return stop();
+  const timeBasis = { ...basis, revision, manualInputs, ...(turn && { turn }) };
+  return { ...refreshed, timeDependencies: { ...live, renderPlan: { ...live.renderPlan, timeBasis } } };
 }
 
 export function checkFrozenTime(receipt, projection, operation, exit) {
@@ -149,10 +173,9 @@ export function verifyTimeRemoval(original, current, operation) {
     return blockFrozenTime(operation,'remainingChanged','source');
   }
   const {maxCharacters, estimatedTokenBudget} = saved.renderPlan.limits;
-  const budget = recallBudget(operation.contextSize, {}, operation.recallTokenLimit);
   if (!Number.isSafeInteger(maxCharacters) || !Number.isSafeInteger(estimatedTokenBudget)
-    || expected.length > Math.min(maxCharacters,budget.totalCharacters)
-    || estimateRecallTokens(expected) > Math.min(estimatedTokenBudget,budget.totalTokens)) {
+    || expected.length > maxCharacters
+    || estimateRecallTokens(expected) > estimatedTokenBudget) {
     return blockFrozenTime(operation,'budgetExceeded','budget');
   }
   return true;

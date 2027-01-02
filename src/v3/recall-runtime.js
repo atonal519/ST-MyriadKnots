@@ -15,7 +15,7 @@ import { projectRecallSource, readRecallSource, recallBodyFloorIds, stateSourceP
 import { placeWorkspaceDependency } from './place-foundation.js';
 import { buildRecallQueryContext, buildRecallQueryFrame, estimateRecallTokens, recallBudget, CSE_RECALL_KNOWLEDGE_BOUNDARY, LEGACY_CSE_RECALL_KNOWLEDGE_BOUNDARY } from './recall-selector.js';
 import { selectRecallWithLlm } from './recall-llm-selector.js';
-import { isConfirmedGenerationPlaceholder, selectAssistantMessage } from './foundation-domain.js';
+import { isAssistantMessage, isConfirmedGenerationPlaceholder, selectAssistantMessage } from './foundation-domain.js';
 import { memoryCoverageHostBindings } from './memory-coverage.js';
 import { inspectMessageFloorAnchor } from './message-floor-anchor.js';
 import { sanitizeMemoryContent } from '../memory-content-sanitizer.js';
@@ -765,6 +765,7 @@ export function createV3RecallRuntime({ store, hostAdapter, ttTiming = null, rec
   let sentStudioFeedback = null, legacyStudioGeneration = null;
   const requestDiagnostic = createRecallRequestDiagnostic();
   const receiptSaveCandidates = new WeakMap();
+  let reselectionRequest = null;
   let sessionReceipt = null, lastRecallReceiptOwner = null, lastTerminated = null;
   const enabled = () => { try { return enabledOverride ?? ((typeof isEnabled === 'function' ? isEnabled() : isEnabled) === true); } catch { return false; } };
   const currentSanitizerOptions = () => { try { return typeof sanitizerOptions === 'function' ? sanitizerOptions() : sanitizerOptions; } catch { return {}; } };
@@ -1099,7 +1100,7 @@ export function createV3RecallRuntime({ store, hostAdapter, ttTiming = null, rec
       let result;
       try {
         const pending = timeProjectionProvider(source, phase === 'receipt'
-          ? { readOnly: false, timeCheck: check, ...(turn && {turn}) } : { timeCheck: check });
+          ? { readOnly: false, timeCheck: check, ...(turn && {turn}), beforeMessage: operation.beforeReply } : { timeCheck: check });
         result = await waitForRecallOperation(deadline ? Promise.race([pending, deadline]) : pending, operation);
       } catch (error) {
         if (signal.aborted) throw error;
@@ -1407,9 +1408,17 @@ export function createV3RecallRuntime({ store, hostAdapter, ttTiming = null, rec
     return [session, stored].filter((value, index, values) => value && typeof value === 'object' && values.indexOf(value) === index);
   }
 
+  function sameTurnIdentities(plan, identity) {
+    if (typeof identityProjectionProvider !== 'function') return true;
+    if (!identity || identity.unavailableSources?.length || !plan?.entityNames) return false;
+    const deleted = new Set(identity.deletedEntityIds);
+    return plan.entityNames.every(([id, name]) => !deleted.has(id)
+      && resolveIdentityEntityId(id, identity) === id && (identity.currentNamesByEntityId?.[id] ?? name) === name);
+  }
   async function projectFrozenReceipt(candidate, before, operation, queryContext, timings = null) {
     const original = candidate;
     operation.frozenCheck = true;
+    operation.snapshot = before;
     operation.sourcesOnly = false;
     operation.verifyExcluded = false;
     operation.projectionExit = null;
@@ -1446,7 +1455,8 @@ export function createV3RecallRuntime({ store, hostAdapter, ttTiming = null, rec
       }
     }
     operation.monitor?.mark('receiptState');
-    if (manualSnapshot) candidate = refreshFrozenManualCse(candidate, manualSnapshot);
+    const budget = operation.readOnly ? undefined : recallBudget(operation.contextSize, {}, 32000);
+    if (manualSnapshot) candidate = refreshFrozenManualCse(candidate, manualSnapshot, budget);
     const deps = candidate.timeDependencies;
     const activeTime = deps?.mode === 'selected' && (deps.selectionCertificate?.unselectedCount > 0
       || [...deps.reminders,...deps.corrections].some(item=>!item.itemId.startsWith('annual:')));
@@ -1457,29 +1467,47 @@ export function createV3RecallRuntime({ store, hostAdapter, ttTiming = null, rec
       && (activeTime || (deps?.renderPlan && selectedManualTimeScope(deps, null).length > 0))) {
       operation.monitor?.mark('receiptTime');
       const cert=deps.selectionCertificate, basis=deps.renderPlan?.timeBasis;
-      const userIndex=operation.user?.index, target=before.chat?.[userIndex+1];
-      const turn = operation.checkingReply && operation.type === 'swipe' && !operation.readOnly
-        && basis?.turn && cert?.reason==='model' && (!manualSnapshot || manualSnapshot.status==='ready')
-        && candidate.userMessageIndex===userIndex && userIndex+2===before.chat?.length && target
-        && !target.is_user && !target.is_system && !target.is_hidden && !target.hidden
-        && !isMemoryExcludedMessage(target) && selectAssistantMessage(target);
-      if(turn){
+      const userIndex=operation.user?.index;
+      if(operation.checkingReply && !operation.readOnly && basis?.turn && cert?.reason==='model'
+        && (!manualSnapshot || manualSnapshot.status==='ready') && candidate.userMessageIndex===userIndex
+        && sameTurnTarget(operation, before, candidate, pairIdentity, manualSnapshot)){
         const source=manualSnapshot ? {status:'ready',chatId:candidate.chatId,narrativeGeneration:candidate.narrativeGeneration,
           headCheckpointId:manualSnapshot.root.headCheckpointId,rootRevision:manualSnapshot.rootRevision}
           : await basePreparedSource(before,operation.sanitizerOptions,{operation});
         if(source?.status!=='ready'||source.chatId!==candidate.chatId||source.narrativeGeneration!==candidate.narrativeGeneration
           ||source.rootRevision<candidate.rootRevision)return blockFrozenTime(operation,'incompleteRead','directory');
-        operation.swipeGate=operation.batchBudgetChanged?'budget':source.rootRevision===candidate.rootRevision?'same':'advanced';
+        operation.swipeGate=source.rootRevision===candidate.rootRevision?'same':'advanced';
         const verified=await projectTimeForRecall(source,operation,'receipt',{turn:{
           index:userIndex,revision:basis.revision,saved:basis.turn,signal:operation.controller.signal,
-          context:operation.contextSize,limit:operation.recallTokenLimit}});
+          context:basis.turn.context ?? operation.contextSize,limit:basis.turn.limit ?? operation.recallTokenLimit}});
         if(!projectionWitness(verified))return blockFrozenTime(operation,'incompleteRead','directory');
         beginTimeCommit(operation,deps,verified);
-        if(!verified.turnMatched || operation.batchBudgetChanged)return blockFrozenTime(operation,'selectionContextChanged','source');
-        batchGuard=true;
-      } else {
+        batchGuard = verified.turnMatched;
+        if (!batchGuard) {
+          // 同轮快检只证明完全一致。人工修订需要完整投影核对并重绘。
+          if (!verified.reviewManual) {
+            operation.confirmedTurnChange = true;
+            return blockFrozenTime(operation, 'selectionContextChanged', 'source');
+          }
+          operation.reviewManual = true;
+          operation.beforeReply = userIndex + 1;
+          if (!operation.timeProof(operation.projectionStart).matched) return blockFrozenTime(operation,'sourceChanged','source');
+        }
+      }
+      if (!batchGuard) {
         let source;
-        if (manualSnapshot?.root?.chatId === candidate.chatId) {
+        // Regenerations must see the same names, redirects, eligible memories
+        // and state as the selector. Raw entities can disagree even on an unchanged
+        // checkpoint. Use the current snapshot and the identity already read above.
+        if (operation.checkingReply && !operation.readOnly
+          && manualSnapshot?.status === 'ready' && pairIdentity && !pairIdentity.unavailableSources?.length
+          && cert?.reason === 'model' && !operation.pairSeed) {
+          const full = await projectRecallSource(manualSnapshot, now, null, before, operation.sanitizerOptions,
+            hasRealtimeOrigin(), pairIdentity);
+          if (full?.status !== 'ready' || full.readiness?.status === 'unknown')
+            return blockFrozenTime(operation, 'incompleteRead', 'source');
+          source = applyAuxiliaryProjection(full, pairIdentity);
+        } else if (manualSnapshot?.root?.chatId === candidate.chatId) {
           const subjects = new Map();
           for (const state of candidate.selectedStates) {
             const subject = subjects.get(state.subjectEntityId) ?? { subjectEntityId: state.subjectEntityId, core: [], adaptive: [], situational: [] };
@@ -1509,7 +1537,7 @@ export function createV3RecallRuntime({ store, hostAdapter, ttTiming = null, rec
           try {
             advanceOperation(operation, 'timeProjection');
             projection = await waitForRecallOperation(timeProjectionProvider(source, { readOnly: operation.readOnly === true,
-              onTimeExit: reason => { exit = reason; } }), operation);
+              beforeMessage: operation.beforeReply, onTimeExit: reason => { exit = reason; } }), operation);
           } catch (error) {
             if (operation.controller.signal.aborted) throw error;
             logger?.warn?.('[qianqianjie] frozen time projection unavailable', { code: error?.code ?? error?.name ?? 'QQJ_TIME_READ_FAILED' });
@@ -1559,8 +1587,12 @@ export function createV3RecallRuntime({ store, hostAdapter, ttTiming = null, rec
           const prior = candidate;
           candidate = refreshFrozenManualTime(candidate, source, projection, deferReminders, operation.timePresence);
           batchGuard = multiBatch(deps,projection);
-          if (batchGuard && !cert?.unselectedCount && (!cert?.projection || projection.fingerprint !== 'sha256:'+cert.projection)
-            && !await verifyBatchInputs(prior,candidate,projection,operation)) return null;
+          if ((batchGuard || operation.reviewManual) && !cert?.unselectedCount
+            && (operation.reviewManual || basis?.manualInputs || !cert?.projection
+              || projection.fingerprint !== 'sha256:' + cert.projection)) {
+            candidate = await verifyBatchInputs(prior, candidate, projection, operation);
+            if (!candidate) return null;
+          }
         }
       }
     }
@@ -1597,15 +1629,10 @@ export function createV3RecallRuntime({ store, hostAdapter, ttTiming = null, rec
     if (operation.pairVerified && (filtered.temporary || filtered.unavailable
       || !await pairedReceiptMatches(operation,filtered.receipt)))
       return blockFrozenTime(operation,'remainingChanged','source');
-    if (batchGuard) {
-      // Check the final text, including any manual and knowledge refresh.
-      const limits = deps.renderPlan?.limits;
-      const budget = recallBudget(operation.contextSize,{},operation.recallTokenLimit);
-      const text = filtered.receipt.injectionText;
-      if (text.length > budget.totalCharacters || ((!limits || budget.totalTokens < limits.estimatedTokenBudget
-        || text !== original.injectionText) && estimateRecallTokens(text) > budget.totalTokens)) {
-        return blockFrozenTime(operation,'budgetExceeded','budget');
-      }
+    // 同楼沿用原选材，当前宿主能容纳的最终文本仍须逐次核对。
+    const text = filtered.receipt.injectionText;
+    if (budget && (text.length > budget.totalCharacters || estimateRecallTokens(text) > budget.totalTokens)) {
+      return blockFrozenTime(operation, 'budgetExceeded', 'budget');
     }
     if (operation.verifyExcluded && (filtered.unavailable || filtered.temporary
       || !await matchesExcludedReplay(original.timeDependencies.selectionCertificate, filtered.receipt, operation))) {
@@ -1825,6 +1852,8 @@ export function createV3RecallRuntime({ store, hostAdapter, ttTiming = null, rec
       && user?.index === userIndex
       && user.message === hostGuard.userMessage
       && user.message.mes === hostGuard.userText
+      && (!operation.regeneration || regenerationCurrent(operation.regeneration, snapshot))
+      && (!operation.boundReceipt || operation.boundReceipt === signedReceiptContent(user.message.extra?.[RECALL_RECEIPT_KEY]))
       && liveRecallFrameKey(snapshot, operation.sanitizerOptions) === operation.liveFrameKey;
     if (!current) {
       if (operation.token !== epoch || operation.controller.signal.aborted) return { ok: false, reason: abortReason(operation) };
@@ -2147,22 +2176,93 @@ export function createV3RecallRuntime({ store, hostAdapter, ttTiming = null, rec
 
   function warnStale(operation, reason) {
     if (!operation.hostStop) return;
-    const cause = operation.timings?.timeOutcome?.blocked ? '未能确认本轮时间提醒或校正是否仍然有效'
+    const refresh = operation.reselection;
+    const cause = refresh?.reason === 'budgetExceeded' ? '当前正文上下文容不下这楼保存的记忆'
+      : refresh ? '这楼原来选中的记忆已经变化，无法沿用'
+      : operation.timings?.timeOutcome?.blocked ? '未能确认本轮时间提醒或校正是否仍然有效'
       : operation.finalVerification?.failure?.reason === 'timeout' ? '时间核验超时且无法单独移除时间材料'
       : operation.finalVerification?.failure?.reference?.kind === 'state' ? '已选人物状态未通过复核'
       : ({ sourceUnavailable: '无法核实记忆版本', sourceStale: '读取的记忆已失效', narrativeChanged: '正文已变化',
         selectedRefsChanged: '已选材料发生变化', userChanged: '用户输入已变化', chatChanged: '聊天已切换' })[reason] ?? '召回条件已变化';
     const report = requested => {
-      const action = requested ? '已请求停止本轮正文，请重试。' : '无法通知宿主停止，请手动停止正文后重试。';
-      try { notifyUser?.({ kind: 'warning', text: `${cause}，本轮未注入记忆。${action}` }); } catch { /* 通知失败不能改变拦截结果。 */ }
+      const action = requested ? '已请求停止本轮正文' : '无法通知宿主停止，请手动停止正文';
+      try {
+        if (!refresh || operation.token !== epoch) {
+          notifyUser?.({ kind: 'warning', text: `${cause}，本轮未注入记忆。${action}，请稍后重试。` });
+          return;
+        }
+        notifyUser?.({ kind: 'warning',
+          text: `${cause}。${action}。重新召回可能产生选材和向量查询费用。普通重试和翻页仍会核对原记忆。`,
+          reselect: () => {
+            if (active || operation.token !== epoch || !enabled()
+              || !regenerationCurrent(refresh.turn, hostAdapter.snapshot())) return false;
+            reselectionRequest = refresh;
+            return true;
+          } });
+      } catch { /* 通知失败不能改变拦截结果。 */ }
     };
     if (operation.stopConfirmation) operation.stopConfirmation.then(value => report(value !== false), () => report(false));
     else report(operation.hostStop === 'requested');
   }
 
+  function replyAtEnd(chat, index, pendingSwipe = false) {
+    // TT can remove the stopped reply or advance the page before it has
+    // text. The signed user turn still owns the original selection.
+    if (pendingSwipe && chat.length === index + 1) return true;
+    const target = chat?.[index + 1];
+    return chat?.length === index + 2 && target && !target.is_system && !target.is_hidden && !target.hidden
+      && !isMemoryExcludedMessage(target) && (isAssistantMessage(target)
+        || (pendingSwipe && target.is_user === false && !target.extra?.type
+          && typeof target.mes === 'string' && !target.mes.trim() && Array.isArray(target.swipes)
+          && ((target.swipe_id ?? 0) === target.swipes.length || target.swipes[target.swipe_id ?? 0] === null)));
+  }
+  function sameTurnTarget(operation, snapshot, candidate, identity, manualSnapshot) {
+    const turn = operation.regeneration;
+    const index = operation.user.index;
+    const deps = candidate.timeDependencies;
+    if (turn && (turn.index !== index || !regenerationCurrent(turn, snapshot))) return false;
+    // 已撤楼的重生由生成开始事件核对。TT 翻页还允许宿主尚未填好的页。
+    const pendingSwipe = operation.type === 'swipe' && manualSnapshot && ttDaily();
+    if (!turn && !replyAtEnd(snapshot.chat, index, pendingSwipe)) return false;
+    // 早期回执只记录已选材料的位置。未选提醒和校正仍须完整核对。
+    return ['normal', 'swipe', 'regenerate'].includes(candidate.generationType)
+      && !deps.selectionCertificate.unselectedCount && !deps.corrections.length
+      && sameTurnIdentities(deps.renderPlan, identity);
+  }
+  function signedReceiptContent(value) {
+    if (!value) return null;
+    try { return JSON.stringify([value.receiptFingerprint, receiptMaterial(value)]); }
+    catch { return undefined; }
+  }
+
+  function captureRegeneration(snapshot) {
+    // TT 可能在拦截前撤下回复。记录生成开始时的用户楼，拦截和注入仍核对原回执。
+    const chat = snapshot.chat;
+    const index = chat.length - (isPlayableUser(chat.at(-1)) ? 1 : 2);
+    const message = chat[index];
+    if (!isPlayableUser(message) || isStudioFeedbackMessage(chat, index)) return null;
+    if (!replyAtEnd(chat, index, true)) return null;
+    const stored = message.extra?.[RECALL_RECEIPT_KEY];
+    const owner = sessionReceipt?.userMessage === message ? sessionReceipt.owner : null;
+    if (!owner && !stored) return null;
+    return { chatId: currentChatId(snapshot), hostChatId: currentHostChatId(snapshot),
+      index, message, text: message.mes, owner, storedMaterial: signedReceiptContent(stored) };
+  }
+  function regenerationCurrent(turn, snapshot) {
+    if (!turn || currentChatId(snapshot) !== turn.chatId
+      || currentHostChatId(snapshot) !== turn.hostChatId || snapshot.chat?.[turn.index] !== turn.message
+      || turn.message.mes !== turn.text) return false;
+    if (!replyAtEnd(snapshot.chat, turn.index, true)) return false;
+    if (turn.storedMaterial === undefined || turn.storedMaterial !== signedReceiptContent(turn.message.extra?.[RECALL_RECEIPT_KEY])) return false;
+    if (!turn.owner) return !!turn.storedMaterial;
+    return sessionReceipt?.owner === turn.owner && turn.owner.chatId === turn.chatId
+      && turn.owner.hostChatId === turn.hostChatId && turn.owner.userText === turn.text;
+  }
   async function intercept(coreChat, contextSize, abort, rawType) {
     const type = SUPPORTED_TYPES.has(rawType) ? rawType : rawType === undefined ? 'normal' : String(rawType ?? 'normal');
     const lifecycle = generationQueue.find(value => value.token === null && value.type === type);
+    const permission = lifecycle?.reselection;
+    if (lifecycle) lifecycle.reselection = null;
     let firstSnapshot, firstSnapshotError;
     if (enabled() && SUPPORTED_TYPES.has(type)) {
       try { firstSnapshot = hostAdapter.snapshot(); } catch (error) { firstSnapshotError = error; }
@@ -2191,6 +2291,9 @@ export function createV3RecallRuntime({ store, hostAdapter, ttTiming = null, rec
       transportBudget: { remaining: 3, used: 0 },
       recallTokenLimit: normalizeRecallTokenLimit(typeof recallTokenLimit === 'function' ? recallTokenLimit() : recallTokenLimit) };
     lastRecall = null; lastPrequel = null; lastRecallBinding = null; lastRecallReceiptOwner = null;
+    if (lifecycle?.regeneration && !lifecycle.stopped && firstSnapshot
+      && regenerationCurrent(lifecycle.regeneration, firstSnapshot)) operation.regeneration = lifecycle.regeneration;
+    if (lifecycle) lifecycle.regeneration = null;
     if (recallHistory && firstSnapshot) {
       try { operation.finishHistory = recallHistory.start(currentChatId(firstSnapshot)); } catch { /* optional session diagnostics */ }
     }
@@ -2273,15 +2376,30 @@ export function createV3RecallRuntime({ store, hostAdapter, ttTiming = null, rec
       advanceOperation(operation, 'receiptValidation');
       // A saved receipt can outlive the edit event, the chat view and even
       // the plugin version that selected it. Decide from live evidence.
-      operation.checkingReply = type === 'swipe' || (ttDaily() && type === 'regenerate');
-      operation.receiptSourcesReady=false;
+      operation.checkingReply = type === 'swipe' || type === 'regenerate';
+      operation.receiptSourcesReady = false;
+      operation.reselection = null;
+      operation.beforeReply = null;
+      operation.reviewManual = operation.confirmedTurnChange = false;
+      operation.boundReceipt = null;
       for (const value of receiptCandidates(user)) {
         const owner = value === sessionReceipt?.receipt ? sessionReceipt.owner : null;
         monitor?.mark('receiptCheck');
         const snapshot = await persistedReceiptValid(value, { chatId: operation.chatId, userIndex: user.index, userFingerprint }, fingerprint);
         if (snapshot && receiptLocationMatches(snapshot, operation.locationReferenceSnapshot)) {
-          candidate = snapshot; candidateOwner = owner; break;
+          candidate = snapshot;
+          candidateOwner = owner;
+          if (!owner) operation.boundReceipt = signedReceiptContent(snapshot);
+          break;
         }
+      }
+      // 权限只由明确的宿主重新生成事件携带，翻页与普通重试仍走冻结材料核验。
+      if (attempt === 0 && permission && candidate?.receiptFingerprint === permission.fingerprint
+        && regenerationCurrent(permission.turn, before)) operation.reselectOnce = true;
+      if (operation.reselectOnce) {
+        candidate = null;
+        candidateOwner = null;
+        operation.boundReceipt = null;
       }
       if (!queryContext.latestUserText && !candidate) throw missingQueryError();
       // 无有效新查询时仅核验冻结票，不走近期正文跳过或重新选材。
@@ -2332,10 +2450,18 @@ export function createV3RecallRuntime({ store, hostAdapter, ttTiming = null, rec
             return {...source,bodyMatch};
           };
         }
-        operation.batchBudgetChanged = !!operation.batchSelection && (operation.contextSize !== operation.batchSelection.contextSize
-          || operation.recallTokenLimit !== operation.batchSelection.tokenLimit);
+        operation.batchBudgetChanged = !!operation.batchSelection && (operation.contextSize !== operation.batchSelection.contextSize);
         projected = await projectFrozenReceipt(candidate, before, operation, queryContext, timings);
-        if (!projected) return stopForFinalSafety('selectedRefsChanged', candidate);
+        if (!projected) {
+          const reason = timings.timeOutcome?.reason;
+          const changed = ['batchInputsChanged', 'selectionInputChanged', 'dependencyUnknown', 'budgetExceeded'].includes(reason)
+            || operation.confirmedTurnChange || operation.receiptSourcesReady;
+          if (changed && queryContext.latestUserText) {
+            const turn = captureRegeneration(before);
+            if (turn) operation.reselection = { turn, fingerprint: candidate.receiptFingerprint, reason };
+          }
+          return stopForFinalSafety('selectedRefsChanged', candidate);
+        }
       }
       if (projected) {
         const { manualReceipt, commitStarted } = projected;
@@ -2735,6 +2861,7 @@ export function createV3RecallRuntime({ store, hostAdapter, ttTiming = null, rec
       interrupted.controller.abort(FINAL_REASONS.has(reason) ? reason : 'superseded');
     }
     // 人工删除撤在途注入，但保留首次选材回执；下一次重生只剔除明确删除材料。
+    reselectionRequest = null;
     if (!['qianshiManuallyDeleted', 'timeManuallyEdited'].includes(reason)) sessionReceipt = null;
     generationQueue.length = 0; stoppedEndDebt = 0; sentStudioFeedback = null; legacyStudioGeneration = null; clearSlot();
     lastRecall = null; lastPrequel = null; lastRecallBinding = null; lastRecallReceiptOwner = null; lastError = null; notify();
@@ -2767,8 +2894,9 @@ export function createV3RecallRuntime({ store, hostAdapter, ttTiming = null, rec
     const feedback = sentStudioFeedback;
     sentStudioFeedback = null;
     legacyStudioGeneration = null;
+    let regeneration = null, reselection = null;
     try {
-      const { chat } = hostAdapter.snapshot();
+      const snapshot = hostAdapter.snapshot(), { chat } = snapshot;
       // Studio 5.2.3 emits MESSAGE_SENT for its temporary user before triggering this generation.
       if (type === 'normal' && params?.automatic_trigger === true && feedback && feedback.chat === chat
         && feedback.index === chat.length - 1 && feedback.message === chat[feedback.index]
@@ -2776,11 +2904,18 @@ export function createV3RecallRuntime({ store, hostAdapter, ttTiming = null, rec
         legacyStudioGeneration = feedback;
       }
       if (studioRecallBypassed(chat, type)) return;
+      if (type === 'regenerate' && params?.automatic_trigger !== true && enabled() && !active) {
+        regeneration = captureRegeneration(snapshot);
+        if (regeneration && reselectionRequest && regenerationCurrent(reselectionRequest.turn, snapshot)) {
+          reselection = reselectionRequest;
+        }
+      }
     } catch { /* Host snapshots are validated inside the interceptor. */ }
     const generationType = String(type ?? 'normal');
     const previous = generationQueue.at(-1);
     const chainId = generationType === 'continue' && previous && !previous.stopped ? previous.chainId : ++generationSerial;
-    generationQueue.push({ token: null, type: generationType, chainId, stopped: false,
+    if (SUPPORTED_TYPES.has(generationType)) reselectionRequest = null;
+    generationQueue.push({ token: null, type: generationType, chainId, stopped: false, regeneration, reselection,
       startTiming: SUPPORTED_TYPES.has(generationType) ? ttTiming?.generationStart?.() : undefined,
       requestDiagnosticId: enabled() && SUPPORTED_TYPES.has(generationType) ? requestDiagnostic.start() : null });
   }
@@ -2859,6 +2994,8 @@ export function createV3RecallRuntime({ store, hostAdapter, ttTiming = null, rec
       if (Number.isSafeInteger(messageIndex) && (isStudioFeedbackMessage(current.chat, messageIndex)
         || (current.chat?.[messageIndex]?.is_user === false && hasStudioFeedbackTail(current.chat, messageIndex - 1)))) return;
       const user = latestUser(current);
+      if (reselectionRequest && (!user || user.message !== reselectionRequest.turn.message
+        || user.message.mes !== reselectionRequest.turn.text)) reselectionRequest = null;
       const parentChanged = Boolean(lastRecallBinding) && (
         currentChatId(current) !== lastRecallBinding.chatId
         || user?.message !== lastRecallBinding.message

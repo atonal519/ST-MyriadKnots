@@ -153,6 +153,66 @@ export function registerTimeRaceTests({ createRuntimeHarness, singleFloorReachab
 
   for (const platform of ['Windows','Android','ST']) {
     const device = t => { if (platform !== 'ST') mockWindowsTt(t).navigator.userAgentData = { platform }; };
+    if(platform!=='ST') for(const mode of ['same','emptyBatch','rename','rebind','edit','added','late']) {
+      test(platform+' 跨重载重试按实际人物核验 '+mode, async t=>{
+        device(t);
+        let requests=0, queries=0, name='裴先生';
+        async function open() {
+          const f=await fixture({native:true,pair:'split',
+            identityProjectionProvider:async()=>({currentNamesByEntityId:{[PERSON]:name}}),
+            semanticProvider:async()=>{ queries++; return {candidates:[],diagnostic:{status:'ready'}}; },
+            useDefaultSelector:true,
+            generateUtilityTask:async()=>{requests++;return {jsonData:{history_exclude_keys:[],state_exclude_keys:[]}};}});
+          f.raw.entities.push({id:PERSON,entityType:'person',displayName:'裴晚生',recordStatus:'active',aliases:[],specialRole:'none'});
+          Object.assign(f.raw.floorMemories[0],{participants:[{entityId:PERSON,presence:'present'}],
+            commitments:[{speakerEntityId:PERSON,targetEntityIds:[],kind:'promise',content:'在钟楼等到天亮',status:'made',exactAnchorId:null}]});
+          for(let i=2;i<8;i++) f.h.chat.splice(-1,0,{is_user:true,mes:'继续'+i},{is_user:false,mes:f.h.chat[1].mes.replace('钟楼','河岸'+i)});
+          const candidates=await scanAssistantCandidates(f.h.chat,{chatId:CHAT});
+          for(const [i,candidate] of candidates.entries()){
+            if(i<2)continue;
+            const id='22222222-2222-4222-8222-22222222222'+(i+1);
+            f.raw.floors.push(createFloorRecord({candidate,id,chatId:CHAT,narrativeGeneration:GEN}));
+            f.raw.floorMemories.push({...structuredClone(f.raw.floorMemories[1]),id:'memory-'+i,floorId:id,summary:{effectiveSource:'ai',aiText:'河岸上的包裹'+i}});
+          }
+          f.h.context.chatId='host-a';
+          f.emit=(event,...args)=>f.h.handlers.get(event)(...args);
+          return f;
+        }
+        const old=await open();
+        old.emit('generation-started','normal');
+        const sent=await old.run();
+        assert.equal(sent.status,'ready',JSON.stringify([sent.error,sent.skipReasons]));
+        const original=old.prompt();
+        assert.match(original,/裴先生/);
+        assert.deepEqual([queries,requests],[1,1]);
+        old.emit('generation-stopped');old.emit('generation-ended');
+        const f=await open();
+        f.h.userMessage.extra=JSON.parse(JSON.stringify(old.h.userMessage.extra));
+        if(mode==='rename')name='裴老师';
+        if(mode==='rebind')f.records[1].changes[0].sourceRefs[0].sourceKey='new';
+        if(mode==='edit')f.records[1].changes[0].label='更新的约定';
+        if(['emptyBatch','added'].includes(mode)){
+          const b=structuredClone(f.records[1]);b.id='next';
+          if(mode==='emptyBatch')b.changes=[];
+          else Object.assign(b.changes[0],{id:'extra',observationKey:'extra',label:'新的约定'});
+          f.records.push(b);
+        }
+        if(mode!=='same')await f.revise();
+        if(mode==='late')f.returned(async phase=>{if(phase==='receipt')await f.unrelated();});
+        f.emit('generation-started','regenerate');
+        const r=await f.run('regenerate');
+        const reuse=['same','emptyBatch'].includes(mode);
+        assert.deepEqual([queries,requests,f.h.saves],[1,1,0]);
+        if(reuse){
+          assert.equal(r.reusedReceipt,true);
+          assert.equal(f.prompt(),original);
+        } else {
+          assert.equal(r.status,'stale');
+          assert.equal(f.prompt(),'');
+          assert.equal(f.stops.length,1);
+        }
+      });
+    }
     for (const mode of ['quiet','normal','timeout','inflight','cancel','changed','combined','abort','switch','coalesce']) test('perf26 '+platform+' first send '+mode,async t=>{
       device(t);
       let auto, requests=0, selections=0, queries=0, writes=0, request;
@@ -245,6 +305,232 @@ export function registerTimeRaceTests({ createRuntimeHarness, singleFloorReachab
       }
       if(mode==='cancel') assert.equal(requests,0);
     });
+    test(platform+' 手停时无正文，重新生成核对同轮回执，引用失效后提示且不再次请求', async t => {
+      device(t);
+      let queries = 0, selections = 0;
+      const notices = [];
+      const f = await fixture({
+        pair: 'same', useDefaultSelector: true, manualMemorySnapshot: () => f.raw,
+        notifyUser: notice => notices.push(notice),
+        semanticProvider: async () => {
+          queries++;
+          return { candidates: [], diagnostic: { status: 'ready' } };
+        },
+        generateUtilityTask: async () => {
+          selections++;
+          return { jsonData: { history_exclude_keys: [], state_exclude_keys: [] } };
+        },
+      });
+      f.h.context.chatId = 'host-a';
+      const emit = (event, ...args) => f.h.handlers.get(event)(...args);
+      emit('generation-started', 'normal');
+      assert.equal((await f.run()).status, 'ready');
+      const prompt = f.prompt();
+      assert.ok(prompt);
+      emit('generation-stopped');
+      emit('generation-ended');
+      emit('generation-started', 'regenerate');
+      const repeated = await f.run('regenerate');
+      assert.equal(repeated.reusedReceipt, true, JSON.stringify([repeated.status, repeated.skipReasons, repeated.timings?.timeOutcome, repeated.timings?.timeProjections]));
+      assert.equal(f.prompt(), prompt);
+      emit('generation-ended');
+      f.records[1].id = 'edited-reference';
+      f.records[1].changes[0].observation = '改期到下周';
+      await f.revise();
+      f.time.invalidate();
+      emit('generation-started', 'regenerate');
+      assert.equal((await f.run('regenerate')).status, 'stale');
+      assert.deepEqual([f.prompt(), queries, selections, f.stops.length], ['', 1, 1, 1]);
+      assert.equal(notices.at(-1)?.kind, 'warning');
+      emit('generation-ended');
+      const stale = notices.at(-1);
+      f.h.chat.push({ is_user:false, is_system:false, mes:'保留的答复', swipe_id:0, swipes:['保留的答复'] });
+      emit('generation-started', 'swipe');
+      assert.equal((await f.run('swipe')).status, 'stale');
+      emit('generation-ended');
+      assert.equal(stale.reselect(), false);
+      assert.equal(notices.at(-1).reselect(), true);
+      assert.deepEqual([queries, selections], [1, 1]);
+      emit('generation-started', 'regenerate');
+      f.h.chat.pop();
+      emit('message-deleted', f.h.chat.length);
+      const fresh = await f.run('regenerate');
+      assert.equal(fresh.status, 'ready');
+      assert.equal(fresh.reusedReceipt, false);
+      emit('generation-ended');
+      emit('generation-started', 'regenerate');
+      assert.equal((await f.run('regenerate')).reusedReceipt, true);
+      assert.deepEqual([queries, selections], [2, 2]);
+    });
+    test(platform+' 暂时读不到时间目录，恢复后沿用原选材，过期提示不能授权', async t => {
+      device(t);
+      const notices = [];
+      let calls = 0;
+      const f = await fixture({ pair: 'same', useDefaultSelector: true, manualMemorySnapshot: () => f.raw,
+        notifyUser: value => notices.push(value),
+        generateUtilityTask: async () => { calls++; return { jsonData: { history_exclude_keys: [], state_exclude_keys: [] } }; } });
+      const next = async type => {
+        f.h.handlers.get('generation-started')(type);
+        const result = await f.run(type);
+        f.h.handlers.get('generation-ended')();
+        return result;
+      };
+      const first = await next('normal');
+      const saved = structuredClone(f.h.userMessage.extra[RECALL_RECEIPT_KEY]);
+      f.batch(() => []);
+      await f.revise();
+      f.time.invalidate();
+      assert.equal((await next('regenerate')).status, 'stale');
+      assert.equal(notices.at(-1).reselect, undefined);
+      f.batch(null);
+      assert.equal((await next('regenerate')).injectionText, first.injectionText);
+      const changed = f.records[1].changes[0];
+      changed.dueTime = projectTime('2026-05-15');
+      await f.revise();
+      f.time.invalidate();
+      assert.equal((await next('regenerate')).status, 'stale');
+      const notice = notices.at(-1);
+      assert.equal(typeof notice.reselect, 'function');
+      f.h.context.chatMetadata.qianqianjie.chatId = GEN;
+      assert.equal(notice.reselect(), false);
+      f.h.context.chatMetadata.qianqianjie.chatId = CHAT;
+      f.h.userMessage.mes += '新内容';
+      assert.equal(notice.reselect(), false);
+      f.h.userMessage.mes = f.h.userMessage.mes.slice(0, -3);
+      assert.equal(notice.reselect(), true);
+      f.h.handlers.get('generation-started')('regenerate', { automatic_trigger: true });
+      assert.equal((await f.run('regenerate')).status, 'stale');
+      f.h.handlers.get('generation-ended')();
+      assert.equal((await next('swipe')).status, 'stale');
+      assert.equal(calls, 1);
+      assert.deepEqual(f.h.userMessage.extra[RECALL_RECEIPT_KEY], saved);
+      f.h.userMessage.mes += '请按最新决定';
+      assert.equal((await next('regenerate')).reusedReceipt, false);
+      assert.equal((await next('regenerate')).reusedReceipt, true);
+      assert.equal(calls, 2);
+    });
+    test(platform+' 同楼手动改名后翻页、连续重生、冷载复用，新增竞争项后停止', async t => {
+      device(t);
+      let calls = 0, queries = 0;
+      const options = {
+        native: true, pair: 'split', useDefaultSelector: true, timeReply: async () => assert.fail('改名不发起提取'),
+        semanticProvider: async () => { queries++; return { candidates: [], diagnostic: { status: 'ready' } }; },
+        generateUtilityTask: async () => {
+          calls++;
+          return { jsonData: { history_exclude_keys: [], state_exclude_keys: [] } };
+        },
+      };
+      const open = async () => {
+        const f = await fixture(options);
+        f.raw.entities.push({id:PERSON,entityType:'person',displayName:'裴晚生',recordStatus:'active',aliases:[],specialRole:'none'});
+        Object.assign(f.raw.floorMemories[0],{participants:[{entityId:PERSON,presence:'present'}],
+          commitments:[{speakerEntityId:PERSON,targetEntityIds:[],kind:'promise',content:'在钟楼等到天亮',status:'made',exactAnchorId:null}]});
+        for(let i=2;i<8;i++) f.h.chat.splice(-1,0,{is_user:true,mes:'继续'+i},{is_user:false,mes:f.h.chat[1].mes.replace('钟楼','河岸'+i)});
+        const candidates=await scanAssistantCandidates(f.h.chat,{chatId:CHAT});
+        for(const [i,candidate] of candidates.entries()){
+          if(i<2)continue;
+          const id='22222222-2222-4222-8222-22222222222'+(i+1);
+          f.raw.floors.push(createFloorRecord({candidate,id,chatId:CHAT,narrativeGeneration:GEN}));
+          f.raw.floorMemories.push({...structuredClone(f.raw.floorMemories[1]),id:'memory-'+i,floorId:id,summary:{effectiveSource:'ai',aiText:'河岸上的包裹'+i}});
+        }
+        f.h.context.chatId='host-a';
+        return f;
+      };
+      let f = await open();
+      f.h.handlers.get('generation-started')('normal');
+      const first = await f.run();
+      assert.equal(first.status, 'ready');
+      f.h.handlers.get('generation-stopped')();
+      f.h.handlers.get('generation-ended')();
+      const saved = structuredClone(f.h.userMessage.extra[RECALL_RECEIPT_KEY]);
+      await f.time.editItem('river', { label: '人工修订的约定' }, 'obs-C');
+      f.h.runtime.invalidate('timeManuallyEdited');
+      f.h.chat.push({ is_user: false, mes: '答复', swipes: ['答复'], swipe_id: 0 });
+      const next = async type => {
+        f.h.handlers.get('generation-started')(type);
+        const state = await f.run(type);
+        f.h.handlers.get('generation-ended')();
+        return state;
+      };
+      for (const type of ['swipe', 'regenerate', 'swipe', 'regenerate']) {
+        const result = await next(type);
+        assert.equal(result.status, 'ready', JSON.stringify(result.timings?.timeOutcome));
+        assert.equal(result.reusedReceipt, true);
+        assert.match(result.injectionText, /人工修订的约定/);
+        assert.deepEqual([queries, calls, f.stops.length], [1, 1, 0]);
+      }
+      const refreshed = structuredClone(f.h.userMessage.extra[RECALL_RECEIPT_KEY]);
+      assert.deepEqual(refreshed.timeDependencies.selectionCertificate, saved.timeDependencies.selectionCertificate);
+      assert.ok(refreshed.timeDependencies.renderPlan.timeBasis.manualInputs);
+      assert.equal(f.h.saves, 2);
+      const old = f;
+      f = await open();
+      f.h.userMessage.extra = structuredClone(old.h.userMessage.extra);
+      f.records.splice(0, f.records.length, ...structuredClone(old.records));
+      await f.revise();
+      f.h.chat.push(structuredClone(old.h.chat.at(-1)));
+      for (const type of ['regenerate', 'swipe', 'regenerate']) {
+        const result = await next(type);
+        assert.equal(result.reusedReceipt, true, JSON.stringify(result.timings?.timeOutcome));
+        assert.match(result.injectionText, /人工修订的约定/);
+      }
+      const extra = structuredClone(f.records[0]);
+      extra.id = 'new-competitor';
+      Object.assign(extra.changes[0], { id:'third', observationKey:'third', label:'新的竞争提醒' });
+      f.records.push(extra);
+      await f.revise();
+      f.time.invalidate();
+      assert.equal((await next('swipe')).status, 'stale');
+      assert.deepEqual([queries, calls, f.stops.length, f.h.saves], [1, 1, 1, 0]);
+      assert.equal(f.prompt(), '');
+      assert.deepEqual(f.h.userMessage.extra[RECALL_RECEIPT_KEY], refreshed);
+    });
+    for (const batches of [1, 2]) test(platform+' 手动限额冻结而宿主容量实时检查 '+batches, async t => {
+      device(t);
+      let limit = 8000, selections = 0;
+      const notices = [];
+      const f = await fixture({ recallTokenLimit: () => limit, notifyUser: notice => notices.push(notice),
+        selector: options => { selections++; return selectRecall(options); } });
+      f.h.source.floorMemories[1].summary = '钟楼'.repeat(1430);
+      f.h.source.floorMemories[5].summary = '守夜'.repeat(1430);
+      if (batches === 2) {
+        f.records.push({ ...f.records[0], id: 'empty', changes: [] });
+        await f.revise();
+      }
+      const initial = await f.run();
+      assert.ok(initial.injectionText.length > 3200, JSON.stringify([initial.injectionText.length, initial.stages]));
+      limit = 800;
+      for (const type of ['regenerate', 'swipe', 'normal']) {
+        f.h.runtime.invalidate('cold');
+        assert.equal((await f.run(type)).reusedReceipt, true);
+        assert.equal(f.prompt(), initial.injectionText);
+        assert.equal((await f.run(type, 2048)).status, 'stale');
+        assert.equal(f.prompt(), '');
+        assert.equal(typeof notices.at(-1).reselect, 'function');
+      }
+      assert.equal(selections, 1);
+      assert.equal(f.stops.length, 3);
+    });
+    for (const mutation of ['copy', 'replace', 'tamper', 'delete']) test(platform+' 重载核验期间回执 '+mutation, async t => {
+      device(t);
+      let selections = 0;
+      const f = await fixture({ pair: 'same', useDefaultSelector: true, manualMemorySnapshot: () => f.raw,
+        generateUtilityTask: async () => { selections++; return { jsonData: { history_exclude_keys: [], state_exclude_keys: [] } }; } });
+      assert.equal((await f.run()).status, 'ready');
+      const old = f.prompt();
+      f.h.runtime.invalidate('cold');
+      f.h.handlers.get('generation-started')('regenerate');
+      f.returned(() => {
+        const extra = f.h.userMessage.extra = structuredClone(f.h.userMessage.extra);
+        if (mutation === 'replace') extra[RECALL_RECEIPT_KEY].receiptFingerprint = 'fake';
+        if (mutation === 'tamper') extra[RECALL_RECEIPT_KEY].injectionText += '未经核对的替换';
+        if (mutation === 'delete') delete extra[RECALL_RECEIPT_KEY];
+      });
+      const repeated = await f.run('regenerate');
+      assert.equal(repeated.status, mutation === 'copy' ? 'ready' : 'stale');
+      assert.equal(f.prompt(), mutation === 'copy' ? old : '');
+      assert.equal(selections, 1);
+    });
     test('perf32 '+platform+' automatic hide after save keeps frozen time on repeated swipes', async t => {
       device(t);
       let queries=0, calls=0;
@@ -314,13 +600,29 @@ export function registerTimeRaceTests({ createRuntimeHarness, singleFloorReachab
       assert.deepEqual(userMessage.extra[RECALL_RECEIPT_KEY],receipt);
       assert.deepEqual([calls,queries],[1,1]);
     });
-    for(const mode of ['history','again','cold','editedValid','editedSwipe','editedRegen','changedInput',
+    for(const mode of ['autoBoundAnswered','autoBoundAnsweredReload','autoBoundAnsweredVisible','autoBoundAnsweredBlank',
+      'autoBoundAnsweredMissing','autoBoundAnsweredLate','autoBoundAnsweredEdit','autoBoundAnsweredSwipe',
+      'autoBoundRetry','autoBoundRetryReload','autoBoundRetryEdit','autoBoundRetryLate','autoBoundRetryMissing',
+      'history','again','cold','editedValid','editedSwipe','editedRegen','changedInput',
       'missing','invalidTail','order','unrelatedOrder','changed','afterRead','switch','emptyQuery','unrelatedEdit',
       'editedLate','editedFailedRead','editedSwitch','newPage','editedFresh','noHead','newlyLost',
       'autoBound574','autoBound574Reload','autoBound574Edit','autoBound574Delete','autoBound574Due','autoBound574Multi','autoBound574Order','autoBound','autoBoundReload','autoBoundPage','autoBoundSummary','autoBoundSameCount','autoBoundEdit','autoBoundHistory','autoSaved','autoReload','autoPage','autoChanged','autoManual','autoBroken','autoMissing','autoSwitch','runCold','runCurrent','runRegen','runLate','runMissing','runReadFailure','runSwitch','runNoQuery','runEditDuring','runMaterial','runGraph','runChanged']){
       const large=mode.startsWith('autoBound574'), automatic=mode.startsWith('auto'), bound=mode.startsWith('autoBound'), sameCount=large||mode==='autoBoundSameCount';
       if(automatic && platform==='ST' && !large)continue;
-      test((large?'perf32 ':bound?'perf31 ':automatic?'perf30 ':mode.startsWith('run')?'perf29 ':'perf28 ')+platform+(large?' #574 ':bound?' #572 ':' #568 ')+mode,async t=>{
+      const retry=mode.startsWith('autoBoundRetry'), answered=mode.startsWith('autoBoundAnswered');
+      // Replay the same races with the longer #604 witness as well. Keep
+      // #572, its original positions and the smaller batch count covered.
+      const suite = answered?'perf40 ':retry?'perf39 ':large?'perf32 ':bound?'perf31 ':automatic?'perf30 ':mode.startsWith('run')?'perf29 ':'perf28 ';
+      const positions = answered || retry ? [572,604] : [large ? 574 : bound ? 572 : 568];
+      const cases = positions.map(index => [index, null]);
+      if (mode === 'autoBoundRetry') {
+        for (const shape of ['gone','empty','pending','noPages','nextPage','nullPage','reply','reload','edit','missing','hidden','excluded','system',
+          'regenGone','regenEmpty','regenPending','regenStream','regenVisible','regenAfterSwipe','swipeAfterRegen']) {
+          cases.push([614, shape]);
+        }
+      }
+      for (const [userIndex,shape] of cases) test((shape?'perf43 ':userIndex===604?'perf42 ':suite)+platform+' #'+userIndex+' '+(shape??mode),async t=>{
+        const priorBatches = shape ? 1024 : userIndex === 604 ? 1020 : 1001;
         device(t);
         let queries=0, calls=0;
         let blank=false, rejectHead=false;
@@ -330,6 +632,12 @@ export function registerTimeRaceTests({ createRuntimeHarness, singleFloorReachab
           timeReply:async task=>{
             if(!automatic)return {changes:[]};
             const {observations}=JSON.parse(task.taskMessages[0].content);
+            // A later batch records three completed tasks and one new one.
+            if (shape) return {changes:['归还钟楼钥匙','钟楼外接应','钟楼2','取回包裹'].map((label,n)=>({
+              itemId:['clock-appointment','river','extra-2',null][n],subjectEntityId:null,subjectName:'裴晚生',
+              type:'deadline',label,observation:n<3?'已完成'+label:'约好明天'+label,occurrenceTime:'',dueTime:'明天',
+              periodDays:null,status:n<3?'completed':'active',stateRefs:[],progression:'',sourceKeys:[observations.at(-1).sourceKey],
+            }))};
             if(sameCount)return {changes:['左肩','右肩','左手','右手'].map(label=>({itemId:null,subjectEntityId:null,subjectName:'裴晚生',type:'body',
               label,observation:label+'擦伤',occurrenceTime:'',dueTime:'',periodDays:null,status:'active',
               stateRefs:[],progression:'',sourceKeys:[observations[0].sourceKey]}))};
@@ -347,7 +655,7 @@ export function registerTimeRaceTests({ createRuntimeHarness, singleFloorReachab
         let f=await fixture(options);
         const populate=async()=>{
           const turns=[];
-          for(let i=1;i<(large?287:bound?286:284);i++)turns.push({is_user:true,mes:'取件 '+i},
+          for(let i=1;i<userIndex/2;i++)turns.push({is_user:true,mes:'取件 '+i},
             {is_user:false,is_system:false,mes:f.h.chat[1].mes.replace('安静','安静'+i)});
           if(mode==='autoBoundSummary')turns.at(-1).mes='钟楼已经安静，刚刚归还了钥匙。';
           f.h.chat.splice(-1,0,...turns);
@@ -355,12 +663,12 @@ export function registerTimeRaceTests({ createRuntimeHarness, singleFloorReachab
           f.raw.root.headCheckpointId=f.raw.checkpoint.id=f.h.source.headCheckpointId;
         };
         await populate();
-        // 1,001 batches before the reply. 925 already unreachable, 4 real reminders.
+        // #614 starts with six reminders and 925 unreachable batches.
         const item=f.records[1].changes[0];
-        for(let i=2;i<1001;i++){
+        for(let i=2;i<priorBatches;i++){
           const row={...f.records[1],id:'prior-'+i,changes:[]};
-          if(i<4)row.changes=[{...item,id:'extra-'+i,observationKey:'extra-'+i,label:'钟楼'+i,observation:'归还藏品'+i}];
-          if(i>=76){
+          if(i<(shape?6:4))row.changes=[{...item,id:'extra-'+i,observationKey:'extra-'+i,label:'钟楼'+i,observation:'归还藏品'+i}];
+          if(i>=(shape?99:76)){
             row.cutoffFloorId='gone-'+i;
             if(i<882)for(let k=0;k<(i<667?4:3);k++)row.changes.push({id:'old-'+i+'-'+k});
             if(i<951)row.bodyReads=[{floorId:row.cutoffFloorId}];
@@ -374,27 +682,41 @@ export function registerTimeRaceTests({ createRuntimeHarness, singleFloorReachab
         if(large)f.records.push({...f.records[1],id:'prior-1003',cutoffFloorId:'57100000-0000-4000-8000-000000000001',
           changes:[{...item,id:'late-clock',observationKey:'late',label:'领取包裹',observation:'领取包裹'}]});
         await f.revise();
+        if(retry||answered)f.h.handlers.get('generation-started')('normal');
         const sent=await f.run(), original=f.prompt();
         assert.equal(sent.status,'ready',sent.reason);
         const receipt=structuredClone(f.h.userMessage.extra[RECALL_RECEIPT_KEY]);
-        assert.equal(receipt.userMessageIndex,large?574:bound?572:568);
+        assert.equal(receipt.userMessageIndex,userIndex);
+        if(userIndex===604)assert.deepEqual([f.records.length,receipt.timeDependencies.reminders.length],[1020,4]);
         if(mode==='autoBoundSummary')assert.equal(receipt.timeDependencies.reminders.length,0);
-        else assert.equal(sent.timings.timeOutcome.retained,sameCount?6:4);
+        else assert.equal(sent.timings.timeOutcome.retained,shape||sameCount?6:4);
         assert.deepEqual([calls,queries],[1,1]);
+        const partial = shape==='regenStream' || shape==='regenVisible';
+        if(shape){
+          assert.deepEqual([f.records.length,receipt.timeDependencies.reminders.length],[1024,6]);
+          if(partial){
+            f.h.chat.push({is_user:false,mes:'手停前的半句',swipes:['手停前的半句'],swipe_id:0});
+          }
+          f.h.handlers.get('generation-stopped')();
+          f.h.handlers.get('generation-ended')();
+        }
         const mes=f.h.chat[1].mes.replaceAll('2026-05-02','2026-05-04').replace('安静','起风');
         const reply={is_user:false,is_system:false,mes,swipe_id:0,swipes:[mes,'另一页']};
-        f.h.chat.push(reply);
+        if(!retry)f.h.chat.push(reply);
+        if(answered){
+          f.h.handlers.get('generation-ended')();
+        }
         f.raw.rootRevision=f.h.source.rootRevision=large?892:883;
         f.raw.root.headCheckpointId=f.raw.checkpoint.id=f.h.source.headCheckpointId='head-saved';
         const savePrevious=async()=>{
           const id='57100000-0000-4000-8000-000000000001';
-          const candidate=(await scanAssistantCandidates(f.h.chat,{chatId:CHAT})).at(-2);
-          assert.equal(candidate.hostLocator.messageIndex,large?573:571);
+          const candidate=(await scanAssistantCandidates(f.h.chat,{chatId:CHAT})).at(retry&&!partial?-1:-2);
+          assert.equal(candidate.hostLocator.messageIndex,userIndex-1);
           const floor=createFloorRecord({candidate,id,chatId:CHAT,narrativeGeneration:GEN});
           f.raw.floors.push(floor);
           const memory={...structuredClone((await singleFloorReachable({text:'已记下上轮回复。',withMemory:true})).floorMemories[0]),
             id:'memory-'+id, floorId:id,sourceFloorIds:[id],
-            sourceUserInputSnapshot:{messages:[{content:f.h.chat[large?572:570].mes,messageIndex:large?572:570,swipeId:null,selectedSwipeIndex:null}]}};
+            sourceUserInputSnapshot:{messages:[{content:f.h.chat[userIndex-2].mes,messageIndex:userIndex-2,swipeId:null,selectedSwipeIndex:null}]}};
           if(large||mode==='autoBoundSummary')Object.assign(memory,{extractorVersion:'qqj-v3-extractor-prompt-99',
             chronology:[{time:{kind:'absolute',sourceText:'2026-05-03',precision:'exact',normalized:'2026-05-03'}}]});
           f.raw.floorMemories.push(memory);
@@ -402,13 +724,14 @@ export function registerTimeRaceTests({ createRuntimeHarness, singleFloorReachab
         if(bound)await savePrevious();
         const extraction=await f.time.runBatch();
         assert.equal(extraction.last.status,automatic?'completed':'empty',JSON.stringify(extraction.last));
-        if(automatic)assert.equal(f.records.at(-1).changes.length,sameCount?4:2);
+        if(automatic)assert.equal(f.records.at(-1).changes.length,shape||sameCount?4:2);
         f.time.invalidate();
-        if(mode==='cold'||mode.startsWith('run')||(automatic && mode!=='autoSaved' && mode!=='autoBound' && mode!=='autoBound574')){
+        if(retry&&!shape)f.h.handlers.get('generation-ended')();
+        if(shape==='reload'||mode==='cold'||mode.startsWith('run')||mode==='autoBoundRetryReload'||mode==='autoBoundAnsweredReload'||(!retry && !answered && automatic && mode!=='autoSaved' && mode!=='autoBound' && mode!=='autoBound574')){
           const old=f, snapshot=await old.store.read(CHAT);
           f=await fixture(options);await populate();
           f.h.userMessage.extra=structuredClone(old.h.userMessage.extra);
-          f.h.chat.push(structuredClone(reply));
+          if(!retry)f.h.chat.push(structuredClone(reply));
           if(bound)await savePrevious();
           f.raw.rootRevision=f.h.source.rootRevision=large?892:883;
           f.raw.root.headCheckpointId=f.raw.checkpoint.id=f.h.source.headCheckpointId='head-saved';
@@ -439,7 +762,144 @@ export function registerTimeRaceTests({ createRuntimeHarness, singleFloorReachab
           }
           f.read(()=>rejectHead?null:({revision:snapshot.revision,generationId:GEN,data:structuredClone(snapshot.head)}));
         }
-        assert.equal(f.records.length,large?1005:sameCount?1004:1002);
+        assert.equal(f.records.length,large?1005:sameCount?1004:priorBatches+1);
+        if(shape){
+          const emit=(name,...args)=>f.h.handlers.get(name)(...args);
+          const blank={is_user:false,mes:'',swipes:[''],swipe_id:1};
+          const tail={empty:{...blank,swipe_id:0},pending:blank,noPages:{...blank,swipes:[],swipe_id:0},reply,
+            nextPage:{...blank,swipes:['原页']},nullPage:{...blank,swipes:['原页',null]},
+            regenEmpty:{...blank,swipe_id:0},regenPending:blank,
+            hidden:{...blank,is_hidden:true},excluded:{...blank,extra:{qianqianjie_memory_excluded:true}},
+            system:{...blank,is_system:true}}[shape];
+          if(tail) f.h.chat.push(tail);
+          const repeat=type=>{
+            emit('generation-started',type);
+            if(shape==='regenStream' && !f.h.chat.at(-1).is_user){
+              f.h.chat.pop();
+              emit('message-deleted',f.h.chat.length);
+            }
+            return f.run(type);
+          };
+          const originalText=f.records[1].changes[0].observation;
+          if(shape==='edit')f.records[1].changes[0].observation='人工调整到下周';
+          if(shape==='missing')f.batch(()=>[]);
+          if(['missing','edit','hidden','excluded','system'].includes(shape)){
+            const denied=await repeat('swipe');
+            assert.notEqual(denied.status,'ready');
+            assert.deepEqual([f.prompt(),calls,queries],['',1,1]);
+            emit('generation-ended');
+            if(tail)f.h.chat.pop();
+            f.batch(null);
+            f.records[1].changes[0].observation=originalText;
+          }
+          const stops=f.stops.length;
+          for(let i=0;i<3;i++){
+            const regen=shape==='regenAfterSwipe'?i>0:shape==='swipeAfterRegen'?i===0:shape.startsWith('regen');
+            const next=await repeat(regen?'regenerate':'swipe');
+            assert.deepEqual([next.status,next.reusedReceipt,calls,queries,f.stops.length],
+              ['ready',true,1,1,stops],JSON.stringify(next.timings?.timeOutcome?.reason));
+            assert.equal(f.prompt(),original);
+            assert.equal(next.timings.timeProjections[0].bodyRows,undefined);
+            if(i===0)emit('generation-stopped');
+            emit('generation-ended');
+          }
+          assert.deepEqual(f.h.userMessage.extra[RECALL_RECEIPT_KEY],receipt);
+          assert.equal(f.h.saves,Number(shape!=='reload'));
+          if(!f.h.chat.at(-1).is_user)f.h.chat.pop();
+          assert.equal((await f.probe()).value.reminders.length,4);
+          return;
+        }
+        if(answered){
+          const emit=(name,...args)=>f.h.handlers.get(name)(...args);
+          const run=async type=>{
+            emit('generation-started',type);
+            if(type==='regenerate' && mode!=='autoBoundAnsweredVisible' && !f.h.chat.at(-1).is_user){
+              f.h.chat.pop();
+              emit('message-deleted',f.h.chat.length);
+              if(mode==='autoBoundAnsweredBlank')f.h.chat.push({is_user:false,mes:'',swipes:['']});
+            }
+            return f.run(type);
+          };
+          const publish=async id=>{
+            const current=await f.store.readFailureHead(CHAT);
+            current.head.batchIds[1]=id;
+            await f.store.putHead(CHAT,current.head,current.revision);
+          };
+          if(mode.endsWith('Missing'))f.batch(()=>[]);
+          if(mode.endsWith('Late'))f.returned(phase=>{if(phase==='receipt')f.raw.rootRevision++;});
+          if(mode.endsWith('Edit')){
+            const changed=structuredClone(f.records[1]);
+            changed.id+='-edited';
+            changed.changes[0].observation='改期到下周';
+            await f.store.putBatch(CHAT,changed);
+            await publish(changed.id);
+          }
+          if(/Missing|Late|Edit/u.test(mode)){
+            assert.notEqual((await run('regenerate')).status,'ready');
+            assert.deepEqual([f.prompt(),calls,queries],['',1,1]);
+            emit('generation-ended');
+            f.batch(null);f.returned(null);
+            if(mode.endsWith('Edit'))await publish(f.records[1].id);
+            f.h.source.rootRevision=f.raw.rootRevision;
+          }
+          const stops=f.stops.length;
+          for(let n=0;n<3;n++){
+            const result=await run(!n && mode.endsWith('Swipe')?'swipe':'regenerate');
+            assert.deepEqual([result.status,result.reusedReceipt,calls,queries,f.stops.length],['ready',true,1,1,stops]);
+            assert.equal(f.prompt(),original);
+            assert.equal(result.timings.timeProjections[0].bodyRows,undefined);
+            // Try again both after an empty generation and after another full reply.
+            if(n===1 && f.h.chat.at(-1).is_user){
+              f.h.chat.push(structuredClone(reply));
+            }
+            emit('generation-ended');
+          }
+          assert.deepEqual(f.h.userMessage.extra[RECALL_RECEIPT_KEY],receipt);
+          assert.equal(f.h.saves,Number(!mode.endsWith('Reload')));
+          assert.equal((await f.probe()).value.reminders.length,6);
+          return;
+        }
+        if(retry){
+          // No assistant slot was ever created. Saving the preceding floor
+          // finished while the host was waiting for the new reply.
+          if(mode==='autoBoundRetryEdit')f.records[1].changes[0].observation='改期到下周';
+          if(mode==='autoBoundRetryMissing')f.batch(()=>[]);
+          if(mode==='autoBoundRetryLate')f.returned(phase=>{if(phase==='receipt')f.raw.rootRevision++;});
+          const retryOnce=async()=>{
+            f.h.handlers.get('generation-started')('regenerate');
+            return f.run('regenerate');
+          };
+          const second=await retryOnce();
+          if(['autoBoundRetryLate','autoBoundRetryMissing','autoBoundRetryEdit'].includes(mode)){
+            assert.notEqual(second.status,'ready');
+            assert.deepEqual([f.prompt(),calls,queries],['',1,1]);
+            f.h.handlers.get('generation-ended')();
+            f.batch(null);
+            f.returned(null);
+            f.h.source.rootRevision=f.raw.rootRevision;
+            if(mode==='autoBoundRetryEdit'){
+              assert.equal(f.stops.length,1);
+              assert.deepEqual(f.h.userMessage.extra[RECALL_RECEIPT_KEY],receipt);
+              return;
+            }
+            const recovered=await retryOnce();
+            assert.deepEqual([recovered.status,recovered.reusedReceipt,calls,queries],['ready',true,1,1]);
+            assert.equal(f.prompt(),original);
+            return;
+          }
+          assert.deepEqual([second.status,second.reusedReceipt,calls,queries],['ready',true,1,1]);
+          assert.equal(f.prompt(),original);
+          const trace=second.timings.timeProjections[0];
+          assert.equal(trace.swipeCheck,'automatic');
+          assert.equal(trace.bodyRows,undefined);
+          f.h.handlers.get('generation-ended')();
+          assert.equal((await retryOnce()).reusedReceipt,true);
+          assert.equal(f.prompt(),original);
+          assert.deepEqual([calls,queries,f.h.saves],[1,1,Number(mode!=='autoBoundRetryReload')]);
+          assert.deepEqual(f.h.userMessage.extra[RECALL_RECEIPT_KEY],receipt);
+          assert.equal((await f.probe()).value.reminders.length,6);
+          return;
+        }
         if(mode==='autoBound574Delete'){
           const first=f.records[1];
           f.records[1]={...first,id:'replacement-record',changes:[]};
@@ -486,7 +946,8 @@ export function registerTimeRaceTests({ createRuntimeHarness, singleFloorReachab
         const start=performance.now();
         const result=await f.run(['editedRegen','runRegen'].includes(mode)?'regenerate':'swipe');
         const ms=Math.round(performance.now()-start);
-        const expectReuse=(large || platform!=='ST') && ['autoBound574Order','autoBound574Multi','unrelatedOrder','autoBound574','autoBound574Reload','history','again','cold','editedValid','newPage','runRegen','autoBound','autoBoundReload','autoBoundPage','autoBoundSummary','autoBoundSameCount','autoSaved','autoReload','autoPage'].includes(mode);
+        // 2.1.0 also checks saved swipe evidence on native ST. Regenerate still has its own host path.
+        const expectReuse=['autoBound574Order','autoBound574Multi','unrelatedOrder','autoBound574','autoBound574Reload','history','again','cold','editedValid','newPage','runRegen','autoBound','autoBoundReload','autoBoundPage','autoBoundSummary','autoBoundSameCount','autoSaved','autoReload','autoPage'].includes(mode);
         const fresh = mode === 'changedInput';
         if(mode==='history')t.diagnostic(JSON.stringify({platform,ms,calls,queries,reads:f.counts(),status:result?.status,trace:result?.timings?.timeProjections?.[0]?.swipeCheck}));
         if(mode==='runRegen' && platform==='ST'){
@@ -659,7 +1120,7 @@ export function registerTimeRaceTests({ createRuntimeHarness, singleFloorReachab
         assert.deepEqual([selections,queries],[1,1]);
         return;
       }
-      const allow=platform!=='ST' && ['saved','again','cold','rootOnly','exact'].includes(fault);
+      const allow=['saved','again','cold','rootOnly','exact','budget'].includes(fault);
       const status=swipe.timings.timeOutcome;
       assert.equal(swipe.status,allow?'ready':'stale',JSON.stringify([swipe.reason,status,swipe.timings.timeProjections?.[0]?.swipeScope]));
       assert.equal(f.prompt(),allow?before:'');
@@ -668,7 +1129,6 @@ export function registerTimeRaceTests({ createRuntimeHarness, singleFloorReachab
         const trace=projectionDiagnostic(swipe.timings).timeProjections?.[0];
         if(fault==='oldRoot')assert.equal(trace.swipeGate,'root');
         if(fault==='narrative')assert.equal(trace.swipeGate,'identity');
-        if(fault==='budget')assert.equal(trace.swipeGate,'budget');
         if(fault==='order')assert.equal(trace.swipeScope,'different');
         if(fault==='manual')assert.equal(trace.swipeCheck,'material');
         if(fault==='badRead')assert.ok(['body','invalid'].includes(trace.swipeCheck));
@@ -721,8 +1181,9 @@ export function registerTimeRaceTests({ createRuntimeHarness, singleFloorReachab
         f.h.chat.push({is_user:false,is_system:false,mes,swipe_id:0,swipes:[mes,'另一个答复']});
         const swipe=await f.run('swipe');
         if(write)await write;
-        const allow=fault==='cold' && platform!=='ST';
+        const allow=fault==='cold';
         assert.equal(swipe.status,allow?'ready':'stale',JSON.stringify(swipe.timings.timeOutcome));
+        if(allow)assert.equal(swipe.reusedReceipt,true);
         assert.equal(f.prompt(),allow?initial:'');
         assert.equal(calls,1);
       });
